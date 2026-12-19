@@ -19,4 +19,9 @@ bash .pipeline/scripts/ensure-rust-toolchain.sh /workspace
 
 ./dev/test-python.sh "$@"
 
+if [[ "${REQUIRE_PYTHON_RECOVERY_AUTH:-}" == true ]]; then
+    python3 .pipeline/scripts/run_recovery_auth_tests.py \
+        --verify-report mssql-py-core/pytest-results.xml
+fi
+
 echo "Python tests completed successfully"

@@ -258,7 +258,7 @@ impl TdsClient {
             Ok(()) => writer.finish().await,
             Err(error) => Err(error),
         };
-        let send_incomplete = writer.send_incomplete();
+        let send_incomplete = writer.take_message().send_incomplete();
         drop(writer);
         let rows_written = match write_result {
             Ok(rows_written) => rows_written,

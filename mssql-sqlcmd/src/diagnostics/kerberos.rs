@@ -15,8 +15,105 @@
 use mssql_tds::connection::connect_stage;
 use mssql_tds::security::SecurityError;
 
+use super::identity::CallerIdentity;
 use super::stages::Step;
 use super::{CheckId, Coverage, Domain, ErrorRecord, LocalizedText};
+
+#[cfg_attr(not(unix), allow(dead_code))]
+mod ber;
+#[cfg(unix)]
+mod ccache;
+mod credentials;
+#[cfg(unix)]
+mod ldap;
+#[cfg(windows)]
+mod lsa;
+mod spn_lookup;
+#[cfg(windows)]
+mod wldap;
+
+#[cfg(all(test, unix))]
+pub(super) use credentials::Listed;
+pub(super) use credentials::{
+    Credentials, FIELD_KEYS, not_checked_fields, not_checked_limitation, value_words,
+};
+#[cfg(test)]
+pub(super) use credentials::{Failure, Logon, NEW_CREDENTIALS_LOGON, State, Store, Ticket};
+#[cfg(test)]
+pub(super) use spn_lookup::{Account, AccountKind, Failure as SpnFailure, Scope};
+pub(super) use spn_lookup::{
+    Lookup as SpnLookup, Query as SpnQuery, Reported as SpnReported, directory_form,
+    report as spn_report,
+};
+
+/// How the SPN is looked up in the directory on this platform.
+pub(super) fn spn_directory() -> Option<fn(SpnQuery) -> SpnLookup> {
+    #[cfg(windows)]
+    return Some(wldap::lookup);
+    #[cfg(unix)]
+    return Some(ldap::lookup);
+    #[cfg(not(any(windows, unix)))]
+    None
+}
+
+/// Looks `query` up with `directory` as `caller`, the identity of the thread
+/// the login ran on, which the thread this runs on takes on: the bind uses
+/// the thread's credentials. When it cannot, the lookup failed with that
+/// system error, rather than binding as the process.
+pub(super) fn look_up_spn_as(
+    directory: fn(SpnQuery) -> SpnLookup,
+    caller: Result<CallerIdentity, i32>,
+    query: SpnQuery,
+) -> SpnLookup {
+    caller
+        .and_then(|caller| caller.run(|| directory(query)))
+        .unwrap_or_else(|code| {
+            SpnLookup::Failed(spn_lookup::Failure::Os {
+                code: Some(code),
+                message: std::io::Error::from_raw_os_error(code).to_string(),
+            })
+        })
+}
+
+/// How the caller's own Kerberos credentials are read; tests read their own.
+#[derive(Clone, Copy)]
+pub(super) struct CredentialsLookup {
+    /// Whether they are a logon session's (Windows), not a cache's.
+    pub(super) logon_session: bool,
+    /// Reads them, finding the service ticket for the SPN given.
+    pub(super) read: fn(Option<String>) -> Credentials,
+}
+
+impl CredentialsLookup {
+    /// This platform's.
+    pub(super) fn platform() -> Option<Self> {
+        #[cfg(windows)]
+        return Some(Self {
+            logon_session: true,
+            read: lsa::read,
+        });
+        #[cfg(unix)]
+        return Some(Self {
+            logon_session: false,
+            read: ccache::read,
+        });
+        #[cfg(not(any(windows, unix)))]
+        None
+    }
+
+    /// Reads them as `caller`, the identity of the thread the login ran on,
+    /// which the thread this runs on takes on: when it cannot, the read
+    /// failed, rather than reading the process's.
+    pub(super) fn read_as(
+        self,
+        caller: Result<CallerIdentity, i32>,
+        spn: Option<String>,
+    ) -> Credentials {
+        caller
+            .and_then(|caller| caller.run(|| (self.read)(spn)))
+            .unwrap_or_else(|code| Credentials::not_read_as_caller(self.logon_session, code))
+    }
+}
 
 /// The specialist domain of a Kerberos signal.
 const KERBEROS_DOMAIN: &str = "security.authentication.kerberos";
@@ -129,6 +226,7 @@ const KRB5_ERRORS: &[(i32, &str)] = &[
     (KRB5KRB_AP_ERR_NOKEY, "KRB5KRB_AP_ERR_NOKEY"),
     (KRB5KRB_AP_ERR_MUT_FAIL, "KRB5KRB_AP_ERR_MUT_FAIL"),
     (-1_765_328_324, "KRB5KRB_ERR_GENERIC"),
+    (-1_765_328_248, "KRB5_CONFIG_BADFORMAT"),
     (KRB5_CC_BADNAME, "KRB5_CC_BADNAME"),
     (KRB5_CC_UNKNOWN_TYPE, "KRB5_CC_UNKNOWN_TYPE"),
     (KRB5_CC_NOTFOUND, "KRB5_CC_NOTFOUND"),
@@ -142,6 +240,7 @@ const KRB5_ERRORS: &[(i32, &str)] = &[
     (KRB5_CC_IO, "KRB5_CC_IO"),
     (KRB5_FCC_PERM, "KRB5_FCC_PERM"),
     (KRB5_FCC_NOFILE, "KRB5_FCC_NOFILE"),
+    (-1_765_328_188, "KRB5_FCC_INTERNAL"),
     (-1_765_328_186, "KRB5_CC_NOMEM"),
     (KRB5_CC_FORMAT, "KRB5_CC_FORMAT"),
     (KRB5_CC_NOT_KTYPE, "KRB5_CC_NOT_KTYPE"),
@@ -448,6 +547,23 @@ impl SecuritySignal {
             }
             _ => (Coverage::Diagnosed, Domain::specific(KERBEROS_DOMAIN)),
         }
+    }
+
+    /// Whether how the SPN is registered can explain the failure, so that
+    /// looking it up in the directory says something about it. An SPN on
+    /// another account than the service's can also end in SSPI's wrong
+    /// principal or in a service key the server does not have.
+    pub(super) fn spn_related(self) -> bool {
+        matches!(
+            self,
+            Self::ServicePrincipalUnknown
+                | Self::ServicePrincipalNotUnique
+                | Self::TargetUnknown
+                | Self::KeyMismatch
+                | Self::ServiceKeyUnavailable
+                | Self::WrongPrincipal
+                | Self::NoCommonEncryptionType
+        )
     }
 
     /// The finding: what the signal establishes, with `code`, the code that

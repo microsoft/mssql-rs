@@ -45,6 +45,14 @@ This directory contains a containerized Kerberos authentication test environment
 | Domain Controller | dc.example.local (172.20.0.10) |
 | SQL Server | sql.example.local (172.20.0.20) |
 
+The SQL account registers only `MSSQLSvc/sql.example.local:1433`, not the
+portless SQL principal. This prevents a client that drops the port from passing
+by authenticating to an alias on the same account. The test runner checks that
+the registered principal resolves while portless and wrong-port principals are
+unknown, then exercises generated, explicit and realm-qualified SPNs through
+GSSAPI. To check the fixture separately after `kinit`, run
+`bash ./test-port-mismatch.sh <client-container>`.
+
 ## Credentials
 
 Credentials are **generated at runtime** using the `generate-env.sh` script. This avoids committing secrets to the repository.

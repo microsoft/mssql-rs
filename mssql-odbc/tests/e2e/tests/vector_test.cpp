@@ -156,6 +156,144 @@ TEST_F(VectorTest, NativeRoundTripBothBaseTypesAndBinaryDelivery) {
     }
 }
 
+TEST_F(VectorTest, NullValuePointerIgnoresVectorShapeForOrdinaryInput) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    constexpr SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    const std::array<std::pair<SQLULEN, SQLSMALLINT>, 3> shapes = {{
+        {0, 0}, {size, 0}, {size, 7},
+    }};
+    for (SQLSMALLINT c_type : std::array<SQLSMALLINT, 2>{SQL_C_SS_VECTOR, SQL_C_BINARY}) {
+        for (bool prepared : {false, true}) {
+            for (const auto& [column_size, scale] : shapes) {
+                for (bool cast_vector : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << "C type=" << c_type
+                        << " prepared=" << prepared << " ColumnSize=" << column_size
+                        << " scale=" << scale << " cast=" << cast_vector);
+                    SQLLEN indicator = SQL_NULL_DATA;
+                    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, c_type,
+                                                   SQL_SS_VECTOR, column_size, scale,
+                                                   nullptr, size, &indicator),
+                                  SQL_HANDLE_STMT, stmt_);
+                    auto sql = ODBCTestUtils::ToSqlTStr(
+                        cast_vector ? "SELECT CAST(? AS VECTOR(3))" : "SELECT ?");
+                    if (prepared) {
+                        ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                                      SQL_HANDLE_STMT, stmt_);
+                        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+                    } else {
+                        ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                                      SQL_HANDLE_STMT, stmt_);
+                    }
+                    SQLSMALLINT type = 0;
+                    SQLULEN column_length = 1;
+                    ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
+                                                 &column_length, nullptr, nullptr),
+                                  SQL_HANDLE_STMT, stmt_);
+                    EXPECT_EQ(cast_vector ? SQL_SS_VECTOR : SQL_VARCHAR, type);
+                    EXPECT_EQ(cast_vector ? static_cast<SQLULEN>(size) : 0, column_length);
+                    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                    std::array<unsigned char, size> output = {};
+                    output.fill(0x5a);
+                    const auto before = output;
+                    indicator = 1;
+                    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_BINARY, output.data(),
+                                             output.size(), &indicator),
+                                  SQL_HANDLE_STMT, stmt_);
+                    EXPECT_EQ(SQL_NULL_DATA, indicator);
+                    EXPECT_EQ(before, output);
+                    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+                    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(VectorTest, VariantColumnsDeferVectorConversionUntilFetchValues) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::array<std::pair<const char*, SQLRETURN>, 3> cases = {{
+        {"SELECT CAST(NULL AS sql_variant) WHERE 1=0", SQL_NO_DATA},
+        {"SELECT CAST(NULL AS sql_variant)", SQL_SUCCESS},
+        {"SELECT CAST(1 AS sql_variant)", SQL_ERROR},
+    }};
+    for (const auto& [query, expected] : cases) {
+        SCOPED_TRACE(query);
+        ASSERT_SQL_OK(Exec(query), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT)> output = {};
+        output.fill(0x5a);
+        const auto before = output;
+        SQLLEN indicator = 7;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SS_VECTOR, output.data(),
+                                 output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(expected, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        if (expected == SQL_ERROR) {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        }
+        EXPECT_EQ(expected == SQL_SUCCESS ? SQL_NULL_DATA : 7, indicator);
+        EXPECT_EQ(before, output);
+        if (expected != SQL_NO_DATA) {
+            EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+        }
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    constexpr SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool reference = target && std::string(target) == "msodbcsql";
+    for (SQLSMALLINT c_type : std::array<SQLSMALLINT, 2>{SQL_C_SS_VECTOR, SQL_C_BINARY}) {
+        for (bool wrong_buffer_length : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "C type=" << c_type
+                         << " wrong BufferLength=" << wrong_buffer_length);
+            std::array<SQL_SS_VECTOR_STRUCT, 2> headers = {};
+            for (auto& header : headers) {
+                header.dimension = 3;
+                header.type = 0;
+            }
+            SQLLEN length = wrong_buffer_length ? size : sizeof(headers[0]);
+            std::array<SQLLEN, 2> indicators = {length, length};
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, c_type, SQL_SS_VECTOR,
+                                           size, 0, headers.data(), length, indicators.data()),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_PARAMSET_SIZE,
+                                         reinterpret_cast<SQLPOINTER>(2), 0),
+                          SQL_HANDLE_STMT, stmt_);
+            SQLHDESC ipd = SQL_NULL_HDESC;
+            ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, sizeof(ipd), nullptr),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetDescField(ipd, 1, static_cast<SQLSMALLINT>(SQL_CA_SS_VECTOR_DIMENSION),
+                                          reinterpret_cast<SQLPOINTER>(9), SQL_IS_SMALLINT),
+                          SQL_HANDLE_DESC, ipd);
+            auto sql = ODBCTestUtils::ToSqlTStr("SELECT ?");
+            ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_EQ(SQL_ERROR, SQLExecute(stmt_));
+            // Retail reports HY090 for the header-only binary value; keep the
+            // Rust driver's specific vector-buffer diagnostic instead.
+            EXPECT_EQ(reference && c_type == SQL_C_BINARY && !wrong_buffer_length
+                          ? "HY090" : "22027", StmtDiagState());
+            SQLSMALLINT dimension = 0;
+            ASSERT_SQL_OK(SQLGetDescField(ipd, 1, static_cast<SQLSMALLINT>(SQL_CA_SS_VECTOR_DIMENSION),
+                                          &dimension, 0, nullptr),
+                          SQL_HANDLE_DESC, ipd);
+            EXPECT_EQ(wrong_buffer_length ? 9 : 3, dimension);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_PARAMSET_SIZE,
+                                         reinterpret_cast<SQLPOINTER>(1), 0),
+                          SQL_HANDLE_STMT, stmt_);
+        }
+    }
+}
+
 TEST_F(VectorTest, PreConnectAttributeSelectsTheMode) {
     // On unixODBC the Driver Manager replays a pre-connect string attribute
     // through the ANSI setter, so this also covers that path.

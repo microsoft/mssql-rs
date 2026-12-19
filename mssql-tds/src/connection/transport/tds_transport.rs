@@ -136,4 +136,17 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     ///
     /// [`connection_known_dead`]: TdsTransport::connection_known_dead
     fn mark_known_dead(&mut self) {}
+
+    /// When the end-of-message packet of the last complete server response was
+    /// read, or `None` while this transport is not recording it.
+    fn last_response_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Sets [`last_response_at`] to `at` and keeps it at the latest complete
+    /// response from then on. Off until called, so a client that never
+    /// consults it reads no clock per response.
+    ///
+    /// [`last_response_at`]: TdsTransport::last_response_at
+    fn restart_response_clock(&mut self, _at: std::time::Instant) {}
 }

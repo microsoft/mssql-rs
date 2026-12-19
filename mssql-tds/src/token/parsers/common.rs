@@ -12,6 +12,15 @@ use async_trait::async_trait;
 /// Maximum allowed size for Feature Extension acknowledgment data.
 pub(crate) const MAX_ALLOWED_FE_DATA_IN_BYTES: usize = 1024;
 
+/// Decodes UTF-16LE text held whole in a buffer, for the buffered token
+/// parsers. `None` when it is not valid UTF-16, so the async parser reports it.
+pub(crate) fn buffered_utf16(bytes: &[u8]) -> Option<String> {
+    let (units, _) = bytes.as_chunks::<2>();
+    char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit)))
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
 /// Trait for parsing TDS tokens from a packet stream.
 #[async_trait]
 #[cfg(not(fuzzing))]

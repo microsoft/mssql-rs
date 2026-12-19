@@ -46,6 +46,7 @@
 pub mod driver;
 pub mod driver_text;
 pub mod entra;
+mod identity;
 mod kerberos;
 mod plain;
 pub mod redact;
@@ -1394,7 +1395,9 @@ pub struct Finding {
 /// One error of the ordered error chain, with the identifiers it came with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorRecord {
-    /// `sqlcmd`, `os`, `sqlBrowser`, `tls`, `sqlServer` or `client`.
+    /// `sqlcmd`, `os`, `sqlBrowser`, `tls`, `sqlServer` or `client`; a
+    /// security library's (`sspi`, `gssapi`, `kerberos`, `lsa`); or `ldap`,
+    /// a directory's.
     pub source: &'static str,
     pub check: CheckId,
     /// SQL Server's error number.
@@ -1919,13 +1922,27 @@ struct Diagnosis {
     /// alone takes LocalDB, named pipes and shared memory: this platform's,
     /// and either in tests.
     windows: bool,
-    /// How the client's Kerberos ticket cache is looked for: None on
-    /// Windows, which keeps tickets in the logon session; tests set either.
-    ticket_cache: Option<fn() -> (&'static str, String)>,
+    /// How the client's own Kerberos credentials are read: the platform's
+    /// credentials cache or logon session; tests read their own, or none.
+    credentials_lookup: Option<kerberos::CredentialsLookup>,
+    /// The credentials as the connection attempt's evidence last read them.
+    kerberos_credentials: Option<kerberos::Credentials>,
+    /// Whether the connection attempt's evidence last failed at login in the
+    /// client's own security package, without a code that explains it: only
+    /// such a failure is explained by credentials read after it. sqlcmd's
+    /// driver check takes its failed phase from that evidence, and this
+    /// with it.
+    unexplained_login_failure: bool,
     /// The SSPI/GSSAPI context the diagnostic client logs in with: None for
     /// the platform's; tests set their own.
     security_context_provider:
         Option<std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>>,
+    /// How the SPN is looked up in the directory: the platform's LDAP
+    /// client; tests look it up their own way, or not at all.
+    spn_directory: Option<fn(kerberos::SpnQuery) -> kerberos::SpnLookup>,
+    /// Whether the evidence login the diagnostic client made after sqlcmd's
+    /// own driver failed ended in a way that calls for looking its SPN up.
+    evidence_wants_spn_lookup: bool,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -2141,8 +2158,17 @@ impl Diagnosis {
         Self {
             request,
             windows: cfg!(windows),
-            ticket_cache: (!cfg!(windows)).then_some(kerberos_ticket_cache as fn() -> _),
+            credentials_lookup: kerberos::CredentialsLookup::platform(),
+            kerberos_credentials: None,
+            unexplained_login_failure: false,
             security_context_provider: None,
+            // A test never searches this computer's directory.
+            spn_directory: if cfg!(test) {
+                None
+            } else {
+                kerberos::spn_directory()
+            },
+            evidence_wants_spn_lookup: false,
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -2272,6 +2298,18 @@ impl Diagnosis {
             text: text.into(),
             quotes_message: false,
         });
+    }
+
+    /// A finding, unless the same one was already made: evidence read again
+    /// for another attempt says the same.
+    fn finding_once(&mut self, certainty: Certainty, check: CheckId, text: LocalizedText) {
+        if !self
+            .findings
+            .iter()
+            .any(|f| f.certainty == certainty && f.check == check && f.text == text)
+        {
+            self.finding(certainty, check, text);
+        }
     }
 
     /// A finding whose text quotes a message from outside sqlcmd.
@@ -4438,8 +4476,19 @@ impl Diagnosis {
             .saturating_add(i64::try_from(outcome.connect_ms).unwrap_or(i64::MAX))
             .saturating_add(i64::try_from(outcome.query_ms / 2).unwrap_or(i64::MAX));
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
-        check.duration_ms = Some(outcome.connect_ms.min(millis(started)));
+        let connect_ms = outcome.connect_ms.min(millis(started));
+        check.duration_ms = Some(connect_ms);
         check.deadline_ms = Some(self.request.timeout_ms());
+        // What diagnose reads and looks up for the driver's check runs within
+        // what is left of the time limit of the attempt it follows: what the
+        // driver's connect left (its query after it is session validation's,
+        // which has a time limit of its own), or, once the diagnostic client
+        // logged in for evidence, what that login left. The time it takes is
+        // the check's.
+        let connect_left = self
+            .request
+            .timeout()
+            .saturating_sub(Duration::from_millis(connect_ms));
         self.local_endpoint = self.endpoint_is_local(
             outcome
                 .cell(driver::column::TRANSPORT)
@@ -4506,8 +4555,10 @@ impl Diagnosis {
                     }
                 }
             }
-            self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
+            let reading = Instant::now();
+            self.enrich_driver_check(driver_check, endpoint.as_ref(), reading + connect_left)
                 .await;
+            self.add_check_time(driver_check, reading.elapsed());
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
             if endpoint.is_some() && on_the_tcp_path(transport, preliminary) {
@@ -4713,9 +4764,22 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
-        self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
+        let mut deadline = Instant::now() + connect_left;
+        let mut inspecting = Duration::ZERO;
+        // With `-E` the driver's check reads the credentials of its own, for
+        // the SPN it shows: what that read gave, and its records, which the
+        // diagnostic client's read for the SPN shown replaces below.
+        let own_records = self.errors.len();
+        let reading = Instant::now();
+        self.enrich_driver_check(driver_check, endpoint.as_ref(), deadline)
             .await;
+        inspecting += reading.elapsed();
+        let own_records = own_records..self.errors.len();
         check = self.checks[driver_check].clone();
+        let mut own_read = check
+            .field("kerberosTicketCache")
+            .is_some()
+            .then(|| (self.kerberos_credentials.clone(), own_records));
 
         // A refused login or database is not repeated, unless an
         // ActiveDirectoryIntegrated login's choice between Microsoft Entra and
@@ -4725,12 +4789,10 @@ impl Diagnosis {
             && !missing_driver
             && self.request.logs_in_itself()
             && (choice_open || !(refused_login || refused_database));
+        self.evidence_wants_spn_lookup = false;
         // Whether the diagnostic client's login followed a routing redirect:
         // the SPN made for the endpoint is then the gateway's.
         let mut evidence_redirected = false;
-        // What that login, with its ticket cache lookup, left of the time
-        // limit.
-        let mut evidence_left = self.request.timeout();
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4741,6 +4803,11 @@ impl Diagnosis {
             let local_before = self.local_endpoint;
             let client = Box::pin(self.evidence_attempt(target)).await;
             self.transport = transport;
+            // What diagnose's own login found stays in the findings, the
+            // check's fields and phases and the classification, but its
+            // errors are not recorded: sqlcmd's own connection failed, and
+            // its records are the report's errors.
+            self.errors.truncate(errors);
             // The evidence login's own attempt classified its endpoint, which
             // is another one than the driver's only after a routing redirect.
             let redirected = last_redirect_host(self.recorder.steps().iter()).is_some();
@@ -4750,15 +4817,17 @@ impl Diagnosis {
             // Kerberos evidence the driver's check got before the redirect
             // was known is of the gateway: a redirect to the loopback (on
             // Windows) leaves none to show. The converse needs no change: the
-            // evidence login's own evidence (its SPN, ticket cache and
+            // evidence login's own evidence (its SPN, Kerberos credentials and
             // limitations) is added when it is not local.
             if self.local_endpoint && !local_before {
                 self.drop_kerberos_evidence(&mut check);
+                own_read = None;
             }
-            match self.spn.take() {
+            let recorded = self.spn.take();
+            match &recorded {
                 Some(recorded) if self.request.server_spn.is_none() && !self.local_endpoint => {
-                    diagnostic_client_spn(&mut check, &recorded);
-                    self.spn = Some(recorded);
+                    diagnostic_client_spn(&mut check, recorded);
+                    self.spn = Some(recorded.clone());
                     self.spn_source = SPN_DIAGNOSTIC_CLIENT;
                 }
                 _ => (self.spn, self.spn_source) = (spn, spn_source),
@@ -4779,27 +4848,34 @@ impl Diagnosis {
                 self.spn = Some(given);
                 self.spn_source = SPN_SERVER_SPN;
             }
+            // Whether the diagnostic client's login read the credentials for
+            // the SPN the check shows.
+            let read_for_shown = recorded.is_some() && recorded == self.spn;
             let tds = self.checks.drain(checks..).next();
-            // What diagnose's own login found stays in the findings, the
-            // check's fields and phases and the classification, but its
-            // errors are not recorded: sqlcmd's own connection failed, and
-            // its records are the report's errors.
-            self.errors.truncate(errors);
             // The result is the driver's: mssql-tds's own outcome is evidence.
             self.authentication = Some(auth);
             self.server = None;
             if let Some(tds) = tds {
                 evidence_redirected = tds.field("redirected") == Some("true");
-                evidence_left = evidence_left
-                    .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
-                // The client's SSPI login looked for the ticket cache, which
-                // can be slow, within what was left of its time limit: the
-                // driver's check shows what it found, unless it has its own
-                // (`-E`), and the cache is not looked for again.
-                if check.field("kerberosTicketCache").is_none()
-                    && let Some(field) = tds.fields.iter().find(|f| f.key == "kerberosTicketCache")
-                {
-                    check.fields.push(field.clone());
+                // What that login, with its credentials read, left of its
+                // own time limit.
+                deadline = Instant::now()
+                    + self
+                        .request
+                        .timeout()
+                        .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
+                // The client's SSPI login read the Kerberos credentials, which
+                // can be slow, within what was left of its time limit, for the
+                // SPN it requested. The driver's check shows one read, the one
+                // for the SPN it shows: that login's, unless the check has its
+                // own (`-E`) and that login requested another SPN or none.
+                if tds.field("kerberosTicketCache").is_some() {
+                    match own_read {
+                        Some((own, _)) if !read_for_shown => {
+                            self.keep_own_credentials(own);
+                        }
+                        own => self.take_client_credentials(&mut check, &tds, own),
+                    }
                 }
                 check.subphases = tds.subphases;
                 let mut fields = tds.fields;
@@ -4901,6 +4977,7 @@ impl Diagnosis {
         if choice_open && refused_18452 && self.logs_in_with_sspi() {
             self.limitation_text(kerberos::login_18452_limitation());
         }
+        self.note_driver_credentials(&check, server_refused || refused_login || refused_database);
         // The row shows details that came from diagnose's own attempt (its
         // phases or certificate evidence), whatever its outcome: the
         // Limitations say whose they are.
@@ -4913,12 +4990,42 @@ impl Diagnosis {
         if own_details {
             self.note_diagnostic_client();
         }
+        // The Kerberos evidence of a login found to use SSPI only now. After a
+        // routing redirect the SPN is the one the client requested where it
+        // was sent, if it got that far, never one made for the gateway. An SPN
+        // made for the endpoint has only what the client's login left of the
+        // time limit.
+        if choice_open && self.logs_in_with_sspi() {
+            let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
+            let reading = Instant::now();
+            self.enrich_driver_check(driver_check, endpoint, deadline)
+                .await;
+            inspecting += reading.elapsed();
+        }
+        // sqlcmd's own driver requests the same SPN: a login SQL Server
+        // refused with 18452, or an evidence login that failed in a way the
+        // SPN's registration can explain, calls for looking it up. Whether an
+        // ActiveDirectoryIntegrated login used SSPI, and its SPN, can be known
+        // only now.
+        if (refused_18452 && self.logs_in_with_sspi()) || self.evidence_wants_spn_lookup {
+            let looking = Instant::now();
+            let lookup = self.look_up_spn(deadline).await;
+            inspecting += looking.elapsed();
+            if let Some(reported) = lookup {
+                self.checks[driver_check]
+                    .fields
+                    .extend(reported.fields.iter().cloned());
+                self.spn_lookup_reported(reported);
+            }
+        }
         // When diagnose makes no login of its own to show what the driver's
         // attempt went through (a refused login or database is not repeated,
         // and a login method diagnose does not model is not made), read the
         // certificate and the pre-login and TLS times with a handshake that
         // stops before logging in, as for a connected driver: no credentials
-        // are sent. It needs the TCP connection to have been reached.
+        // are sent. It needs the TCP connection to have been reached. It has
+        // a time limit of its own, so it comes after the Kerberos evidence and
+        // the lookup, which have only what the driver's attempt left of its.
         if !missing_driver && !evidence && !cancel_requested() && endpoint.is_some() {
             let transport = outcome
                 .cell(driver::column::TRANSPORT)
@@ -4929,16 +5036,7 @@ impl Diagnosis {
                 self.certificate_attempt(driver_check).await;
             }
         }
-        // The Kerberos evidence of a login found to use SSPI only now. After a
-        // routing redirect the SPN is the one the client requested where it
-        // was sent, if it got that far, never one made for the gateway. An SPN
-        // made for the endpoint has only what the client's login left of the
-        // time limit.
-        if choice_open && self.logs_in_with_sspi() {
-            let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
-            self.enrich_driver_check(driver_check, endpoint, evidence_left)
-                .await;
-        }
+        self.add_check_time(driver_check, inspecting);
     }
 
     /// Whether the login's endpoint is this computer in a way Kerberos does
@@ -4988,15 +5086,123 @@ impl Diagnosis {
         }
     }
 
-    /// Takes back the Kerberos evidence of a check and the limitations about
-    /// it, once the endpoint it was shown for turns out to be a local one (a
-    /// routing redirect to the loopback): the SPN, its source, the ticket
-    /// cache, and the limitations about the SPN, the cache and encryption
-    /// types.
-    fn drop_kerberos_evidence(&mut self, check: &mut Check) {
+    /// sqlcmd's own driver runs in this process and uses the same Kerberos
+    /// credentials. When the server answered none of its login and the
+    /// evidence login failed at its own login, in its security package
+    /// without a code that explains it, a cache without a valid
+    /// ticket-granting ticket explains the driver's failure too: a server
+    /// that answered was presented credentials, a failure before the login
+    /// presented none, and a code, such as an SPN the KDC does not know,
+    /// says more. The driver forms its own SPN, which it does not report
+    /// (on Linux, `MSSQLSvc/host:port`), unless it was given one
+    /// (ServerSPN): any valid service ticket may then be the one it
+    /// presented, whichever SPN the read shown was for.
+    fn note_driver_credentials(&mut self, check: &Check, server_answered: bool) {
+        if server_answered
+            || !self.unexplained_login_failure
+            || check.field("failedPhase") != Some(Stage::Login.name())
+        {
+            return;
+        }
+        let spn_given = self.request.server_spn.is_some();
+        if let Some(text) = self.kerberos_credentials.as_ref().and_then(|read| {
+            if spn_given {
+                read.missing_ticket_finding()
+            } else {
+                read.missing_ticket_finding_spn_unknown()
+            }
+        }) {
+            self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, text);
+        }
+    }
+
+    /// Shows on the driver's check the Kerberos credentials the diagnostic
+    /// client's login read, for the SPN the check shows, with that read's
+    /// records. `own` is the check's own read and the range of its records:
+    /// those records go, and so do the limitations and the finding only that
+    /// read gave.
+    fn take_client_credentials(
+        &mut self,
+        check: &mut Check,
+        tds: &Check,
+        own: Option<(Option<kerberos::Credentials>, std::ops::Range<usize>)>,
+    ) {
         check
             .fields
-            .retain(|f| !matches!(f.key, "spn" | "spnSource" | "kerberosTicketCache"));
+            .retain(|f| !kerberos::FIELD_KEYS.contains(&f.key));
+        check.fields.extend(
+            tds.fields
+                .iter()
+                .filter(|f| kerberos::FIELD_KEYS.contains(&f.key))
+                .cloned(),
+        );
+        let read = self.kerberos_credentials.clone();
+        if let Some((own, records)) = own {
+            self.errors.drain(records);
+            self.forget_read(&own, &read);
+        }
+        if let Some(read) = &read {
+            self.errors.extend(read.records(CheckId::ConnectionAttempt));
+        }
+    }
+
+    /// Keeps the driver check's own read of the Kerberos credentials, for the
+    /// SPN it shows, over the diagnostic client's, for another SPN or none:
+    /// the limitations and the finding only the client's read gave go. Its
+    /// records went with the rest of the evidence login's errors.
+    fn keep_own_credentials(&mut self, own: Option<kerberos::Credentials>) {
+        let client = std::mem::replace(&mut self.kerberos_credentials, own);
+        let own = self.kerberos_credentials.clone();
+        self.forget_read(&client, &own);
+    }
+
+    /// Removes the limitations and the finding that `dropped`, a read of the
+    /// Kerberos credentials no check shows, gave and `kept` did not. A read
+    /// not done within its time limit gave only that limitation.
+    fn forget_read(
+        &mut self,
+        dropped: &Option<kerberos::Credentials>,
+        kept: &Option<kerberos::Credentials>,
+    ) {
+        let said = |read: &Option<kerberos::Credentials>| match read {
+            Some(read) => (read.limitations(), read.deprecated_encryption_finding()),
+            None => (vec![kerberos::not_checked_limitation()], None),
+        };
+        let (dropped_limitations, dropped_finding) = said(dropped);
+        let (limitations, finding) = said(kept);
+        self.limitations
+            .retain(|l| !dropped_limitations.contains(l) || limitations.contains(l));
+        if let Some(stale) = dropped_finding.filter(|f| finding.as_ref() != Some(f)) {
+            self.findings.retain(|f| {
+                !(f.certainty == Certainty::Informational
+                    && f.check == CheckId::ConnectionAttempt
+                    && f.text == stale)
+            });
+        }
+    }
+
+    /// Takes back the Kerberos evidence of a check and the limitations about
+    /// it, once the endpoint it was shown for turns out to be a local one (a
+    /// routing redirect to the loopback): the SPN, its source, the Kerberos
+    /// credentials read and what only that read gave (its records,
+    /// limitations and finding), and the limitations about the SPN, the
+    /// cache and encryption types.
+    fn drop_kerberos_evidence(&mut self, check: &mut Check) {
+        check.fields.retain(|f| {
+            !matches!(f.key, "spn" | "spnSource") && !kerberos::FIELD_KEYS.contains(&f.key)
+        });
+        let read = self.kerberos_credentials.take();
+        for record in read
+            .iter()
+            .flat_map(|read| read.records(CheckId::ConnectionAttempt))
+        {
+            if let Some(i) = self.errors.iter().position(|r| *r == record) {
+                self.errors.remove(i);
+            }
+        }
+        // No read is kept: one not done in time said only that, which goes
+        // by its id below.
+        self.forget_read(&read, &None);
         self.limitations.retain(|l| {
             !l.id.is_some_and(|id| {
                 matches!(
@@ -5017,7 +5223,7 @@ impl Diagnosis {
         &mut self,
         index: usize,
         endpoint: Option<&(String, u16)>,
-        budget: Duration,
+        deadline: Instant,
     ) {
         // Where Kerberos does not apply (a local endpoint) no SPN is
         // requested and no ticket cache or KDC is involved: nothing to add.
@@ -5034,13 +5240,24 @@ impl Diagnosis {
             && let Some((host, port)) = endpoint
         {
             // The SPN the diagnostic client recorded requesting, when it
-            // logged in, or the one made for the endpoint.
-            let spn = self.requested_spn(host, *port, budget).await;
+            // logged in, or the one made for the endpoint. It shares the
+            // deadline with the credentials read after it.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let spn = self.requested_spn(host, *port, left).await;
             self.spn = Some(platform_spn(&spn));
             self.spn_source = SPN_DERIVED;
         }
-        self.kerberos_evidence(&mut check, budget).await;
+        let records = self.kerberos_evidence(&mut check, deadline).await;
+        self.errors.extend(records);
         self.checks[index] = check;
+    }
+
+    /// Adds `taken`, the time diagnose took reading for the check at
+    /// `index`, to the check's own.
+    fn add_check_time(&mut self, index: usize, taken: Duration) {
+        if let Some(ms) = &mut self.checks[index].duration_ms {
+            *ms = ms.saturating_add(u64::try_from(taken.as_millis()).unwrap_or(u64::MAX));
+        }
     }
 
     /// Session validation from the driver's query.
@@ -6303,6 +6520,7 @@ impl Diagnosis {
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
         check.duration_ms = Some(attempt_ms);
         check.deadline_ms = Some(self.request.timeout_ms());
+        self.unexplained_login_failure = false;
         // The phases on the last transport: after a routing redirect, those
         // of the connection the client made where it was sent; after a
         // transport the protocol order moved past, the next one's.
@@ -6416,19 +6634,35 @@ impl Diagnosis {
                 vec![],
             ));
         }
-        // The ticket cache is looked for within what is left of the attempt's
-        // time limit, not a fresh one, and the time it takes is the check's.
-        let cache_location = if self.logs_in_with_sspi() {
-            let budget = self
-                .request
-                .timeout()
-                .saturating_sub(Duration::from_millis(attempt_ms));
+        // The credentials are read, and the SPN looked up, within what is
+        // left of the attempt's time limit, not a fresh one, and the time it
+        // takes is the check's.
+        let (credential_records, spn_lookup) = if self.logs_in_with_sspi() {
+            let deadline = Instant::now()
+                + self
+                    .request
+                    .timeout()
+                    .saturating_sub(Duration::from_millis(attempt_ms));
             let looking = Instant::now();
-            let location = self.kerberos_evidence(&mut check, budget).await;
+            let records = self.kerberos_evidence(&mut check, deadline).await;
+            let wanted = self.spn_lookup_wanted(&check, ended);
+            // sqlcmd's own driver made the attempt: its check gets the
+            // lookup, once its evidence login is over.
+            let spn_lookup = if self.request.driver.is_some() {
+                self.evidence_wants_spn_lookup = wanted;
+                None
+            } else if wanted {
+                self.look_up_spn(deadline).await
+            } else {
+                None
+            };
+            if let Some(reported) = &spn_lookup {
+                check.fields.extend(reported.fields.iter().cloned());
+            }
             check.duration_ms = Some(attempt_ms.saturating_add(millis(looking)));
-            location
+            (records, spn_lookup)
         } else {
-            None
+            (Vec::new(), None)
         };
 
         match (ended, client) {
@@ -6481,27 +6715,27 @@ impl Diagnosis {
                         .fields
                         .push(Field::plain("entraStage", "serverRejection"));
                 }
-                let no_ticket_cache = check.field("kerberosTicketCache") == Some("notFound");
-                // A security failure whose codes explain it says more than
-                // where sqlcmd looked for a cache: it reached the KDC, or it
-                // says itself that there were no credentials.
-                let explained = matches!(
+                let missing_ticket = self
+                    .kerberos_credentials
+                    .as_ref()
+                    .and_then(kerberos::Credentials::missing_ticket_finding);
+                // Only the client's own security package failing, without a
+                // code that explains it, is explained by the credentials read
+                // after it: a code says more, and a server that answered the
+                // login was presented credentials.
+                let unexplained = matches!(
                     error,
-                    Error::Security(security) if kerberos::SecuritySignal::of(security).is_some()
+                    Error::Security(security) if kerberos::SecuritySignal::of(security).is_none()
                 );
+                self.unexplained_login_failure = unexplained && failed_phase == Some(Stage::Login);
                 self.checks.push(check);
-                // A database the server would not open (4060, 4064) comes
-                // after a login that succeeded: no ticket was missing.
-                if no_ticket_cache
-                    && !explained
-                    && failed_phase == Some(Stage::Login)
-                    && classified.auth == AuthOutcome::Failed
+                // With sqlcmd's own driver, `note_driver_credentials` decides:
+                // it knows whether the server answered the driver's login.
+                if let Some(missing) = missing_ticket
+                    && self.unexplained_login_failure
+                    && self.request.driver.is_none()
                 {
-                    self.finding(
-                        Certainty::Suspected,
-                        CheckId::ConnectionAttempt,
-                        no_ticket_cache_finding(cache_location.as_deref()),
-                    );
+                    self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, missing);
                 }
                 self.authentication = Some(classified.auth);
                 self.classified_finding(
@@ -6561,6 +6795,11 @@ impl Diagnosis {
             // Stopped: below this depth, so not reached.
             (_, None) => self.checks.push(check),
         }
+        // After the attempt's own errors: reading the credentials came after it.
+        self.errors.extend(credential_records);
+        if let Some(reported) = spn_lookup {
+            self.spn_lookup_reported(reported);
+        }
         if self.logs_in_with_sspi() {
             self.note_negotiation();
         }
@@ -6594,6 +6833,132 @@ impl Diagnosis {
                 kerberos::retried_without_spn_finding(),
             );
         }
+    }
+
+    /// Whether the attempt's outcome calls for looking its SPN up in the
+    /// directory: Negotiate choosing NTLM, whatever the login came to, or a
+    /// login that failed in a way the SPN's registration can explain (a
+    /// security code that points at the SPN or names no cause, or SQL
+    /// Server's 18452).
+    fn spn_lookup_wanted(&self, check: &Check, ended: &Ended) -> bool {
+        let chose_ntlm = self.login_security.as_ref().is_some_and(|security| {
+            security.negotiate_chose_ntlm() && !security.retried_without_spn
+        });
+        chose_ntlm
+            || match ended {
+                Ended::Failed(error) => {
+                    failed_stage(&check.subphases, ended.timed_out()) == Some(Stage::Login)
+                        && match error {
+                            Error::Security(security) => kerberos::SecuritySignal::of(security)
+                                .is_none_or(kerberos::SecuritySignal::spn_related),
+                            Error::SqlServerError { diagnostics } => {
+                                diagnostics.errors.iter().any(|e| e.number == 18452)
+                            }
+                            _ => false,
+                        }
+                }
+                _ => false,
+            }
+    }
+
+    /// Looks the SPN the attempt requested up in the directory by
+    /// `deadline`, unless it names this computer; what it came to, as the
+    /// connection attempt reports it.
+    async fn look_up_spn(&mut self, deadline: Instant) -> Option<kerberos::SpnReported> {
+        let directory = self.spn_directory?;
+        let requested = self.spn.clone()?;
+        if cancel_requested() {
+            return None;
+        }
+        let searched = kerberos::directory_form(&requested);
+        // The host, then the host without a port: a bare or bracketed IPv6
+        // address has colons of its own.
+        let host = searched.split_once('/').map_or("", |(_, rest)| rest);
+        let named = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        if [host, named]
+            .into_iter()
+            .any(mssql_tds::security::is_loopback_address)
+        {
+            return None;
+        }
+        // Off Windows, the client's own realm says where its directory is,
+        // and only valid credentials bind to it. Where the cache is not read
+        // (macOS), the lookup finds the realm of the credentials it binds
+        // with.
+        let realm = self
+            .kerberos_credentials
+            .as_ref()
+            .and_then(kerberos::Credentials::bindable_realm)
+            .map(str::to_string);
+        let credentials_unread = self
+            .kerberos_credentials
+            .as_ref()
+            .is_some_and(kerberos::Credentials::not_read);
+        // A network-only logon session's realm is not known before Windows
+        // gets a ticket for its credentials: no forest is searched, rather
+        // than this computer's, which may be another one.
+        if self
+            .kerberos_credentials
+            .as_ref()
+            .is_some_and(kerberos::Credentials::realm_unknown)
+        {
+            return Some(kerberos::spn_report(
+                Some(&kerberos::SpnLookup::RealmUnknown),
+                &requested,
+                &searched,
+                CheckId::ConnectionAttempt,
+            ));
+        }
+        let query = kerberos::SpnQuery {
+            spn: searched.clone(),
+            realm,
+            credentials_unread,
+            deadline,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let lookup = if left.is_zero() {
+            None
+        } else {
+            // As the identity this thread has: the bind uses the thread's
+            // credentials, the client it impersonates, whose login the SPN
+            // is for.
+            let caller = identity::CallerIdentity::capture();
+            within(left, move || {
+                kerberos::look_up_spn_as(directory, caller, query)
+            })
+            .await
+        };
+        Some(kerberos::spn_report(
+            lookup.as_ref(),
+            &requested,
+            &searched,
+            CheckId::ConnectionAttempt,
+        ))
+    }
+
+    /// What an SPN lookup came to: its findings, its limitations, and the
+    /// error-chain records of one that failed, after the attempt's own.
+    fn spn_lookup_reported(&mut self, reported: kerberos::SpnReported) {
+        if reported.completed {
+            // The search says whether the SPN is registered: only
+            // delegation is left uninspected.
+            for limitation in &mut self.limitations {
+                if limitation.id == Some("diagnose.limitation.kerberos_spn_not_proof") {
+                    *limitation = LocalizedText::new(
+                        "diagnose.limitation.kerberos_delegation_not_inspected",
+                        "Kerberos delegation is not inspected.",
+                        vec![],
+                    );
+                }
+            }
+        }
+        for (certainty, text) in reported.findings {
+            self.finding_once(certainty, CheckId::ConnectionAttempt, text);
+        }
+        for limitation in reported.limitations {
+            self.limitation_text(limitation);
+        }
+        self.errors.extend(reported.records);
     }
 
     /// The connection attempt with a Microsoft Entra method that needs a
@@ -6639,14 +7004,20 @@ impl Diagnosis {
         ));
     }
 
-    /// The client's side of Kerberos/SSPI: the SPN the attempt requested and,
-    /// off Windows, whether a ticket cache exists. Windows keeps tickets in
-    /// the logon session, which needs no cache. The cache may be on a slow
-    /// (network) path, so it is looked for on a thread of its own within
-    /// `budget`, what is left of the attempt's time limit, and not again for a
-    /// check that shows it. Where it looked (`KRB5CCNAME`, `default`, or the
-    /// cache type), when it did.
-    async fn kerberos_evidence(&mut self, check: &mut Check, budget: Duration) -> Option<String> {
+    /// The client's side of Kerberos/SSPI: the SPN the attempt requested and
+    /// the client's own Kerberos credentials, read where its Kerberos library
+    /// or Windows keeps them. A cache may be on a slow (network) path or a
+    /// daemon that does not answer, so the credentials are read on a thread
+    /// of their own by `deadline`, the end of what is left of the attempt's
+    /// time limit, and not again for a check that shows them. Where Kerberos
+    /// does not apply (shared memory, loopback), none of it is shown or read.
+    /// The error-chain records of a read that failed, for the caller to add
+    /// after the attempt's own.
+    async fn kerberos_evidence(
+        &mut self,
+        check: &mut Check,
+        deadline: Instant,
+    ) -> Vec<ErrorRecord> {
         // Where Kerberos does not apply (shared memory, loopback), no SPN is
         // requested and no ticket cache or KDC is involved: none of it is
         // shown.
@@ -6701,60 +7072,48 @@ impl Diagnosis {
             }
         }
         if local || check.field("kerberosTicketCache").is_some() {
-            return None;
+            return Vec::new();
         }
-        let mut looked_in = None;
-        let found = match self.ticket_cache {
-            Some(lookup) => Some(within(budget, lookup).await),
-            None => None,
-        };
-        match found {
-            None => {
-                check
-                    .fields
-                    .push(Field::plain("kerberosTicketCache", "notApplicable"));
-            }
-            Some(Some((state, location))) => {
-                check
-                    .fields
-                    .push(Field::plain("kerberosTicketCache", state));
-                if state == "unverified" {
-                    self.limitation_text(LocalizedText::new(
-                        "diagnose.limitation.kerberos_cache_unverified",
-                        format!(
-                            "The Kerberos ticket cache is a {location} cache, which sqlcmd does \
-                             not inspect."
-                        ),
-                        vec![("location", location.clone())],
-                    ));
-                } else if location == "default" {
-                    self.limitation_text(LocalizedText::new(
-                        "diagnose.limitation.kerberos_default_cache_only",
-                        "Only the default file ticket cache was looked for; a KCM or KEYRING \
-                         cache set in krb5.conf is not inspected.",
-                        vec![],
-                    ));
+        self.kerberos_credentials = None;
+        let mut records = Vec::new();
+        match self.credentials_lookup {
+            None => check
+                .fields
+                .push(Field::plain("kerberosTicketCache", "notApplicable")),
+            Some(lookup) => {
+                let spn = self.spn.as_deref().map(platform_spn);
+                // Read on a thread of its own as the identity this one has:
+                // the client it impersonates, whose login they are for.
+                let caller = identity::CallerIdentity::capture();
+                let budget = deadline.saturating_duration_since(Instant::now());
+                match within(budget, move || lookup.read_as(caller, spn)).await {
+                    Some(credentials) => {
+                        check.fields.extend(credentials.fields());
+                        for limitation in credentials.limitations() {
+                            self.limitation_text(limitation);
+                        }
+                        records = credentials.records(check.id);
+                        if let Some(finding) = credentials.deprecated_encryption_finding() {
+                            self.finding_once(Certainty::Informational, check.id, finding);
+                        }
+                        self.kerberos_credentials = Some(credentials);
+                    }
+                    None => {
+                        check
+                            .fields
+                            .extend(kerberos::not_checked_fields(lookup.logon_session));
+                        self.limitation_text(kerberos::not_checked_limitation());
+                    }
                 }
-                looked_in = Some(location);
-            }
-            Some(None) => {
-                check
-                    .fields
-                    .push(Field::plain("kerberosTicketCache", "notChecked"));
-                self.limitation_text(LocalizedText::new(
-                    "diagnose.limitation.kerberos_cache_not_checked",
-                    "The Kerberos ticket cache could not be looked for within the time limit.",
-                    vec![],
-                ));
             }
         }
         self.limitation_text(LocalizedText::new(
             "diagnose.limitation.kerberos_spn_not_proof",
-            "Kerberos encryption types and delegation are not inspected; the SPN is the one the \
-             client requests, not proof that it is registered.",
+            "Kerberos delegation is not inspected, and the SPN is the one the client requests, \
+             not proof that it is registered.",
             vec![],
         ));
-        looked_in
+        records
     }
 
     async fn session_validation(&mut self, client: &mut TdsClient) {
@@ -7192,67 +7551,6 @@ fn encryption_name(negotiated: &str) -> &str {
         "LoginOnly" => "loginOnly",
         "NoEncryption" => "off",
         other => other,
-    }
-}
-
-/// Whether the user has a Kerberos ticket cache, and where sqlcmd looked:
-/// `KRB5CCNAME`, or the default `/tmp/krb5cc_<uid>`. The path itself is never
-/// reported.
-#[cfg(unix)]
-fn kerberos_ticket_cache() -> (&'static str, String) {
-    let name = std::env::var("KRB5CCNAME").ok();
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    ticket_cache_state(name.as_deref(), uid, |path| {
-        std::path::Path::new(path).exists()
-    })
-}
-
-#[cfg(not(unix))]
-fn kerberos_ticket_cache() -> (&'static str, String) {
-    ("notApplicable", String::new())
-}
-
-/// The ticket cache's state from `KRB5CCNAME` (or its absence) and the user's
-/// id: `found` or `notFound` for a file cache, `unverified` for another type
-/// (KCM, KEYRING, ...), which sqlcmd cannot inspect. Also where it looked:
-/// `KRB5CCNAME`, `default`, or the cache type.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn ticket_cache_state(
-    krb5ccname: Option<&str>,
-    uid: u32,
-    exists: impl Fn(&str) -> bool,
-) -> (&'static str, String) {
-    let state = |path: &str| if exists(path) { "found" } else { "notFound" };
-    match krb5ccname.filter(|name| !name.is_empty()) {
-        Some(name) => match name.split_once(':') {
-            Some(("FILE", path)) => (state(path), "KRB5CCNAME".to_string()),
-            Some((kind, _)) if !name.starts_with('/') => ("unverified", kind.to_string()),
-            _ => (state(name), "KRB5CCNAME".to_string()),
-        },
-        None => (state(&format!("/tmp/krb5cc_{uid}")), "default".to_string()),
-    }
-}
-
-/// The finding for a login refused with no ticket cache where sqlcmd looked
-/// (`location`, from [`ticket_cache_state`]). Without `KRB5CCNAME` only the
-/// default file cache was looked for: krb5.conf can select another, so no
-/// missing ticket is claimed beyond it.
-fn no_ticket_cache_finding(location: Option<&str>) -> LocalizedText {
-    match location {
-        Some("KRB5CCNAME") => LocalizedText::new(
-            "diagnose.finding.no_kerberos_ticket_cache_named",
-            "The Kerberos ticket cache KRB5CCNAME names was not found, so the integrated login \
-             had no ticket to present.",
-            vec![],
-        ),
-        _ => LocalizedText::new(
-            "diagnose.finding.no_default_kerberos_ticket_cache",
-            "The default file Kerberos ticket cache was not found for this user; unless \
-             krb5.conf selects another cache (KCM or KEYRING, which sqlcmd does not inspect), \
-             the integrated login had no ticket to present.",
-            vec![],
-        ),
     }
 }
 
@@ -8145,14 +8443,14 @@ fn spn_endpoint(target: &Target, group: &Transport) -> Option<(String, u16)> {
 }
 
 /// An SPN in the form the platform's security package takes: GSSAPI's
-/// host-based `service@host` off Windows, as the client converts the SPNs
-/// it makes.
+/// host-based `service@host[:port]` off Windows, as the client converts
+/// unqualified SPNs; explicit realm-qualified principals stay unchanged.
 fn platform_spn(spn: &str) -> String {
     if cfg!(unix)
+        && !spn.contains('@')
         && let Some((service, rest)) = spn.split_once('/')
     {
-        let host = rest.rfind(':').map_or(rest, |at| &rest[..at]);
-        return format!("{service}@{host}");
+        return format!("{service}@{rest}");
     }
     spn.to_string()
 }
@@ -10584,9 +10882,9 @@ pub(crate) mod tests {
 
     #[test]
     fn optional_kerberos_lookup_cannot_erase_completed_driver_results() {
-        fn delayed_cache() -> (&'static str, String) {
+        fn delayed(_: Option<String>) -> kerberos::Credentials {
             std::thread::sleep(Duration::from_millis(100));
-            ("missing", "default".to_string())
+            cache_credentials(kerberos::State::NoCache, false)
         }
         for connected in [false, true] {
             let mut input = request("tcp:127.0.0.1,1433", Depth::SessionValidation);
@@ -10594,7 +10892,7 @@ pub(crate) mod tests {
             let mut diagnosis = Diagnosis::new(input);
             diagnosis.endpoint_classifier = remote_unless_redirected;
             let target = self::input(&mut diagnosis).unwrap();
-            diagnosis.ticket_cache = Some(delayed_cache);
+            diagnosis.credentials_lookup = Some(cache_lookup(delayed));
             let mut outcome = driver_failure("28000", 18456, "Login failed");
             if connected {
                 outcome.connected = true;
@@ -11096,11 +11394,28 @@ pub(crate) mod tests {
             Some(("localhost".to_string(), 1433))
         );
         let expected = if cfg!(unix) {
-            "MSSQLSvc@fe80::1"
+            "MSSQLSvc@fe80::1:1433"
         } else {
             "MSSQLSvc/fe80::1:1433"
         };
         assert_eq!(platform_spn("MSSQLSvc/fe80::1:1433"), expected);
+    }
+
+    #[test]
+    fn platform_spns_preserve_suffixes_and_explicit_realms() {
+        for (spn, unix) in [
+            ("MSSQLSvc/sql:1433", "MSSQLSvc@sql:1433"),
+            ("MSSQLSvc/sql:1500", "MSSQLSvc@sql:1500"),
+            ("MSSQLSvc/sql:INSTANCE", "MSSQLSvc@sql:INSTANCE"),
+            ("MSSQLSvc/::1:1433", "MSSQLSvc@::1:1433"),
+            (
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+            ),
+            ("MSSQLSvc@sql:1433", "MSSQLSvc@sql:1433"),
+        ] {
+            assert_eq!(platform_spn(spn), if cfg!(unix) { unix } else { spn });
+        }
     }
 
     #[test]
@@ -13328,34 +13643,6 @@ pub(crate) mod tests {
             Some(7)
         );
     }
-    #[test]
-    fn a_ticket_cache_is_looked_for_where_kerberos_keeps_it() {
-        let present = |path: &str| path == "/tmp/krb5cc_1000" || path == "/home/u/cc";
-        assert_eq!(
-            ticket_cache_state(None, 1000, present),
-            ("found", "default".to_string())
-        );
-        assert_eq!(
-            ticket_cache_state(Some(""), 1001, present),
-            ("notFound", "default".to_string())
-        );
-        assert_eq!(
-            ticket_cache_state(Some("FILE:/home/u/cc"), 0, present),
-            ("found", "KRB5CCNAME".to_string())
-        );
-        assert_eq!(
-            ticket_cache_state(Some("/home/u/other"), 0, present),
-            ("notFound", "KRB5CCNAME".to_string())
-        );
-        assert_eq!(
-            ticket_cache_state(Some("KCM:1000"), 0, present),
-            ("unverified", "KCM".to_string())
-        );
-        assert_eq!(
-            ticket_cache_state(Some("KEYRING:persistent:1000"), 0, present),
-            ("unverified", "KEYRING".to_string())
-        );
-    }
 
     /// A cancel while SQL Server Browser is asked for a named instance's DAC:
     /// the addresses the lookup already resolved still pass name resolution,
@@ -13599,6 +13886,8 @@ pub(crate) mod tests {
     ) -> Report {
         let mut diagnosis = Diagnosis::new(request);
         diagnosis.windows = true;
+        // A test reads the credentials it gives, never this computer's.
+        diagnosis.credentials_lookup = None;
         prepare(&mut diagnosis);
         observe_ended(diagnosis, stages, &ended, attempt_ms)
     }
@@ -13612,8 +13901,32 @@ pub(crate) mod tests {
     ) -> Report {
         let mut diagnosis = Diagnosis::new(request);
         diagnosis.windows = true;
+        diagnosis.credentials_lookup = None;
         let (_, ended) = diagnosis.attempt_ended(attempt);
         observe_ended(diagnosis, stages, &ended, 10)
+    }
+
+    /// A FILE credentials cache as MIT krb5's library reads it, in `state`;
+    /// `named` by `KRB5CCNAME` or the default.
+    fn cache_credentials(state: kerberos::State, named: bool) -> kerberos::Credentials {
+        kerberos::Credentials::new(
+            kerberos::Store::Cache {
+                kind: Some("FILE".to_string()),
+                path: Some("/tmp/krb5cc_1000".to_string()),
+                named,
+            },
+            state,
+        )
+    }
+
+    /// Credentials read as a cache's, with `read`.
+    fn cache_lookup(
+        read: fn(Option<String>) -> kerberos::Credentials,
+    ) -> kerberos::CredentialsLookup {
+        kerberos::CredentialsLookup {
+            logon_session: false,
+            read,
+        }
     }
 
     /// [`Diagnosis::connection_input`], run to completion.
@@ -15812,11 +16125,12 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("spn"), Some("MSSQLSvc/db01.contoso.com:1433"));
     }
 
-    /// The ticket cache is looked for within what is left of the attempt's
-    /// time limit: an attempt that used it all waits no longer for a slow
-    /// cache (on a network mount, say), and the lookup's time is the check's.
+    /// The credentials are read within what is left of the attempt's time
+    /// limit: an attempt that used it all waits no longer for a slow cache
+    /// (on a network mount, or a daemon that does not answer), and the read's
+    /// time is the check's.
     #[test]
-    fn the_ticket_cache_lookup_has_only_what_is_left_of_the_time_limit() {
+    fn the_credentials_are_read_within_what_is_left_of_the_time_limit() {
         let stages = || {
             Stages::new()
                 .add(
@@ -15836,62 +16150,146 @@ pub(crate) mod tests {
                 .add(Stage::Prelogin, Some(true), 2, 3, &[])
                 .add(Stage::Login, Some(false), 3, 4, &[])
         };
-        let slow: fn() -> (&'static str, String) = || {
+        let slow: fn(Option<String>) -> kerberos::Credentials = |_| {
             std::thread::sleep(Duration::from_millis(1500));
-            ("found", "KRB5CCNAME".to_string())
+            cache_credentials(kerberos::State::Valid, true)
         };
         let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
         integrated.authentication = Authentication::Integrated;
         integrated.login_timeout_seconds = 1;
 
-        let started = Instant::now();
-        let report = observed_lasting_with(
-            integrated.clone(),
-            stages(),
-            Ended::Failed(server_error(18456, "Login failed.")),
-            1000,
-            |diagnosis| diagnosis.ticket_cache = Some(slow),
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(1000),
-            "{:?}",
-            started.elapsed()
-        );
-        let attempt = checked(&report, CheckId::ConnectionAttempt);
-        assert_eq!(attempt.field("kerberosTicketCache"), Some("notChecked"));
-        assert!(attempt.duration_ms.unwrap() < 1500, "{attempt:#?}");
+        for logon_session in [false, true] {
+            let started = Instant::now();
+            let report = observed_lasting_with(
+                integrated.clone(),
+                stages(),
+                Ended::Failed(server_error(18456, "Login failed.")),
+                1000,
+                |diagnosis| {
+                    diagnosis.credentials_lookup = Some(kerberos::CredentialsLookup {
+                        logon_session,
+                        read: slow,
+                    })
+                },
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(1000),
+                "{:?}",
+                started.elapsed()
+            );
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            // Windows keeps no ticket cache to look for.
+            assert_eq!(
+                attempt.field("kerberosTicketCache"),
+                Some(if logon_session {
+                    "notApplicable"
+                } else {
+                    "notChecked"
+                })
+            );
+            assert_eq!(attempt.field("ticketGrantingTicket"), Some("notChecked"));
+            assert!(attempt.duration_ms.unwrap() < 1500, "{attempt:#?}");
+            assert!(
+                report
+                    .limitations
+                    .iter()
+                    .any(|l| l.id == Some("diagnose.limitation.kerberos_cache_not_checked")),
+                "{:#?}",
+                report.limitations
+            );
+        }
 
-        // With time left, the lookup finishes, and its time is counted.
-        let quick: fn() -> (&'static str, String) = || {
+        // With time left, the read finishes, and its time is counted.
+        let quick: fn(Option<String>) -> kerberos::Credentials = |_| {
             std::thread::sleep(Duration::from_millis(200));
-            ("found", "KRB5CCNAME".to_string())
+            cache_credentials(kerberos::State::Valid, true)
         };
         let report = observed_lasting_with(
             integrated,
             stages(),
             Ended::Failed(server_error(18456, "Login failed.")),
             10,
-            |diagnosis| diagnosis.ticket_cache = Some(quick),
+            |diagnosis| diagnosis.credentials_lookup = Some(cache_lookup(quick)),
         );
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
         assert!(attempt.duration_ms.unwrap() >= 200, "{attempt:#?}");
     }
 
-    /// A login with integrated authentication that the server refused,
-    /// replayed with the ticket cache lookup giving `state` (looked for in
-    /// `KRB5CCNAME`), failing in `failed` (the login, or before it).
-    fn integrated_login_refused(state: &'static str, failed: Stage) -> Report {
-        integrated_login_ended(state, failed, 18456, "Login failed.")
+    /// The credentials read for sqlcmd's own driver, and the SPN made before
+    /// it, have what the driver's connect left of the time limit, not a fresh
+    /// one, whether the driver connected or failed, and the time they take
+    /// is the check's.
+    #[test]
+    fn a_driver_checks_read_has_only_what_its_connect_left() {
+        let slow: fn(Option<String>) -> kerberos::Credentials = |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            cache_credentials(kerberos::State::Valid, true)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        );
+        let connected = driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        };
+        // The driver takes 600 ms of the 1 s time limit. The connected one's
+        // check has no endpoint, so diagnose makes no handshake of its own
+        // after the read.
+        for (outcome, endpoint) in [
+            (refused, Some(("db01.contoso.com".to_string(), 1433))),
+            (connected, None),
+        ] {
+            let hook = driver::DriverHook::new(move |_, _| {
+                std::thread::sleep(Duration::from_millis(600));
+                driver::DriverOutcome {
+                    connect_ms: 600,
+                    ..outcome.clone()
+                }
+            });
+            let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+            integrated.authentication = Authentication::Integrated;
+            integrated.login_timeout_seconds = 1;
+            integrated.driver = Some(hook.clone());
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.credentials_lookup = Some(cache_lookup(slow));
+            let target = input(&mut diagnosis).unwrap();
+            let started = Instant::now();
+            runtime.block_on(diagnosis.driver_attempt(hook, &target, endpoint, &[]));
+            assert!(
+                started.elapsed() < Duration::from_millis(1400),
+                "{:?}",
+                started.elapsed()
+            );
+            let report = diagnosis.finish(0, 0);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("kerberosTicketCache"),
+                Some("notChecked"),
+                "{attempt:#?}"
+            );
+            // The driver's 600 ms, then the read until the time limit.
+            assert!(
+                attempt.duration_ms.is_some_and(|ms| ms >= 900),
+                "{attempt:#?}"
+            );
+        }
     }
 
-    /// As [`integrated_login_refused`], with the server's error `number`.
-    fn integrated_login_ended(
-        state: &'static str,
-        failed: Stage,
-        number: u32,
-        message: &str,
-    ) -> Report {
+    /// A login with integrated authentication that ended with `error`,
+    /// replayed with the credentials read giving no cache where `KRB5CCNAME`
+    /// names it (`state` `notFound`) or a valid ticket-granting ticket,
+    /// failing in `failed` (the login, or before it).
+    fn integrated_login_ended(state: &'static str, failed: Stage, error: Error) -> Report {
         let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
         integrated.authentication = Authentication::Integrated;
         let mut stages = Stages::new()
@@ -15920,61 +16318,70 @@ pub(crate) mod tests {
         } else {
             stages.add(failed, Some(false), 2, 3, &[])
         };
-        let lookup: fn() -> (&'static str, String) = match state {
-            "notFound" => || ("notFound", "KRB5CCNAME".to_string()),
-            _ => || ("found", "KRB5CCNAME".to_string()),
+        let lookup: fn(Option<String>) -> kerberos::Credentials = match state {
+            "notFound" => |_| cache_credentials(kerberos::State::NoCache, true),
+            _ => |_| cache_credentials(kerberos::State::Valid, true),
         };
-        observed_with(
-            integrated,
-            stages,
-            Ended::Failed(server_error(number, message)),
-            |diagnosis| diagnosis.ticket_cache = Some(lookup),
-        )
+        observed_with(integrated, stages, Ended::Failed(error), |diagnosis| {
+            diagnosis.credentials_lookup = Some(cache_lookup(lookup))
+        })
     }
 
-    /// A login refused with integrated authentication, and no ticket cache
-    /// where sqlcmd looked: the connection attempt says so. With a cache, or
-    /// a failure before the login, it does not.
+    /// The client's own security package failing without a code that
+    /// explains it, while no credentials cache existed where `KRB5CCNAME`
+    /// names one: the login had no Kerberos credentials to present. With a
+    /// valid ticket, a failure before the login, or a server that answered
+    /// the login (it was presented credentials), it is not said.
     #[test]
-    fn a_refused_integrated_login_without_a_ticket_cache_is_suspected() {
-        let suspected = no_ticket_cache_finding(Some("KRB5CCNAME"));
+    fn a_client_login_failure_without_kerberos_credentials_is_a_finding() {
+        let text = cache_credentials(kerberos::State::NoCache, true)
+            .missing_ticket_finding()
+            .unwrap();
+        assert!(text.contains("KRB5CCNAME names does not exist"), "{text:?}");
         let claims = |report: &Report| {
             report.findings.iter().any(|f| {
                 f.check == CheckId::ConnectionAttempt
-                    && f.certainty == Certainty::Suspected
-                    && f.text == suspected
+                    && f.certainty == Certainty::Confirmed
+                    && f.text == text
             })
         };
-        let report = integrated_login_refused("notFound", Stage::Login);
+        let generic = || {
+            Error::Security(mssql_tds::security::SecurityError::InternalError(
+                "unexpected".to_string(),
+            ))
+        };
+        let report = integrated_login_ended("notFound", Stage::Login, generic());
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("kerberosTicketCache"), Some("notFound"));
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("absent"));
         assert_eq!(attempt.field("failedPhase"), Some("login"));
         assert!(claims(&report), "{:#?}", report.findings);
 
-        let report = integrated_login_refused("found", Stage::Login);
+        let report = integrated_login_ended("found", Stage::Login, generic());
         assert_eq!(
             checked(&report, CheckId::ConnectionAttempt).field("kerberosTicketCache"),
             Some("found")
         );
         assert!(!claims(&report), "{:#?}", report.findings);
 
-        let report = integrated_login_refused("notFound", Stage::Prelogin);
+        let report = integrated_login_ended("notFound", Stage::Prelogin, generic());
         assert_ne!(
             checked(&report, CheckId::ConnectionAttempt).field("failedPhase"),
             Some("login")
         );
         assert!(!claims(&report), "{:#?}", report.findings);
 
-        // A database the server would not open comes after a login that
-        // succeeded: a cache sqlcmd did not find (a KCM or KEYRING one, say)
-        // served it, and no missing ticket is suggested.
-        for number in DATABASE_ERRORS {
-            let report =
-                integrated_login_ended("notFound", Stage::Login, number, "Cannot open database");
+        // The server answered the login: refused it, or opened no database
+        // after it succeeded.
+        for number in LOGIN_ERRORS.into_iter().chain(DATABASE_ERRORS) {
+            let report = integrated_login_ended(
+                "notFound",
+                Stage::Login,
+                server_error(number, "Login failed."),
+            );
             let attempt = checked(&report, CheckId::ConnectionAttempt);
             assert_eq!(attempt.field("kerberosTicketCache"), Some("notFound"));
             assert_eq!(attempt.field("failedPhase"), Some("login"));
-            assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
             assert!(!claims(&report), "{number}: {:#?}", report.findings);
         }
     }
@@ -16036,17 +16443,101 @@ pub(crate) mod tests {
         }
     }
 
+    /// The credentials are read on a thread of their own as the identity of
+    /// the thread the diagnosis runs on: the client it impersonates, whose
+    /// login they are for, not the process (Windows).
+    #[cfg(windows)]
+    #[test]
+    fn the_credentials_are_read_as_the_client_the_caller_impersonates() {
+        fn seen(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, false);
+            credentials.principal = Some(
+                if identity::tests::current_thread_impersonates() {
+                    "client@CONTOSO.COM"
+                } else {
+                    "process@CONTOSO.COM"
+                }
+                .to_string(),
+            );
+            credentials
+        }
+        let read = || {
+            let report = integrated_login_with_cache(
+                &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+                Ended::Connected,
+                Some(cache_lookup(seen)),
+            );
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("kerberosPrincipal")
+                .map(str::to_string)
+        };
+        assert_eq!(read().as_deref(), Some("process@CONTOSO.COM"));
+        let _caller = identity::tests::Impersonating::start();
+        assert_eq!(read().as_deref(), Some("client@CONTOSO.COM"));
+    }
+
+    /// Credentials the thread reading them could not take on the caller's
+    /// identity for are a failed read, with the system error, never a read
+    /// as the process.
+    #[test]
+    fn credentials_not_read_as_the_caller_are_a_failed_read() {
+        let lookup = cache_lookup(|_| unreachable!("read as the process"));
+        let credentials = lookup.read_as(Err(1346), None);
+        assert_eq!(credentials.state, kerberos::State::Unreadable);
+        let records = credentials.records(CheckId::ConnectionAttempt);
+        assert_eq!(
+            (records[0].source, records[0].os_error),
+            ("kerberos", Some(1346))
+        );
+        assert_eq!(
+            records[0].message.render("en-US"),
+            "The Kerberos credentials could not be read as the client the calling thread \
+             impersonates."
+        );
+        assert!(credentials.limitations()[0].contains("(system error 1346)"));
+    }
+
+    /// The system error of a credentials read that could not take on the
+    /// caller's identity is the read's, not the connection's: a login that
+    /// failed at its login gets no summary of a connection that failed to
+    /// read for it.
+    #[test]
+    fn a_read_not_made_as_the_caller_is_not_the_connections_failure() {
+        let report = integrated_login_with_cache(
+            &[],
+            Ended::Failed(spn_unknown_failure()),
+            Some(cache_lookup(|_| {
+                kerberos::Credentials::not_read_as_caller(false, 1346)
+            })),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("failedPhase"), Some("login"), "{attempt:#?}");
+        assert!(
+            report.errors.iter().any(|r| r.os_error == Some(1346)),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|r| r.code.as_deref() == Some("communicationLinkFailure")),
+            "{:#?}",
+            report.errors
+        );
+    }
+
     /// An integrated login over TCP whose login stage recorded `details` and
-    /// ended as `ended`, without a ticket cache lookup.
+    /// ended as `ended`, without reading credentials.
     fn integrated_login(details: &[(&'static str, &str)], ended: Ended) -> Report {
         integrated_login_with_cache(details, ended, None)
     }
 
-    /// [`integrated_login`], looking for the ticket cache with `cache`.
+    /// [`integrated_login`], reading the credentials with `lookup`.
     fn integrated_login_with_cache(
         details: &[(&'static str, &str)],
         ended: Ended,
-        cache: Option<fn() -> (&'static str, String)>,
+        lookup: Option<kerberos::CredentialsLookup>,
     ) -> Report {
         let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
         integrated.authentication = Authentication::Integrated;
@@ -16069,7 +16560,7 @@ pub(crate) mod tests {
             .add(Stage::Prelogin, Some(true), 2, 3, &[])
             .add(Stage::Login, Some(ok), 3, 4, details);
         observed_with(integrated, stages, ended, |diagnosis| {
-            diagnosis.ticket_cache = cache;
+            diagnosis.credentials_lookup = lookup;
         })
     }
 
@@ -16158,12 +16649,14 @@ pub(crate) mod tests {
             report.limitations
         );
 
-        // Where sqlcmd looked for a cache says less than the KDC's answer: a
-        // client that reached the KDC had a ticket, whatever cache held it.
+        // Credentials read after the login say less than the KDC's answer: a
+        // client that reached the KDC had a ticket to ask with.
         let report = integrated_login_with_cache(
             &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
             Ended::Failed(spn_unknown_failure()),
-            Some(|| ("notFound", "default".to_string())),
+            Some(cache_lookup(|_| {
+                cache_credentials(kerberos::State::NoCache, false)
+            })),
         );
         assert_eq!(
             checked(&report, CheckId::ConnectionAttempt).field("kerberosTicketCache"),
@@ -16173,7 +16666,8 @@ pub(crate) mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.certainty == Certainty::Suspected),
+                .any(|f| f.certainty == Certainty::Suspected
+                    || f.text.id == Some("diagnose.finding.kerberos_cache_not_found")),
             "{:#?}",
             report.findings
         );
@@ -16199,6 +16693,824 @@ pub(crate) mod tests {
             "{:#?}",
             report.limitations
         );
+    }
+
+    /// The directory is searched, on a thread of its own, as the identity of
+    /// the thread the diagnosis runs on: the bind uses the thread's
+    /// credentials, those of the client it impersonates (Windows).
+    #[cfg(windows)]
+    #[test]
+    fn the_spn_is_looked_up_as_the_client_the_caller_impersonates() {
+        fn seen(_: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Forest,
+                accounts: vec![kerberos::Account {
+                    name: if identity::tests::current_thread_impersonates() {
+                        "client"
+                    } else {
+                        "process"
+                    }
+                    .to_string(),
+                    kind: kerberos::AccountKind::User,
+                    encryption_types: None,
+                }],
+            }
+        }
+        let looked_up = || {
+            let report = integrated_login_looked_up(
+                &[CONTOSO_SPN],
+                Ended::Failed(spn_unknown_failure()),
+                seen,
+            );
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("spnAccounts")
+                .map(str::to_string)
+        };
+        assert_eq!(looked_up().as_deref(), Some("process"));
+        let _caller = identity::tests::Impersonating::start();
+        assert_eq!(looked_up().as_deref(), Some("client"));
+    }
+
+    /// A lookup the thread doing it could not take on the caller's identity
+    /// for failed, with the system error, and binds as no one else.
+    #[test]
+    fn an_spn_not_looked_up_as_the_caller_is_a_failed_lookup() {
+        let query = kerberos::SpnQuery {
+            spn: "MSSQLSvc/db01.contoso.com".to_string(),
+            realm: None,
+            credentials_unread: false,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        let lookup = kerberos::look_up_spn_as(
+            |_| unreachable!("looked up as the process"),
+            Err(1346),
+            query,
+        );
+        let reported = kerberos::spn_report(
+            Some(&lookup),
+            "MSSQLSvc/db01.contoso.com:1433",
+            "MSSQLSvc/db01.contoso.com",
+            CheckId::ConnectionAttempt,
+        );
+        assert!(
+            reported.limitations[0].contains("(system error 1346)"),
+            "{:?}",
+            reported.limitations
+        );
+        assert_eq!(
+            (reported.records[0].source, reported.records[0].os_error),
+            ("ldap", Some(1346))
+        );
+    }
+
+    /// A directory that could not be reached is the lookup's failure, not the
+    /// login's: SQL Server's 18452 stays the attempt's error, and the
+    /// directory's system error, the lookup's own record, is not worded as
+    /// the login's connection failing to read.
+    #[test]
+    fn a_directory_not_reached_is_not_the_logins_connection_failing() {
+        fn refused(_: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            kerberos::SpnLookup::NoDirectory(Some(kerberos::SpnFailure::Os {
+                code: Some(111),
+                message: "Connection refused (os error 111)".to_string(),
+            }))
+        }
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(server_error(
+                18452,
+                "Login failed. The login is from an untrusted domain and cannot be used with \
+                 Integrated authentication.",
+            )),
+            refused,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (attempt.field("failedPhase"), attempt.field("spnLookup")),
+            (Some("login"), Some("noDirectory")),
+            "{attempt:#?}"
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|r| r.source == "sqlServer" && r.number == Some(18452)),
+            "{:#?}",
+            report.errors
+        );
+        let directory = report
+            .errors
+            .iter()
+            .find(|r| r.os_error == Some(111))
+            .expect("the directory's error");
+        assert_eq!(directory.source, "ldap");
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|r| r.code.as_deref() == Some("communicationLinkFailure")),
+            "{:#?}",
+            report.errors
+        );
+    }
+
+    /// Valid credentials of `testuser@CONTOSO.COM`, as a cache holds them.
+    fn realm_credentials(_: Option<String>) -> kerberos::Credentials {
+        let mut credentials = cache_credentials(kerberos::State::Valid, false);
+        credentials.principal = Some("testuser@CONTOSO.COM".to_string());
+        credentials
+    }
+
+    /// A directory with one account that has the SPN, named after the query
+    /// it was given: `spn|realm`.
+    fn echoing_directory(query: kerberos::SpnQuery) -> kerberos::SpnLookup {
+        kerberos::SpnLookup::Searched {
+            scope: kerberos::Scope::Forest,
+            accounts: vec![kerberos::Account {
+                name: format!("{}|{}", query.spn, query.realm.unwrap_or_default()),
+                kind: kerberos::AccountKind::User,
+                encryption_types: None,
+            }],
+        }
+    }
+
+    /// [`integrated_login_with_cache`], with valid credentials and the SPN
+    /// looked up in `directory`.
+    fn integrated_login_looked_up(
+        details: &[(&'static str, &str)],
+        ended: Ended,
+        directory: fn(kerberos::SpnQuery) -> kerberos::SpnLookup,
+    ) -> Report {
+        integrated_login_read_and_looked_up(details, ended, realm_credentials, directory)
+    }
+
+    /// [`integrated_login_looked_up`], with the credentials `read` gives.
+    fn integrated_login_read_and_looked_up(
+        details: &[(&'static str, &str)],
+        ended: Ended,
+        read: fn(Option<String>) -> kerberos::Credentials,
+        directory: fn(kerberos::SpnQuery) -> kerberos::SpnLookup,
+    ) -> Report {
+        let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        let ok = matches!(ended, Ended::Connected);
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Login, Some(ok), 3, 4, details);
+        observed_with(integrated, stages, ended, |diagnosis| {
+            diagnosis.credentials_lookup = Some(cache_lookup(read));
+            diagnosis.spn_directory = Some(directory);
+        })
+    }
+
+    const CONTOSO_SPN: (&str, &str) = (cs::SPN, "MSSQLSvc/db01.contoso.com:1433");
+
+    /// Where the credentials cache is not read (macOS), the lookup is asked
+    /// to find the realm itself, from the default credentials its bind uses;
+    /// credentials that were read give theirs.
+    #[test]
+    fn a_lookup_without_the_cache_read_finds_the_realm_itself() {
+        fn unread(_: Option<String>) -> kerberos::Credentials {
+            cache_credentials(kerberos::State::NotRead, false)
+        }
+        // A directory with one account, named after what it was asked.
+        fn asked(query: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Forest,
+                accounts: vec![kerberos::Account {
+                    name: format!("{:?}|{}", query.realm, query.credentials_unread),
+                    kind: kerberos::AccountKind::User,
+                    encryption_types: None,
+                }],
+            }
+        }
+        type Read = fn(Option<String>) -> kerberos::Credentials;
+        let cases: [(Read, &str); 2] = [
+            (unread, "None|true"),
+            (realm_credentials, "Some(\"CONTOSO.COM\")|false"),
+        ];
+        for (read, query) in cases {
+            let report = integrated_login_read_and_looked_up(
+                &[CONTOSO_SPN],
+                Ended::Failed(spn_unknown_failure()),
+                read,
+                asked,
+            );
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.field("spnAccounts"), Some(query), "{attempt:#?}");
+        }
+    }
+
+    /// A login that failed in a way the SPN's registration can explain has
+    /// its SPN looked up, as the directory holds it, in the client's own
+    /// realm: no account, or more than one, is a confirmed finding within
+    /// the scope searched; one account is shown.
+    #[test]
+    fn an_spn_the_login_failed_on_is_looked_up_in_the_directory() {
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(spn_unknown_failure()),
+            echoing_directory,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+        assert_eq!(attempt.field("spnSearched"), None);
+        assert_eq!(
+            attempt.field("spnAccounts"),
+            Some("MSSQLSvc/db01.contoso.com:1433|CONTOSO.COM")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.certainty == Certainty::Informational
+                    && f.text.id == Some("diagnose.finding.spn_registered_once")),
+            "{:#?}",
+            report.findings
+        );
+
+        let missing: fn(kerberos::SpnQuery) -> kerberos::SpnLookup =
+            |_| kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Forest,
+                accounts: Vec::new(),
+            };
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(spn_unknown_failure()),
+            missing,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("notFound"));
+        assert_eq!(attempt.field("spnLookupScope"), Some("forest"));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.text.id == Some("diagnose.finding.spn_not_registered_forest"))
+            .expect("no account is a finding");
+        assert_eq!(finding.certainty, Certainty::Confirmed);
+        assert!(
+            finding.text.contains("MSSQLSvc/db01.contoso.com:1433"),
+            "{finding:#?}"
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.id == Some("diagnose.limitation.spn_lookup_forest")),
+            "{:#?}",
+            report.limitations
+        );
+        // The search said whether the SPN is registered.
+        let ids: Vec<_> = report.limitations.iter().filter_map(|l| l.id).collect();
+        assert!(
+            ids.contains(&"diagnose.limitation.kerberos_delegation_not_inspected"),
+            "{ids:#?}"
+        );
+        assert!(
+            !ids.contains(&"diagnose.limitation.kerberos_spn_not_proof"),
+            "{ids:#?}"
+        );
+
+        let duplicated: fn(kerberos::SpnQuery) -> kerberos::SpnLookup = |_| {
+            let account = |name: &str, kind| kerberos::Account {
+                name: name.to_string(),
+                kind,
+                encryption_types: None,
+            };
+            kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Domain,
+                accounts: vec![
+                    account("DB01$", kerberos::AccountKind::Computer),
+                    account("svc_sql", kerberos::AccountKind::User),
+                ],
+            }
+        };
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(spn_unknown_failure()),
+            duplicated,
+        );
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).field("spnLookup"),
+            Some("multiple")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.certainty == Certainty::Confirmed
+                    && f.text.id == Some("diagnose.finding.spn_registered_more_than_once_domain")),
+            "{:#?}",
+            report.findings
+        );
+        // Both accounts are a JSON list, each pseudonymized.
+        let value: serde_json::Value =
+            serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+        let attempt = value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "connectionAttempt")
+            .unwrap();
+        let accounts = attempt["spnAccounts"].as_array().expect("a list");
+        assert_eq!(accounts.len(), 2, "{attempt:#?}");
+        assert!(
+            accounts
+                .iter()
+                .all(|a| a.as_str().is_some_and(|a| a.starts_with("user-"))),
+            "{attempt:#?}"
+        );
+        assert_ne!(accounts[0], accounts[1]);
+
+        // A host-based SPN, as the Kerberos library asks for it, is searched
+        // as the directory holds it.
+        let report = integrated_login_looked_up(
+            &[(cs::SPN, "MSSQLSvc@db01.contoso.com")],
+            Ended::Failed(spn_unknown_failure()),
+            echoing_directory,
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("spnSearched"),
+            Some("MSSQLSvc/db01.contoso.com")
+        );
+        assert_eq!(
+            attempt.field("spnAccounts"),
+            Some("MSSQLSvc/db01.contoso.com|CONTOSO.COM")
+        );
+
+        // The account is a user name: a label wherever the report shows it.
+        let named: fn(kerberos::SpnQuery) -> kerberos::SpnLookup =
+            |_| kerberos::SpnLookup::Searched {
+                scope: kerberos::Scope::Domain,
+                accounts: vec![kerberos::Account {
+                    name: "svc_sql".to_string(),
+                    kind: kerberos::AccountKind::User,
+                    encryption_types: Some(0x18),
+                }],
+            };
+        let report =
+            integrated_login_looked_up(&[CONTOSO_SPN], Ended::Failed(spn_unknown_failure()), named);
+        let text = report::text(&report);
+        let json = report::json(&report).unwrap();
+        for shown in [&text, &json] {
+            assert!(!shown.contains("svc_sql"), "{shown}");
+        }
+        assert!(
+            text.contains(
+                "SPN registered in the domain on user-2 (user), which allows \
+                 aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha1-96"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("is registered on one account, user-2."),
+            "{text}"
+        );
+    }
+
+    /// The SPN is looked up only when its registration can explain the
+    /// login's outcome: a failure at the login with a code that points at the
+    /// SPN or names no cause, SQL Server's 18452, or Negotiate choosing NTLM;
+    /// never for this computer's own name.
+    #[test]
+    fn an_spn_is_looked_up_only_when_its_registration_can_explain_the_login() {
+        let looked_up = |details: &[(&'static str, &str)], ended: Ended| {
+            let report = integrated_login_looked_up(details, ended, echoing_directory);
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("spnLookup")
+                .map(str::to_string)
+        };
+        let generic = || {
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::InternalError("unexpected".to_string()),
+            ))
+        };
+        let untrusted = || Ended::Failed(server_error(18452, "Login failed."));
+        let ntlm = [
+            CONTOSO_SPN,
+            (cs::PACKAGE, "Negotiate"),
+            (cs::NEGOTIATED_PACKAGE, "NTLM"),
+            (cs::NEGOTIATION_COMPLETE, "true"),
+        ];
+        assert_eq!(
+            looked_up(&[CONTOSO_SPN], generic()).as_deref(),
+            Some("found")
+        );
+        assert_eq!(
+            looked_up(&[CONTOSO_SPN], untrusted()).as_deref(),
+            Some("found")
+        );
+        assert_eq!(looked_up(&ntlm, Ended::Connected).as_deref(), Some("found"));
+        // Negotiate chose NTLM, whatever the login then came to; not when the
+        // retry without an SPN explains it.
+        let refused = || Ended::Failed(server_error(18456, "Login failed."));
+        assert_eq!(looked_up(&ntlm, refused()).as_deref(), Some("found"));
+        let retried = [ntlm.as_slice(), &[(cs::SPN_RETRY, "true")]].concat();
+        assert_eq!(looked_up(&retried, refused()), None);
+        // SSPI's wrong principal, or a service key the server did not have:
+        // the SPN can be registered to another account than the service's.
+        #[cfg(windows)]
+        let another_account = mssql_tds::security::SecurityError::InitContextFailed {
+            code: 0x8009_0322,
+            message: "The target principal name is incorrect.".to_string(),
+        };
+        #[cfg(unix)]
+        let another_account = mssql_tds::security::SecurityError::GssapiError {
+            major: 13 << 16,
+            minor: (-1_765_328_339_i32) as u32,
+            message: "Service key not available".to_string(),
+        };
+        assert_eq!(
+            looked_up(
+                &[CONTOSO_SPN],
+                Ended::Failed(Error::Security(another_account))
+            )
+            .as_deref(),
+            Some("found")
+        );
+
+        // Another cause, or nothing to explain.
+        #[cfg(windows)]
+        let skew = mssql_tds::security::SecurityError::InitContextFailed {
+            code: 0x8009_0324,
+            message: "clock skew".to_string(),
+        };
+        #[cfg(unix)]
+        let skew = mssql_tds::security::SecurityError::GssapiError {
+            major: 13 << 16,
+            minor: (-1_765_328_347_i32) as u32,
+            message: "Clock skew too great".to_string(),
+        };
+        assert_eq!(
+            looked_up(&[CONTOSO_SPN], Ended::Failed(Error::Security(skew))),
+            None
+        );
+        assert_eq!(
+            looked_up(
+                &[CONTOSO_SPN],
+                Ended::Failed(server_error(18456, "Login failed."))
+            ),
+            None
+        );
+        assert_eq!(looked_up(&[CONTOSO_SPN], Ended::Connected), None);
+        assert_eq!(looked_up(&[CONTOSO_SPN], timed_out()), None);
+        // This computer's own name: the client retries without an SPN.
+        assert_eq!(
+            looked_up(&[(cs::SPN, "MSSQLSvc/localhost:1433")], generic()),
+            None
+        );
+        assert_eq!(
+            looked_up(&[(cs::SPN, "MSSQLSvc/127.0.0.1:1433")], untrusted()),
+            None
+        );
+
+        // A SQL login.
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Login, Some(false), 3, 4, &[]);
+        let report = observed_with(
+            request("tcp:db01,1433", Depth::ConnectionAttempt),
+            stages,
+            Ended::Failed(server_error(18452, "Login failed.")),
+            |diagnosis| diagnosis.spn_directory = Some(echoing_directory),
+        );
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).field("spnLookup"),
+            None
+        );
+    }
+
+    /// A bare or bracketed IPv6 loopback address, with or without a port, is
+    /// this computer: the directory is not searched for its SPN. Another IPv6
+    /// address is.
+    #[test]
+    fn an_ipv6_loopback_spn_is_not_looked_up() {
+        static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted(query: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            echoing_directory(query)
+        }
+        let unexplained = || {
+            Ended::Failed(Error::Security(
+                mssql_tds::security::SecurityError::InternalError("unexpected".to_string()),
+            ))
+        };
+        let looked_up = |spn: &'static str| {
+            let report = integrated_login_looked_up(&[(cs::SPN, spn)], unexplained(), counted);
+            checked(&report, CheckId::ConnectionAttempt)
+                .field("spnLookup")
+                .map(str::to_string)
+        };
+        for spn in [
+            "MSSQLSvc@::1",
+            "MSSQLSvc@[::1]",
+            "MSSQLSvc/[::1]:1433",
+            "MSSQLSvc/::1:1433",
+        ] {
+            assert_eq!(looked_up(spn), None, "{spn}");
+        }
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+        assert_eq!(looked_up("MSSQLSvc@fe80::1").as_deref(), Some("found"));
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+    }
+
+    /// A network-only logon session with no ticket yet has no realm to
+    /// search: no directory is searched, and the lookup says why. With a
+    /// ticket, its principal's realm is searched.
+    #[test]
+    fn a_network_only_session_without_a_ticket_is_not_looked_up() {
+        static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted(query: kerberos::SpnQuery) -> kerberos::SpnLookup {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            echoing_directory(query)
+        }
+        fn network_only(_: Option<String>) -> kerberos::Credentials {
+            kerberos::Credentials::new(
+                kerberos::Store::LogonSession(Some(kerberos::Logon {
+                    kind: kerberos::NEW_CREDENTIALS_LOGON,
+                    package: "Negotiate".to_string(),
+                    account: r"CONTOSO\alice".to_string(),
+                    domain: "contoso.com".to_string(),
+                })),
+                kerberos::State::NoTicket,
+            )
+        }
+        fn with_a_ticket(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = network_only(spn);
+            credentials.principal = Some("bob@FABRIKAM.COM".to_string());
+            credentials
+        }
+        let looked_up = |read: fn(Option<String>) -> kerberos::Credentials| {
+            integrated_login_read_and_looked_up(
+                &[(cs::SPN, "MSSQLSvc/db01.fabrikam.com:1433")],
+                Ended::Failed(Error::Security(
+                    mssql_tds::security::SecurityError::InternalError("unexpected".to_string()),
+                )),
+                read,
+                counted,
+            )
+        };
+        let report = looked_up(network_only);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("spnLookup"),
+            Some("realmUnknown"),
+            "{attempt:#?}"
+        );
+        assert!(has_limitation(
+            &report,
+            "diagnose.limitation.spn_lookup_realm_unknown"
+        ));
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+
+        let report = looked_up(with_a_ticket);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+    }
+
+    /// An `ActiveDirectoryIntegrated` login whose login stage shows it chose
+    /// SSPI has its SPN looked up as `-E` does; one that chose Microsoft Entra
+    /// requested none.
+    #[test]
+    fn an_integrated_login_that_chose_sspi_has_its_spn_looked_up() {
+        let stages = |required: &'static str, login: &[(&'static str, &'static str)]| {
+            Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01.contoso.com"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Prelogin,
+                    Some(true),
+                    2,
+                    3,
+                    &[(cs::FED_AUTH_REQUIRED, required)],
+                )
+                .add(Stage::Login, Some(false), 3, 4, login)
+        };
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+
+        let report = observed_with(
+            integrated.clone(),
+            stages(
+                "false",
+                &[(cs::AUTHENTICATION, cs::AUTHENTICATION_SSPI), CONTOSO_SPN],
+            ),
+            Ended::Failed(spn_unknown_failure()),
+            |diagnosis| {
+                diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+                diagnosis.spn_directory = Some(echoing_directory);
+            },
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+
+        let report = observed_with(
+            integrated,
+            stages("true", &[(cs::AUTHENTICATION, cs::AUTHENTICATION_ENTRA)]),
+            Ended::Failed(Error::UsageError("no token".to_string())),
+            |diagnosis| {
+                diagnosis.token_request = entra::TokenRequest::already_made();
+                diagnosis.spn_directory = Some(echoing_directory);
+            },
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), None, "{attempt:#?}");
+    }
+
+    /// A lookup that could not search, was refused, failed or ran out of
+    /// time claims nothing about the SPN: a limitation says so, and a
+    /// directory's own error follows the attempt's in the error chain.
+    #[test]
+    fn an_spn_lookup_that_said_nothing_claims_nothing() {
+        let refused: fn(kerberos::SpnQuery) -> kerberos::SpnLookup = |_| {
+            kerberos::SpnLookup::Refused(kerberos::SpnFailure::Ldap {
+                code: 49,
+                message: Some("80090308: LdapErr: DSID-0C09056B, data 52e".to_string()),
+            })
+        };
+        let report = integrated_login_looked_up(
+            &[CONTOSO_SPN],
+            Ended::Failed(spn_unknown_failure()),
+            refused,
+        );
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).field("spnLookup"),
+            Some("refused")
+        );
+        assert!(
+            !report.findings.iter().any(|f| f
+                .text
+                .id
+                .is_some_and(|id| id.starts_with("diagnose.finding.spn_"))),
+            "{:#?}",
+            report.findings
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.contains("refused the SPN lookup (invalidCredentials)")),
+            "{:#?}",
+            report.limitations
+        );
+        let last = report.errors.last().unwrap();
+        assert_eq!(
+            (last.source, last.code.as_deref(), last.native_error),
+            ("ldap", Some("invalidCredentials"), Some(49))
+        );
+        assert!(!last.superseded);
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.id == Some("diagnose.limitation.kerberos_spn_not_proof")),
+            "{:#?}",
+            report.limitations
+        );
+
+        // Out of time: the lookup shares what is left of the attempt's limit.
+        let slow: fn(kerberos::SpnQuery) -> kerberos::SpnLookup = |query| {
+            std::thread::sleep(Duration::from_millis(1500));
+            echoing_directory(query)
+        };
+        let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        integrated.login_timeout_seconds = 1;
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Login, Some(false), 3, 4, &[CONTOSO_SPN]);
+        let started = Instant::now();
+        let report = observed_lasting_with(
+            integrated,
+            stages,
+            Ended::Failed(spn_unknown_failure()),
+            600,
+            |diagnosis| {
+                diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+                diagnosis.spn_directory = Some(slow);
+            },
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1400),
+            "{:?}",
+            started.elapsed()
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("notChecked"));
+        assert!(attempt.duration_ms.unwrap() <= 1100, "{attempt:#?}");
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.id == Some("diagnose.limitation.spn_lookup_not_checked")),
+            "{:#?}",
+            report.limitations
+        );
+    }
+
+    /// Off Windows, the directory searched is the client's realm's, which
+    /// only credentials with a valid ticket-granting ticket can bind to. A
+    /// Windows logon session gives its principal's realm whatever its
+    /// ticket's state: Windows gets the tickets the bind needs. With no
+    /// ticket, it gives its account's domain, but not a network-only
+    /// session: Windows reports the account that started it, not the one its
+    /// network credentials are, so the realm is not known.
+    #[test]
+    fn only_valid_credentials_give_the_realm_to_search() {
+        let mut credentials = realm_credentials(None);
+        assert_eq!(credentials.bindable_realm(), Some("CONTOSO.COM"));
+        credentials.state = kerberos::State::Expired;
+        assert_eq!(credentials.bindable_realm(), None);
+        credentials.state = kerberos::State::Valid;
+        credentials.principal = Some("testuser".to_string());
+        assert_eq!(credentials.bindable_realm(), None);
+
+        let mut logon = kerberos::Credentials::new(
+            kerberos::Store::LogonSession(None),
+            kerberos::State::Expired,
+        );
+        logon.principal = Some("alice@FABRIKAM.COM".to_string());
+        assert_eq!(logon.bindable_realm(), Some("FABRIKAM.COM"));
+        logon.principal = None;
+        assert_eq!(logon.bindable_realm(), None);
+        assert!(!logon.realm_unknown());
+
+        let session = |kind: u32| {
+            kerberos::Credentials::new(
+                kerberos::Store::LogonSession(Some(kerberos::Logon {
+                    kind,
+                    package: "Negotiate".to_string(),
+                    account: r"FABRIKAM\bob".to_string(),
+                    domain: "fabrikam.com".to_string(),
+                })),
+                kerberos::State::NoTicket,
+            )
+        };
+        let interactive = session(2);
+        assert_eq!(interactive.bindable_realm(), Some("fabrikam.com"));
+        assert!(!interactive.realm_unknown());
+        let mut network_only = session(kerberos::NEW_CREDENTIALS_LOGON);
+        assert_eq!(network_only.bindable_realm(), None);
+        assert!(network_only.realm_unknown());
+        network_only.principal = Some("carol@CONTOSO.COM".to_string());
+        assert_eq!(network_only.bindable_realm(), Some("CONTOSO.COM"));
+        assert!(!network_only.realm_unknown());
     }
 
     /// What the security context negotiated is reported: the package asked
@@ -16392,7 +17704,7 @@ pub(crate) mod tests {
                     message: "The Local Security Authority cannot be contacted".to_string(),
                 },
             )),
-            |diagnosis| diagnosis.ticket_cache = None,
+            |diagnosis| diagnosis.credentials_lookup = None,
         );
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("redirected"), Some("true"));
@@ -16694,7 +18006,7 @@ pub(crate) mod tests {
         ));
         integrated.driver = Some(hook.clone());
         let mut diagnosis = Diagnosis::new(integrated);
-        diagnosis.ticket_cache = None;
+        diagnosis.credentials_lookup = None;
         diagnosis.login_security = Some(kerberos::LoginSecurity {
             package: "Negotiate".to_string(),
             negotiated: Some(("Kerberos".to_string(), true)),
@@ -18909,28 +20221,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// A login refused with no ticket cache claims no missing ticket beyond
-    /// the cache looked for: without `KRB5CCNAME`, only the default file
-    /// cache, as the limitation says.
+    /// A missing cache is described according to whether KRB5CCNAME named it.
     #[test]
     fn a_missing_ticket_cache_is_claimed_only_where_it_was_looked_for() {
-        let (state, location) = ticket_cache_state(None, 1000, |_| false);
-        assert_eq!((state, location.as_str()), ("notFound", "default"));
-        let default = no_ticket_cache_finding(Some(&location)).render("en-US");
-        assert!(
-            default.starts_with("The default file Kerberos ticket cache"),
-            "{default}"
-        );
-        assert!(
-            default.contains("unless krb5.conf selects another cache"),
-            "{default}"
-        );
-        let (state, location) = ticket_cache_state(Some("FILE:/tmp/cc"), 1000, |_| false);
-        assert_eq!((state, location.as_str()), ("notFound", "KRB5CCNAME"));
+        let default = cache_credentials(kerberos::State::NoCache, false);
         assert_eq!(
-            no_ticket_cache_finding(Some(&location)).render("en-US"),
-            "The Kerberos ticket cache KRB5CCNAME names was not found, so the integrated login \
-             had no ticket to present."
+            default.missing_ticket_finding().unwrap().render("en-US"),
+            "This user has no Kerberos credentials cache, so the integrated login had no \
+             Kerberos credentials to present."
+        );
+        let named = cache_credentials(kerberos::State::NoCache, true);
+        assert_eq!(
+            named.missing_ticket_finding().unwrap().render("en-US"),
+            "The Kerberos credentials cache KRB5CCNAME names does not exist, so the integrated \
+             login had no Kerberos credentials to present."
         );
     }
 
@@ -19389,6 +20693,681 @@ pub(crate) mod tests {
         assert_eq!(attempt["certificateValidity"], "valid");
         assert!(attempt["certificateExpiresInDays"].is_number(), "{attempt}");
         assert_eq!(attempt["certificateSubject"], "certificate-1");
+    }
+
+    /// A valid ticket-granting ticket for alice, and a service ticket with
+    /// RC4 for the SPN the attempt asked for.
+    fn alices_credentials(spn: Option<String>) -> kerberos::Credentials {
+        let lookup = if cfg!(unix) {
+            "MSSQLSvc@db01.contoso.com:1433"
+        } else {
+            "MSSQLSvc/db01.contoso.com:1433"
+        };
+        let mut credentials = cache_credentials(kerberos::State::Valid, false);
+        credentials.principal = Some("alice@CONTOSO.COM".to_string());
+        credentials.tgt = Some(kerberos::Ticket {
+            ends: Some(1_900_000_000),
+            encryption: Some(18),
+            session_key: Some(18),
+            ..kerberos::Ticket::default()
+        });
+        credentials.service_ticket =
+            Some(spn.filter(|spn| spn == lookup).map(|_| kerberos::Ticket {
+                ends: Some(1_900_000_000),
+                encryption: Some(23),
+                session_key: Some(23),
+                key_version: Some(3),
+                ..kerberos::Ticket::default()
+            }));
+        credentials
+    }
+
+    /// The credentials read after a login are the attempt's evidence: its
+    /// tickets with their encryption types, the service ticket found for the
+    /// SPN the attempt asked for, and a deprecated type noted, not blamed.
+    #[test]
+    fn the_credentials_read_after_a_login_are_its_evidence() {
+        let report = integrated_login_with_cache(
+            &[
+                (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                (cs::PACKAGE, "Kerberos"),
+            ],
+            Ended::Connected,
+            Some(cache_lookup(alices_credentials)),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        for (key, value) in [
+            ("kerberosTicketCache", "found"),
+            ("kerberosCredentialsSource", "defaultCache"),
+            ("kerberosCacheType", "FILE"),
+            ("ticketGrantingTicket", "valid"),
+            ("kerberosPrincipal", "alice@CONTOSO.COM"),
+            ("tgtEndTime", "2030-03-17T17:46:40Z"),
+            ("tgtEncryptionType", "aes256-cts-hmac-sha1-96"),
+            ("serviceTicket", "found"),
+            ("serviceTicketEncryptionType", "rc4-hmac"),
+            ("serviceTicketKeyVersion", "3"),
+        ] {
+            assert_eq!(attempt.field(key), Some(value), "{key}: {attempt:#?}");
+        }
+        let noted = report
+            .findings
+            .iter()
+            .find(|f| f.text.contains("rc4-hmac"))
+            .expect("the deprecated type is noted");
+        assert_eq!(noted.certainty, Certainty::Informational);
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+        for id in [
+            "diagnose.limitation.kerberos_etypes_of_tickets",
+            "diagnose.limitation.kerberos_spn_not_proof",
+        ] {
+            assert!(
+                report.limitations.iter().any(|l| l.id == Some(id)),
+                "{id}: {:#?}",
+                report.limitations
+            );
+        }
+    }
+
+    /// An `ActiveDirectoryIntegrated` login whose login stage shows it chose
+    /// SSPI has the client's own Kerberos credentials read, as `-E` does; one
+    /// that chose Microsoft Entra reads none.
+    #[test]
+    fn an_integrated_login_that_chose_sspi_has_its_credentials_read() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn read(_: Option<String>) -> kerberos::Credentials {
+            READS.fetch_add(1, Ordering::SeqCst);
+            cache_credentials(kerberos::State::Valid, true)
+        }
+        let stages = |required: &'static str, chose: &'static str| {
+            Stages::new()
+                .add(
+                    Stage::Dns,
+                    Some(true),
+                    0,
+                    1,
+                    &[(cs::HOST, "db01.contoso.com"), (cs::ADDRESSES, "10.0.0.1")],
+                )
+                .add(
+                    Stage::Tcp,
+                    Some(true),
+                    1,
+                    2,
+                    &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+                )
+                .add(
+                    Stage::Prelogin,
+                    Some(true),
+                    2,
+                    3,
+                    &[(cs::FED_AUTH_REQUIRED, required)],
+                )
+                .add(
+                    Stage::Login,
+                    Some(false),
+                    3,
+                    4,
+                    &[
+                        (cs::AUTHENTICATION, chose),
+                        (cs::SPN, "MSSQLSvc/db01.contoso.com:1433"),
+                    ],
+                )
+        };
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+
+        let report = observed_with(
+            integrated.clone(),
+            stages("false", cs::AUTHENTICATION_SSPI),
+            Ended::Failed(server_error(
+                18456,
+                "Login failed for user 'CONTOSO\\alice'.",
+            )),
+            |diagnosis| diagnosis.credentials_lookup = Some(cache_lookup(read)),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(READS.load(Ordering::SeqCst), 1, "{attempt:#?}");
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
+        assert_eq!(
+            attempt.field("kerberosCredentialsSource"),
+            Some("KRB5CCNAME")
+        );
+
+        let report = observed_with(
+            integrated,
+            stages("true", cs::AUTHENTICATION_ENTRA),
+            Ended::Failed(Error::UsageError("no token".to_string())),
+            |diagnosis| {
+                diagnosis.token_request = entra::TokenRequest::already_made();
+                diagnosis.credentials_lookup = Some(cache_lookup(read));
+            },
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(READS.load(Ordering::SeqCst), 1, "{attempt:#?}");
+        assert_eq!(attempt.field("kerberosTicketCache"), None);
+    }
+
+    fn unreadable_credentials(_: Option<String>) -> kerberos::Credentials {
+        let mut credentials = cache_credentials(kerberos::State::Unreadable, false);
+        credentials.principal = Some("alice@CONTOSO.COM".to_string());
+        credentials.failure = Some(kerberos::Failure::Krb5 {
+            code: -1_765_328_190,
+            message: Some(
+                "Credentials cache permissions incorrect (filename: /tmp/krb5cc_1000) for \
+                 alice@CONTOSO.COM"
+                    .to_string(),
+            ),
+        });
+        credentials
+    }
+
+    /// Credentials that could not be read are not evidence of a missing
+    /// ticket: the read's own code is an error after the attempt's, and its
+    /// words get the labels the fields do, the same value the same label.
+    #[test]
+    fn unreadable_credentials_are_a_typed_error_after_the_attempts_own() {
+        let report = integrated_login_with_cache(
+            &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+            Ended::Failed(server_error(18456, "Login failed for user ''.")),
+            Some(cache_lookup(unreadable_credentials)),
+        );
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("unverified"));
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("unreadable"));
+        let sources: Vec<(&str, Option<&str>)> = report
+            .errors
+            .iter()
+            .map(|e| (e.source, e.code.as_deref()))
+            .collect();
+        assert_eq!(
+            sources.first().map(|s| s.0),
+            Some("sqlServer"),
+            "{sources:?}"
+        );
+        assert_eq!(
+            sources.last(),
+            Some(&("kerberos", Some("KRB5_FCC_PERM"))),
+            "{sources:?}"
+        );
+        assert!(
+            report
+                .limitations
+                .iter()
+                .any(|l| l.contains("could not be read (KRB5_FCC_PERM)")),
+            "{:#?}",
+            report.limitations
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.text.contains("no Kerberos credentials to present")),
+            "{:#?}",
+            report.findings
+        );
+
+        let json = report::json(&report).unwrap();
+        let text = report::text(&report);
+        for shown in [&json, &text] {
+            assert!(!shown.contains("alice"), "{shown}");
+            assert!(!shown.contains("/tmp/krb5cc_1000"), "{shown}");
+        }
+        assert!(json.contains("\"kerberosPrincipal\": \"user-1\""), "{json}");
+        assert!(json.contains("\"kerberosCache\": \"path-1\""), "{json}");
+        assert!(
+            json.contains("(filename: path-1) for user-1"),
+            "the error's words get the fields' labels: {json}"
+        );
+
+        let mut revealed = report.clone();
+        revealed.request.local_detail = true;
+        let json = report::json(&revealed).unwrap();
+        assert!(
+            json.contains("\"kerberosCache\": \"/tmp/krb5cc_1000\""),
+            "{json}"
+        );
+    }
+
+    /// A cache named by a period (`KRB5CCNAME=FILE:.`) is labelled in its
+    /// field, but the report's own periods stay periods.
+    #[test]
+    fn a_cache_named_by_a_period_leaves_the_reports_periods_alone() {
+        fn dot_cache(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = kerberos::Credentials::new(
+                kerberos::Store::Cache {
+                    kind: Some("FILE".to_string()),
+                    path: Some(".".to_string()),
+                    named: true,
+                },
+                kerberos::State::Unreadable,
+            );
+            credentials.failure = Some(kerberos::Failure::Krb5 {
+                code: -1_765_328_191,
+                message: Some(
+                    "Credentials cache I/O operation failed XXX (filename: .)".to_string(),
+                ),
+            });
+            credentials
+        }
+        let reports = |ended: Ended| {
+            let report = integrated_login_with_cache(
+                &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+                ended,
+                Some(cache_lookup(dot_cache)),
+            );
+            [report::json(&report).unwrap(), report::text(&report)]
+        };
+
+        let [json, text] = reports(Ended::Failed(server_error(
+            18456,
+            "Login failed for user ''.",
+        )));
+        assert!(json.contains("\"kerberosCache\": \"path-1\""), "{json}");
+        for shown in [&json, &text] {
+            assert!(shown.contains("Login failed for user ''."), "{shown}");
+            assert!(shown.contains("(filename: .)"), "{shown}");
+        }
+
+        // The finding the reviewer saw lose its period.
+        #[cfg(unix)]
+        for shown in reports(Ended::Failed(Error::Security(
+            mssql_tds::security::SecurityError::GssapiError {
+                major: 13 << 16,
+                minor: (-1_765_328_191_i32) as u32,
+                message: "Major: Unspecified GSS failure; Minor: Credentials cache I/O \
+                          operation failed XXX"
+                    .to_string(),
+            },
+        ))) {
+            assert!(
+                shown.contains("credential cache could not be read (KRB5_CC_IO)."),
+                "{shown}"
+            );
+        }
+    }
+
+    /// A `DIR` collection named with a trailing separator
+    /// (`KRB5CCNAME=DIR:/home/alice/cache/`) is quoted by MIT krb5 with its
+    /// primary file right after it: the report labels the directory there
+    /// too, in text and JSON alike, and keeps the file's name.
+    #[test]
+    fn a_directory_named_with_a_trailing_separator_is_labelled_in_the_librarys_words() {
+        fn dir_cache(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = kerberos::Credentials::new(
+                kerberos::Store::Cache {
+                    kind: Some("DIR".to_string()),
+                    path: Some("/home/alice/cache/".to_string()),
+                    named: true,
+                },
+                kerberos::State::Unreadable,
+            );
+            credentials.failure = Some(kerberos::Failure::Krb5 {
+                code: -1_765_328_185,
+                message: Some("/home/alice/cache/primary contains invalid filename".to_string()),
+            });
+            credentials
+        }
+        let report = integrated_login_with_cache(
+            &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+            Ended::Failed(server_error(18456, "Login failed for user ''.")),
+            Some(cache_lookup(dir_cache)),
+        );
+        let json = report::json(&report).unwrap();
+        let text = report::text(&report);
+        assert!(json.contains("\"kerberosCache\": \"path-1\""), "{json}");
+        for shown in [&json, &text] {
+            assert!(!shown.contains("alice"), "{shown}");
+            assert!(
+                shown.contains("path-1/primary contains invalid filename"),
+                "{shown}"
+            );
+        }
+    }
+
+    /// sqlcmd's own driver runs in this process and uses the same
+    /// credentials: when the server answered none of its login and the
+    /// evidence login failed at its own, without a code that explains it, a
+    /// cache without a ticket-granting ticket explains the driver's failure.
+    /// A server that answered was presented credentials, a failure before the
+    /// login presented none, a code says more, and a Windows logon session
+    /// gets tickets when needed.
+    #[test]
+    fn a_driver_login_the_cache_left_without_credentials_is_a_finding() {
+        let noted = |credentials: kerberos::Credentials,
+                     failed_phase: Option<&str>,
+                     server_answered: bool,
+                     unexplained: bool| {
+            let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+            integrated.authentication = Authentication::Integrated;
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.kerberos_credentials = Some(credentials);
+            diagnosis.unexplained_login_failure = unexplained;
+            let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Inconclusive);
+            if let Some(phase) = failed_phase {
+                check.fields.push(Field::plain("failedPhase", phase));
+            }
+            diagnosis.note_driver_credentials(&check, server_answered);
+            diagnosis
+                .findings
+                .iter()
+                .map(|f| (f.certainty, f.text.id))
+                .collect::<Vec<_>>()
+        };
+        let no_tgt = || cache_credentials(kerberos::State::NoTicket, false);
+        assert_eq!(
+            noted(no_tgt(), Some("login"), false, true),
+            [(
+                Certainty::Confirmed,
+                Some("diagnose.finding.kerberos_no_tgt")
+            )]
+        );
+        assert!(noted(no_tgt(), Some("login"), true, true).is_empty());
+        assert!(noted(no_tgt(), Some("login"), false, false).is_empty());
+        assert!(noted(no_tgt(), Some("tls"), false, true).is_empty());
+        assert!(noted(no_tgt(), None, false, true).is_empty());
+        let logon_session = kerberos::Credentials::new(
+            kerberos::Store::LogonSession(None),
+            kerberos::State::NoTicket,
+        );
+        assert!(noted(logon_session, Some("login"), false, true).is_empty());
+
+        // A driver login the server refused gets the evidence, not the
+        // finding.
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        ));
+        integrated.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+            cache_credentials(kerberos::State::NoTicket, false)
+        }));
+        let target = input(&mut diagnosis).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        assert_eq!(
+            checked(&report, CheckId::ConnectionAttempt).field("ticketGrantingTicket"),
+            Some("absent")
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt")),
+            "{:#?}",
+            report.findings
+        );
+    }
+
+    /// sqlcmd's own driver requests the same SPN: its evidence login only
+    /// says whether the SPN is looked up, and the driver's check reports the
+    /// lookup, of the SPN made for the endpoint when SQL Server refused the
+    /// driver's login with 18452: port included on every platform, as ODBC
+    /// Driver 18 makes it for TCP (`MSSQLSvc/<host>:<port>`, which it imports
+    /// as a principal's name off Windows), or a given `ServerSPN` as written.
+    #[test]
+    fn a_driver_login_has_its_spn_looked_up_after_its_evidence() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let untrusted = || {
+            fake_driver(driver_failure(
+                "28000",
+                18452,
+                "Login failed. The login is from an untrusted domain and cannot be used with \
+                 Integrated authentication.",
+            ))
+            .0
+        };
+
+        let mut integrated = request("tcp:db01,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        integrated.driver = Some(untrusted());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        let stages = Stages::new()
+            .add(
+                Stage::Dns,
+                Some(true),
+                0,
+                1,
+                &[(cs::HOST, "db01"), (cs::ADDRESSES, "10.0.0.1")],
+            )
+            .add(
+                Stage::Tcp,
+                Some(true),
+                1,
+                2,
+                &[(cs::ADDRESS, "10.0.0.1"), (cs::PORT, "1433")],
+            )
+            .add(Stage::Prelogin, Some(true), 2, 3, &[])
+            .add(Stage::Login, Some(false), 3, 4, &[CONTOSO_SPN]);
+        runtime.block_on(diagnosis.observe(
+            &target,
+            stages.list,
+            &Ended::Failed(spn_unknown_failure()),
+            10,
+            None,
+            None,
+        ));
+        assert!(diagnosis.evidence_wants_spn_lookup);
+        let evidence = diagnosis
+            .checks
+            .iter()
+            .find(|c| c.id == CheckId::ConnectionAttempt)
+            .unwrap();
+        assert_eq!(evidence.field("spnLookup"), None, "{evidence:#?}");
+
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        let hook = untrusted();
+        integrated.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+        assert_eq!(
+            attempt.field("spnAccounts"),
+            Some("MSSQLSvc/db01.contoso.com:1433|CONTOSO.COM")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.spn_registered_once")),
+            "{:#?}",
+            report.findings
+        );
+
+        // A given ServerSPN is the driver's own, searched as written.
+        let mut given = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        given.authentication = Authentication::Integrated;
+        given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+        let hook = untrusted();
+        given.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(given);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("spnAccounts"),
+            Some("MSSQLSvc/alias.contoso.com:1433|CONTOSO.COM"),
+            "{attempt:#?}"
+        );
+    }
+
+    /// An `ActiveDirectoryIntegrated` login found to use SSPI has the SPN of
+    /// sqlcmd's own driver looked up when SQL Server refused it with 18452,
+    /// as `-E` does.
+    #[test]
+    fn an_integrated_login_that_chose_sspi_has_its_18452_spn_looked_up() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        ));
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::EntraIntegrated;
+        integrated.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.integrated_choice = Some(IntegratedChoice::Sspi);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+    }
+
+    /// The lookup for sqlcmd's own driver has what is left of the driver
+    /// attempt's time limit, shared with the credentials read before it, not
+    /// a fresh one, and the time they take is the check's.
+    #[test]
+    fn a_driver_lookup_has_only_what_is_left_of_the_attempts_time_limit() {
+        let slow: fn(kerberos::SpnQuery) -> kerberos::SpnLookup = |query| {
+            std::thread::sleep(Duration::from_millis(1500));
+            echoing_directory(query)
+        };
+        let slow_read: fn(Option<String>) -> kerberos::Credentials = |spn| {
+            std::thread::sleep(Duration::from_millis(1500));
+            realm_credentials(spn)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        );
+        // The driver takes 600 ms of the 1 s time limit.
+        let hook = driver::DriverHook::new(move |_, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            driver::DriverOutcome {
+                connect_ms: 600,
+                ..refused.clone()
+            }
+        });
+        // The lookup runs out of time, or the read leaves it none.
+        for read in [realm_credentials, slow_read] {
+            let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+            integrated.authentication = Authentication::Integrated;
+            integrated.login_timeout_seconds = 1;
+            integrated.driver = Some(hook.clone());
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.credentials_lookup = Some(cache_lookup(read));
+            diagnosis.spn_directory = Some(slow);
+            let target = input(&mut diagnosis).unwrap();
+            let started = Instant::now();
+            runtime.block_on(diagnosis.driver_attempt(
+                hook.clone(),
+                &target,
+                Some(("db01.contoso.com".to_string(), 1433)),
+                &[],
+            ));
+            assert!(
+                started.elapsed() < Duration::from_millis(1400),
+                "{:?}",
+                started.elapsed()
+            );
+            let report = diagnosis.finish(0, 0);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("spnLookup"),
+                Some("notChecked"),
+                "{attempt:#?}"
+            );
+            // The driver's 600 ms, then the read and the lookup until the
+            // time limit.
+            assert!(
+                attempt.duration_ms.is_some_and(|ms| ms >= 900),
+                "{attempt:#?}"
+            );
+        }
+    }
+
+    /// The lookup for sqlcmd's own driver comes before diagnose's own
+    /// handshake, which has a time limit of its own: after a quick 18452, a
+    /// handshake that is not answered does not take the lookup's time.
+    #[test]
+    fn a_driver_lookup_comes_before_a_handshake_of_its_own() {
+        let (_listener, silent) = silent_listener();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        ));
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        integrated.login_timeout_seconds = 1;
+        integrated.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        // diagnose's own handshake goes to a server that never answers.
+        diagnosis.client_server = silent;
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+        assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
     }
 
     /// An expired or not yet valid certificate is a finding, by this
@@ -20365,16 +22344,91 @@ pub(crate) mod tests {
             .checks
             .push(Check::new(CheckId::ConnectionAttempt, Coverage::Passed));
         let endpoint = ("db01".to_string(), 1433);
+        let deadline = Instant::now() + Duration::from_secs(8);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint), Duration::from_secs(8)));
+            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint), deadline));
         assert_eq!(
             diagnosis.spn.as_deref(),
             Some("MSSQLSvc/alias.contoso.com:1433")
         );
         assert_shows_the_given_server_spn(&diagnosis.finish(0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_server_spns_use_import_semantics_only_for_the_cache_lookup() {
+        fn ticket_only(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::NoTicket, false);
+            credentials.principal = Some("alice@EXAMPLE.LOCAL".to_string());
+            credentials.read_tickets(
+                &[kerberos::Listed {
+                    client: "alice@EXAMPLE.LOCAL".to_string(),
+                    server: "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL".to_string(),
+                    ticket: kerberos::Ticket {
+                        ends: Some(200),
+                        ..kerberos::Ticket::default()
+                    },
+                }],
+                spn.as_deref(),
+            );
+            credentials
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (spn, found, another_host) in [
+            ("MSSQLSvc/SQL.Example.Local:1433", true, false),
+            ("MSSQLSvc/sql:1433", false, true),
+            ("MSSQLSvc/SQL.Example.Local:1434", false, false),
+            ("MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL", true, false),
+            (
+                "MSSQLSvc/SQL.Example.Local:1433@EXAMPLE.LOCAL",
+                false,
+                false,
+            ),
+            ("MSSQLSvc/sql.example.local:1433@OTHER.LOCAL", false, false),
+            ("MSSQLSvc@SQL.Example.Local:1433", true, false),
+        ] {
+            let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
+            given.authentication = Authentication::Integrated;
+            given.server_spn = Some(spn.to_string());
+            given.driver = Some(fake_driver(driver::DriverOutcome::default()).0);
+            let mut diagnosis = Diagnosis::new(given);
+            diagnosis.credentials_lookup = Some(cache_lookup(ticket_only));
+            diagnosis.checks.push(Check::new(
+                CheckId::ConnectionAttempt,
+                Coverage::Inconclusive,
+            ));
+            runtime.block_on(diagnosis.enrich_driver_check(
+                0,
+                Some(&("db01".to_string(), 1433)),
+                Instant::now() + Duration::from_secs(8),
+            ));
+            let check = &diagnosis.checks[0];
+            assert_eq!(check.field("spn"), Some(spn));
+            assert_eq!(check.field("spnSource"), Some(SPN_SERVER_SPN));
+            assert_eq!(
+                check.field("serviceTicket"),
+                Some(if found { "found" } else { "notFound" }),
+                "{spn}"
+            );
+            let read = diagnosis.kerberos_credentials.as_ref().unwrap();
+            assert_eq!(read.tgt, None);
+            assert_eq!(read.valid_ticket_for_another_host, another_host, "{spn}");
+            assert_eq!(
+                read.missing_ticket_finding().and_then(|text| text.id),
+                if found || another_host {
+                    None
+                } else {
+                    Some("diagnose.finding.kerberos_no_tgt")
+                },
+                "{spn}"
+            );
+        }
     }
 
     /// The driver's check shows the given ServerSPN once, as such, with the
@@ -21619,7 +23673,9 @@ pub(crate) mod tests {
         given.driver = Some(hook);
         let report = run_with(given, |diagnosis| {
             diagnosis.endpoint_classifier = remote_unless_redirected;
-            diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+            diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                cache_credentials(kerberos::State::Valid, true)
+            }));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("spnSource"), Some("derived"), "{attempt:#?}");
@@ -21800,7 +23856,9 @@ pub(crate) mod tests {
         let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
         let mut diagnosis = Diagnosis::new(given);
         diagnosis.windows = true;
-        diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+        diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+            cache_credentials(kerberos::State::Valid, true)
+        }));
         let target = input(&mut diagnosis).unwrap();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -21853,10 +23911,30 @@ pub(crate) mod tests {
         let prepare = |diagnosis: &mut Diagnosis| {
             diagnosis.windows = true;
             diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
-            diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+            diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                cache_credentials(kerberos::State::Valid, true)
+            }));
         };
 
-        // Remote gateway, loopback backend: nothing of Kerberos is shown.
+        // Remote gateway, loopback backend: nothing of Kerberos is shown, nor
+        // anything the driver's check's own read of the credentials gave
+        // before the redirect was known: its fields, its records (a
+        // collection not listed whole), its limitations and its finding (an
+        // RC4 service ticket).
+        fn gateway_read(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, true);
+            credentials.service_ticket = Some(Some(kerberos::Ticket {
+                encryption: Some(23),
+                session_key: Some(23),
+                ..kerberos::Ticket::default()
+            }));
+            credentials.collection_failure = Some(kerberos::Failure::Krb5 {
+                code: 13,
+                message: None,
+            });
+            credentials
+        }
+        let gateway_said = gateway_read(None);
         let backend = EntraServer::start();
         let gateway = EntraServer::start_redirecting_to(Some(backend.port));
         let mut given = gateway.request(Depth::ConnectionAttempt, Authentication::Integrated);
@@ -21866,6 +23944,7 @@ pub(crate) mod tests {
             prepare(diagnosis);
             diagnosis.security_context_provider = Some(std::sync::Arc::new(NtlmFallback));
             diagnosis.endpoint_classifier = remote_unless_redirected;
+            diagnosis.credentials_lookup = Some(cache_lookup(gateway_read));
         });
         let attempt = checked(&report, CheckId::ConnectionAttempt);
         assert_eq!(attempt.field("redirected"), Some("true"), "{report:#?}");
@@ -21874,16 +23953,34 @@ pub(crate) mod tests {
             Some("connected"),
             "{report:#?}"
         );
-        for key in ["spn", "spnSource", "kerberosTicketCache"] {
+        for key in ["spn", "spnSource"].into_iter().chain(kerberos::FIELD_KEYS) {
             assert_eq!(attempt.field(key), None, "{key}: {attempt:#?}");
         }
-        for id in REMOTE_KERBEROS.into_iter().chain(KERBEROS_ONLY) {
+        let said = gateway_said.limitations();
+        assert!(!said.is_empty());
+        for id in REMOTE_KERBEROS
+            .into_iter()
+            .chain(KERBEROS_ONLY)
+            .chain(said.iter().filter_map(|l| l.id))
+        {
             assert!(
                 !has_limitation(&report, id),
                 "{id}: {:#?}",
                 report.limitations
             );
         }
+        let finding = gateway_said.deprecated_encryption_finding().unwrap();
+        assert!(
+            !report.findings.iter().any(|f| f.text.id == finding.id),
+            "{:#?}",
+            report.findings
+        );
+        assert!(!gateway_said.records(CheckId::ConnectionAttempt).is_empty());
+        assert!(
+            !report.errors.iter().any(|r| r.source == "kerberos"),
+            "{:#?}",
+            report.errors
+        );
 
         // Loopback target, remote backend (named so it is not the loopback,
         // though it reaches it): the evidence is shown.
@@ -21957,7 +24054,9 @@ pub(crate) mod tests {
                 .add(Stage::Prelogin, Some(true), 2, 3, &[])
                 .add(Stage::Login, Some(true), 3, 4, details);
             observed_with(given, stages, ended, |diagnosis| {
-                diagnosis.ticket_cache = Some(|| ("found", "KRB5CCNAME".to_string()));
+                diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                    cache_credentials(kerberos::State::Valid, true)
+                }));
             })
         };
         let login = |details: &[(&'static str, &str)]| login_ended(details, Ended::Connected);
@@ -23316,7 +25415,11 @@ pub(crate) mod tests {
         }
         begin_run();
         let _in_progress = InProgress;
-        run_prepared(request, &cancel_requested, prepare)
+        run_prepared(request, &cancel_requested, |diagnosis| {
+            // A test reads the credentials it gives, never this computer's.
+            diagnosis.credentials_lookup = None;
+            prepare(diagnosis);
+        })
     }
 
     /// An SSPI/GSSAPI context that cannot be made: the client's integrated
@@ -23840,27 +25943,47 @@ pub(crate) mod tests {
         assert_eq!(attempt.field("authenticationUsed"), None);
     }
 
-    /// With sqlcmd's own driver connection, the ticket cache of a refused
-    /// ActiveDirectoryIntegrated login that the diagnostic client logs in with
-    /// Windows authentication (Kerberos elsewhere) is looked for once, by that
-    /// login: the driver's check shows what it found, whether the client
-    /// requested an SPN or, with no SSPI context made, one is made for the
-    /// endpoint.
+    /// With sqlcmd's own driver connection, the Kerberos credentials of a
+    /// refused ActiveDirectoryIntegrated login that the diagnostic client logs
+    /// in with Windows authentication (Kerberos elsewhere) are read once, by
+    /// that login: the driver's check shows what it read, each field once and
+    /// a failed read's records current, whether the client requested an SPN
+    /// or, with no SSPI context made, one is made for the endpoint.
     #[test]
-    fn the_driver_check_shows_the_ticket_cache_the_diagnostic_client_looked_for() {
+    fn the_driver_check_shows_the_credentials_the_diagnostic_client_read() {
         static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let lookup: fn() -> (&'static str, String) = || {
+        // A cache with every field its credentials can show.
+        fn listed(_: Option<String>) -> kerberos::Credentials {
             LOOKUPS.fetch_add(1, Ordering::SeqCst);
-            ("found", "KRB5CCNAME".to_string())
-        };
-        let providers: [(
+            let ticket = kerberos::Ticket {
+                ends: Some(4_102_444_800),
+                encryption: Some(18),
+                session_key: Some(18),
+                key_version: Some(3),
+                ..kerberos::Ticket::default()
+            };
+            let mut credentials = cache_credentials(kerberos::State::Valid, true);
+            credentials.principal = Some("alice@CONTOSO.COM".to_string());
+            credentials.tgt = Some(ticket);
+            credentials.service_ticket = Some(Some(ticket));
+            credentials
+        }
+        fn unreadable(spn: Option<String>) -> kerberos::Credentials {
+            LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            unreadable_credentials(spn)
+        }
+        // The client's SSPI context, how its login ends, and its read.
+        type Case = (
             std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>,
-            &str,
-        ); 2] = [
-            (std::sync::Arc::new(MockCredentials), "connected"),
-            (std::sync::Arc::new(NoCredentials), "failed"),
+            &'static str,
+            fn(Option<String>) -> kerberos::Credentials,
+        );
+        let cases: [Case; 2] = [
+            (std::sync::Arc::new(MockCredentials), "connected", listed),
+            (std::sync::Arc::new(NoCredentials), "failed", unreadable),
         ];
-        for (provider, client) in providers {
+        for (provider, client, read) in cases {
+            let expected = read(None);
             LOOKUPS.store(0, Ordering::SeqCst);
             let server = EntraServer::start();
             let (hook, _) = fake_driver(driver_failure(
@@ -23874,7 +25997,7 @@ pub(crate) mod tests {
             let report = run_with(request, |diagnosis| {
                 diagnosis.endpoint_classifier = remote_unless_redirected;
                 diagnosis.security_context_provider = Some(provider);
-                diagnosis.ticket_cache = Some(lookup);
+                diagnosis.credentials_lookup = Some(cache_lookup(read));
             });
             let attempt = checked(&report, CheckId::ConnectionAttempt);
             assert_eq!(
@@ -23883,9 +26006,39 @@ pub(crate) mod tests {
                 "{report:#?}"
             );
             assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1, "{attempt:#?}");
-            let count = |key: &str| attempt.fields.iter().filter(|f| f.key == key).count();
-            assert_eq!(count("kerberosTicketCache"), 1, "{attempt:#?}");
-            assert_eq!(attempt.field("kerberosTicketCache"), Some("found"));
+            for field in expected.fields() {
+                let shown: Vec<&Field> = attempt
+                    .fields
+                    .iter()
+                    .filter(|f| f.key == field.key)
+                    .collect();
+                assert_eq!(shown, [&field], "{attempt:#?}");
+            }
+            // The read is recorded once, as current: the JSON keeps every
+            // error, a superseded one too, and holds no other copy of it.
+            let kerberos = |records: &[ErrorRecord]| -> Vec<(bool, Option<String>)> {
+                records
+                    .iter()
+                    .filter(|r| r.source == "kerberos")
+                    .map(|r| (r.superseded, r.code.clone()))
+                    .collect()
+            };
+            let expected_records = kerberos(&expected.records(CheckId::ConnectionAttempt));
+            assert_eq!(
+                kerberos(&report.errors),
+                expected_records,
+                "{:#?}",
+                report.errors
+            );
+            let json: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            let in_json = json["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["source"] == "kerberos")
+                .count();
+            assert_eq!(in_json, expected_records.len(), "{json:#}");
             assert!(
                 attempt
                     .field("spn")
@@ -23893,6 +26046,430 @@ pub(crate) mod tests {
                 "{attempt:#?}"
             );
         }
+    }
+
+    /// With `-E`, the driver's check reads the Kerberos credentials for the SPN
+    /// made for the endpoint. When the diagnostic client's login then follows
+    /// a routing redirect and requests another SPN, which the check shows, the
+    /// credentials it shows are the ones read for that SPN, with that read's
+    /// records, limitations and findings only.
+    #[test]
+    fn the_driver_check_shows_the_credentials_read_for_the_spn_it_shows() {
+        // The SPN the mock security context requests, where it was sent.
+        const REQUESTED: &str = "MSSQLSvc/mock:1433";
+        const LOOKUP: &str = if cfg!(unix) {
+            "MSSQLSvc@mock:1433"
+        } else {
+            REQUESTED
+        };
+        // A valid ticket-granting ticket, and a service ticket encrypted with
+        // `etype`.
+        fn valid(etype: i32, key_version: u32) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, false);
+            credentials.service_ticket = Some(Some(kerberos::Ticket {
+                encryption: Some(etype),
+                session_key: Some(18),
+                key_version: Some(key_version),
+                ..kerberos::Ticket::default()
+            }));
+            credentials
+        }
+        // Credentials whose principal names the SPN they were read for: for
+        // the SPN requested, an AES service ticket; for any other, `other`.
+        fn read(
+            spn: Option<String>,
+            other: fn() -> kerberos::Credentials,
+        ) -> kerberos::Credentials {
+            let mut credentials = if spn.as_deref() == Some(LOOKUP) {
+                valid(18, 7)
+            } else {
+                other()
+            };
+            credentials.principal = spn;
+            credentials
+        }
+        fn unreadable_elsewhere(spn: Option<String>) -> kerberos::Credentials {
+            read(spn, || unreadable_credentials(None))
+        }
+        fn rc4_elsewhere(spn: Option<String>) -> kerberos::Credentials {
+            read(spn, || valid(23, 3))
+        }
+        // How each read for the gateway's SPN, which no longer counts, shows.
+        type Case = (fn(Option<String>) -> kerberos::Credentials, &'static str);
+        let cases: [Case; 2] = [
+            (unreadable_elsewhere, "credentials could not be read"),
+            (rc4_elsewhere, "encrypted with rc4-hmac"),
+        ];
+        for (lookup, stale) in cases {
+            let destination = EntraServer::start();
+            let gateway = EntraServer::start_routing(Some(destination.port));
+            let (hook, _) = fake_driver(driver_failure(
+                "08S01",
+                0,
+                "TCP Provider: An existing connection was forcibly closed by the remote host.",
+            ));
+            let mut request = gateway.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            request.driver = Some(hook);
+            let report = run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+                diagnosis.security_context_provider = Some(std::sync::Arc::new(MockCredentials));
+                diagnosis.credentials_lookup = Some(cache_lookup(lookup));
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                (
+                    attempt.field("diagnosticClient"),
+                    attempt.field("redirected")
+                ),
+                (Some("connected"), Some("true")),
+                "{report:#?}"
+            );
+            assert_eq!(attempt.field("spn"), Some(REQUESTED), "{attempt:#?}");
+            assert_eq!(attempt.field("kerberosPrincipal"), Some(LOOKUP));
+            assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
+            assert_eq!(attempt.field("serviceTicketKeyVersion"), Some("7"));
+            assert!(
+                !report
+                    .errors
+                    .iter()
+                    .any(|r| r.source == "kerberos" && !r.superseded),
+                "{:#?}",
+                report.errors
+            );
+            assert!(
+                !report.limitations.iter().any(|l| l.contains(stale)),
+                "{stale}: {:#?}",
+                report.limitations
+            );
+            assert!(
+                !report.findings.iter().any(|f| f.text.contains(stale)),
+                "{stale}: {:#?}",
+                report.findings
+            );
+        }
+    }
+
+    /// The driver's check shows one read of the Kerberos credentials, with its
+    /// records and limitations only: the diagnostic client's when it was for
+    /// the SPN the check shows, even with the check's own read (`-E`) for the
+    /// same SPN; the check's own when the client requested none.
+    #[test]
+    fn the_driver_check_shows_one_read_of_the_credentials() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn valid(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::Valid, false);
+            credentials.service_ticket = Some(Some(kerberos::Ticket {
+                encryption: Some(18),
+                session_key: Some(18),
+                key_version: Some(7),
+                ..kerberos::Ticket::default()
+            }));
+            credentials.principal = spn;
+            credentials
+        }
+        // The check's own read could not read the cache; the client's could.
+        fn second_read_valid(spn: Option<String>) -> kerberos::Credentials {
+            if READS.fetch_add(1, Ordering::SeqCst) == 0 {
+                unreadable_credentials(None)
+            } else {
+                valid(spn)
+            }
+        }
+        // The client, which requested no SPN, could not read it.
+        fn valid_for_an_spn(spn: Option<String>) -> kerberos::Credentials {
+            match spn {
+                Some(_) => valid(spn),
+                None => unreadable_credentials(None),
+            }
+        }
+        type Case = (
+            std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>,
+            Option<&'static str>,
+            fn(Option<String>) -> kerberos::Credentials,
+        );
+        let cases: [Case; 2] = [
+            (
+                std::sync::Arc::new(MockCredentials),
+                Some("MSSQLSvc/mock:1433"),
+                second_read_valid,
+            ),
+            (std::sync::Arc::new(NoCredentials), None, valid_for_an_spn),
+        ];
+        for (provider, server_spn, read) in cases {
+            READS.store(0, Ordering::SeqCst);
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure(
+                "08S01",
+                0,
+                "TCP Provider: An existing connection was forcibly closed by the remote host.",
+            ));
+            let mut request = server.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            request.driver = Some(hook);
+            request.server_spn = server_spn.map(str::to_string);
+            let report = run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+                diagnosis.security_context_provider = Some(provider);
+                diagnosis.credentials_lookup = Some(cache_lookup(read));
+            });
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            let spn = attempt.field("spn").expect("the SPN is shown");
+            let lookup = if cfg!(unix) && server_spn.is_some() {
+                "MSSQLSvc@mock:1433"
+            } else {
+                spn
+            };
+            assert_eq!(
+                attempt.field("kerberosPrincipal"),
+                Some(lookup),
+                "{attempt:#?}"
+            );
+            assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
+            assert_eq!(attempt.field("serviceTicketKeyVersion"), Some("7"));
+            assert!(
+                !report
+                    .errors
+                    .iter()
+                    .any(|r| r.source == "kerberos" && !r.superseded),
+                "{:#?}",
+                report.errors
+            );
+            assert!(
+                !report
+                    .limitations
+                    .iter()
+                    .any(|l| l.contains("credentials could not be read")),
+                "{:#?}",
+                report.limitations
+            );
+            // The read no check shows leaves no words in the report, which
+            // could name its principal without a label.
+            let json = report::json(&report).unwrap();
+            let text = report::text(&report);
+            for shown in [&json, &text] {
+                assert!(!shown.contains("alice"), "{shown}");
+            }
+        }
+    }
+
+    /// SQL Server answered the driver's ActiveDirectoryIntegrated login, which
+    /// it refused: the driver presented credentials. The evidence login
+    /// failing in its own security package without a code that explains it,
+    /// with a cache that holds no ticket-granting ticket, does not make that
+    /// login one without credentials.
+    #[test]
+    fn a_driver_login_the_server_answered_is_not_said_to_lack_credentials() {
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        let server = EntraServer::start();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'CONTOSO\\alice'.",
+        ));
+        let mut request = server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+        request.driver = Some(hook);
+        let report = run_with(request, |diagnosis| {
+            diagnosis.endpoint_classifier = remote_unless_redirected;
+            diagnosis.security_context_provider = Some(std::sync::Arc::new(Unexplained));
+            diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                cache_credentials(kerberos::State::NoTicket, false)
+            }));
+        });
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase")
+            ),
+            (Some("failed"), Some("login")),
+            "{report:#?}"
+        );
+        assert_eq!(attempt.field("ticketGrantingTicket"), Some("absent"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt")),
+            "{:#?}",
+            report.findings
+        );
+    }
+
+    /// sqlcmd's driver failed without SQL Server answering its
+    /// ActiveDirectoryIntegrated login. As without the driver, a cache that is
+    /// not there explains that failure only when the evidence login failed in
+    /// its own security package without a code that explains it: not when its
+    /// code names a principal the KDC does not know.
+    #[test]
+    fn a_driver_login_lacks_credentials_only_when_nothing_else_explains_it() {
+        struct SpnUnknown;
+        impl mssql_tds::security::SecurityContextProvider for SpnUnknown {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                let Error::Security(error) = spn_unknown_failure() else {
+                    unreachable!("the failure is the security package's")
+                };
+                Err(error)
+            }
+        }
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        let run = |provider: std::sync::Arc<dyn mssql_tds::security::SecurityContextProvider>| {
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+            let mut request =
+                server.request(Depth::ConnectionAttempt, Authentication::EntraIntegrated);
+            request.driver = Some(hook);
+            run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+                diagnosis.security_context_provider = Some(provider);
+                diagnosis.credentials_lookup = Some(cache_lookup(|_| {
+                    cache_credentials(kerberos::State::NoCache, false)
+                }));
+            })
+        };
+        let says_cache_not_found = |report: &Report| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_cache_not_found"))
+        };
+
+        let explained = run(std::sync::Arc::new(SpnUnknown));
+        let attempt = checked(&explained, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase")
+            ),
+            (Some("failed"), Some("login")),
+            "{explained:#?}"
+        );
+        assert_eq!(attempt.field("kerberosTicketCache"), Some("notFound"));
+        assert!(
+            !says_cache_not_found(&explained),
+            "{:#?}",
+            explained.findings
+        );
+
+        let unexplained = run(std::sync::Arc::new(Unexplained));
+        assert!(
+            says_cache_not_found(&unexplained),
+            "{:#?}",
+            unexplained.findings
+        );
+    }
+
+    /// sqlcmd's own driver forms its own SPN, which diagnose does not know
+    /// (on Linux `MSSQLSvc/host:port`, not the host-based form the check
+    /// shows): with no valid ticket-granting ticket, a valid service ticket
+    /// cached may be the one it presented, so its unexplained failure is not
+    /// put down to missing credentials, whichever read the check shows. Here
+    /// the evidence login fails before it requests an SPN, and the check
+    /// keeps its own read. A ServerSPN is the driver's own: a ticket for
+    /// another SPN does not stand for it.
+    #[test]
+    fn a_driver_that_forms_its_own_spn_may_have_presented_any_service_ticket() {
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        // No ticket-granting ticket, and a valid service ticket for another
+        // SPN than any the check shows.
+        fn delegated(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::NoTicket, false);
+            credentials.principal = Some("alice@CONTOSO.COM".to_string());
+            credentials.service_ticket = spn.map(|_| None);
+            credentials.usable_service_ticket = true;
+            credentials
+        }
+        let run = |server_spn: Option<&str>| {
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+            let mut request = server.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            request.driver = Some(hook);
+            request.server_spn = server_spn.map(str::to_string);
+            run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+                diagnosis.security_context_provider = Some(std::sync::Arc::new(Unexplained));
+                diagnosis.credentials_lookup = Some(cache_lookup(delegated));
+            })
+        };
+        let says_no_tgt = |report: &Report| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt"))
+        };
+
+        let derived = run(None);
+        let attempt = checked(&derived, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase"),
+                attempt.field("spnSource"),
+                attempt.field("serviceTicket"),
+            ),
+            (
+                Some("failed"),
+                Some("login"),
+                Some("derived"),
+                Some("notFound")
+            ),
+            "{derived:#?}"
+        );
+        assert!(!says_no_tgt(&derived), "{:#?}", derived.findings);
+
+        let given = run(Some("MSSQLSvc/alias.contoso.com:1433"));
+        assert!(says_no_tgt(&given), "{:#?}", given.findings);
     }
 
     /// The diagnostic client logs an ActiveDirectoryIntegrated login in as the

@@ -39,11 +39,27 @@ pub(crate) type GssNameT = *mut c_void;
 
 /// GSSAPI OID structure
 #[repr(C)]
+// MIT and Apple Heimdal gssapi.h pack the ABI to 2 bytes on Intel macOS.
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), repr(packed(2)))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GssOidDesc {
     pub length: GssOmUint32,
     pub elements: *mut c_void,
 }
+
+// The layout the library expects, on each target this builds for: packed,
+// `elements` at offset 4, on Intel macOS; a field of the packed form is read
+// by value, never through a reference.
+const _: () = assert!(
+    std::mem::offset_of!(GssOidDesc, elements)
+        == if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            4
+        } else if std::mem::align_of::<*mut c_void>() > 4 {
+            std::mem::align_of::<*mut c_void>()
+        } else {
+            4
+        }
+);
 
 /// GSSAPI OID pointer type
 pub(crate) type GssOid = *mut GssOidDesc;
@@ -173,7 +189,13 @@ pub(super) const GSS_C_DELEG_FLAG: GssOmUint32 = 1;
 const GSS_C_REPLAY_FLAG: GssOmUint32 = 4;
 
 /// Request sequence detection
-const GSS_C_SEQUENCE_FLAG: GssOmUint32 = 8;
+pub(super) const GSS_C_SEQUENCE_FLAG: GssOmUint32 = 8;
+
+/// Request confidentiality (sealing) for wrapped messages
+pub(super) const GSS_C_CONF_FLAG: GssOmUint32 = 16;
+
+/// Request integrity (signing) for wrapped messages
+pub(super) const GSS_C_INTEG_FLAG: GssOmUint32 = 32;
 
 // Status type constants for gss_display_status
 /// Major status (calling/routine error)
@@ -268,6 +290,34 @@ type GssOidToStrFn = unsafe extern "C" fn(
     oid_str: GssBufferT,
 ) -> GssOmUint32;
 
+type GssWrapFn = unsafe extern "C" fn(
+    minor_status: *mut GssOmUint32,
+    context_handle: GssCtxIdT,
+    conf_req_flag: i32,
+    qop_req: GssOmUint32,
+    input_message_buffer: GssBufferT,
+    conf_state: *mut i32,
+    output_message_buffer: GssBufferT,
+) -> GssOmUint32;
+
+type GssUnwrapFn = unsafe extern "C" fn(
+    minor_status: *mut GssOmUint32,
+    context_handle: GssCtxIdT,
+    input_message_buffer: GssBufferT,
+    output_message_buffer: GssBufferT,
+    conf_state: *mut i32,
+    qop_state: *mut GssOmUint32,
+) -> GssOmUint32;
+
+type GssWrapSizeLimitFn = unsafe extern "C" fn(
+    minor_status: *mut GssOmUint32,
+    context_handle: GssCtxIdT,
+    conf_req_flag: i32,
+    qop_req: GssOmUint32,
+    req_output_size: GssOmUint32,
+    max_input_size: *mut GssOmUint32,
+) -> GssOmUint32;
+
 /// SPNEGO mechanism OID 1.3.6.1.5.5.2 (RFC 4178), the mechanism HTTP
 /// `Negotiate` (RFC 4559) requires.
 static GSS_SPNEGO_MECHANISM_BYTES: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
@@ -281,6 +331,51 @@ static GSS_SPNEGO_MECHANISM_DESC: SyncOidDesc = SyncOidDesc(GssOidDesc {
 /// written through, so handing out a `*mut` for the C ABI is sound.
 pub(super) fn spnego_mechanism() -> GssOid {
     &GSS_SPNEGO_MECHANISM_DESC.0 as *const GssOidDesc as *mut GssOidDesc
+}
+
+// RFC 1964 section 2.1.1: GSS_KRB5_NT_PRINCIPAL_NAME (1.2.840.113554.1.2.2.1).
+static GSS_KRB5_NT_PRINCIPAL_NAME_BYTES: [u8; 10] =
+    [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x01];
+static GSS_KRB5_NT_PRINCIPAL_NAME_DESC: SyncOidDesc = SyncOidDesc(GssOidDesc {
+    length: 10,
+    elements: GSS_KRB5_NT_PRINCIPAL_NAME_BYTES.as_ptr() as *mut c_void,
+});
+
+pub(super) fn kerberos_principal_name() -> GssOid {
+    &GSS_KRB5_NT_PRINCIPAL_NAME_DESC.0 as *const GssOidDesc as *mut GssOidDesc
+}
+
+/// Kerberos V5 mechanism OID 1.2.840.113554.1.2.2 (RFC 4121), the one
+/// mechanism SASL GSSAPI (RFC 4752) uses.
+static GSS_KRB5_MECHANISM_BYTES: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
+static GSS_KRB5_MECHANISM_DESC: SyncOidDesc = SyncOidDesc(GssOidDesc {
+    length: 9,
+    elements: GSS_KRB5_MECHANISM_BYTES.as_ptr() as *mut c_void,
+});
+
+/// Returns the Kerberos V5 mechanism OID, static as SPNEGO's is.
+pub(super) fn kerberos_mechanism() -> GssOid {
+    &GSS_KRB5_MECHANISM_DESC.0 as *const GssOidDesc as *mut GssOidDesc
+}
+
+/// Whether `oid` is the Kerberos V5 mechanism's, by its bytes.
+///
+/// # Safety
+///
+/// `oid` is null or points to an OID descriptor whose `elements` hold
+/// `length` bytes, as the library's are.
+pub(super) unsafe fn is_kerberos_mechanism(oid: GssOid) -> bool {
+    if oid.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's descriptor, copied as the library laid it out.
+    let GssOidDesc { length, elements } = unsafe { oid.read_unaligned() };
+    length as usize == GSS_KRB5_MECHANISM_BYTES.len()
+        && !elements.is_null()
+        // SAFETY: `length` bytes, which the caller vouches for.
+        && unsafe { std::slice::from_raw_parts(elements.cast::<u8>(), length as usize) }
+            == GSS_KRB5_MECHANISM_BYTES
 }
 
 // =============================================================================
@@ -297,7 +392,7 @@ pub(super) fn spnego_mechanism() -> GssOid {
 ///
 /// This OID is standardized by RFC 2078 and has not changed since 1997.
 /// It tells the GSSAPI library how to interpret a name string - in this case,
-/// that the string is a "host-based service name" like `MSSQLSvc/server:1433`.
+/// that the string is a "host-based service name" like `MSSQLSvc@server:1433`.
 ///
 /// The OID is a LOCAL instruction to the GSSAPI library only - it is NOT
 /// transmitted over the wire. The library uses it to construct a Kerberos
@@ -343,6 +438,11 @@ struct GssapiLibrary {
     gss_display_name: Option<GssDisplayNameFn>,
     /// Optional: only needed to name the mechanism a context used.
     gss_oid_to_str: Option<GssOidToStrFn>,
+    /// Optional: only needed to protect messages after a context is
+    /// established (a SASL security layer).
+    gss_wrap: Option<GssWrapFn>,
+    gss_unwrap: Option<GssUnwrapFn>,
+    gss_wrap_size_limit: Option<GssWrapSizeLimitFn>,
     /// GSS_C_NT_HOSTBASED_SERVICE OID pointer (from library or fallback)
     gss_c_nt_hostbased_service: GssOid,
 }
@@ -420,6 +520,9 @@ impl GssapiLibrary {
         let gss_inquire_cred = load_sym("gss_inquire_cred");
         let gss_display_name = load_sym("gss_display_name");
         let gss_oid_to_str = load_sym("gss_oid_to_str");
+        let gss_wrap = load_sym("gss_wrap");
+        let gss_unwrap = load_sym("gss_unwrap");
+        let gss_wrap_size_limit = load_sym("gss_wrap_size_limit");
 
         // Check all required symbols were loaded
         if gss_init_sec_context.is_null()
@@ -485,6 +588,10 @@ impl GssapiLibrary {
                 .then(|| unsafe { std::mem::transmute(gss_display_name) }),
             gss_oid_to_str: (!gss_oid_to_str.is_null())
                 .then(|| unsafe { std::mem::transmute(gss_oid_to_str) }),
+            gss_wrap: (!gss_wrap.is_null()).then(|| unsafe { std::mem::transmute(gss_wrap) }),
+            gss_unwrap: (!gss_unwrap.is_null()).then(|| unsafe { std::mem::transmute(gss_unwrap) }),
+            gss_wrap_size_limit: (!gss_wrap_size_limit.is_null())
+                .then(|| unsafe { std::mem::transmute(gss_wrap_size_limit) }),
             gss_c_nt_hostbased_service,
         })
     }
@@ -764,6 +871,147 @@ pub(super) fn oid_to_string(oid: GssOid) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// `message` protected for the peer of `context` with `gss_wrap`: signed,
+/// and sealed when `seal`. The token, and whether it was sealed.
+///
+/// # Safety
+///
+/// `context` is a context this library established.
+pub(super) unsafe fn wrap(
+    context: GssCtxIdT,
+    seal: bool,
+    message: &[u8],
+) -> Result<(Vec<u8>, bool), crate::security::SecurityError> {
+    let lib = get_gssapi_lib().ok_or_else(library_missing)?;
+    let wrap = lib.gss_wrap.ok_or_else(|| unsupported("gss_wrap"))?;
+    let mut minor: GssOmUint32 = 0;
+    let mut input = GssBufferDesc::from_slice(message);
+    let mut output = GssBufferDesc::default();
+    let mut sealed: i32 = 0;
+    // SAFETY: the caller's context; `input` borrows `message`, which the
+    // library only reads, and `output` receives a buffer it allocates.
+    let major = unsafe {
+        wrap(
+            &mut minor,
+            context,
+            i32::from(seal),
+            0, // GSS_C_QOP_DEFAULT
+            &mut input,
+            &mut sealed,
+            &mut output,
+        )
+    };
+    // SAFETY: as in `oid_to_string`.
+    unsafe { take_buffer(lib, major, minor, &mut output) }.map(|token| (token, sealed != 0))
+}
+
+/// The message in `token` from the peer of `context`, verified (and
+/// unsealed) with `gss_unwrap`, and whether it was sealed.
+///
+/// # Safety
+///
+/// `context` is a context this library established.
+pub(super) unsafe fn unwrap(
+    context: GssCtxIdT,
+    token: &[u8],
+) -> Result<(Vec<u8>, bool), crate::security::SecurityError> {
+    let lib = get_gssapi_lib().ok_or_else(library_missing)?;
+    let unwrap = lib.gss_unwrap.ok_or_else(|| unsupported("gss_unwrap"))?;
+    let mut minor: GssOmUint32 = 0;
+    let mut input = GssBufferDesc::from_slice(token);
+    let mut output = GssBufferDesc::default();
+    let mut sealed: i32 = 0;
+    let mut qop: GssOmUint32 = 0;
+    // SAFETY: as in `wrap`.
+    let major = unsafe {
+        unwrap(
+            &mut minor,
+            context,
+            &mut input,
+            &mut output,
+            &mut sealed,
+            &mut qop,
+        )
+    };
+    // SAFETY: as in `oid_to_string`.
+    unsafe { take_buffer(lib, major, minor, &mut output) }.map(|message| (message, sealed != 0))
+}
+
+/// The most a message may hold for `gss_wrap` to protect it for the peer of
+/// `context` in a token of no more than `token` bytes: signed, and sealed
+/// when `seal`.
+///
+/// # Safety
+///
+/// `context` is a context this library established.
+pub(super) unsafe fn wrap_size_limit(
+    context: GssCtxIdT,
+    seal: bool,
+    token: GssOmUint32,
+) -> Result<GssOmUint32, crate::security::SecurityError> {
+    let lib = get_gssapi_lib().ok_or_else(library_missing)?;
+    let limit = lib
+        .gss_wrap_size_limit
+        .ok_or_else(|| unsupported("gss_wrap_size_limit"))?;
+    let mut minor: GssOmUint32 = 0;
+    let mut most: GssOmUint32 = 0;
+    // SAFETY: the caller's context; the library only writes `minor` and
+    // `most`.
+    let major = unsafe {
+        limit(
+            &mut minor,
+            context,
+            i32::from(seal),
+            0, // GSS_C_QOP_DEFAULT
+            token,
+            &mut most,
+        )
+    };
+    if major == GSS_S_COMPLETE {
+        Ok(most)
+    } else {
+        Err(crate::security::SecurityError::GssapiError {
+            major,
+            minor,
+            message: get_gssapi_error(major, minor),
+        })
+    }
+}
+
+/// The bytes of `buffer`, which the library filled when `major` is
+/// complete, released once read; otherwise the call's error.
+///
+/// # Safety
+///
+/// `buffer` is empty or was allocated by `lib`.
+unsafe fn take_buffer(
+    lib: &GssapiLibrary,
+    major: GssOmUint32,
+    minor: GssOmUint32,
+    buffer: &mut GssBufferDesc,
+) -> Result<Vec<u8>, crate::security::SecurityError> {
+    let bytes = (major == GSS_S_COMPLETE).then(|| unsafe { buffer.to_vec() });
+    if !buffer.value.is_null() {
+        let mut release_minor: GssOmUint32 = 0;
+        unsafe { (lib.gss_release_buffer)(&mut release_minor, buffer) };
+    }
+    bytes.ok_or_else(|| crate::security::SecurityError::GssapiError {
+        major,
+        minor,
+        message: get_gssapi_error(major, minor),
+    })
+}
+
+fn library_missing() -> crate::security::SecurityError {
+    crate::security::SecurityError::LoadLibraryFailed(
+        "libgssapi_krb5: GSSAPI library not available".to_string(),
+    )
+}
+
+fn unsupported(symbol: &str) -> crate::security::SecurityError {
+    crate::security::SecurityError::NotSupported(format!("libgssapi_krb5 does not export {symbol}"))
+}
+
 /// Gets a single status message from GSSAPI.
 fn get_status_message(status: GssOmUint32, status_type: i32) -> Option<String> {
     let mut minor_status: GssOmUint32 = 0;
@@ -1002,8 +1250,9 @@ mod tests {
                 "OID should not be null when GSSAPI is available"
             );
             let oid_desc = unsafe { &*oid };
-            assert!(oid_desc.length > 0, "OID length should be > 0");
-            println!("GSS_C_NT_HOSTBASED_SERVICE OID length: {}", oid_desc.length);
+            let length = oid_desc.length;
+            assert!(length > 0, "OID length should be > 0");
+            println!("GSS_C_NT_HOSTBASED_SERVICE OID length: {}", length);
         } else {
             println!("Skipping OID test - GSSAPI not available (krb5 not installed)");
         }
@@ -1014,7 +1263,8 @@ mod tests {
         // Test that our static fallback OID is valid
         let oid = &GSS_C_NT_HOSTBASED_SERVICE_DESC.0 as *const GssOidDesc;
         let oid_desc = unsafe { &*oid };
-        assert_eq!(oid_desc.length, 10, "Static OID should have length 10");
+        let length = oid_desc.length;
+        assert_eq!(length, 10, "Static OID should have length 10");
         assert!(
             !oid_desc.elements.is_null(),
             "Static OID elements should not be null"
