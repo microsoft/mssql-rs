@@ -135,9 +135,17 @@ impl AsyncPythonEntraIdTokenFactory {
     }
 
     pub(crate) fn built_in(py: Python<'_>, config: BuiltInEntraCredential) -> PyResult<Self> {
+        Self::built_in_shared(py, Arc::new(config))
+    }
+
+    /// Shares one configuration, including any client secret, instead of copying it.
+    pub(crate) fn built_in_shared(
+        py: Python<'_>,
+        config: Arc<BuiltInEntraCredential>,
+    ) -> PyResult<Self> {
         BuiltInEntraCredential::check_dependencies(py)?;
         Ok(Self {
-            provider: TokenProvider::BuiltIn(Arc::new(config)),
+            provider: TokenProvider::BuiltIn(config),
             locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             connect_cancellation: Arc::default(),

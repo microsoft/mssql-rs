@@ -869,8 +869,8 @@ and AB#50757 (AQE/Python integration). Authentication includes operation-scoped 
 identity/expiry validation and successful-login metadata. SQL-only implementation does not prove
 authentication parity, and neither native slice proves user-visible AQE parity.
 
-AB#50757 enables this for pooled AQE connections with SQL password and system- or user-assigned
-managed identity. The native adapter accepts the effective count (0-255) and interval (1-60
+AB#50757 enables this for pooled AQE connections with SQL password, system- or user-assigned
+managed identity and client-secret service principal authentication. The native adapter accepts the effective count (0-255) and interval (1-60
 seconds), keeping the direct defaults when omitted. AQE borrows through an operation access that
 activates the lease's credential scope for execute, executemany and cursor close, and completes it
 when the operation releases the client. A pooled execute shares one absolute deadline across an

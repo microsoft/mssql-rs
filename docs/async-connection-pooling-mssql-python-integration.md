@@ -670,13 +670,14 @@ old exact-token key.
 
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
 seam; AB#50757 activates it for each request-sending AQE operation on a pooled
-managed-identity lease, so recovery acquires its token on the current caller's
-loop under the same binding. Native pooled admission permits SQL password and explicit user-assigned
-managed identity with a trusted tenant supplied through the private
-`managed_identity_tenant` seam (section 8.4). Trusted, raw-token, default-chain,
-service-principal and system-assigned identity pooling stay gated until their
-preparation, caller binding contract, AQE operation activation and relevant
-live/platform evidence exist. Existing direct async authentication behavior is
+managed-identity or client-secret service principal lease, so recovery acquires
+its token on the current caller's loop under the same binding. Native pooled
+admission permits SQL password, system- or user-assigned managed identity and
+client-secret service principal authentication with a trusted tenant supplied
+through the private `entra_tenant` seam (section 8.4). Trusted, raw-token,
+default-chain and certificate pooling stay gated until their preparation, caller
+binding contract, AQE operation activation and relevant live/platform evidence
+exist. Existing direct async authentication behavior is
 unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the

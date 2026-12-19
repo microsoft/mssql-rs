@@ -423,31 +423,47 @@ def identity_context(server):
 def credentials(monkeypatch):
     aio = pytest.importorskip("azure.identity.aio")
     pytest.importorskip("aiohttp")
-    state = SimpleNamespace(instances=[], hook=None)
+    state = SimpleNamespace(instances=[], hook=None, close_hook=None)
 
-    def create(**kwargs):
-        instance = SimpleNamespace(
-            kwargs=kwargs, loop=asyncio.get_running_loop(), closed=0, scopes=[]
-        )
-
-        async def get_token(scope, **_):
-            assert asyncio.get_running_loop() is instance.loop
-            instance.scopes.append(scope)
-            if state.hook is not None:
-                await state.hook(instance)
-            return SimpleNamespace(
-                token=f"token-{len(state.instances)}", expires_on=int(time.time()) + 3600
+    def constructor(name):
+        def create(**kwargs):
+            instance = SimpleNamespace(
+                name=name,
+                kwargs=kwargs,
+                loop=asyncio.get_running_loop(),
+                closed=0,
+                close_finished=False,
+                scopes=[],
             )
 
-        async def close():
-            instance.closed += 1
+            async def get_token(scope, **_):
+                assert asyncio.get_running_loop() is instance.loop
+                instance.scopes.append(scope)
+                if state.hook is not None:
+                    result = await state.hook(instance)
+                    if result is not None:
+                        return result
+                return SimpleNamespace(
+                    token=f"token-{len(state.instances)}", expires_on=int(time.time()) + 3600
+                )
 
-        instance.get_token = get_token
-        instance.close = close
-        state.instances.append(instance)
-        return instance
+            async def close():
+                instance.closed += 1
+                try:
+                    if state.close_hook is not None:
+                        await state.close_hook(instance)
+                finally:
+                    instance.close_finished = True
 
-    monkeypatch.setattr(aio, "ManagedIdentityCredential", create)
+            instance.get_token = get_token
+            instance.close = close
+            state.instances.append(instance)
+            return instance
+
+        return create
+
+    for name in ("ManagedIdentityCredential", "ClientSecretCredential"):
+        monkeypatch.setattr(aio, name, constructor(name))
     return state
 
 
@@ -526,6 +542,209 @@ def test_managed_identity_without_recovery_acquires_no_operation_token(
             await connection.close()
         assert len(credentials.instances) == 1
         assert recovery_logins(server) == 0
+
+    asyncio.run(run())
+
+
+# Pooled client-secret service principal recovery, with the credential replaced.
+
+SERVICE_PRINCIPAL_ID = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+SECRET = "client-secret-sentinel-7f1c"
+
+
+@pytest.fixture
+def principal_context(server):
+    return {
+        "server": server.sql_address,
+        "database": "master",
+        "authentication": "ActiveDirectoryServicePrincipal",
+        "user_name": SERVICE_PRINCIPAL_ID,
+        "password": SECRET,
+        "encryption": "Optional",
+        "connect_retry_interval": 1,
+    }
+
+
+def principal_connect(context, manager, **kwargs):
+    return connect(context, manager, entra_tenant=TENANT, **kwargs)
+
+
+async def select_one(connection):
+    cursor = connection.cursor()
+    try:
+        await cursor.execute("SELECT 1", use_prepare=False)
+        assert await cursor.fetchone() == (1,)
+    finally:
+        await cursor.close()
+
+
+def test_service_principal_recovery_uses_a_new_credential_scope(
+    server, principal_context, credentials
+):
+    async def run():
+        async with pool() as manager:
+            connection = await principal_connect(principal_context, manager)
+            await drop_idle_session(server, connection)
+            assert len(credentials.instances) == 1
+            await select_one(connection)
+            await connection.close()
+
+            # The recovered session was returned and is reused without a token.
+            connection = await principal_connect(principal_context, manager)
+            await select_one(connection)
+            await connection.close()
+        assert server.connection_count() == 2
+        assert recovery_logins(server) == 1
+        assert [instance.name for instance in credentials.instances] == [
+            "ClientSecretCredential",
+            "ClientSecretCredential",
+        ]
+        expected = {
+            "tenant_id": TENANT,
+            "client_id": SERVICE_PRINCIPAL_ID,
+            "client_secret": SECRET,
+            "authority": "login.microsoftonline.com",
+        }
+        assert all(instance.kwargs == expected for instance in credentials.instances)
+        assert all(
+            instance.closed == 1 and instance.close_finished for instance in credentials.instances
+        )
+
+    asyncio.run(run())
+
+
+def test_service_principal_recovery_rejects_a_token_inside_the_refresh_margin(
+    server, principal_context, credentials
+):
+    async def run():
+        async with pool() as manager:
+            connection = await principal_connect(principal_context, manager)
+            await drop_idle_session(server, connection)
+
+            async def expiring(_):
+                return SimpleNamespace(token="expiring", expires_on=int(time.time()) + 60)
+
+            credentials.hook = expiring
+            with pytest.raises(core.OperationalError, match="refresh margin"):
+                await connection.cursor().execute("SELECT 1", use_prepare=False)
+            with pytest.raises(core.InterfaceError, match="broken"):
+                connection.cursor()
+            await connection.close()
+            credentials.hook = None
+
+            # max_size=1: the refused lease was discarded and its slot released.
+            replacement = await asyncio.wait_for(principal_connect(principal_context, manager), 5)
+            await select_one(replacement)
+            await replacement.close()
+        assert all(instance.closed == 1 for instance in credentials.instances)
+        assert all(
+            info.request_count == 0 for info in server.get_connections() if info.recovery_login
+        )
+
+    asyncio.run(run())
+
+
+def test_service_principal_recovery_fails_closed_without_an_operation_scope(
+    server, principal_context, credentials
+):
+    async def run():
+        async with pool() as manager:
+            # Disabled at admission: the caller owns a direct connection whose
+            # login-scoped callback is inactive after connect.
+            manager.disable()
+            connection = await principal_connect(principal_context, manager)
+            await drop_idle_session(server, connection)
+            with pytest.raises(core.OperationalError):
+                await connection.cursor().execute("SELECT 1", use_prepare=False)
+            await connection.close()
+        assert len(credentials.instances) == 1
+        assert not any(
+            info.authenticated for info in server.get_connections() if info.recovery_login
+        )
+
+    asyncio.run(run())
+
+
+def test_service_principal_recovery_cleanup_is_joined_by_pool_shutdown(
+    server, principal_context, credentials
+):
+    async def run():
+        manager = pool()
+        try:
+            connection = await principal_connect(principal_context, manager)
+            await drop_idle_session(server, connection)
+            closing = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_close(instance):
+                if len(credentials.instances) > 1:
+                    closing.set()
+                    await release.wait()
+
+            credentials.close_hook = slow_close
+            cursor = connection.cursor()
+            pending = asyncio.ensure_future(cursor.execute("SELECT 1", use_prepare=False))
+            await asyncio.wait_for(closing.wait(), 5)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await asyncio.wait_for(connection.close(), 5)
+
+            shutdown = asyncio.ensure_future(manager.aclose())
+            await asyncio.sleep(0.2)
+            assert not shutdown.done()
+            assert not credentials.instances[1].close_finished
+            release.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert credentials.instances[1].close_finished
+            assert credentials.instances[1].closed == 1
+        finally:
+            release.set()
+            await manager.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled_logger", [False, True])
+def test_service_principal_recovery_failure_redacts_the_secret(
+    server, principal_context, credentials, disabled_logger
+):
+    import traceback
+
+    messages = []
+
+    class Logger:
+        def py_core_log(self, _level, message, _module, _line):
+            messages.append(message)
+
+    async def run():
+        async with pool() as manager:
+            options = {} if disabled_logger else {"python_logger": Logger()}
+            connection = await principal_connect(principal_context, manager, **options)
+            await drop_idle_session(server, connection)
+
+            async def fail(instance):
+                try:
+                    raise RuntimeError(f"inner diagnostic {instance.kwargs['client_secret']}")
+                except RuntimeError as cause:
+                    error = ValueError(f"sdk diagnostic {instance.kwargs['client_secret']}")
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"sdk note {instance.kwargs['client_secret']}")
+                    raise error from cause
+
+            credentials.hook = fail
+            with pytest.raises(core.OperationalError) as caught:
+                await connection.cursor().execute("SELECT 1", use_prepare=False)
+            with pytest.raises(core.InterfaceError, match="broken"):
+                connection.cursor()
+            await connection.close()
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert SECRET not in rendered
+        assert "sdk diagnostic" not in rendered
+        assert SECRET not in "\n".join(messages)
+        if not disabled_logger:
+            assert messages
+        assert credentials.instances[1].closed == 1
 
     asyncio.run(run())
 

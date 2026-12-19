@@ -468,23 +468,6 @@ pub(crate) fn connect<'py>(
                 let client_id = (!spec.context().user_name.is_empty())
                     .then(|| spec.context().user_name.clone());
                 let exclude_workload_identity = client_id.is_none();
-                if spec.context().connect_retry_count > 0 {
-                    let binding = spec.expected_auth().clone();
-                    let owner = Arc::downgrade(&pool.inner);
-                    operation_auth = Some(PooledEntraAuth::managed_identity(
-                        client_id.clone(),
-                        exclude_workload_identity,
-                        Arc::new(move || Ok(binding.clone())),
-                        pool.inner.config.token_refresh_margin(),
-                        // Pool shutdown joins credential cleanup started by recovery.
-                        Arc::new(move || {
-                            let owner = owner
-                                .upgrade()
-                                .ok_or_else(|| map_pool_error(PoolError::Closed))?;
-                            Ok(Arc::new(owner.register()?) as CleanupGuard)
-                        }),
-                    ));
-                }
                 BuiltInEntraCredential::ManagedIdentity {
                     client_id,
                     exclude_workload_identity,
@@ -495,7 +478,26 @@ pub(crate) fn connect<'py>(
                     secret: spec.context().password.clone(),
                 }
             };
-            let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
+            // One configuration is shared by this login and, while the lease is
+            // borrowed, by the scopes that let its operations recover.
+            let credential = Arc::new(credential);
+            if spec.context().connect_retry_count > 0 {
+                let binding = spec.expected_auth().clone();
+                let owner = Arc::downgrade(&pool.inner);
+                operation_auth = Some(PooledEntraAuth::built_in(
+                    credential.clone(),
+                    Arc::new(move || Ok(binding.clone())),
+                    pool.inner.config.token_refresh_margin(),
+                    // Pool shutdown joins credential cleanup started by recovery.
+                    Arc::new(move || {
+                        let owner = owner
+                            .upgrade()
+                            .ok_or_else(|| map_pool_error(PoolError::Closed))?;
+                        Ok(Arc::new(owner.register()?) as CleanupGuard)
+                    }),
+                ));
+            }
+            let adapter = AsyncPythonEntraIdTokenFactory::built_in_shared(py, credential)?
                 // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
                 .with_cleanup_guard(Arc::new(pool.inner.register()?));
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);

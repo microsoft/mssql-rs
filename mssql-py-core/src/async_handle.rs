@@ -93,7 +93,9 @@ pub(crate) type ScopeBuilder =
     Arc<dyn Fn(Python<'_>) -> PyResult<AsyncPythonEntraIdTokenFactory> + Send + Sync>;
 
 /// Rebuilds a pooled Entra lease's credential scope for each operation that can
-/// recover. Production builders hold no Python, loop or credential reference.
+/// recover. Production builders hold no Python, loop or credential object; a
+/// service principal's builder shares the connect call's secret-bearing
+/// configuration, which has no Debug or Display.
 pub(crate) struct PooledEntraAuth {
     build: ScopeBuilder,
     binding: BindingReader,
@@ -109,25 +111,21 @@ impl PooledEntraAuth {
         }
     }
 
-    /// Each scope gets its own driver-owned credential; `cleanup` registers
-    /// a token attempt with its pool only when recovery requests a token.
-    pub(crate) fn managed_identity(
-        client_id: Option<String>,
-        exclude_workload_identity: bool,
+    /// Each scope gets its own driver-owned credential built from `credential`
+    /// (managed identity or client-secret service principal); `cleanup`
+    /// registers a token attempt with its pool only when recovery requests a token.
+    pub(crate) fn built_in(
+        credential: Arc<BuiltInEntraCredential>,
         binding: BindingReader,
         margin: Duration,
         cleanup: CleanupRegistrar,
     ) -> Self {
         Self::new(
             Arc::new(move |py| {
-                Ok(AsyncPythonEntraIdTokenFactory::built_in(
-                    py,
-                    BuiltInEntraCredential::ManagedIdentity {
-                        client_id: client_id.clone(),
-                        exclude_workload_identity,
-                    },
-                )?
-                .with_cleanup_registrar(cleanup.clone()))
+                Ok(
+                    AsyncPythonEntraIdTokenFactory::built_in_shared(py, credential.clone())?
+                        .with_cleanup_registrar(cleanup.clone()),
+                )
             }),
             binding,
             margin,
@@ -213,7 +211,9 @@ pub(crate) struct LogicalConnection {
     pub(crate) state: Arc<AsyncConnectionState>,
     close: StdMutex<Option<CloseReceiver>>,
     pub(crate) cleanup_timeout: Duration,
-    pooled_auth: Option<PooledEntraAuth>,
+    // Cleared when close begins, so a closed cell kept alive by an old cursor
+    // retains no credential configuration.
+    pooled_auth: StdMutex<Option<Arc<PooledEntraAuth>>>,
 }
 
 impl LogicalConnection {
@@ -228,21 +228,40 @@ impl LogicalConnection {
             state: Arc::new(AsyncConnectionState::new()),
             close: StdMutex::new(None),
             cleanup_timeout,
-            pooled_auth: None,
+            pooled_auth: StdMutex::new(None),
         }
     }
 
     /// Requests that can recover a pooled managed-identity lease activate this
     /// lease's retained callback under a scope built for the current operation.
-    pub(crate) fn with_pooled_auth(mut self, auth: PooledEntraAuth) -> Self {
-        self.pooled_auth = Some(auth);
+    pub(crate) fn with_pooled_auth(self, auth: PooledEntraAuth) -> Self {
+        *self
+            .pooled_auth
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(auth));
         self
+    }
+
+    fn pooled_auth(&self) -> Option<Arc<PooledEntraAuth>> {
+        self.pooled_auth
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn release_pooled_auth(&self) {
+        drop(
+            self.pooled_auth
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take(),
+        );
     }
 
     /// Builds the credential bridge for one operation on the caller's running loop.
     /// `None` when no scope applies or it cannot be built; recovery then fails closed.
     pub(crate) fn operation_auth(&self, py: Python<'_>) -> Option<AsyncPythonEntraIdTokenFactory> {
-        let auth = self.pooled_auth.as_ref()?;
+        let auth = self.pooled_auth()?;
         match (auth.build)(py) {
             Ok(factory) => Some(factory),
             Err(error) => {
@@ -262,6 +281,7 @@ impl LogicalConnection {
     /// Only used before Python delivery, when no application operation can hold access.
     pub(crate) fn discard_undelivered(&self) {
         self.state.mark_broken();
+        self.release_pooled_auth();
         match self.handle.try_lock() {
             Ok(mut handle) => {
                 drop(handle.take());
@@ -285,6 +305,8 @@ impl LogicalConnection {
         if let Some(receiver) = close.as_ref() {
             return receiver.clone();
         }
+        // No operation can start after close; running ones keep their own scope.
+        self.release_pooled_auth();
         let deadline = Instant::now() + budget;
         let mut tasks = self.state.take_close_tasks();
         let (sender, receiver) = watch::channel(None);
@@ -427,7 +449,7 @@ impl LogicalConnection {
             auth: None,
         };
         if let (Some(factory), Some(pooled), Some(ConnHandle::Pooled(lease))) =
-            (auth, &self.pooled_auth, access.handle.as_mut())
+            (auth, self.pooled_auth(), access.handle.as_mut())
             && lease.has_recovery_auth()
             // A reuse-ineligible lease keeps working but gets no new credential scope.
             && !lease.is_marked_discard()
@@ -549,6 +571,47 @@ mod tests {
     fn connection() -> (Arc<LogicalConnection>, Arc<std::sync::Mutex<Vec<u8>>>) {
         let (client, transport) = tds_client_from_tokens_capturing(Vec::new());
         (Arc::new(LogicalConnection::new(client)), transport)
+    }
+
+    #[tokio::test]
+    async fn close_and_undelivered_discard_drop_the_retained_credential_configuration() {
+        use crate::async_entra_credentials::BuiltInEntraCredential;
+        use crate::pool::connection::AuthBinding;
+
+        for undelivered in [false, true] {
+            let credential = Arc::new(BuiltInEntraCredential::ClientSecret {
+                client_id: "client".into(),
+                secret: "secret".into(),
+            });
+            let (connection, _) = connection();
+            let connection = Arc::new(Arc::into_inner(connection).unwrap().with_pooled_auth(
+                PooledEntraAuth::built_in(
+                    credential.clone(),
+                    Arc::new(|| AuthBinding::new(vec![1].into_boxed_slice())),
+                    Duration::ZERO,
+                    Arc::new(|| Err(OperationalError::new_err("unused"))),
+                ),
+            ));
+            assert_eq!(Arc::strong_count(&credential), 2);
+            if undelivered {
+                connection.discard_undelivered();
+            } else {
+                LogicalConnection::wait_closed(connection.start_close(
+                    CloseMode::Rollback,
+                    CLOSE_TIMEOUT,
+                    None,
+                ))
+                .await
+                .unwrap();
+            }
+            // A retained owner, such as an old cursor, no longer keeps the secret.
+            assert_eq!(
+                Arc::strong_count(&credential),
+                1,
+                "undelivered={undelivered}"
+            );
+            assert!(Python::attach(|py| connection.operation_auth(py)).is_none());
+        }
     }
 
     #[tokio::test]

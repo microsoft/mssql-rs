@@ -45,7 +45,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. Recovery uses the effective retry settings. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector, or a client-secret service principal with a trusted tenant, client UUID and secret. Other authentication and Always Encrypted are rejected. Recovery uses the effective retry settings for every admitted mode. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
@@ -287,15 +287,25 @@ times out. `aclose()` joins that work within its original shutdown budget;
 timeout reports incomplete shutdown and a later `aclose()` can join again.
 This tracking also covers disabled-at-admission direct opens.
 
-Service principal leases have no operation scope yet, so their recovery fails
-closed. For managed identity with a nonzero recovery count, AQE builds a new
-driver-owned credential bridge on the caller's loop for each request-sending operation (execute, executemany and
+For managed identity and service principal leases with a nonzero recovery count,
+AQE builds a new driver-owned credential bridge on the caller's loop for each
+request-sending operation (execute, executemany and
 cursor close) and activates the lease's retained callback only for that operation;
 see [pooled session recovery](#pooled-session-recovery). The bridge registers a
 pool attempt only when recovery actually requests a token, so `aclose()` joins that
 credential's cleanup without waiting on idle operations; after shutdown the
 registration fails and recovery fails closed. A token is acquired only by a
-recovery login. With `connect_retry_count=0` no token is acquired after login.
+recovery login, through a credential (`ManagedIdentityCredential` or
+`ClientSecretCredential`) created for that token request and closed after it.
+With `connect_retry_count=0` no token is acquired after login.
+
+A service principal's secret stays in the one `BuiltInEntraCredential` value the
+connect call builds, shared by reference rather than copied. Without recovery it
+lives only through the connect call and its token work, as before. With recovery,
+the borrowed logical connection also holds it, until close begins, an undelivered
+connection is discarded or the last owner drops it; each operation scope and any
+recovery token request share it until they settle. Idle pooled clients and their
+TDS contexts never hold it, and none of these types implement Debug or Display.
 An inactive callback always fails rather than invoking an old loop. No
 cross-platform, TLS or live Entra claim follows from loopback tests.
 
@@ -315,7 +325,7 @@ handles, so a later prepared execute prepares again.
 | One operation deadline | For a pooled lease, execute and each executemany row take one absolute deadline from the query timeout. An implicit BEGIN, recovery and the statement each get the remaining time rounded up to whole seconds. At the deadline the operation's cancel handle stops recovery or sends ATTENTION, and the error is reported as a timeout. Without a timeout, TDS bounds recovery by the connection timeout. Direct connections keep their per-step timeouts. |
 | No replay | A request that may have reached the server is never resent. Its failure surfaces, and the known-dead client retires the logical connection. |
 | Failed, refused or interrupted recovery | `OperationAccess` marks the client dead and the logical connection broken: later operations raise `InterfaceError`, and close discards the lease and releases its slot. Cancellation still surfaces as `CancelledError`. |
-| Entra credentials | `lock_operation_with_auth` activates the lease's retained callback under a scope built for this operation and refuses a changed binding. Releasing the access completes the scope: a recovery login's expiry is recorded, a token inside the refresh margin forbids reuse without failing completed work, and a binding or metadata failure retires the connection. Without an active scope (fetch, transaction completion, finalizers or a disabled-at-admission direct open) recovery fails closed. The managed-identity binding is immutable configuration, so it is checked at activation and completion rather than on every poll. |
+| Entra credentials | `lock_operation_with_auth` activates the lease's retained callback under a scope built for this operation and refuses a changed binding. Releasing the access completes the scope: a recovery login's expiry is recorded, a token inside the refresh margin forbids reuse without failing completed work, and a binding or metadata failure retires the connection. Without an active scope (fetch, transaction completion, finalizers or a disabled-at-admission direct open) recovery fails closed. Managed identity and service principal bindings are immutable configuration, so they are checked at activation and completion rather than on every poll. |
 
 Native Rust and Python mock tests cover these rules; live SQL Server tests use
 `KILL` from a second session.
