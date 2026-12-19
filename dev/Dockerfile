@@ -1,5 +1,5 @@
 # Use Ubuntu 24.04 as the base image (system Python 3.12)
-FROM mcr.microsoft.com/mirror/docker/library/ubuntu:24.04
+FROM mcr.microsoft.com/mirror/docker/library/ubuntu:24.04 AS prerequisites
 
 
 # Define a build-time argument for the Rust version
@@ -12,7 +12,7 @@ ENV RUST_VERSION=$RUST_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Install prerequisites
-RUN apt update && apt install -y \
+RUN apt-get update && apt-get install -y \
     curl \
     wget \
     jq \
@@ -24,12 +24,29 @@ RUN apt update && apt install -y \
     python-is-python3 \
     sudo \
     python3-venv \
-    python3-pip \
-    && wget -q https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb \
-    && dpkg -i packages-microsoft-prod.deb \
-    && apt update \
-    && apt install -y azureauth \
-    && rm -f packages-microsoft-prod.deb
+    python3-pip
+
+# The Noble apt feed does not ship AzureAuth. Use the same version as Jammy.
+# Its self-contained .NET runtime still needs the system ICU libraries.
+RUN set -eu; \
+    version=0.8.6; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) arch=x64; sha256=83cb4a6f86937b518168042d2b779f41f9993d399936b6c5d2af0f597a8aabca ;; \
+      arm64) arch=arm64; sha256=efd5207172da7a97eaea0250c375fe6c4cc1fbcf462527fbf5b726e5ab71f57a ;; \
+      *) echo "AzureAuth is not available for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/AzureAD/microsoft-authentication-cli/releases/download/$version/azureauth-$version-linux-$arch.deb" \
+      -o /tmp/azureauth.deb; \
+    printf '%s  %s\n' "$sha256" /tmp/azureauth.deb | sha256sum --check; \
+    apt-get install -y libicu74 /tmp/azureauth.deb; \
+    rm /tmp/azureauth.deb; \
+    azureauth ado token --help >/dev/null; \
+    python -m venv /tmp/check-python; \
+    /tmp/check-python/bin/python -c 'import sys; assert sys.version_info >= (3, 11)'; \
+    rm -rf /tmp/check-python
+
+FROM prerequisites AS development
 
 # Switch to the new user
 COPY ./install-msrustup.sh /tmp/install-msrustup.sh

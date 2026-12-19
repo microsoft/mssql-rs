@@ -61,6 +61,9 @@ The Cargo workspace excludes `mssql-py-core` and `mssql-mock-tds-py`; their
 READMEs cover separate Python builds. Component-specific dependencies and test
 setup are documented alongside each component.
 
+To check the Ubuntu development image's Python and AzureAuth setup without
+access to the internal Rust feed, run `docker build --target prerequisites dev`.
+
 ### Local Checks
 
 ```bash

@@ -321,6 +321,8 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 
 ## Where Reviews Have Failed to Look
 
+- **Base image upgrades:** Does the new distro and architecture still provide every package from its configured feeds? Build the real prerequisite layers without private credentials and run the installed tools; a Dockerfile syntax check cannot catch a missing package.
+
 - **Language minimum changes:** Which interpreter does each CI consumer actually launch inside its published image? Trace native builds, lint, opt-in suites, and test virtual environments, not just wheel tags or dev images. Check whether nested shell setup can put an older Python back on `PATH`, and smoke-test the published image.
 
 The counterpart to the list above: not findings that were raised and were wrong, but
