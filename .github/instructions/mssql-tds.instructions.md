@@ -121,15 +121,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
-  the last one. Assert the error and admission count. Non-blocking or inline fast paths that
-  accept an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
-  already-expired deadline (`Instant::now() >= deadline`) before reserving credit, advancing
-  sequence accounting, or writing to an immediately-ready stream. *Audit question:* does every
-  fast path accepting a deadline check expiration before mutating state or emitting wire bytes
-  when the stream completes synchronously? *Required test shape:* call the fast path on an
-  immediately-ready stream with an already-expired deadline, assert zero bytes written and
-  unchanged accounting (verified by a subsequent valid call emitting the unskipped sequence), and
-  falsify by deleting the deadline guard.
+  the last one. Assert the error and admission count. Non-blocking or inline fast paths that accept
+  an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
+  already-expired deadline (`Instant::now() >= deadline`) both at entry and again after acquiring
+  any blocking session/state lock — before reserving credit, advancing sequence accounting, or
+  writing to an immediately-ready stream. *Audit question:* does every fast path accepting a
+  deadline check expiration before and after any blocking lock acquisition before mutating state or
+  emitting wire bytes when the stream completes synchronously? *Required test shape:* call the fast
+  path on an immediately-ready stream with an already-expired deadline and under deterministic
+  pre-lock contention that crosses the deadline before the lock is acquired, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify each deadline guard independently.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -187,20 +189,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   validity check and the admission; never reuse a handle or session captured before it. Install
   hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
   call, recovery by a sibling between check and admit, and a failure before the hook would exist.
-- Advance epoch barriers per wait and drain synchronously before certifying reuse. When an async
-  catch-up barrier compares an acknowledged epoch against the current epoch without minting a fresh
-  generation on entry — or a synchronous reuse/certification predicate short-circuits on a cached
-  `acknowledged == current` / idle flag without checking liveness and draining inline — an initial
-  zero epoch, an unbumped demand/streaming transition, an already-completed prior catch-up, or a
-  newly arrived unread frame/EOF on an idle stream lets the check return `true` while unread peer
-  close notifications sit buffered or the transport is dead/busy (and lets an earlier in-flight
-  pass satisfy an async wait). *Audit question:* can an async catch-up barrier or synchronous reuse
-  predicate return `true` when `acknowledged == current` at epoch 0 or after a prior catch-up while
-  an unread peer event waits on an active or idle stream, or while the transport is dead or busy?
-  *Required test shape:* invoke both async barriers and synchronous reuse checks with an unread
-  peer termination at initial epoch 0 (streaming and idle) and after a completed catch-up, plus
-  under a dead transport, unread EOF, and held stream (with an earlier stale-epoch acknowledgment
-  for async waits), and falsify by short-circuiting on cached epoch/idle state.
+- Advance epoch barriers per wait, drain synchronously before certifying reuse, and never
+  acknowledge catch-up while a partial frame is buffered. When an async catch-up barrier compares
+  an acknowledged epoch against the current epoch without minting a fresh generation on entry, a
+  synchronous reuse predicate short-circuits on a cached `acknowledged == current` / idle flag
+  without checking liveness and draining inline, or a read pass marks caught-up / `WouldBlock` on
+  `Poll::Pending` while partial inbound frame bytes remain in the read buffer, an unread or
+  mid-flight peer close notification (or dead/busy transport) can be certified safe for session
+  reuse. *Audit question:* can an async catch-up barrier or synchronous reuse predicate return
+  `true` when `acknowledged == current`, when the transport is dead/busy, or when an incomplete
+  frame sits buffered in `rx` on `Poll::Pending`? *Required test shape:* invoke both async barriers
+  and synchronous reuse checks with an unread peer termination at initial epoch 0 (streaming and
+  idle), after a completed catch-up, under a dead transport, unread EOF, held stream (with an
+  earlier stale-epoch acknowledgment for async waits), and split across two reads (partial header
+  buffered on `Poll::Pending`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak

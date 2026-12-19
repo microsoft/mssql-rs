@@ -554,8 +554,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
-  deadline`; require checking expiration before mutating accounting or writing and a regression
-  pinning zero bytes written plus unskipped sequence on the next valid call.
+  deadline` — including when contention on a blocking session/state lock crosses the deadline after
+  an entry check; require checking expiration both at entry and under the lock before mutating
+  accounting or writing, plus regressions pinning zero bytes written and unskipped sequence.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -764,16 +765,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
   step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
   the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
-- **Catch-up barriers and synchronous reuse predicates that trust a cached epoch or idle flag can
-  certify unread events or dead transports as safe.** When an async barrier waits until an
-  acknowledged generation reaches the current epoch without minting a fresh generation, or a
-  synchronous reuse check short-circuits on `acknowledged == current` / idle state instead of
-  checking liveness and draining inline, ask whether initial epoch 0, entering streaming mode, an
-  earlier catch-up, or a newly arrived frame/EOF on an idle stream lets the check return `true`
-  while an unread peer close sits buffered or the transport is dead/busy (or lets an earlier pass
-  satisfy an async wait); require minting a fresh generation per async wait, synchronous draining
-  plus liveness/busy rejection on reuse checks, and tests covering epoch 0 (streaming and idle),
-  post-catch-up, dead/EOF, and held-stream cases.
+- **Catch-up barriers and synchronous reuse predicates that trust a cached epoch, idle flag, or
+  non-empty read buffer can certify unread/incomplete events or dead transports as safe.** When an
+  async barrier waits on the current epoch without minting a fresh generation, a synchronous reuse
+  check short-circuits on `acknowledged == current` / idle state without checking liveness and
+  draining inline, or a read pass acknowledges catch-up / returns `WouldBlock` on `Poll::Pending`
+  while partial inbound frame bytes remain in `rx`, ask whether initial epoch 0, streaming entry,
+  a prior catch-up, a newly arrived frame/EOF on an idle stream, or a split `FIN` header buffered
+  in `rx` lets the check return `true` prematurely; require minting a fresh generation per async
+  wait, synchronous draining + liveness/busy rejection on reuse checks, clean-frame-boundary
+  (`rx.is_empty()`) gating on catch-up acknowledgment, and regressions for every case.
 
 ## Reviewing Alongside Other Reviewers
 

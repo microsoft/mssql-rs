@@ -5767,3 +5767,59 @@ async fn saw_arrived_drains_idle_unread_fin_and_rejects_dead_and_busy_transports
     assert!(!mux.shared.arrivals_unseen());
     assert!(!mux.saw_arrived());
 }
+
+/// A half-received `FIN` frame buffered in `io.rx` must prevent both
+/// `saw_arrived()` and `see_arrived()` from returning `true` (on both idle and
+/// streaming connections) until the remaining bytes arrive and transition the
+/// session to `FinReceived`.
+#[tokio::test]
+async fn incomplete_fin_blocks_saw_arrived_and_see_arrived_until_frame_completes() {
+    for streaming in [false, true] {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let s0 = mux.open_session().unwrap();
+        let s1 = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        if streaming {
+            s0.set_streaming(true);
+        }
+
+        let mut fin_bytes = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(1, 0, 4).encode(&mut fin_bytes);
+
+        // Send only the first 8 bytes of the 16-byte FIN header.
+        server_io.write_all(&fin_bytes[..8]).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        // `saw_arrived()` must return `false` while the partial FIN sits in `rx`.
+        assert!(
+            !mux.saw_arrived(),
+            "streaming={streaming}: incomplete FIN must not certify cached sessions"
+        );
+        assert_eq!(s1.state(), SmpSessionState::Established);
+
+        // `see_arrived()` must wait until the remaining 8 bytes complete the FIN.
+        let waiting = tokio::spawn({
+            let mux = Arc::clone(&mux);
+            async move { mux.see_arrived().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiting.is_finished(),
+            "streaming={streaming}: see_arrived must not return true with incomplete FIN in rx"
+        );
+
+        // Send the remaining 8 bytes: FIN completes, catch-up finishes, and s1 is FinReceived.
+        server_io.write_all(&fin_bytes[8..]).await.unwrap();
+        server_io.flush().await.unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("see_arrived completes once split FIN finishes")
+            .unwrap();
+        assert!(seen);
+        assert_eq!(s1.state(), SmpSessionState::FinReceived);
+        assert!(s1.ended_by_peer());
+        assert!(mux.saw_arrived());
+    }
+}

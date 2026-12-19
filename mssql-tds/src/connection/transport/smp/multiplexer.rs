@@ -126,7 +126,10 @@ impl SmpMultiplexer {
     /// Reads what the stream holds on the caller's thread, leaving the driver task
     /// registered for more, or wakes the task when this thread cannot.
     fn read_available(&self) {
-        if self.dispatch_arrived() != InlineRead::WouldBlock {
+        if !matches!(
+            self.dispatch_arrived(),
+            InlineRead::WouldBlock | InlineRead::Incomplete
+        ) {
             self.shared.wake_driver();
         }
     }
@@ -185,6 +188,12 @@ impl SmpMultiplexer {
             match self.read_inline(None, &mut budget) {
                 InlineRead::WouldBlock => return true,
                 InlineRead::Stopped => return false,
+                InlineRead::Incomplete => {
+                    // A partial frame sits in `rx` and `driver_waker` is already
+                    // registered on the stream; wait for the driver to finish
+                    // reading and acknowledge catch-up once `rx` drains cleanly.
+                    caught_up.await;
+                }
                 InlineRead::Busy | InlineRead::Budget | InlineRead::OwnData => {
                     self.shared.wake_driver();
                     caught_up.await;
@@ -742,7 +751,7 @@ impl SmpSession {
                     charge_data = false;
                 }
                 // The driver task is registered for the stream's next data.
-                InlineRead::WouldBlock => return Poll::Pending,
+                InlineRead::WouldBlock | InlineRead::Incomplete => return Poll::Pending,
                 InlineRead::Budget => {
                     if wait {
                         cx.waker().wake_by_ref();
