@@ -591,7 +591,10 @@ pub(crate) fn write_inline(
     tests::run_before_write_inline_core_lock();
     let header = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if shared.is_dead()
+            || shared.has_queued_cmds()
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
             return InlineWrite::NotNow;
         }
         if !core.is_syn_stamped() || core.reserved_sends() != 0 || !core.try_reserve_send() {
@@ -653,8 +656,13 @@ pub(crate) fn write_ack_inline(
     if !writer_idle(io, shared) {
         return false;
     }
+    #[cfg(test)]
+    tests::run_before_write_ack_inline_core_lock();
     let stamped = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_dead() || shared.has_queued_cmds() {
+            return false;
+        }
         core.stamp_ack_if_needed()
     };
     let Some(header) = stamped else {
@@ -914,6 +922,7 @@ mod tests {
     std::thread_local! {
         static BEFORE_DRIVER_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_WRITE_ACK_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     fn set_before_driver_retry(hook: impl FnOnce() + 'static) {
@@ -933,6 +942,17 @@ mod tests {
 
     pub(super) fn run_before_write_inline_core_lock() {
         let hook = BEFORE_WRITE_INLINE_CORE_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn set_before_write_ack_inline_core_lock(hook: impl FnOnce() + 'static) {
+        BEFORE_WRITE_ACK_INLINE_CORE_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_write_ack_inline_core_lock() {
+        let hook = BEFORE_WRITE_ACK_INLINE_CORE_LOCK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }
@@ -2806,5 +2826,127 @@ mod tests {
             entry.core.lock().unwrap().state(),
             SmpSessionState::FinReceived
         );
+    }
+
+    #[test]
+    fn write_inline_and_ack_recheck_is_dead_under_core_lock_after_contention() {
+        // 1. write_inline: abort, retire, or mark_dead arriving while blocked on
+        // entry.core.lock() must return NotNow with zero wire bytes and zero
+        // reserved sends.
+        for kind in ["abort", "retire", "mark_dead"] {
+            let (stream, log) = MockStream::new(false);
+            let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+            let shared = Arc::new(SmpShared::new());
+            let entry = open_session(&shared);
+            entry.core.lock().unwrap().stamp_syn();
+            let weak = Arc::downgrade(&cell);
+            let driver = Waker::from(Arc::clone(&shared));
+
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+            let lock_holder = std::thread::spawn({
+                let entry = Arc::clone(&entry);
+                move || {
+                    let _core_guard = entry.core.lock().unwrap();
+                    locked_tx.send(()).unwrap();
+                    unlock_rx.recv().unwrap();
+                }
+            });
+            locked_rx.recv().unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn({
+                let weak = weak.clone();
+                let shared = Arc::clone(&shared);
+                let driver = driver.clone();
+                let entry = Arc::clone(&entry);
+                move || {
+                    set_before_write_inline_core_lock(move || {
+                        entered_tx.send(()).unwrap();
+                    });
+                    write_inline(&weak, &shared, &driver, &entry, b"after-abort", None)
+                }
+            });
+
+            entered_rx.recv().unwrap();
+            match kind {
+                "abort" => shared.request_abort(),
+                "retire" => shared.request_retire(),
+                "mark_dead" => {
+                    shared.mark_dead(FatalSmpError::Closed("transport died".to_string()))
+                }
+                _ => unreachable!(),
+            }
+            unlock_tx.send(()).unwrap();
+            lock_holder.join().unwrap();
+
+            let outcome = worker.join().unwrap();
+            assert!(
+                matches!(outcome, InlineWrite::NotNow),
+                "{kind}: death during core-lock contention must return NotNow, not transmit DATA"
+            );
+            {
+                let log = log.lock().unwrap();
+                assert_eq!(log.write_calls, 0, "{kind}");
+                assert!(log.written.is_empty(), "{kind}");
+            }
+            assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0, "{kind}");
+        }
+
+        // 2. write_ack_inline: abort arriving while blocked on entry.core.lock()
+        // must return false with zero wire bytes written.
+        let (ack_stream, ack_log) = MockStream::new(false);
+        let ack_cell = Arc::new(SmpReadCell::new(Box::new(ack_stream)));
+        let ack_shared = Arc::new(SmpShared::new());
+        let ack_entry = open_session(&ack_shared);
+        {
+            let mut core = ack_entry.core.lock().unwrap();
+            core.on_recv_data(&SmpHeader::data(0, 1, 1, 4).unwrap(), b"a")
+                .unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+        }
+        let ack_weak = Arc::downgrade(&ack_cell);
+        let ack_driver = Waker::from(Arc::clone(&ack_shared));
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let ack_holder = std::thread::spawn({
+            let ack_entry = Arc::clone(&ack_entry);
+            move || {
+                let _core_guard = ack_entry.core.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let ack_worker = std::thread::spawn({
+            let ack_weak = ack_weak.clone();
+            let ack_shared = Arc::clone(&ack_shared);
+            let ack_driver = ack_driver.clone();
+            let ack_entry = Arc::clone(&ack_entry);
+            move || {
+                set_before_write_ack_inline_core_lock(move || {
+                    entered_tx.send(()).unwrap();
+                });
+                write_ack_inline(&ack_weak, &ack_shared, &ack_driver, &ack_entry)
+            }
+        });
+
+        entered_rx.recv().unwrap();
+        ack_shared.request_abort();
+        unlock_tx.send(()).unwrap();
+        ack_holder.join().unwrap();
+
+        assert!(
+            !ack_worker.join().unwrap(),
+            "abort during core-lock contention must prevent inline ACK write"
+        );
+        {
+            let log = ack_log.lock().unwrap();
+            assert_eq!(log.write_calls, 0);
+            assert!(log.written.is_empty());
+        }
     }
 }

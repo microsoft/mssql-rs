@@ -123,15 +123,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the attempt limit from running out of time before the first attempt, between attempts or during
   the last one. Assert the error and admission count. Non-blocking or inline fast paths that accept
   an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
-  already-expired deadline (`Instant::now() >= deadline`) both at entry and again after acquiring
-  any blocking session/state lock — before reserving credit, advancing sequence accounting, or
-  writing to an immediately-ready stream. *Audit question:* does every fast path accepting a
-  deadline check expiration before and after any blocking lock acquisition before mutating state or
-  emitting wire bytes when the stream completes synchronously? *Required test shape:* call the fast
-  path on an immediately-ready stream with an already-expired deadline and under deterministic
-  pre-lock contention that crosses the deadline before the lock is acquired, assert zero bytes
-  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
-  sequence), and falsify each deadline guard independently.
+  already-expired deadline (`Instant::now() >= deadline`) and transport death/abort (`is_dead()`)
+  both at entry and again after acquiring any blocking session/state lock — before reserving
+  credit, advancing sequence accounting, or writing to an immediately-ready stream. *Audit
+  question:* does every fast path accepting a deadline check expiration and transport liveness
+  before and after any blocking lock acquisition before mutating state or emitting wire bytes when
+  the stream completes synchronously? *Required test shape:* call the fast path on an
+  immediately-ready stream with an already-expired deadline and under deterministic pre-lock
+  contention that crosses the deadline or triggers abort/retire/death before the lock is acquired,
+  assert zero bytes written and unchanged accounting (verified by a subsequent valid call emitting
+  the unskipped sequence), and falsify each under-lock guard independently.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
