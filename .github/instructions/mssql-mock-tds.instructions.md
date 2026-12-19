@@ -271,8 +271,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 ## Validation
 
-- `cargo nextest run --frozen -p mssql-mock-tds` and
-  `cargo nextest run --frozen -p mssql-tds --test test_mock_server`, plus
+- `cargo nextest run --frozen -p mssql-mock-tds --all-targets`,
+  `cargo nextest run --frozen -p mssql-tds --test test_mock_server --test test_mock_server_tls`,
+  and consumer mock-backed unit suites (`cargo nextest run --frozen -p mssqlodbc --lib` and
+  `cargo nextest run --frozen -p mssql-rs --lib`), plus
   `cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only`
   when the .NET SDK is installed. It runs SqlClient against the mock unencrypted and over TLS; the
   TLS run needs the test certificates (`scripts/generate_mock_tds_server_certs.ps1` or `.sh`).
