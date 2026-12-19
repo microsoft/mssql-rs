@@ -335,7 +335,7 @@ impl Column {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "_bench"))]
     pub(crate) fn test_column(name: &str, column_type: ColumnType, byte_length: usize) -> Self {
         Self {
             name: name.to_string(),

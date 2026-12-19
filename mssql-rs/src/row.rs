@@ -53,16 +53,15 @@ impl RowSchema {
 /// A single result row with tiberius-style typed column access.
 ///
 /// String values are kept as received from the wire and decoded to UTF-8 the
-/// first time a column is read as `&str`, so unread columns are never
-/// transcoded. The decoded text is cached for the lifetime of the row.
+/// first time any column is read as `&str`, so rows whose strings are never
+/// read are never transcoded. The decoded text is cached for the row's lifetime.
 #[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<RowSchema>,
     values: Vec<ColumnValues>,
     result_index: usize,
-    /// Lazily decoded UTF-8 text per column, backing `&str` borrows. The
-    /// outer cell is only populated once a string column is first read.
-    decoded_strings: OnceLock<Vec<OnceLock<String>>>,
+    /// UTF-8 text backing `&str` borrows, populated on first string read.
+    decoded_strings: OnceLock<Vec<Option<String>>>,
     compat_values: OnceLock<Vec<crate::ColumnData<'static>>>,
 }
 
@@ -77,26 +76,21 @@ impl Row {
         }
     }
 
-    /// UTF-8 text of the string-like column at `idx`, decoded on first access.
+    /// UTF-8 text of the string-like column at `idx`. The first read decodes
+    /// every string-like column of the row in one pass.
     fn str_at(&self, idx: usize) -> Option<&str> {
-        let value = self.values.get(idx)?;
-        if !matches!(
-            value,
-            ColumnValues::String(_) | ColumnValues::Xml(_) | ColumnValues::Json(_)
-        ) {
-            return None;
-        }
-        let cache = self
-            .decoded_strings
-            .get_or_init(|| self.values.iter().map(|_| OnceLock::new()).collect());
-        let cell = cache.get(idx)?;
-        let text = cell.get_or_init(|| match value {
-            ColumnValues::String(s) => s.to_utf8_string(),
-            ColumnValues::Xml(x) => x.as_string(),
-            ColumnValues::Json(j) => j.as_string(),
-            _ => String::new(),
+        let cache = self.decoded_strings.get_or_init(|| {
+            self.values
+                .iter()
+                .map(|v| match v {
+                    ColumnValues::String(s) => Some(s.to_utf8_string()),
+                    ColumnValues::Xml(x) => Some(x.as_string()),
+                    ColumnValues::Json(j) => Some(j.as_string()),
+                    _ => None,
+                })
+                .collect()
         });
-        Some(text.as_str())
+        cache.get(idx)?.as_deref()
     }
 
     fn compat_values(&self) -> &[crate::ColumnData<'static>] {

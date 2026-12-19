@@ -79,10 +79,13 @@
 //! migration table. Key differences:
 //!
 //! - TCP transport is handled internally — no `TcpStream` boilerplate
-//! - `row.get::<&str, _>("col")` works (strings are pre-decoded from UTF-16)
+//! - `row.get::<&str, _>("col")` works (strings are decoded from UTF-16 on first read)
 //! - Connection pooling via [`TdsManager`] + [`deadpool`] with native session resets
 
 mod batch;
+#[cfg(feature = "_bench")]
+#[doc(hidden)]
+pub mod bench_support;
 pub mod bulk;
 #[cfg(feature = "arrow")]
 pub mod bulk_arrow;
