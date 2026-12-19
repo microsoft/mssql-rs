@@ -5278,12 +5278,11 @@ async fn multiplexer_and_session_helpers_cover_debug_catch_up_budget_arena_and_f
     assert_eq!(fin.flags, SmpFlags::Fin);
     session.close().await.unwrap();
 
-    // see_arrived returns false on inline Stopped (EOF discovered inline).
+    // see_arrived returns false on inline Stopped (EOF discovered inline while streaming).
     let s1 = mux.open_session().unwrap();
     let _ = read_smp_frame(&mut server_io).await; // SYN 1
     s1.set_streaming(true);
     drop(server_io);
-    mux.shared.end_stream();
     assert!(!mux.see_arrived().await);
     driver_ended(&mux).await;
     assert!(format!("{mux:?}").contains("dead: true"));
@@ -5292,4 +5291,159 @@ async fn multiplexer_and_session_helpers_cover_debug_catch_up_budget_arena_and_f
     assert!(!s1.connection_retired());
     s1.retire_connection();
     assert!(s1.connection_retired());
+}
+
+/// `see_arrived` requests a fresh catch-up generation per call so an already-
+/// acknowledged epoch (at initial epoch 0 or after an earlier catch-up, while
+/// streaming or idle) can never certify an unread `FIN` as safe for session
+/// reuse, and a read pass started before the call cannot satisfy it.
+#[tokio::test]
+async fn see_arrived_dispatches_unread_fin_at_initial_epoch_and_after_prior_catch_up() {
+    // Legs 1-3: initial epoch 0 while streaming, repeat catch-up while still
+    // streaming, and catch-up after an idle cycle followed by streaming again.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let s0 = mux.open_session().unwrap();
+    let s1 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 0
+    let _ = read_smp_frame(&mut server_io).await; // SYN 1
+
+    // Leg 1: epoch == 0, caught_up == 0, entering streaming does not bump epoch.
+    s0.set_streaming(true);
+    assert_eq!(mux.shared.catch_up_epoch(), 0);
+    write_smp_frame(&mut server_io, SmpHeader::fin(1, 0, 4), &[]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        s1.state(),
+        SmpSessionState::Established,
+        "unread FIN sits on the stream during demand mode"
+    );
+    assert!(mux.see_arrived().await);
+    assert_eq!(s1.state(), SmpSessionState::FinReceived);
+    assert!(s1.ended_by_peer());
+
+    // Leg 2: after Leg 1 caught up (caught_up == epoch), another unread FIN
+    // arrives while streaming continues.
+    let s2 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 2
+    write_smp_frame(&mut server_io, SmpHeader::fin(2, 0, 4), &[]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(s2.state(), SmpSessionState::Established);
+    assert!(mux.see_arrived().await);
+    assert_eq!(s2.state(), SmpSessionState::FinReceived);
+    assert!(s2.ended_by_peer());
+
+    // Leg 3: end streaming, catch up, re-enter streaming, and send another FIN.
+    s0.set_streaming(false);
+    assert!(mux.see_arrived().await);
+    assert!(!mux.idle_catch_up_pending());
+    s0.set_streaming(true);
+    let s3 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 3
+    write_smp_frame(&mut server_io, SmpHeader::fin(3, 0, 4), &[]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(s3.state(), SmpSessionState::Established);
+    assert!(mux.see_arrived().await);
+    assert_eq!(s3.state(), SmpSessionState::FinReceived);
+    assert!(s3.ended_by_peer());
+    s0.set_streaming(false);
+    drop(s0);
+
+    // Leg 4: busy stream at epoch 0 while streaming — an in-flight read pass
+    // started before `see_arrived` (acknowledging epoch 0) cannot satisfy it;
+    // only a pass started afterward that dispatches the FIN does.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let s0 = mux.open_session().unwrap();
+    let s1 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 0
+    let _ = read_smp_frame(&mut server_io).await; // SYN 1
+    s0.set_streaming(true);
+
+    let cell = mux.read_cell().unwrap();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = cell.lock_io();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+
+    write_smp_frame(&mut server_io, SmpHeader::fin(1, 0, 4), &[]).await;
+    let waiting = tokio::spawn({
+        let mux = Arc::clone(&mux);
+        async move { mux.see_arrived().await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    mux.shared.note_caught_up(0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !waiting.is_finished(),
+        "stale epoch-0 pass must not satisfy see_arrived while FIN is unread"
+    );
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    mux.shared.wake_driver();
+    let seen = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("driver pass started after see_arrived completes catch-up")
+        .unwrap();
+    assert!(seen);
+    assert_eq!(s1.state(), SmpSessionState::FinReceived);
+    assert!(!mux.shared.has_read_waiters());
+
+    // Leg 5: idle connection at epoch 0 with unread FIN behind a held stream.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let s0 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 0
+    assert!(!mux.shared.demand_mode());
+    assert_eq!(mux.shared.catch_up_epoch(), 0);
+
+    let cell = mux.read_cell().unwrap();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = cell.lock_io();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+
+    write_smp_frame(&mut server_io, SmpHeader::fin(0, 0, 4), &[]).await;
+    let waiting = tokio::spawn({
+        let mux = Arc::clone(&mux);
+        async move { mux.see_arrived().await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !waiting.is_finished(),
+        "idle see_arrived must wait for a fresh pass rather than returning at epoch 0"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    mux.shared.wake_driver();
+    let seen = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("idle see_arrived finishes once driver drains FIN")
+        .unwrap();
+    assert!(seen);
+    assert_eq!(s0.state(), SmpSessionState::FinReceived);
+    assert!(!mux.idle_catch_up_pending());
+
+    // Leg 6: sibling `saw_arrived` at epoch 0 while streaming also dispatches unread FIN.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let s0 = mux.open_session().unwrap();
+    let s1 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 0
+    let _ = read_smp_frame(&mut server_io).await; // SYN 1
+    s0.set_streaming(true);
+    write_smp_frame(&mut server_io, SmpHeader::fin(1, 0, 4), &[]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(s1.state(), SmpSessionState::Established);
+    assert!(mux.saw_arrived());
+    assert_eq!(s1.state(), SmpSessionState::FinReceived);
 }

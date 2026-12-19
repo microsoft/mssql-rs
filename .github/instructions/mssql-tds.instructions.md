@@ -181,6 +181,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   validity check and the admission; never reuse a handle or session captured before it. Install
   hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
   call, recovery by a sibling between check and admit, and a failure before the hook would exist.
+- Advance epoch barriers per wait rather than reading the current epoch. When an async catch-up or
+  drain barrier compares an acknowledged epoch against the current epoch without minting a fresh
+  generation on entry, an initial zero epoch, an unbumped demand/streaming transition, or an
+  already-completed prior catch-up lets the barrier return immediately while unread peer frames or
+  close notifications sit buffered, and lets an in-flight pass started earlier satisfy it. *Audit
+  question:* can a catch-up or drain barrier return `true` when `acknowledged == current` at epoch
+  0 or after a prior catch-up while an unread peer event waits on the stream? *Required test
+  shape:* invoke the barrier with an unread peer termination at initial epoch 0 (both active
+  demand/streaming and idle) and again after a completed catch-up, plus under a held stream where
+  an earlier pass acknowledges the prior epoch, and falsify by reading the epoch without advancing
+  it.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak

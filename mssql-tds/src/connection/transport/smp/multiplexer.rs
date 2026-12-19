@@ -159,7 +159,13 @@ impl SmpMultiplexer {
     /// unread proves nothing. `false` when the transport failed or is shutting
     /// down instead; the driver task publishes why.
     pub(crate) async fn see_arrived(&self) -> bool {
-        let epoch = self.shared.catch_up_epoch();
+        if self.shared.is_dead() {
+            return false;
+        }
+        // Advance the catch-up epoch so neither an initially zero epoch nor an
+        // earlier catch-up (nor an in-flight read pass that started before this
+        // call) can certify unread frames or FINs as already seen.
+        let epoch = self.shared.request_catch_up();
         let _demand = ReadDemand::new(&self.shared);
         loop {
             let caught_up = self.shared.caught_up_notified();

@@ -760,6 +760,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
   step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
   the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
+- **A catch-up or drain barrier that reads the current epoch instead of advancing it can certify
+  unread events as seen.** When a barrier waits until an acknowledged generation reaches the
+  current epoch, ask whether initial epoch 0, entering demand/streaming mode without bumping the
+  epoch, or calling the barrier again after an earlier catch-up leaves `acknowledged == current`
+  and returns immediately while an unread peer frame or close sits buffered — or lets an in-flight
+  read pass that started earlier satisfy the wait; require minting a fresh generation per call and
+  tests covering unread peer termination at epoch 0 (streaming and idle), after a completed
+  catch-up, and under a held stream with a stale-epoch acknowledgment.
 
 ## Reviewing Alongside Other Reviewers
 

@@ -247,8 +247,10 @@ pub(crate) struct SmpShared {
 /// the 65,536 SIDs a connection can have.
 const STREAMING_BITS: u32 = 20;
 const STREAMING_MASK: u64 = (1 << STREAMING_BITS) - 1;
+/// Advances the catch-up epoch by 1 without changing the streaming count.
+const NEXT_EPOCH: u64 = 1 << STREAMING_BITS;
 /// Ends a stream: one fewer streaming session, the next catch-up epoch.
-const END_STREAM: u64 = (1 << STREAMING_BITS) - 1;
+const END_STREAM: u64 = NEXT_EPOCH - 1;
 
 /// The driver task's waker, as session readers poll the stream with it: a read
 /// that would block leaves the task, not the reader's future, registered.
@@ -383,6 +385,14 @@ impl SmpShared {
 
     pub(crate) fn catch_up_epoch(&self) -> u64 {
         self.stream_state.load(Ordering::SeqCst) >> STREAMING_BITS
+    }
+
+    /// Requests a fresh catch-up generation without changing the streaming
+    /// session count, so only a read pass started *after* this call and ending
+    /// on an empty stream can satisfy [`Self::caught_up_to`] for the returned
+    /// epoch.
+    pub(crate) fn request_catch_up(&self) -> u64 {
+        (self.stream_state.fetch_add(NEXT_EPOCH, Ordering::SeqCst) >> STREAMING_BITS) + 1
     }
 
     pub(crate) fn note_caught_up(&self, epoch: u64) {
@@ -1263,6 +1273,33 @@ mod tests {
         // end_stream helper bumps epoch atomically with no session attached.
         shared.end_stream();
         assert_eq!(shared.catch_up_epoch(), 3);
+        assert!(shared.idle_catch_up_pending());
+
+        // request_catch_up mints a fresh generation without altering streaming count
+        // whether idle or streaming, so an already-acknowledged epoch cannot satisfy it.
+        shared.note_caught_up(3);
+        assert!(shared.caught_up_to(3));
+        assert!(!shared.idle_catch_up_pending());
+        let g4 = shared.request_catch_up();
+        assert_eq!(g4, 4);
+        assert!(!shared.demand_mode());
+        assert!(!shared.caught_up_to(g4));
+        assert!(shared.idle_catch_up_pending());
+        shared.note_caught_up(g4);
+        assert!(shared.caught_up_to(g4));
+        assert!(!shared.idle_catch_up_pending());
+
+        assert!(!shared.set_session_streaming(&a, true));
+        assert!(shared.demand_mode());
+        let g5 = shared.request_catch_up();
+        assert_eq!(g5, 5);
+        assert!(shared.demand_mode());
+        assert!(!shared.caught_up_to(g5));
+        assert!(!shared.idle_catch_up_pending());
+        shared.note_caught_up(g5);
+        assert!(shared.caught_up_to(g5));
+        assert!(shared.clear_session_streaming(&a));
+        assert_eq!(shared.catch_up_epoch(), 6);
         assert!(shared.idle_catch_up_pending());
 
         // Read waiter and queued command counters.
