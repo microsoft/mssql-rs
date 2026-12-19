@@ -48,15 +48,17 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
      - *Mock wire-protocol validators:* whenever a parser rejects an unimplemented spec-valid
        feature (such as extended TDS types or multi-command batching), verify every spec token ID,
-       flag bit, inner header format, optional-name rule, container column-type allowlist (derived
-       from the spec's explicit prohibition list, e.g., permitting CLR `UDT` in TVPs while
-       rejecting `UDT`/`TVP` in `BulkLoad`), and per-base-type payload width, validate
-       full metadata, value framing, and remaining message bytes before returning
-       `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads, CLR-UDT TVP
-       columns, column reordering, omitted defaulted cells, empty optional names →
-       `UnsupportedByMock`, zero client violations) against truncated/bad-header metadata/values
-       and malformed tails (`Protocol`, client violation recorded) across primary requests,
-       trailing batches, BulkLoad, SMP, and non-SMP paths.
+       flag bit, inner header format, optional-name rule, container column-type allowlist (auditing
+       every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
+       permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
+       `BulkLoad`), and per-base-type payload width (including `DECIMAL`/`NUMERIC` precision vs
+       storage width and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
+       `sql_variant`), validate full metadata, value framing, and remaining message bytes before
+       returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
+       CLR-UDT and legacy-LOB TVP columns, column reordering, omitted defaulted cells, empty
+       optional names → `UnsupportedByMock`, zero client violations) against truncated/bad-header
+       metadata/values, width mismatches, and malformed tails (`Protocol`, client violation
+       recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
        0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,

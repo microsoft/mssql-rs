@@ -4496,6 +4496,14 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             ],
         ),
         (
+            "TVPTYPE (0xF3) with IMAGE (0x22) column and LONGLEN row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x22, 16, 0, 0, 0, 0,
+                0x00, 0x01, 2, 0, 0, 0, 0xAA, 0xBB, 0x00,
+            ],
+        ),
+        (
             "valid two-RPC batch after BatchFlag (0xFF)",
             "BatchFlag",
             vec![0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
@@ -5317,7 +5325,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 32] = [
+    let malformed: [(&str, Vec<u8>); 34] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5439,6 +5447,20 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
                 0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN precision=10 with 5-byte payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
+                0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT BIGBINARY(4) unpadded 2-byte payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 6, 0, 0,
+                0, 0xAD, 2, 4, 0, 0xAA, 0xBB, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (

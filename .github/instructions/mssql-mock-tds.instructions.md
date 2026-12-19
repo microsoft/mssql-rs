@@ -174,18 +174,19 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
   when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
   LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP` — including
-  CLR `UDT` TVP columns per `MS-TDS 2.2.5.5.2` / `2.2.5.5.3.1` / `2.2.5.5.3.3` with
-  `UDT_INFO_IN_RPC` and `PLP` cells — or `VECTOR` parameters, keeping path-specific forbidden types
-  like `UDTTYPE`/`TVPTYPE` on `BulkLoad` as client violations), derive container column-type
-  allowlists strictly from each spec's explicit prohibition list, validate full metadata/value
-  framing first, reject valid unimplemented constructs with a dedicated mock-limitation error that
-  closes cleanly without recording a client protocol violation, and document the gap in
-  `mssql-mock-tds/README.md` under `Current limitations`. Ask whether a validator rejects a
-  spec-valid unimplemented type, container column type (such as CLR `UDT` inside a TVP), or an
-  optional bracketed grammar clause as a client violation, and
-  test valid payloads for every request variant (including omitted optional clauses), spec-valid
-  unimplemented types (including CLR `UDT` TVP columns) asserting zero client violations,
-  truncated/partial optional clauses,
+  every type not explicitly prohibited by `MS-TDS 2.2.5.5.3.3`, such as CLR `UDT` with
+  `UDT_INFO_IN_RPC` + `PLP` cells and `IMAGE`/`TEXT`/`NTEXT` with `TYPE_INFO` + `TYPE_VARBYTE` —
+  or `VECTOR` parameters, keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
+  `BulkLoad` as client violations), audit every type ID in the spec table 1:1 against the spec's
+  explicit prohibition list (never excluding a type family merely because one client rewrites it),
+  validate full metadata/value framing first, reject valid unimplemented constructs with a
+  dedicated mock-limitation error that closes cleanly without recording a client protocol
+  violation, and document the gap in `mssql-mock-tds/README.md` under `Current limitations`. Ask
+  whether a validator rejects any type absent from the spec's explicit prohibition list (such as
+  CLR `UDT` or `IMAGE`/`TEXT`/`NTEXT` inside a TVP) or an optional bracketed grammar clause as a
+  client violation, and test valid payloads for every request variant (including omitted optional
+  clauses), spec-valid unimplemented types (including CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` TVP
+  columns) asserting zero client violations, truncated/partial optional clauses,
   invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
   and trailing bytes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
@@ -313,7 +314,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   reference client still holds request kind constant at plain `SQL_BATCH` queries instead of
   exercising the new dispatch surface, and add end-to-end reference scenarios across both non-MARS
   and MARS (plaintext and TLS) asserting both client-visible results and server-recorded wire
-  telemetry (`rpc_calls`, headers, and empty `protocol_violations`).
+  telemetry (`rpc_calls`, headers, and empty `protocol_violations`), then grep and update every
+  pipeline comment, README, and design doc summarizing that reference suite's scope in the same
+  change.
 
 ## Validation
 

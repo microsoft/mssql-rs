@@ -534,10 +534,10 @@ fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .ok_or_else(|| rpc_error("Truncated US_VARCHAR payload"))
 }
 
-fn read_long_lob(
+fn parse_long_lob_meta(
     after_type: &[u8],
     collation_bytes: usize,
-) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+) -> Result<(u32, &[u8]), ProtocolError> {
     let max_len_bytes: [u8; 4] = after_type
         .get(..4)
         .ok_or_else(|| rpc_error("Truncated legacy LOB max length"))?
@@ -549,9 +549,13 @@ fn read_long_lob(
             "Invalid legacy LOB max length: {max_len}"
         )));
     }
-    let data = after_type
+    let rest = after_type
         .get(4 + collation_bytes..)
         .ok_or_else(|| rpc_error("Truncated legacy LOB header"))?;
+    Ok((max_len, rest))
+}
+
+fn read_long_lob_value(max_len: u32, data: &[u8]) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
     let len_bytes: [u8; 4] = data
         .get(..4)
         .ok_or_else(|| rpc_error("Truncated legacy LOB value length"))?
@@ -574,8 +578,17 @@ fn read_long_lob(
     Ok((Some(bytes), &rest[len..]))
 }
 
+fn read_long_lob(
+    after_type: &[u8],
+    collation_bytes: usize,
+) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+    let (max_len, data) = parse_long_lob_meta(after_type, collation_bytes)?;
+    read_long_lob_value(max_len, data)
+}
+
 /// Parsed `TYPE_INFO` (`MS-TDS 2.2.5.4`) shared between RPC parameters
-/// (`MS-TDS 2.2.6.6`) and `BulkLoadBCP` columns (`MS-TDS 2.2.6.8`).
+/// (`MS-TDS 2.2.6.6`), TVP columns (`MS-TDS 2.2.5.5.3.1`), and `BulkLoadBCP`
+/// columns (`MS-TDS 2.2.6.8`).
 #[derive(Clone, Copy)]
 enum TdsTypeSpec {
     Fixed(usize),
@@ -587,6 +600,7 @@ enum TdsTypeSpec {
     DecimalN(u8),
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
+    LongLob { max_len: u32, unicode: bool },
     UnsupportedSsVariant(u32),
     UnsupportedVector { max_len: u16, scale: u8 },
     UnsupportedBcpLob { type_id: u8, max_len: u32 },
@@ -603,9 +617,23 @@ impl TdsTypeSpec {
     }
 }
 
-/// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2`): 4-byte total
-/// length (`0` = NULL; otherwise `2..=max_len` bytes starting with `base_type`,
-/// `prop_len`, base-type properties, and exact permitted base-type value bytes).
+/// Minimum TDS `DECIMALN`/`NUMERICN` wire byte width (`1` sign byte +
+/// `4`/`8`/`12`/`16` magnitude bytes) required for `precision` (`1..=38`,
+/// `MS-TDS 2.2.5.4.2`).
+fn min_decimal_byte_len(precision: u8) -> Option<u8> {
+    match precision {
+        1..=9 => Some(5),
+        10..=19 => Some(9),
+        20..=28 => Some(13),
+        29..=38 => Some(17),
+        _ => None,
+    }
+}
+
+/// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2` / `2.2.5.5.4`):
+/// 4-byte total length (`0` = NULL; otherwise `2..=max_len` bytes starting with
+/// `base_type`, `prop_len`, base-type properties, and exact permitted base-type
+/// value bytes).
 fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
     let &[b0, b1, b2, b3, ref rest @ ..] = data else {
         return Err(rpc_error("Truncated SQL_VARIANT length"));
@@ -663,17 +691,24 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
         }
         DECIMALN | NUMERICN => {
             prop_len == 2
-                && (1..=38).contains(&props[0])
-                && props[1] <= props[0]
-                && matches!(data_len, 5 | 9 | 13 | 17)
-                && matches!(val_bytes[0], 0x00 | 0x01)
+                && min_decimal_byte_len(props[0]).is_some_and(|min_len| {
+                    props[1] <= props[0]
+                        && (data_len == usize::from(min_len) || data_len == 17)
+                        && matches!(val_bytes[0], 0x00 | 0x01)
+                })
         }
         BIGVARBINARY | BIGBINARY => {
             if prop_len != 2 {
                 false
             } else {
                 let max_bytes = u16::from_le_bytes([props[0], props[1]]);
-                max_bytes <= MAX_BOUNDED_STRING_BYTES && data_len <= usize::from(max_bytes)
+                let fixed = base_type == BIGBINARY;
+                max_bytes <= MAX_BOUNDED_STRING_BYTES
+                    && if fixed {
+                        max_bytes > 0 && data_len == usize::from(max_bytes)
+                    } else {
+                        data_len <= usize::from(max_bytes)
+                    }
             }
         }
         BIGVARCHAR | BIGCHAR | NVARCHAR | NCHAR => {
@@ -681,10 +716,15 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
                 false
             } else {
                 let unicode = matches!(base_type, NVARCHAR | NCHAR);
+                let fixed = matches!(base_type, BIGCHAR | NCHAR);
                 let max_bytes = u16::from_le_bytes([props[5], props[6]]);
                 max_bytes <= MAX_BOUNDED_STRING_BYTES
                     && (!unicode || (max_bytes.is_multiple_of(2) && data_len.is_multiple_of(2)))
-                    && data_len <= usize::from(max_bytes)
+                    && if fixed {
+                        max_bytes > 0 && data_len == usize::from(max_bytes)
+                    } else {
+                        data_len <= usize::from(max_bytes)
+                    }
             }
         }
         _ => false,
@@ -839,49 +879,47 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             ));
         }
         let col_type = head[6];
-        let (spec, after_type) = if col_type == UDT {
-            // MS-TDS 2.2.5.5.2 / 2.2.5.5.3.1: CLR UDT columns in RPC TVPs carry
-            // UDT_INFO_IN_RPC (DB_NAME, SCHEMA_NAME, TYPE_NAME as B_VARCHAR; parts
-            // may be empty when server TVP metadata supplies the column type) and
-            // PLP row cells. Kept out of `parse_type_spec` so BulkLoad still rejects
-            // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.8).
-            let after_db = read_b_varchar(&rest[7..])?;
-            let after_schema = read_b_varchar(after_db)?;
-            let after_name = read_b_varchar(after_schema)?;
-            (TdsTypeSpec::Plp { unicode: false }, after_name)
-        } else {
-            // MS-TDS 2.2.5.5.3.3: TVP columns disallow legacy fixed/non-nullable TDS
-            // types (requiring their *N / Big* replacements), NULLTYPE, legacy LOBs,
-            // and nested TVPs.
-            if !matches!(
-                col_type,
-                INTN | BITN
-                    | FLTN
-                    | MONEYN
-                    | DATETIMN
-                    | GUID
-                    | DATEN
-                    | TIMEN
-                    | DATETIME2N
-                    | DATETIMEOFFSETN
-                    | DECIMALN
-                    | NUMERICN
-                    | BIGVARBINARY
-                    | BIGBINARY
-                    | BIGVARCHAR
-                    | BIGCHAR
-                    | NVARCHAR
-                    | NCHAR
-                    | XML
-                    | JSON
-                    | SSVARIANT
-                    | VECTOR
-            ) {
+        let (spec, after_type) = match col_type {
+            UDT => {
+                // MS-TDS 2.2.5.5.2 / 2.2.5.5.3.1: CLR UDT columns in RPC TVPs carry
+                // UDT_INFO_IN_RPC (DB_NAME, SCHEMA_NAME, TYPE_NAME as B_VARCHAR; parts
+                // may be empty when server TVP metadata supplies the column type) and
+                // PLP row cells. Kept out of `parse_type_spec` so BulkLoad still rejects
+                // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.8).
+                let after_db = read_b_varchar(&rest[7..])?;
+                let after_schema = read_b_varchar(after_db)?;
+                let after_name = read_b_varchar(after_schema)?;
+                (TdsTypeSpec::Plp { unicode: false }, after_name)
+            }
+            IMAGE | TEXT | NTEXT => {
+                // MS-TDS 2.2.5.5.3.3 does not prohibit IMAGE/TEXT/NTEXT in TVPs;
+                // TVP_COLMETADATA uses TYPE_INFO (4-byte max_len <= 2 GB + 5-byte
+                // collation for TEXT/NTEXT, no TableName per 2.2.5.5.3.1) and
+                // TVP_ROW uses TYPE_VARBYTE (4-byte LONGLEN / 0xFFFFFFFF NULL per
+                // 2.2.5.6), distinct from BulkLoadBCP's TableName + TEXTPTR form.
+                let collation = if col_type == IMAGE { 0 } else { 5 };
+                let (max_len, after_meta) = parse_long_lob_meta(&rest[7..], collation)?;
+                (
+                    TdsTypeSpec::LongLob {
+                        max_len,
+                        unicode: col_type == NTEXT,
+                    },
+                    after_meta,
+                )
+            }
+            // MS-TDS 2.2.5.5.3.3: TVP columns prohibit only the 17 legacy fixed /
+            // non-nullable TDS types (requiring their *N / Big* replacements),
+            // NULLTYPE (0x1F), and nested TVPTYPE (0xF3).
+            INTN | BITN | FLTN | MONEYN | DATETIMN | GUID | DATEN | TIMEN | DATETIME2N
+            | DATETIMEOFFSETN | DECIMALN | NUMERICN | BIGVARBINARY | BIGBINARY | BIGVARCHAR
+            | BIGCHAR | NVARCHAR | NCHAR | XML | JSON | SSVARIANT | VECTOR => {
+                parse_type_spec(col_type, &rest[7..])?
+            }
+            other => {
                 return Err(rpc_error(format!(
-                    "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
+                    "TDS type 0x{other:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
                 )));
             }
-            parse_type_spec(col_type, &rest[7..])?
         };
         // MS-TDS 2.2.5.5.3.1: ColName MUST be a zero-length string in the TVP.
         rest = read_empty_b_varchar(after_type, "TVP ColName")?;
@@ -1075,10 +1113,12 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             let &[max_len, precision, scale, ref next @ ..] = rest else {
                 return Err(rpc_error("Truncated DECIMALN/NUMERICN metadata"));
             };
-            if !matches!(max_len, 5 | 9 | 13 | 17)
-                || !(1..=38).contains(&precision)
-                || scale > precision
-            {
+            let Some(min_len) = min_decimal_byte_len(precision) else {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
+                )));
+            };
+            if !matches!(max_len, 5 | 9 | 13 | 17) || max_len < min_len || scale > precision {
                 return Err(rpc_error(format!(
                     "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
                 )));
@@ -1324,6 +1364,13 @@ fn read_typed_value(
             } else {
                 Ok((RpcParamValue::Other, skip_plp_bytes(data)?))
             }
+        }
+        TdsTypeSpec::LongLob { max_len, unicode } => {
+            let (bytes, rest) = read_long_lob_value(max_len, data)?;
+            if unicode && let Some(bytes) = bytes {
+                validate_utf16le_alignment(bytes.len())?;
+            }
+            Ok((RpcParamValue::Other, rest))
         }
         TdsTypeSpec::UnsupportedSsVariant(max_len) => {
             Ok((RpcParamValue::Other, skip_ssvariant_value(max_len, data)?))
@@ -3022,14 +3069,55 @@ mod tests {
             (
                 "SSVARIANT DECIMALN invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
                 vec![
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x02, 1, 0, 0, 0,
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0,
                 ],
             ),
             (
                 "SSVARIANT NUMERICN invalid sign byte 0xFF (MS-TDS 2.2.5.4.2)",
                 vec![
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 10, 2, 0xFF, 1, 0, 0, 0,
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0xFF, 1, 0, 0, 0,
                 ],
+            ),
+            (
+                "SSVARIANT DECIMALN precision=10 with 5-byte payload (too narrow for precision)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT NUMERICN precision=5 with 9-byte payload (invalid width for precision)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, 0x6C, 2, 5, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT BIGBINARY(4) unpadded 2-byte payload (fixed width requires data_len == max_bytes)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 6, 0, 0, 0, BIGBINARY, 2, 4, 0, 0xAA, 0xBB,
+                ],
+            ),
+            (
+                "SSVARIANT BIGBINARY(0) zero max_bytes",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 4, 0, 0, 0, BIGBINARY, 2, 0, 0],
+            ),
+            (
+                "SSVARIANT BIGCHAR(4) unpadded 2-byte payload",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, BIGCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', b'b',
+                ],
+            ),
+            (
+                "SSVARIANT NCHAR(4) unpadded 2-byte payload",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, NCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 8, 0, b'a', 0,
+                ],
+            ),
+            (
+                "DECIMALN non-variant max_len=5 too narrow for precision=38",
+                vec![0, 0, 0x6A, 5, 38, 0, 5, 0x01, 1, 0, 0, 0],
             ),
             (
                 "DECIMALN non-variant invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
@@ -3139,6 +3227,49 @@ mod tests {
                 ],
             ),
             (
+                "TVP IMAGE (0x22) max_len exceeding 2GB limit (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 0x00, 0x00, 0x00,
+                    0x80, // max_len = 0x80000000
+                    0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP TEXT (0x23) truncated collation (MS-TDS 2.2.5.6)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, TEXT, 16, 0, 0, 0, 0x09,
+                    0x04, // truncated collation
+                ],
+            ),
+            (
+                "TVP NTEXT (0x63) odd byte length in row cell (UTF-16LE)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, NTEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34,
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 3, 0, 0, 0, b'a', 0, b'b', // odd 3-byte NTEXT value
+                    0x00,
+                ],
+            ),
+            (
+                "TVP IMAGE (0x22) row payload exceeding max_len",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 2, 0, 0, 0,    // max_len = 2
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 3, 0, 0, 0, 1, 2, 3, // len = 3 > max_len = 2
+                    0x00,
+                ],
+            ),
+            (
                 "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
@@ -3217,6 +3348,45 @@ mod tests {
                 "0x62",
                 vec![
                     0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0x01, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid DECIMALN precision=28 with 17-byte SqlClient layout",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 21, 0, 0, 0, 0x6A, 2, 28, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid BIGBINARY(4) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 8, 0, 0, 0, BIGBINARY, 2, 4, 0, 1, 2, 3, 4,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid BIGCHAR(4) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, BIGCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', b' ', b' ', b' ',
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid NCHAR(2) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, NCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', 0, b' ', 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid empty BIGVARCHAR (max_bytes=0, data_len=0)",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, BIGVARCHAR, 7, 0x09, 0x04, 0xD0,
+                    0x00, 0x34, 0, 0,
                 ],
             ),
             (
@@ -3307,6 +3477,26 @@ mod tests {
                     0,    // ColName = ""
                     0x00, // end optional metadata
                     0x01, // TVP_ROW (cell omitted because fDefault is set)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) IMAGE (0x22), TEXT (0x23), and NTEXT (0x63) columns with value and NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    3, 0, // col_count = 3
+                    // col 1: IMAGE max_len=16
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 16, 0, 0, 0, 0,
+                    // col 2: TEXT max_len=16 + collation
+                    0, 0, 0, 0, 0x01, 0x00, TEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34, 0,
+                    // col 3: NTEXT max_len=16 + collation
+                    0, 0, 0, 0, 0x01, 0x00, NTEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34, 0,
+                    0x00, // end optional metadata
+                    // row 1: IMAGE [0xAA, 0xBB], TEXT "hi", NTEXT "a" (UTF-16LE)
+                    0x01, 2, 0, 0, 0, 0xAA, 0xBB, 2, 0, 0, 0, b'h', b'i', 2, 0, 0, 0, b'a', 0,
+                    // row 2: CHARBIN_NULL (0xFFFFFFFF) for all three
+                    0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
                     0x00, // end rows
                 ],
             ),
