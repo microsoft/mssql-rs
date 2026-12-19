@@ -386,7 +386,7 @@ steps:
 
 # Coverage is not published to the ADO coverage tab from this job. The Linux
 # Rust workspace Cobertura report is published as a per-OS artifact; the
-# Coverage stage merges the Windows/Linux/macOS Rust reports with the
+# Coverage stage merges the Windows and Linux Rust reports with the
 # mssql-py-core Python report and publishes the single combined report to the
 # ADO coverage tab, because ADO does not merge coverage across stages/jobs.
 - ${{ if eq(parameters.collectRustCoverage, true) }}:

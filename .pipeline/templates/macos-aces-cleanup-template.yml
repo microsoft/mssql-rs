@@ -1,0 +1,7 @@
+steps:
+  - script: bash .pipeline/scripts/prepare-macos-aces.sh --restore-openssl
+    displayName: Restore ACES Homebrew OpenSSL link
+    condition: always()
+    workingDirectory: '$(Build.SourcesDirectory)'
+    env:
+      AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)

@@ -4882,9 +4882,11 @@ mod tests {
 
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(status, SQL_ROW_SUCCESS);
+        // The four full 8 KiB reads always go through the runtime. Each value's
+        // last read is buffered only if the relay's next packet has arrived.
         let (buffered, runtime) = plp_reads();
         assert!(
-            buffered > 0 && runtime > 0,
+            runtime >= 4 && buffered + runtime == 6,
             "{buffered} buffered, {runtime} runtime"
         );
         assert_eq!((id, tail), (7, 42));
@@ -4897,7 +4899,18 @@ mod tests {
 
     #[test]
     fn bound_plp_truncation_reports_01004_and_the_full_length_on_both_paths() {
-        for (units, through_runtime) in [(10, false), (12_000, true)] {
+        // A full 8 KiB read spans a chunk header, so it never fits the
+        // two-packet read buffer and goes through the runtime; only a value's
+        // shorter last read can be buffered. At 10 units that is the only read.
+        // At 4,098 units the truncating read pulls in the final packet, which
+        // also holds the last four bytes and the terminator. At 12,000 units
+        // the last read is buffered only if the relay's final packet has
+        // already arrived, which the test does not control.
+        for (units, reads) in [
+            (10, &[(1, 0)][..]),
+            (4_098, &[(1, 1)]),
+            (12_000, &[(1, 2), (0, 3)]),
+        ] {
             let text = text_cycle(units);
             let (mut id, mut tail) = (0_i32, 0_i32);
             let mut wide = [0xcccc_u16; 5];
@@ -4920,9 +4933,8 @@ mod tests {
             assert_eq!(rc, SQL_SUCCESS_WITH_INFO, "{units} units");
             assert_eq!(last_state(&h), SQLSTATE_01004);
             assert_eq!(status, SQL_ROW_SUCCESS_WITH_INFO);
-            let (buffered, runtime) = plp_reads();
-            assert!(buffered > 0, "{units} units");
-            assert_eq!(runtime > 0, through_runtime, "{units} units");
+            let actual = plp_reads();
+            assert!(reads.contains(&actual), "{units} units: {actual:?}");
             assert_eq!((id, tail), (7, 42), "the rest of the value was drained");
             assert_eq!(lengths, [4, units as SqlLen * 2, 4]);
             assert_eq!(wide, [0x61, 0x62, 0x63, 0, 0xcccc]);
