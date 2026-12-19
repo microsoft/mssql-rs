@@ -4,7 +4,13 @@
 //! Session Multiplex Protocol (`[MC-SMP]`) transport layer for MARS.
 
 pub(crate) mod header;
+// Dark-launched for upcoming W0-8 (`smp::driver`) and W1-1 (`smp::multiplexer`) slices (#953).
+#[allow(dead_code)]
+pub(crate) mod io;
 pub(crate) mod session;
+// Dark-launched for upcoming W0-8 (`smp::driver`) and W1-1 (`smp::multiplexer`) slices (#953).
+#[allow(dead_code)]
+pub(crate) mod shared;
 
 #[allow(unused_imports)]
 pub(crate) use header::{
