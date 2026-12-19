@@ -14,16 +14,24 @@
 //! the tracing section of `mssql-odbc/docs/driver-guide.md` (AB#48091).
 
 use chrono::Utc;
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{OpenOptions, create_dir_all, remove_file};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
-use tracing::{Event, Subscriber};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::Interest;
+use tracing::{Event, Metadata, Subscriber};
+use tracing_core::span::Current;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
 
 static INIT_TRACING: Once = Once::new();
 static TRACE_FILE_WRITER: Mutex<Option<Weak<TraceFileWriter>>> = Mutex::new(None);
@@ -37,6 +45,242 @@ const LOG_FILE_PREFIX: &str = "mssql_tds_trace";
 const MAX_FILENAME_ATTEMPTS: u32 = 100;
 const DEFAULT_MAX_FILE_SIZE_MB: u64 = 100;
 const MAX_FILE_SIZE_MB: u64 = 1024;
+
+const REGISTRY_ARMED: u8 = 1;
+const SPAN_ARMED: u8 = 2;
+const EVENT_ARMED: u8 = 4;
+const TORN_DOWN: u8 = 8;
+const DRAINING: u8 = 16;
+
+thread_local! {
+    // No destructor, so it stays readable after the thread's other
+    // thread-locals have been destroyed.
+    static TEARDOWN_STATE: Cell<u8> = const { Cell::new(0) };
+    static TRACE_THREAD_ID: Cell<u64> = const { Cell::new(0) };
+    static REGISTRY_SENTINEL: RegistrySentinel =
+        const { RegistrySentinel(RefCell::new(Vec::new())) };
+    static SPAN_SENTINEL: TeardownSentinel = const { TeardownSentinel };
+    static EVENT_SENTINEL: TeardownSentinel = const { TeardownSentinel };
+}
+
+static NEXT_TRACE_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Numbers the thread in trace lines. std's `thread::current` panics once the
+/// thread's handle is destroyed, and a thread's first trace can come after
+/// that with no sentinel fired: from an `atexit` handler on macOS, whose
+/// `exit` destroys the thread's thread-locals first, or from a pthread-key
+/// destructor that runs after std's cleanup key (AB#50473).
+fn trace_thread_id() -> u64 {
+    let id = TRACE_THREAD_ID.get();
+    if id != 0 {
+        return id;
+    }
+    let id = NEXT_TRACE_THREAD_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    TRACE_THREAD_ID.set(id);
+    id
+}
+
+/// Allocating an id here registers the `thread_local` crate's per-thread id
+/// destructor, which the span registry's span stack and the filter's span
+/// scope share, before the registry sentinel.
+static THREAD_ID_PROBE: thread_local::ThreadLocal<()> = thread_local::ThreadLocal::new();
+
+/// Marks the thread torn down when its thread-local destructors reach it.
+/// Destructors run in reverse registration order (glibc `__call_tls_dtors`,
+/// and std's own destructor list elsewhere), so a sentinel registered after
+/// the thread-locals a path uses is destroyed before any of them. A key is
+/// registered once per thread, so each subscriber thread-local is covered by
+/// a sentinel armed right after the path that first registers it.
+struct TeardownSentinel;
+
+impl Drop for TeardownSentinel {
+    fn drop(&mut self) {
+        TEARDOWN_STATE.set(TEARDOWN_STATE.get() | TORN_DOWN);
+    }
+}
+
+/// Also records the spans entered on the thread, innermost last. A span can
+/// stay entered past the sentinels, held by a thread-local destroyed after
+/// them, and its exit is then dropped. The span stack and the filter's span
+/// scope are `thread_local` storage that passes, uncleared, to the next thread
+/// reusing the id, where a scope left behind enables events the filter
+/// excludes. So the destructor exits those spans while that storage is alive.
+struct RegistrySentinel(RefCell<Vec<Id>>);
+
+impl Drop for RegistrySentinel {
+    fn drop(&mut self) {
+        let entered = std::mem::take(self.0.get_mut());
+        if !entered.is_empty() {
+            TEARDOWN_STATE.set(TEARDOWN_STATE.get() | DRAINING);
+            // The gate is only installed as the global default.
+            crate::report_guarded(|| {
+                tracing::dispatcher::get_default(|dispatch| {
+                    for id in entered.iter().rev() {
+                        dispatch.exit(id);
+                    }
+                });
+            });
+        }
+        TEARDOWN_STATE.set((TEARDOWN_STATE.get() & !DRAINING) | TORN_DOWN);
+    }
+}
+
+/// Whether tracing may touch this thread's thread-locals. A host can call the
+/// driver after they are destroyed — `exit` on glibc and macOS destroys them
+/// before the `atexit` handlers and static destructors that free a host's ENV
+/// — and the subscriber's own thread-locals then panic on access (AB#50473).
+pub(crate) fn thread_can_trace() -> bool {
+    TEARDOWN_STATE.get() & TORN_DOWN == 0
+}
+
+/// Registers `sentinel` once per thread, after `register_first` has registered
+/// the thread-locals it covers.
+fn arm_sentinel<T: 'static>(
+    armed: u8,
+    sentinel: &'static std::thread::LocalKey<T>,
+    register_first: impl FnOnce(),
+) {
+    if TEARDOWN_STATE.get() & (armed | TORN_DOWN) == 0 {
+        register_first();
+        if sentinel.try_with(|_| ()).is_ok() {
+            TEARDOWN_STATE.set(TEARDOWN_STATE.get() | armed);
+        }
+    }
+}
+
+fn arm_registry_sentinel() {
+    arm_sentinel(REGISTRY_ARMED, &REGISTRY_SENTINEL, || {
+        let _ = THREAD_ID_PROBE.get_or_default();
+    });
+}
+
+/// Covers the span store's per-thread registration (`sharded-slab`), made by
+/// the first span created or closed on the thread.
+fn arm_span_sentinel() {
+    arm_sentinel(SPAN_ARMED, &SPAN_SENTINEL, || ());
+}
+
+/// Covers the fmt layer's buffer, which the formatter runs inside.
+fn arm_event_sentinel() {
+    arm_sentinel(EVENT_ARMED, &EVENT_SENTINEL, || ());
+}
+
+/// Outermost subscriber: drops spans and events on a thread that can no
+/// longer trace, before any layer touches its thread-local state. Callsites
+/// the filter enables become `sometimes`, so each use asks `enabled`; disabled
+/// callsites stay `never` and cost nothing.
+struct ThreadTeardownGate<S>(S);
+
+impl<S: Subscriber> Subscriber for ThreadTeardownGate<S> {
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        self.0.on_register_dispatch(subscriber);
+    }
+
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        let interest = self.0.register_callsite(metadata);
+        if interest.is_never() {
+            interest
+        } else {
+            Interest::sometimes()
+        }
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        if !thread_can_trace() {
+            return false;
+        }
+        arm_registry_sentinel();
+        self.0.enabled(metadata)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.0.max_level_hint()
+    }
+
+    fn new_span(&self, span: &Attributes<'_>) -> Id {
+        let id = self.0.new_span(span);
+        arm_span_sentinel();
+        id
+    }
+
+    fn record(&self, span: &Id, values: &Record<'_>) {
+        self.0.record(span, values);
+    }
+
+    fn record_follows_from(&self, span: &Id, follows: &Id) {
+        self.0.record_follows_from(span, follows);
+    }
+
+    fn event_enabled(&self, event: &Event<'_>) -> bool {
+        self.0.event_enabled(event)
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        self.0.event(event);
+    }
+
+    // A span created while the thread could trace may still be entered or
+    // exited afterwards, for example when a stored span is dropped during
+    // late cleanup; the registry's span stack is one of the destroyed locals.
+    // An exit whose enter was tracked is forwarded while the registry sentinel
+    // is alive, since the span stack and filter scope it unwinds outlive that
+    // sentinel. Deferring it would let the span close first, after which the
+    // filter no longer recognizes it and leaves its scope behind. The registry
+    // sentinel exits spans still entered when it is destroyed.
+    fn enter(&self, span: &Id) {
+        if thread_can_trace() {
+            arm_registry_sentinel();
+            let _ =
+                REGISTRY_SENTINEL.try_with(|sentinel| sentinel.0.borrow_mut().push(span.clone()));
+            self.0.enter(span);
+        }
+    }
+
+    fn exit(&self, span: &Id) {
+        let can_trace = thread_can_trace();
+        if can_trace {
+            arm_registry_sentinel();
+        }
+        let tracked = TEARDOWN_STATE.get() & REGISTRY_ARMED != 0
+            && REGISTRY_SENTINEL
+                .try_with(|sentinel| {
+                    let mut entered = sentinel.0.borrow_mut();
+                    entered
+                        .iter()
+                        .rposition(|id| id == span)
+                        .map(|index| entered.remove(index))
+                        .is_some()
+                })
+                .unwrap_or(false);
+        if can_trace || tracked || TEARDOWN_STATE.get() & DRAINING != 0 {
+            self.0.exit(span);
+        }
+    }
+
+    fn clone_span(&self, id: &Id) -> Id {
+        self.0.clone_span(id)
+    }
+
+    fn try_close(&self, id: Id) -> bool {
+        let closed = self.0.try_close(id);
+        if closed {
+            arm_span_sentinel();
+        }
+        closed
+    }
+
+    fn current_span(&self) -> Current {
+        self.0.current_span()
+    }
+
+    unsafe fn downcast_raw(&self, id: TypeId) -> Option<*const ()> {
+        if id == TypeId::of::<Self>() {
+            Some(std::ptr::from_ref(self).cast())
+        } else {
+            unsafe { self.0.downcast_raw(id) }
+        }
+    }
+}
 
 struct LogFormatter;
 
@@ -52,16 +296,13 @@ where
         event: &Event<'_>,
     ) -> fmt::Result {
         let timestamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let thread_id = format!("{:?}", std::thread::current().id());
-        let thread_id = thread_id
-            .strip_prefix("ThreadId(")
-            .and_then(|value| value.strip_suffix(')'))
-            .unwrap_or("unknown");
+        arm_event_sentinel();
         let metadata = event.metadata();
 
         write!(
             writer,
-            "{timestamp}, {thread_id}, {}, {}, ",
+            "{timestamp}, {}, {}, {}, ",
+            trace_thread_id(),
             metadata.level(),
             metadata.target()
         )?;
@@ -414,14 +655,24 @@ fn trace_filter() -> EnvFilter {
     })
 }
 
+fn install_subscriber<W>(filter: EnvFilter, writer: W) -> Result<(), String>
+where
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    ThreadTeardownGate(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .event_format(LogFormatter)
+            .finish(),
+    )
+    .try_init()
+    .map_err(|error| format!("could not install tracing subscriber: {error}"))
+}
+
 fn init_stderr_tracing() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .with_env_filter(trace_filter())
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .event_format(LogFormatter)
-        .try_init()
-        .map_err(|error| format!("could not install tracing subscriber: {error}"))
+    install_subscriber(trace_filter(), std::io::stderr)
 }
 
 fn init_file_tracing(dir: OsString) -> Result<(), String> {
@@ -446,15 +697,11 @@ fn init_file_tracing(dir: OsString) -> Result<(), String> {
         max_file_size_mb * 1024 * 1024,
     ));
 
-    let init_result = tracing_subscriber::fmt()
-        .with_env_filter(trace_filter())
-        .with_ansi(false)
-        .with_writer(SharedTraceFileWriter(Arc::clone(&writer)))
-        .event_format(LogFormatter)
-        .try_init();
+    let init_result =
+        install_subscriber(trace_filter(), SharedTraceFileWriter(Arc::clone(&writer)));
     if let Err(error) = init_result {
         let _ = remove_file(&log_path);
-        return Err(format!("could not install tracing subscriber: {error}"));
+        return Err(error);
     }
     *TRACE_FILE_WRITER
         .lock()
@@ -1114,6 +1361,17 @@ mod tests {
         assert!(fields[4].contains("operation_id=42"));
         assert!(!output.contains("sql_command"));
         assert!(!output.contains("SECRET_SQL_LITERAL"));
+    }
+
+    #[test]
+    fn each_thread_keeps_its_own_trace_thread_number() {
+        let id = trace_thread_id();
+        assert_eq!(trace_thread_id(), id);
+        let other = std::thread::spawn(|| (trace_thread_id(), trace_thread_id()))
+            .join()
+            .unwrap();
+        assert_eq!(other.0, other.1);
+        assert_ne!(other.0, id);
     }
 
     fn capture_correlation(work: impl FnOnce()) -> String {
@@ -1777,6 +2035,682 @@ mod tests {
         ] {
             assert!(output.lines().any(|line| line.contains(marker)
                 && line.contains(&format!("cid={} ", id.to_string().to_uppercase()))));
+        }
+    }
+
+    /// A sink that panics while logging a call's return must not change the
+    /// call's result, on the call whose `init_tracing` enables tracing as well
+    /// as on later traced calls. The first leg needs tracing disabled at entry,
+    /// so each body kind runs in a fresh child process.
+    #[test]
+    fn a_panicking_trace_sink_keeps_the_entry_point_result() {
+        use crate::api::odbc_types::{SQL_ERROR, SQL_SUCCESS};
+        use crate::test_support::TestHandles;
+
+        const CHILD: &str = "MSSQLODBC_SINK_PANIC_BODY";
+        const TEST_NAME: &str =
+            "tracing_init::tests::a_panicking_trace_sink_keeps_the_entry_point_result";
+        let Some(body) = std::env::var_os(CHILD) else {
+            for body in ["success", "panic"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME])
+                    .env(CHILD, body)
+                    .env_remove(ENV_TRACE)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{body}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let panics = body == "panic";
+        let expected = if panics { SQL_ERROR } else { SQL_SUCCESS };
+
+        struct ReturnPanicWriter;
+
+        // The fmt layer keeps a failed event in its buffer, so only the
+        // newest line identifies the event being written.
+        impl Write for ReturnPanicWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let text = String::from_utf8_lossy(buf);
+                assert!(
+                    !text
+                        .lines()
+                        .next_back()
+                        .unwrap_or_default()
+                        .contains("returning")
+                );
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let h = TestHandles::with_env_dbc();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(|| ReturnPanicWriter)
+                .event_format(LogFormatter),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!mssql_tds::trace_context::enabled());
+            let first = crate::ffi_entry!("SinkPanic", h.dbc, tracing::debug!("sink entry"), {
+                mssql_tds::trace_context::enable();
+                if panics {
+                    panic!("body failed");
+                }
+                SQL_SUCCESS
+            });
+            assert_eq!(first, expected);
+            let traced = crate::ffi_entry!("SinkPanic", h.dbc, tracing::debug!("sink entry"), {
+                if panics {
+                    panic!("body failed");
+                }
+                SQL_SUCCESS
+            });
+            assert_eq!(traced, expected);
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+        });
+    }
+
+    struct LateHook(Option<Box<dyn FnOnce()>>);
+
+    impl Drop for LateHook {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.take() {
+                hook();
+            }
+        }
+    }
+
+    thread_local! {
+        static LATE_HOOK: std::cell::RefCell<LateHook> =
+            const { std::cell::RefCell::new(LateHook(None)) };
+    }
+
+    /// A step a thread takes before or after it registers [`LATE_HOOK`].
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// Creates and closes a span on the thread.
+        Create,
+        /// Enters and exits a span created on another thread.
+        Enter,
+        /// Drops one of two handles to a span created on another thread.
+        Release,
+        /// Drops the last handle to a span created on another thread.
+        Close,
+        /// Makes a traced driver call that logs an event.
+        Event,
+    }
+
+    /// Runs `before`, registers a thread-local whose destructor calls the
+    /// driver, then runs `after`. Destructors run in reverse registration
+    /// order, so the late calls run after every thread-local first registered
+    /// by `after` is destroyed and before any registered by `before` is. Returns
+    /// whether the late calls kept their results.
+    fn call_driver_during_thread_teardown(
+        dbc: usize,
+        before: &'static [Step],
+        after: &'static [Step],
+        traces: bool,
+    ) -> bool {
+        use crate::api::odbc_types::{SQL_ERROR, SQL_SUCCESS, SqlHandle};
+
+        let span = std::panic::AssertUnwindSafe(tracing::info_span!("stored_span"));
+        let closing = tracing::info_span!("closing_span");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // An unused `closing` comes back so its close does not register state
+        // on the thread after the hook.
+        let unused = std::thread::spawn(move || {
+            let dbc = dbc as SqlHandle;
+            let mut closing = Some(closing);
+            let mut run = |steps: &[Step]| {
+                for step in steps {
+                    match step {
+                        Step::Create => drop(tracing::info_span!("worker_span")),
+                        Step::Enter => drop(span.enter()),
+                        Step::Release => drop(tracing::Span::clone(&span)),
+                        Step::Close => drop(closing.take()),
+                        Step::Event => assert_eq!(
+                            crate::ffi_entry!(
+                                "LiveCall",
+                                dbc,
+                                tracing::debug!("live entry"),
+                                SQL_SUCCESS
+                            ),
+                            SQL_SUCCESS
+                        ),
+                    }
+                }
+            };
+            run(before);
+            LATE_HOOK.with(|_| ());
+            run(after);
+            LATE_HOOK.with(|hook| {
+                hook.borrow_mut().0 = Some(Box::new(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        assert_eq!(thread_can_trace(), traces);
+                        let late =
+                            crate::ffi_entry!("LateCall", dbc, tracing::warn!("late entry"), {
+                                let _entered = span.enter();
+                                let _late_span = tracing::info_span!("late_span").entered();
+                                tracing::error!("late body");
+                                SQL_SUCCESS
+                            });
+                        assert_eq!(late, SQL_SUCCESS);
+                        assert_eq!(
+                            crate::ffi_entry!(
+                                "LatePanic",
+                                dbc,
+                                tracing::debug!("panicking entry"),
+                                panic!("late panic")
+                            ),
+                            SQL_ERROR
+                        );
+                        drop(span);
+                    }));
+                    let _ = sender.send(outcome.is_ok());
+                }));
+            });
+            closing
+        })
+        .join()
+        .unwrap();
+        drop(unused);
+        receiver.recv().unwrap()
+    }
+
+    /// AB#50473: a driver call from a thread-local destructor keeps its result
+    /// wherever it falls among the subscriber's own thread-local destructors.
+    /// After the first case, each leaves a single sentinel to catch the
+    /// destroyed locals, or none when they are all still alive and the call is
+    /// traced. Only the global dispatcher survives thread teardown, so each
+    /// filter runs in a child process; the span directive makes the filter keep
+    /// a per-thread span scope.
+    #[test]
+    fn driver_calls_during_thread_teardown_keep_their_result() {
+        use crate::test_support::TestHandles;
+        use Step::{Close, Create, Enter, Event, Release};
+
+        const CHILD: &str = "MSSQLODBC_TEARDOWN_CALL_FILTER";
+        const TEST_NAME: &str =
+            "tracing_init::tests::driver_calls_during_thread_teardown_keep_their_result";
+        let Some(filter) = std::env::var_os(CHILD) else {
+            for filter in ["trace", "trace,[stored_span]=trace"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME])
+                    .env(CHILD, filter)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{filter}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        install_subscriber(EnvFilter::new(filter.to_str().unwrap()), move || {
+            TestWriter(Arc::clone(&sink))
+        })
+        .unwrap();
+        mssql_tds::trace_context::enable();
+        let h = TestHandles::with_env_dbc();
+        let cases: [(&[Step], &[Step], bool); 6] = [
+            (&[], &[Create, Enter, Event], false),
+            (&[], &[Enter], false),
+            (&[Enter, Release], &[Create], false),
+            (&[], &[Close], false),
+            (&[Create, Enter], &[Event], false),
+            (&[Create], &[Enter], true),
+        ];
+        for (before, after, traces) in cases {
+            assert!(
+                call_driver_during_thread_teardown(h.dbc as usize, before, after, traces),
+                "{before:?} / {after:?}"
+            );
+        }
+        drop(h);
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let count = |marker: &str| output.lines().filter(|line| line.contains(marker)).count();
+        assert_eq!(count("live entry"), 2, "{output}");
+        for late in ["late entry", "late body", "LatePanic: panic caught"] {
+            assert_eq!(count(late), 1, "{late}: {output}");
+        }
+    }
+
+    /// A span entered on a thread and held by a thread-local that is destroyed
+    /// during thread teardown must still leave the subscriber's span stacks.
+    /// The filter's per-thread span scope is not freed with the thread but
+    /// handed to the next thread that reuses its id, where a scope left behind
+    /// would enable events the filter excludes. Where the holder registers,
+    /// relative to the sentinels, sets which of them it outlives, so each
+    /// position runs in a child process and checks its place in the order.
+    #[test]
+    fn a_span_held_past_thread_teardown_leaves_no_span_scope() {
+        const CHILD: &str = "MSSQLODBC_HELD_SPAN_CHILD";
+        const TEST_NAME: &str =
+            "tracing_init::tests::a_span_held_past_thread_teardown_leaves_no_span_scope";
+        const REGISTRY_ALIVE: u8 = 1;
+        const SPAN_ALIVE: u8 = 2;
+        const EVENT_ALIVE: u8 = 4;
+        static HOLDER_SAW: AtomicU32 = AtomicU32::new(u32::MAX);
+        let Some(position) = std::env::var_os(CHILD) else {
+            for position in ["first", "after_registry", "after_span"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME])
+                    .env(CHILD, position)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{position}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let position = position.into_string().unwrap();
+        let expected_alive = match position.as_str() {
+            "first" => 0,
+            "after_registry" => REGISTRY_ALIVE,
+            "after_span" => REGISTRY_ALIVE | SPAN_ALIVE,
+            other => panic!("unknown holder position {other}"),
+        };
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        install_subscriber(EnvFilter::new("warn,[stored_span]=trace"), move || {
+            TestWriter(Arc::clone(&sink))
+        })
+        .unwrap();
+        std::thread::spawn(move || {
+            let register_holder = || LATE_HOOK.with(|_| ());
+            match position.as_str() {
+                "first" => register_holder(),
+                "after_registry" => {
+                    arm_registry_sentinel();
+                    register_holder();
+                }
+                _ => {}
+            }
+            let entered = tracing::info_span!("stored_span").entered();
+            if position == "after_span" {
+                register_holder();
+            }
+            tracing::trace!("inside the stored span");
+            LATE_HOOK.with(|hook| {
+                hook.borrow_mut().0 = Some(Box::new(move || {
+                    fn alive<T>(key: &'static std::thread::LocalKey<T>, bit: u8) -> u8 {
+                        if key.try_with(|_| ()).is_ok() { bit } else { 0 }
+                    }
+                    let saw = alive(&REGISTRY_SENTINEL, REGISTRY_ALIVE)
+                        | alive(&SPAN_SENTINEL, SPAN_ALIVE)
+                        | alive(&EVENT_SENTINEL, EVENT_ALIVE);
+                    HOLDER_SAW.store(u32::from(saw), Ordering::SeqCst);
+                    drop(entered);
+                }))
+            });
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(|| tracing::trace!("outside the stored span"))
+            .join()
+            .unwrap();
+        assert_eq!(
+            HOLDER_SAW.load(Ordering::SeqCst),
+            u32::from(expected_alive),
+            "sentinels alive when the holder was destroyed"
+        );
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("inside the stored span"), "{output}");
+        assert!(!output.contains("outside the stored span"), "{output}");
+    }
+
+    #[test]
+    fn the_registry_sentinel_records_only_spans_still_entered() {
+        let recorded = || REGISTRY_SENTINEL.with(|sentinel| sentinel.0.borrow().len());
+        let gate = ThreadTeardownGate(tracing_subscriber::registry());
+        tracing::subscriber::with_default(gate, || {
+            let outer = tracing::info_span!("outer");
+            for _ in 0..3 {
+                let _outer = outer.enter();
+                let _inner = tracing::info_span!("inner").entered();
+                assert_eq!(recorded(), 2);
+            }
+            assert_eq!(recorded(), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    static KEY_CALL_OUTCOME: Mutex<Option<(bool, crate::api::odbc_types::SqlReturn)>> =
+        Mutex::new(None);
+
+    #[cfg(unix)]
+    static KEY_CALL_KEY: std::sync::OnceLock<libc::pthread_key_t> = std::sync::OnceLock::new();
+
+    #[cfg(unix)]
+    static KEY_CALL_DEFERRED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(unix)]
+    extern "C" fn call_driver_from_key_destructor(dbc: *mut std::ffi::c_void) {
+        let handle_destroyed = std::panic::catch_unwind(|| {
+            let _ = std::thread::current();
+        })
+        .is_err();
+        // Key destructors run in key order, and std's cleanup key can have the
+        // higher index; setting the value again defers to the next round.
+        if !handle_destroyed && !KEY_CALL_DEFERRED.swap(true, Ordering::SeqCst) {
+            unsafe { libc::pthread_setspecific(*KEY_CALL_KEY.get().unwrap(), dbc) };
+            return;
+        }
+        let rc = crate::ffi_entry!("KeyCall", dbc, tracing::debug!("key entry"), {
+            tracing::error!("key body");
+            crate::api::odbc_types::SQL_SUCCESS
+        });
+        *KEY_CALL_OUTCOME.lock().unwrap() = Some((handle_destroyed, rc));
+    }
+
+    /// AB#50473: a host callback can run after std has destroyed the thread's
+    /// handle: a pthread-key destructor that runs after std's thread-cleanup
+    /// key, or an `atexit` handler on macOS, whose `exit` destroys the thread's
+    /// thread-locals first. On a thread that never traced no sentinel has fired,
+    /// so the call is traced, and formatting it must not need that handle. Only
+    /// the global dispatcher survives thread teardown, so this runs in a child
+    /// process.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_call_after_the_thread_handle_is_destroyed_keeps_its_result() {
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::test_support::TestHandles;
+
+        const CHILD: &str = "MSSQLODBC_KEY_DESTRUCTOR_CHILD";
+        const TEST_NAME: &str = "tracing_init::tests::a_driver_call_after_the_thread_handle_is_destroyed_keeps_its_result";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        install_subscriber(EnvFilter::new("debug"), move || {
+            TestWriter(Arc::clone(&sink))
+        })
+        .unwrap();
+        mssql_tds::trace_context::enable();
+        let h = TestHandles::with_env_dbc();
+        let dbc = h.dbc as usize;
+        let mut key = 0;
+        assert_eq!(
+            unsafe { libc::pthread_key_create(&mut key, Some(call_driver_from_key_destructor)) },
+            0
+        );
+        KEY_CALL_KEY.set(key).unwrap();
+        std::thread::spawn(move || {
+            let _ = std::thread::current();
+            assert_eq!(
+                unsafe { libc::pthread_setspecific(key, dbc as *const std::ffi::c_void) },
+                0
+            );
+        })
+        .join()
+        .unwrap();
+        let (handle_destroyed, rc) = KEY_CALL_OUTCOME.lock().unwrap().take().unwrap();
+        drop(h);
+        if cfg!(target_os = "linux") {
+            assert!(handle_destroyed, "std's thread handle was still alive");
+        }
+        assert_eq!(rc, SQL_SUCCESS);
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        for event in ["key entry", "key body"] {
+            assert!(output.contains(event), "{event}: {output}");
+        }
+    }
+
+    #[cfg(unix)]
+    static EXIT_ENV: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    #[cfg(unix)]
+    static EXIT_DBC: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    #[cfg(unix)]
+    thread_local! {
+        static EXIT_PROBE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Runs where a host's C++ static destructor runs: `exit` destroys the
+    /// exiting thread's thread-locals first, then calls the `atexit` /
+    /// `__cxa_atexit` handlers (glibc 2.35 `stdlib/exit.c`, `__call_tls_dtors`;
+    /// Apple Libc `stdlib/FreeBSD/exit.c`, `_tlv_exit`).
+    #[cfg(unix)]
+    extern "C" fn free_env_at_exit() {
+        use crate::api::odbc_types::{SQL_HANDLE_DBC, SQL_HANDLE_ENV};
+        use crate::api::{SQLDisconnect, SQLFreeHandle};
+
+        let destroyed = EXIT_PROBE.try_with(|_| ()).is_err();
+        let dbc = EXIT_DBC.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !dbc.is_null() {
+            let disconnect = unsafe { SQLDisconnect(dbc) };
+            let free = unsafe { SQLFreeHandle(SQL_HANDLE_DBC, dbc) };
+            println!("exit handler: SQLDisconnect={disconnect} SQLFreeHandle(DBC)={free}");
+        }
+        let env = EXIT_ENV.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        let rc = unsafe { SQLFreeHandle(SQL_HANDLE_ENV, env) };
+        println!("exit handler: thread-locals destroyed={destroyed} SQLFreeHandle(ENV)={rc}");
+    }
+
+    /// Connects and queries, then really exits with the ENV still allocated, as
+    /// mssql-python does on Linux. In `open` mode the connection and its open
+    /// cursor are left for the exit handler, as a host that never closes them
+    /// would. In `worker` mode another thread does all of that work, so the late
+    /// free is the exiting thread's first driver call; std's thread handle on
+    /// the exiting thread, which other code has used, is destroyed by then.
+    #[cfg(unix)]
+    fn exit_with_env_freed_by_atexit_handler(mode: &str) -> ! {
+        if mode == "worker" {
+            std::thread::spawn(|| connect_and_query(true))
+                .join()
+                .unwrap();
+            let _ = std::thread::current();
+        } else {
+            connect_and_query(mode == "closed");
+        }
+        EXIT_PROBE.with(|_| ());
+        assert_eq!(unsafe { libc::atexit(free_env_at_exit) }, 0);
+        std::process::exit(0)
+    }
+
+    /// Leaves the ENV, and with `close_first` unset the DBC, for the exit
+    /// handler.
+    #[cfg(unix)]
+    fn connect_and_query(close_first: bool) {
+        use crate::api::odbc_types::{
+            SQL_ATTR_ODBC_VERSION, SQL_C_SLONG, SQL_DRIVER_NOPROMPT, SQL_HANDLE_DBC,
+            SQL_HANDLE_ENV, SQL_HANDLE_STMT, SQL_NTS, SQL_NULL_HANDLE, SQL_OV_ODBC3_80,
+            SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
+        };
+        use crate::api::{
+            SQLAllocHandle, SQLDisconnect, SQLDriverConnectW, SQLExecDirectW, SQLFetch,
+            SQLFreeHandle, SQLGetData, SQLSetEnvAttr,
+        };
+
+        let server_runtime = tokio::runtime::Runtime::new().unwrap();
+        let address = server_runtime.block_on(async {
+            let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                .await
+                .unwrap();
+            let address = server.local_addr();
+            tokio::spawn(server.run());
+            address
+        });
+        std::mem::forget(server_runtime);
+
+        let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+        let mut env: SqlHandle = std::ptr::null_mut();
+        let mut dbc: SqlHandle = std::ptr::null_mut();
+        let mut stmt: SqlHandle = std::ptr::null_mut();
+        let connection_string = wide(&crate::test_support::cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
+            address.ip(),
+            address.port()
+        )));
+        let query = wide("SELECT 1");
+        let mut value = 0_i32;
+        unsafe {
+            assert_eq!(
+                SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &mut env),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                SQLSetEnvAttr(
+                    env,
+                    SQL_ATTR_ODBC_VERSION,
+                    SQL_OV_ODBC3_80 as usize as *mut std::ffi::c_void,
+                    0
+                ),
+                SQL_SUCCESS
+            );
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_DBC, env, &mut dbc), SQL_SUCCESS);
+            let rc = SQLDriverConnectW(
+                dbc,
+                std::ptr::null_mut(),
+                connection_string.as_ptr(),
+                SQL_NTS,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            );
+            assert!(matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{rc}");
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &mut stmt), SQL_SUCCESS);
+            assert_eq!(
+                SQLExecDirectW(stmt, query.as_ptr(), SQL_NTS.into()),
+                SQL_SUCCESS
+            );
+            assert_eq!(SQLFetch(stmt), SQL_SUCCESS);
+            assert_eq!(
+                SQLGetData(
+                    stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    4,
+                    std::ptr::null_mut()
+                ),
+                SQL_SUCCESS
+            );
+            if close_first {
+                assert_eq!(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_SUCCESS);
+                assert_eq!(SQLDisconnect(dbc), SQL_SUCCESS);
+                assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc), SQL_SUCCESS);
+            } else {
+                EXIT_DBC.store(dbc, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(value, 1);
+        EXIT_ENV.store(env, Ordering::SeqCst);
+    }
+
+    /// AB#50473: returning from a test never reaches the exit order above, so
+    /// the child really exits and frees its handles from an `atexit` handler.
+    #[cfg(unix)]
+    #[test]
+    fn freeing_the_env_during_process_exit_after_tracing_succeeds() {
+        const CHILD: &str = "MSSQLODBC_EXIT_FREE_CHILD";
+        const TEST_NAME: &str =
+            "tracing_init::tests::freeing_the_env_during_process_exit_after_tracing_succeeds";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            exit_with_env_freed_by_atexit_handler(mode.to_str().unwrap());
+        }
+
+        for mode in ["closed", "open", "worker"] {
+            let dir = test_directory(&format!("exit-free-{mode}"));
+            for sink in ["off", "stderr", "file"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(CHILD, mode)
+                    .env(ENV_TRACE_LEVEL, "debug")
+                    .env_remove(ENV_TRACE)
+                    .env_remove(ENV_TRACE_DIR)
+                    .env_remove("RUST_BACKTRACE");
+                if sink != "off" {
+                    child.env(ENV_TRACE, "true");
+                }
+                if sink == "file" {
+                    child.env(ENV_TRACE_DIR, &dir);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let leg = format!("{mode}/{sink}");
+                assert!(
+                    output.status.success(),
+                    "{leg}: {:?}\n{stdout}\n{stderr}",
+                    output.status
+                );
+                assert!(!stderr.contains("panicked"), "{leg}: {stderr}");
+                // glibc and macOS destroy the exiting thread's thread-locals
+                // before the handler; other C runtimes may not, so only they pin
+                // the order.
+                let destroyed = if cfg!(any(
+                    all(target_os = "linux", target_env = "gnu"),
+                    target_os = "macos"
+                )) {
+                    "true"
+                } else {
+                    ""
+                };
+                assert!(
+                    stdout.contains(&format!(
+                        "exit handler: thread-locals destroyed={destroyed}"
+                    )) && stdout.contains("SQLFreeHandle(ENV)=0"),
+                    "{leg}: {stdout}"
+                );
+                assert_eq!(
+                    stdout.contains("exit handler: SQLDisconnect=0 SQLFreeHandle(DBC)=0"),
+                    mode == "open",
+                    "{leg}: {stdout}"
+                );
+                if sink == "stderr" {
+                    assert!(stderr.contains("SQLExecDirectW called"), "{leg}: {stderr}");
+                }
+            }
+            let trace = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect::<String>();
+            assert!(trace.contains("SQLExecDirectW called"), "{mode}: {trace}");
+            remove_dir_all(dir).unwrap();
         }
     }
 

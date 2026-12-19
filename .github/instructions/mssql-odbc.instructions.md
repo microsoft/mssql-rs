@@ -561,7 +561,42 @@ on; these guarantees were verified against msodbcsql's behavior.
   boundary.
 - Never call `std::panic::catch_unwind` directly in this crate; always go
   through `ffi_entry!` so the panic-log message, return-code mapping, and
-  trailing trace are uniform.
+  trailing trace are uniform. Trace work that must not unwind outside a call,
+  such as in a thread-local destructor, goes through `report_guarded`.
+- **Entry points must work on a thread whose thread-locals are destroyed.**
+  Hosts call the driver from `atexit` handlers and C++ static destructors,
+  and `exit` on glibc and macOS destroys the calling thread's thread-locals
+  first.
+  `LocalKey::with` panics there, and a panic while reporting the result
+  escapes `catch_unwind` and aborts the process. Use `LocalKey::try_with`
+  and degrade on `AccessError`. Report every result through
+  `report_guarded`, including on the call whose `init_tracing` installs the
+  sink. Install trace subscribers only through `install_subscriber`, whose
+  `ThreadTeardownGate` stops dependency thread-locals (fmt buffers, registry
+  span stacks, slab thread IDs) from being touched after teardown. A new
+  layer with its own thread-locals needs a sentinel armed right after the
+  call that first registers them. When the gate drops one half of a paired
+  subscriber call, such as a span exit, the other half's per-thread state
+  must still be unwound: `thread_local` crate storage passes, uncleared, to
+  the next thread that reuses the id. Forward that half while the state it
+  unwinds is still alive rather than deferring it: a call forwarded in
+  between, such as the span's close, can turn a deferred exit into a no-op.
+  A sentinel only covers state the gated path registered first: state that
+  other code registered before the thread's first trace is destroyed with no
+  sentinel fired. Trace paths must therefore not read such state; std's
+  thread handle (`std::thread::current`) is the common case, destroyed
+  before `atexit` handlers on macOS and by std's pthread-key cleanup on
+  Linux.
+  Audit question: can this run after the thread's TLS is destroyed, and does
+  every thread-local it reaches — ours or a dependency's — tolerate that?
+  Test shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink, including a thread whose first
+  driver call is that one; a thread-local destructor that calls the driver
+  during thread teardown; a pthread-key destructor that runs after std's
+  cleanup key, on a thread that never traced; a span held in a thread-local
+  registered at each position between the sentinels, checked from inside the
+  holder and followed by a fresh thread; and a panicking sink on the call
+  that enables tracing. Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
