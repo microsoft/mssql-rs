@@ -4266,7 +4266,7 @@ mod tests {
     /// partial writes (1 byte per `poll_write`) each yield after
     /// `MAX_FRAMES_PER_POLL` operations and self-wake rather than monopolizing
     /// one poll while holding `SmpReadCell`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn partial_read_and_write_ops_yield_at_per_poll_budget_and_self_wake() {
         let counter = WakeCounter::new();
         let waker = Waker::from(Arc::clone(&counter));
@@ -4464,9 +4464,11 @@ mod tests {
         // 5. Expired-deadline immediately-ready partial writes hitting
         // `BudgetReached` must NOT trip the write-stall watchdog; a subsequent
         // actual `Poll::Pending` with an expired deadline DOES trip it.
-        let expired = Instant::now()
-            .checked_sub(Duration::from_millis(1))
-            .unwrap_or_else(Instant::now);
+        // Advance paused time so Tokio's timer wheel is deterministically past
+        // `expired` before synchronous `poll_loop` calls reset `stall_sleep`.
+        let expired = Instant::now();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(Instant::now() > expired);
         let (mut s_exp, l_exp) = ScriptedStream::new(true);
         s_exp.writes.push_back(WriteAction::AcceptAll); // SYN
         for _ in 0..20 {

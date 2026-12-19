@@ -129,28 +129,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   outer loop), and repeated `Interrupted` retries — and arm/fire the write-stall watchdog only
   when write/flush I/O actually returns `Poll::Pending`, never when a per-poll fairness yield
   (`BudgetReached`) pauses immediately-ready partial writes; keep any staged-queue predicate
-  queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain physical reads during
-  pending outbound teardown (including when graceful shutdown is *staged* behind a pending write
-  or flush, treating peer EOF as half-close); defer peer EOF across command-budget boundaries only
-  for the channel-length snapshot at EOF while immediately stopping inline I/O so an intervening
-  inline read cannot record a fatal error; observe command-channel closure during active
-  `Writing`/`Flushing` states so dropping the last sender never leaks the stream; and keep polling
-  the command channel during graceful teardown so an explicit ungraceful shutdown preempts a
-  wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters and rejecting
-  trailing non-abort commands while ignoring sender drop so graceful teardown finishes). *Audit
-  question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue scan exceed the
-  per-poll work cap; can a backpressured or half-closing peer deadlock or abort an active, staged,
-  or past-budget graceful shutdown; or can dropping the last sender during a wedged write/flush or
-  escalating to an ungraceful shutdown during wedged graceful teardown hang without aborting?
-  *Required test shape:* drive > 2× budget multi-poll teardown across delimited and coalesced
-  streams (including mid-shutdown abort preemption), single- and multi-frame partial reads/writes
-  (plus `Interrupted` and exact-boundary idle yield), small-duplex backpressured shutdown plus
-  peer half-close EOF during active, staged (`Writing`/`Flushing`), and past-budget shutdown
-  (with intervening inline read, non-shutdown EOF, and continuous-enqueue controls), last-sender
-  drop during wedged `Writing`/`Flushing` (plus graceful-teardown sender-drop control), and
-  explicit ungraceful shutdown preemption during wedged teardown `Writing`, `Flushing`, and
-  `ShuttingDown` (asserting both shutdown waiters fail and trailing commands are rejected with
-  credits released), falsifying each guard independently.
+  queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain
+  physical reads during pending outbound teardown (including when graceful shutdown is *staged*
+  behind a pending write or flush, treating peer EOF as half-close); defer peer EOF across
+  command-budget boundaries only for the channel-length snapshot at EOF while immediately stopping
+  inline I/O so an intervening inline read cannot record a fatal error; observe command-channel
+  closure during active `Writing`/`Flushing` states so dropping the last sender never leaks the
+  stream; and keep polling the command channel during graceful teardown so an explicit ungraceful
+  shutdown preempts a wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters
+  and rejecting trailing non-abort commands while ignoring sender drop so graceful teardown
+  finishes). *Audit question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue
+  scan exceed the per-poll work cap; can a backpressured or half-closing peer deadlock or abort an
+  active, staged, or past-budget graceful shutdown; or can dropping the last sender during a wedged
+  write/flush or escalating to an ungraceful shutdown during wedged graceful teardown hang without
+  aborting? *Required test shape:* drive > 2× budget multi-poll teardown across delimited and
+  coalesced streams (including mid-shutdown abort preemption), single- and multi-frame partial
+  reads/writes (plus `Interrupted`, exact-boundary idle yield, and expired-deadline partial-write
+  vs. genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
+  `tokio::time::advance` rather than real-clock `Instant::now() - 1ms` synchronous `Sleep` polls),
+  small-duplex backpressured shutdown plus peer half-close EOF during active, staged
+  (`Writing`/`Flushing`), and past-budget shutdown (with intervening inline read, non-shutdown EOF,
+  and continuous-enqueue controls), last-sender drop during wedged `Writing`/`Flushing` (plus
+  graceful-teardown sender-drop control), and explicit ungraceful shutdown preemption during wedged
+  teardown `Writing`, `Flushing`, and `ShuttingDown` (asserting both shutdown waiters fail and
+  trailing commands are rejected with credits released), falsifying each guard independently.
 - Serialize paired per-entity flags and shared aggregate counters. Updating a per-entity atomic
   flag and a shared connection-wide counter (or packed count+epoch word) in separate unsynchronized
   steps lets a concurrent clear or opposing toggle interleave between them, underflowing the count
