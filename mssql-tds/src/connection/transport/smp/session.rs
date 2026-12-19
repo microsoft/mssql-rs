@@ -377,6 +377,16 @@ impl SmpSessionCore {
         self.recv_queue.front().is_some_and(Bytes::is_empty)
     }
 
+    #[cfg(test)]
+    pub(crate) fn recv_queue_len(&self) -> usize {
+        self.recv_queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn high_water_for_send(&self) -> u32 {
+        self.high_water_for_send
+    }
+
     /// Window growth this session holds, borrowed from its pool.
     pub(crate) fn granted_growth(&self) -> u32 {
         self.granted

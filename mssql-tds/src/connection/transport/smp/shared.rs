@@ -230,6 +230,17 @@ pub(crate) struct SmpShared {
     /// Queued `DATA` frames that found no spare buffer.
     #[cfg(test)]
     frame_buffers_allocated: AtomicUsize,
+    /// `DATA` frames sent inline and through the driver task's queue, so a test
+    /// can assert which path its sends took.
+    #[cfg(test)]
+    inline_data_frames: AtomicUsize,
+    #[cfg(test)]
+    queued_data_frames: AtomicUsize,
+    /// Runs once a `DATA` frame's send credit is reserved and before the frame is
+    /// queued, with its session locked: when a driver task ending on another
+    /// thread leaves the sender a closed queue.
+    #[cfg(test)]
+    before_data_queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -269,6 +280,12 @@ impl SmpShared {
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
+            #[cfg(test)]
+            inline_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            queued_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_data_queued: Mutex::new(None),
         }
     }
 
@@ -404,6 +421,53 @@ impl SmpShared {
     /// session's own order is kept by its fences ([`super::io::write_inline`]).
     pub(crate) fn has_queued_cmds(&self) -> bool {
         self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_cmds_count(&self) -> usize {
+        self.queued_cmds.load(Ordering::Relaxed)
+    }
+
+    /// Counts a `DATA` frame sent inline or queued for the driver task.
+    #[cfg(test)]
+    pub(crate) fn note_data_frame(&self, inline: bool) {
+        let frames = if inline {
+            &self.inline_data_frames
+        } else {
+            &self.queued_data_frames
+        };
+        frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The `DATA` frames sent so far, as `(inline, queued)`.
+    #[cfg(test)]
+    pub(crate) fn data_frame_paths(&self) -> (usize, usize) {
+        (
+            self.inline_data_frames.load(Ordering::Relaxed),
+            self.queued_data_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Sets the hook run between a `DATA` frame's credit reservation and its
+    /// queueing.
+    #[cfg(test)]
+    pub(crate) fn set_before_data_queued(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_data_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_data_queued(&self) {
+        let hook = self
+            .before_data_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// An empty buffer for a queued `DATA` frame of `len` bytes: a written

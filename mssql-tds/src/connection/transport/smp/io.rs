@@ -206,6 +206,23 @@ impl SmpReadCell {
             .rx
             .as_ptr()
     }
+
+    /// Blocking lock of the stream cell for tests that simulate a held stream
+    /// or inspect mid-write/fatal state.
+    #[cfg(test)]
+    pub(crate) fn lock_io(&self) -> MutexGuard<'_, SmpIo> {
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_task_wanted(&self, wanted: bool) {
+        self.task_wanted.store(wanted, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_task_wanted(&self) -> bool {
+        self.task_wanted.load(Ordering::SeqCst)
+    }
 }
 
 /// A session reader's or writer's acquisition: none while the driver task wants
