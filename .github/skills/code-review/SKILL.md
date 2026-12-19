@@ -773,8 +773,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   while partial inbound frame bytes remain in `rx`, ask whether initial epoch 0, streaming entry,
   a prior catch-up, a newly arrived frame/EOF on an idle stream, or a split `FIN` header buffered
   in `rx` lets the check return `true` prematurely; require minting a fresh generation per async
-  wait, synchronous draining + liveness/busy rejection on reuse checks, clean-frame-boundary
-  (`rx.is_empty()`) gating on catch-up acknowledgment, and regressions for every case.
+  wait, synchronous draining + liveness/busy rejection (including `is_connection_dead` on `Pending`
+  for stale `current_thread` EOF), `yield_now` before polling in async catch-up barriers so
+  `current_thread` `block_on` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating
+  on catch-up acknowledgment, and regressions for every case including real loopback `TcpStream`
+  on a `current_thread` runtime.
 
 ## Reviewing Alongside Other Reviewers
 

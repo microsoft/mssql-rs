@@ -15,8 +15,8 @@ use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::io::{
-    InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, read_inline, write_ack_inline,
-    write_inline,
+    InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, read_inline, read_inline_for_reuse,
+    write_ack_inline, write_inline,
 };
 use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
@@ -146,22 +146,38 @@ impl SmpMultiplexer {
         self.shared.idle_catch_up_pending()
     }
 
-    /// Before a cached session is reused: synchronously drains arrived frames
-    /// inline so any `FIN` the server sent for that session is dispatched before
-    /// reuse. Returns `true` only when the transport is alive and a synchronous
-    /// inline read pass drained the stream to `WouldBlock`; returns `false` when
-    /// the transport is dead, stopped, busy, or past one inline read budget so
-    /// cached sessions are not trusted.
+    /// Before a cached session is reused: synchronously drains frames currently
+    /// readable from the stream and probes OS-level transport EOF/RST via
+    /// [`Stream::is_connection_dead`], so dead sockets and already-readable peer
+    /// `FIN` frames are detected before reuse. Returns `true` only when the
+    /// transport is alive and a synchronous inline read drained `rx` to a clean
+    /// frame boundary (`WouldBlock`); returns `false` when the transport is dead,
+    /// stopped, busy, has a partial frame buffered, or exceeded one inline read
+    /// budget.
+    ///
+    /// On a `current_thread` Tokio runtime where `block_on` has not yet turned
+    /// the I/O driver, this check rejects OS-level EOF/RST immediately via
+    /// `is_connection_dead()`; callers that also need a fresh reactor turn to
+    /// surface peer `FIN` frames that arrived while outside `block_on` should
+    /// await [`Self::see_arrived`].
     pub(crate) fn saw_arrived(&self) -> bool {
-        !self.is_dead() && self.dispatch_arrived() == InlineRead::WouldBlock
+        if self.is_dead() {
+            return false;
+        }
+        let mut budget = MAX_INLINE_FRAMES;
+        read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget)
+            == InlineRead::WouldBlock
     }
 
     /// Waits until a read pass that started after this call found the stream
-    /// empty, so everything that arrived before the call was dispatched: its own
-    /// pass, or else the driver task's, which reads for it meanwhile and records
-    /// such a pass ([`SmpShared::note_caught_up`]). A pass that leaves frames
-    /// unread proves nothing. `false` when the transport failed or is shutting
-    /// down instead; the driver task publishes why.
+    /// empty at a clean frame boundary, so everything that arrived before the
+    /// call was dispatched: its own pass, or else the driver task's, which reads
+    /// for it meanwhile and records such a pass ([`SmpShared::note_caught_up`]).
+    /// Yields once via [`tokio::task::yield_now`] so a `current_thread` runtime
+    /// turns its I/O driver (`park_yield`) and refreshes socket readiness before
+    /// polling the stream. A pass that leaves frames or partial bytes unread
+    /// proves nothing. `false` when the transport failed or is shutting down
+    /// instead; the driver task publishes why.
     pub(crate) async fn see_arrived(&self) -> bool {
         if self.shared.is_dead() {
             return false;
@@ -171,6 +187,10 @@ impl SmpMultiplexer {
         // call) can certify unread frames or FINs as already seen.
         let epoch = self.shared.request_catch_up();
         let _demand = ReadDemand::new(&self.shared);
+        // Yield once through Tokio's deferred queue so a `current_thread`
+        // runtime runs `park_yield` and refreshes OS socket readiness before
+        // `read_inline` polls `AsyncRead`.
+        tokio::task::yield_now().await;
         loop {
             let caught_up = self.shared.caught_up_notified();
             tokio::pin!(caught_up);

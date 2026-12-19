@@ -297,6 +297,31 @@ pub(crate) fn read_inline(
     own: Option<u16>,
     budget: &mut usize,
 ) -> InlineRead {
+    read_inline_inner(cell, shared, driver, own, budget, false)
+}
+
+/// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
+/// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
+/// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
+/// dead sockets immediately even on a `current_thread` runtime whose I/O
+/// driver has not turned since peer EOF/RST.
+pub(crate) fn read_inline_for_reuse(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    budget: &mut usize,
+) -> InlineRead {
+    read_inline_inner(cell, shared, driver, None, budget, true)
+}
+
+fn read_inline_inner(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    own: Option<u16>,
+    budget: &mut usize,
+    check_dead: bool,
+) -> InlineRead {
     let Some(cell) = cell.upgrade() else {
         return InlineRead::Stopped;
     };
@@ -310,7 +335,7 @@ pub(crate) fn read_inline(
             shared,
         },
     };
-    let outcome = read_held(&mut held.io, shared, driver, own, budget);
+    let outcome = read_held(&mut held.io, shared, driver, own, budget, check_dead);
     let backlog = matches!(
         next_buffered_frame(&held.io.rx),
         Ok(BufferedFrame::Complete(_))
@@ -328,6 +353,7 @@ fn read_held(
     driver: &Waker,
     own: Option<u16>,
     budget: &mut usize,
+    check_dead: bool,
 ) -> InlineRead {
     if io.stopped || io.fatal.is_some() || shared.is_dead() {
         return InlineRead::Stopped;
@@ -417,13 +443,18 @@ fn read_held(
                 return InlineRead::Stopped;
             }
             Poll::Pending => {
-                return if !io.rx.is_empty() {
-                    if tokio::task::coop::has_budget_remaining() {
+                if !io.rx.is_empty() {
+                    return if tokio::task::coop::has_budget_remaining() {
                         InlineRead::Incomplete
                     } else {
                         InlineRead::Budget
-                    }
-                } else if read_would_block(shared, epoch) {
+                    };
+                }
+                if check_dead && io.stream.is_connection_dead() {
+                    io.fatal = Some(closed_while_reading(&io.rx));
+                    return InlineRead::Stopped;
+                }
+                return if read_would_block(shared, epoch) {
                     InlineRead::WouldBlock
                 } else {
                     InlineRead::Budget

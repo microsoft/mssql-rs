@@ -5823,3 +5823,125 @@ async fn incomplete_fin_blocks_saw_arrived_and_see_arrived_until_frame_completes
         assert!(mux.saw_arrived());
     }
 }
+
+/// Real loopback `TcpStream` regression on a `current_thread` Tokio runtime:
+/// after a first `block_on` clears Tokio's cached socket readiness (`WouldBlock`)
+/// and the peer writes an SMP `FIN` or closes TCP while the runtime is outside
+/// `block_on`, a second `block_on` calling `see_arrived()` turns the I/O driver
+/// via `yield_now` and observes both the `FIN` and EOF, while synchronous
+/// `saw_arrived()` checks `Stream::is_connection_dead()` to reject EOF/RST
+/// immediately without needing an async reactor turn.
+#[test]
+fn current_thread_loopback_tcp_see_arrived_observes_fin_and_eof_and_saw_arrived_detects_eof() {
+    use std::io::{Read as _, Write as _};
+
+    fn setup_loopback_mux(
+        rt: &tokio::runtime::Runtime,
+    ) -> (
+        Arc<SmpMultiplexer>,
+        SmpSession,
+        SmpSession,
+        std::net::TcpStream,
+    ) {
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client_res, accept_res) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            let client_tcp = client_res.unwrap();
+            let (server_tcp, _) = accept_res.unwrap();
+            client_tcp.set_nodelay(true).unwrap();
+            server_tcp.set_nodelay(true).unwrap();
+
+            let mux = SmpMultiplexer::start(Box::new(client_tcp), INITIAL_SMP_WINDOW);
+            let s0 = mux.open_session().unwrap();
+            let s1 = mux.open_session().unwrap();
+
+            let mut server_std = server_tcp.into_std().unwrap();
+            server_std.set_nonblocking(false).unwrap();
+            server_std
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            // Drive SYN writes on the current_thread runtime while a helper thread
+            // reads both 16-byte SYN frames from the server socket.
+            let syn_reader = std::thread::spawn(move || {
+                let mut buf = [0u8; 2 * SMP_HEADER_SIZE];
+                server_std.read_exact(&mut buf).unwrap();
+                server_std
+            });
+            while !syn_reader.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let server_std = syn_reader.join().unwrap();
+
+            // Turn the runtime once so SmpDriver polls client_tcp to WouldBlock
+            // and leaves Tokio's cached readiness clear before exiting block_on.
+            tokio::task::yield_now().await;
+            (mux, s0, s1, server_std)
+        })
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Case 1: Peer sends SMP FIN while the current_thread runtime is idle outside
+    // block_on (both eager and streaming modes); a second block_on calling
+    // see_arrived() must turn the I/O driver and observe the FIN before returning true.
+    for streaming in [false, true] {
+        let (mux1, s0, s1, mut server1) = setup_loopback_mux(&rt);
+        if streaming {
+            rt.block_on(async {
+                s0.set_streaming(true);
+                tokio::task::yield_now().await;
+            });
+        }
+        let mut fin_raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(1, 0, 4).encode(&mut fin_raw);
+        server1.write_all(&fin_raw).unwrap();
+        server1.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let seen = rt.block_on(mux1.see_arrived());
+        assert!(seen, "streaming={streaming}");
+        assert_eq!(
+            s1.state(),
+            SmpSessionState::FinReceived,
+            "streaming={streaming}: see_arrived() on current_thread must observe loopback TCP FIN sent outside block_on"
+        );
+        drop(server1);
+        drop(mux1);
+    }
+
+    // Case 2: Peer closes TCP (EOF) while the current_thread runtime is idle outside
+    // block_on; see_arrived() in the next block_on must return false and mark dead.
+    let (mux2, _s0_2, _s1_2, server2) = setup_loopback_mux(&rt);
+    drop(server2);
+    std::thread::sleep(Duration::from_millis(25));
+
+    let seen_eof = rt.block_on(mux2.see_arrived());
+    assert!(
+        !seen_eof,
+        "see_arrived() on current_thread must observe loopback TCP EOF sent outside block_on"
+    );
+    rt.block_on(driver_ended(&mux2));
+    assert!(mux2.is_dead());
+    drop(mux2);
+
+    // Case 3: Peer closes TCP (EOF) while the current_thread runtime is idle outside
+    // block_on; synchronous saw_arrived() must detect OS-level EOF via
+    // Stream::is_connection_dead() and return false immediately on poll #1.
+    let (mux3, _s0_3, _s1_3, server3) = setup_loopback_mux(&rt);
+    drop(server3);
+    std::thread::sleep(Duration::from_millis(25));
+
+    let saw_eof = rt.block_on(async { mux3.saw_arrived() });
+    assert!(
+        !saw_eof,
+        "saw_arrived() on current_thread must reject loopback TCP EOF immediately"
+    );
+    rt.block_on(driver_ended(&mux3));
+    assert!(mux3.is_dead());
+}
