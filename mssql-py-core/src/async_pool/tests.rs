@@ -1797,3 +1797,25 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+#[test]
+fn default_credential_sts_url_requests_exactly_the_trusted_tenant() {
+    Python::attach(|py| {
+        for tenant in [
+            "tenant.example",
+            "11111111-2222-3333-4444-555555555555",
+            "contoso.onmicrosoft.com",
+        ] {
+            let sts_url = default_credential_sts_url(tenant);
+            assert_eq!(
+                crate::async_entra_credentials::validate_public_target(
+                    py,
+                    "https://database.windows.net/.default",
+                    &sts_url,
+                )
+                .unwrap(),
+                tenant
+            );
+        }
+    });
+}
