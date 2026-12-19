@@ -3,7 +3,7 @@
 
 //! Mock TDS Server implementation
 
-use crate::prepared::PreparedPlans;
+use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
     FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
@@ -12,16 +12,18 @@ use crate::protocol::{
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
     build_login_ack_with_version, build_prelogin_response, build_prelogin_response_full,
     build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
-    build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
-    frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
-    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
-    prepend_reset_connection_ack,
+    build_transaction_manager_response, build_update_count_response, check_request_body,
+    debug_assert_packets_fit, frame_message, frame_packets, parse_fedauth_token, parse_login7,
+    parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
 };
-use crate::smp::{SmpConnectionDetails, SmpMockConfig, run_smp_connection};
+use crate::smp::{
+    SMP_ID, SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord, run_smp_connection,
+};
 use bytes::BytesMut;
 use native_tls::Identity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -385,6 +387,7 @@ impl ConnectionProcessor {
         socket: &mut S,
         delay: Option<Duration>,
         first_id: u8,
+        allow_smp_prefix: bool,
     ) -> Result<DelayOutcome, ProtocolError>
     where
         S: AsyncRead + Unpin + Send,
@@ -396,7 +399,7 @@ impl ConnectionProcessor {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
-            if let Some(ack) = self.try_take_attention(first_id)? {
+            if let Some(ack) = self.try_take_attention(first_id, allow_smp_prefix)? {
                 debug!("Attention arrived during delay; abandoning the delayed response");
                 self.delay_attention_ack().await;
                 return Ok(DelayOutcome::Attention(ack));
@@ -541,346 +544,399 @@ impl ConnectionProcessor {
             && !self.smp_config.omit_reset_connection_ack
             && self.query_registry.lock().await.reset_connection_ack();
 
+        // MS-TDS 2.2.5.3.3: reject Trace Activity headers when negotiated TDS < 7.4,
+        // matching smp/dispatch.rs while preserving any owed RESETCONNECTION ENVCHANGE.
+        let trace_rejection = (self.is_authenticated
+            && matches!(
+                header.packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+            ))
+        .then(|| {
+            check_request_body(
+                header.packet_type,
+                &packet_data[PACKET_HEADER_SIZE..],
+                self.smp_config.login_ack_tds_version,
+            )
+            .rejection
+        })
+        .flatten();
+
         // Process the packet and build response
-        let response = match header.packet_type {
-            PacketType::Login7 => {
-                debug!("Handling Login7 from {}", self.addr);
+        let response = if let Some(rejection) = trace_rejection {
+            Some(build_error_response(rejection))
+        } else {
+            match header.packet_type {
+                PacketType::Login7 => {
+                    debug!("Handling Login7 from {}", self.addr);
 
-                let delay = self
-                    .query_registry
-                    .lock()
-                    .await
-                    .get(LOGIN_DELAY_KEY)
-                    .and_then(|r| r.delay);
-                match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                    DelayOutcome::Closed => return Ok(None),
-                    DelayOutcome::Elapsed => {}
-                }
+                    let delay = self
+                        .query_registry
+                        .lock()
+                        .await
+                        .get(LOGIN_DELAY_KEY)
+                        .and_then(|r| r.delay);
+                    let allow_smp_prefix =
+                        self.smp_details.mars_negotiated && self.redirection.is_none();
+                    match self
+                        .wait_out_delay_or_attention(socket, delay, 1, allow_smp_prefix)
+                        .await?
+                    {
+                        DelayOutcome::Attention(ack) => return Ok(Some(ack)),
+                        DelayOutcome::Closed => return Ok(None),
+                        DelayOutcome::Elapsed => {}
+                    }
 
-                // Parse Login7 packet body (skip header) for authentication info
-                let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                let (auth_info, recovery) = parse_login7(packet_body);
-                self.user_agent = auth_info.user_agent.clone();
+                    // Parse Login7 packet body (skip header) for authentication info
+                    let packet_body = &packet_data[PACKET_HEADER_SIZE..];
+                    let (auth_info, recovery) = parse_login7(packet_body);
+                    self.user_agent = auth_info.user_agent.clone();
 
-                // Log the server name sent by client (important for verifying redirection behavior)
-                if let Some(ref server_name) = auth_info.server_name {
-                    info!(
-                        "Login7 from {}: client sent ServerName={:?}",
-                        self.addr, server_name
-                    );
-                } else {
-                    info!("Login7 from {}: no ServerName in packet", self.addr);
-                }
-
-                // Store the server name for test verification
-                self.received_server_name = auth_info.server_name.clone();
-                self.received_database = auth_info.database.clone();
-                self.requested_feature_ids = auth_info.feature_ids.clone();
-                self.fedauth_workflow = auth_info.fedauth_workflow;
-                self.login_details = LoginDetails {
-                    data_classification_requested: auth_info.data_classification_version,
-                    recovery_login: recovery.carries_session_state,
-                    recovery_database: recovery.database,
-                };
-
-                // Check if redirection is configured
-                if let Some(ref redir) = self.redirection {
-                    self.awaiting_fedauth_token = false;
-                    self.is_authenticated = true;
-                    // Like a real server, route by database and acknowledge
-                    // feature 0x0F only for clients that advertise Enhanced Routing.
-                    let enhanced_routing = auth_info
-                        .feature_ids
-                        .contains(&FEATURE_EXT_ENHANCED_ROUTING);
-                    let enhanced_database = redir
-                        .enhanced_database
-                        .as_deref()
-                        .filter(|_| enhanced_routing);
-                    // Redirect the client to a different server
-                    info!(
-                        "Redirecting client {} to {}:{} (database {:?})",
-                        self.addr, redir.redirect_host, redir.redirect_port, enhanced_database
-                    );
-                    let routes: Vec<Option<&str>> = std::iter::once(enhanced_database)
-                        .chain(redir.extra_routes.iter().map(Option::as_deref))
-                        .collect();
-                    let response = build_routing_login_response(
-                        &redir.redirect_host,
-                        redir.redirect_port,
-                        &routes,
-                        redir.login_ack,
-                        redir.enhanced_routing_ack.filter(|_| enhanced_routing),
-                        redir.ack_before_routing,
-                    );
-                    self.record_to_store().await;
-                    Some(response)
-                } else if auth_info.has_fedauth && auth_info.access_token_bytes.is_none() {
-                    self.awaiting_fedauth_token = true;
-                    self.is_authenticated = false;
-                    debug!(
-                        "FedAuth login without inline token from {}; sending challenge",
-                        self.addr
-                    );
-                    Some(build_fedauth_challenge_response(
-                        FEDAUTH_CHALLENGE_STS_URL,
-                        FEDAUTH_CHALLENGE_SPN,
-                    ))
-                } else {
-                    self.awaiting_fedauth_token = false;
-                    self.is_authenticated = true;
-
-                    if auth_info.has_fedauth {
-                        let token_len = auth_info
-                            .access_token_bytes
-                            .as_ref()
-                            .map(|v| v.len())
-                            .unwrap_or(0);
-                        debug!(
-                            "FedAuth detected with {} byte token from {}",
-                            token_len, self.addr
+                    // Log the server name sent by client (important for verifying redirection behavior)
+                    if let Some(ref server_name) = auth_info.server_name {
+                        info!(
+                            "Login7 from {}: client sent ServerName={:?}",
+                            self.addr, server_name
                         );
-
-                        if let Some(token_bytes) = auth_info.access_token_bytes {
-                            debug!(
-                                "Stored access token ({} bytes) from {} for verification",
-                                token_bytes.len(),
-                                self.addr
-                            );
-                            self.received_token = Some(token_bytes);
-                        }
+                    } else {
+                        info!("Login7 from {}: no ServerName in packet", self.addr);
                     }
 
-                    // Build response with LoginAck + optional FeatureExtAck + Done
-                    self.record_to_store().await;
-                    Some(self.login_response_packet(auth_info.has_fedauth).await)
-                }
-            }
+                    // Store the server name for test verification
+                    self.received_server_name = auth_info.server_name.clone();
+                    self.received_database = auth_info.database.clone();
+                    self.requested_feature_ids = auth_info.feature_ids.clone();
+                    self.fedauth_workflow = auth_info.fedauth_workflow;
+                    self.login_details = LoginDetails {
+                        data_classification_requested: auth_info.data_classification_version,
+                        recovery_login: recovery.carries_session_state,
+                        recovery_database: recovery.database,
+                    };
 
-            PacketType::FedAuthToken => {
-                if !self.awaiting_fedauth_token {
-                    warn!(
-                        "Received unexpected FedAuthToken packet from {} without challenge",
-                        self.addr
-                    );
-                    Some(build_error_response("Unexpected FedAuth token"))
-                } else {
-                    debug!("Handling FedAuthToken from {}", self.addr);
-                    let packet_body = &packet_data[PACKET_HEADER_SIZE..];
+                    // Check if redirection is configured
+                    if let Some(ref redir) = self.redirection {
+                        self.awaiting_fedauth_token = false;
+                        self.is_authenticated = true;
+                        // Like a real server, route by database and acknowledge
+                        // feature 0x0F only for clients that advertise Enhanced Routing.
+                        let enhanced_routing = auth_info
+                            .feature_ids
+                            .contains(&FEATURE_EXT_ENHANCED_ROUTING);
+                        let enhanced_database = redir
+                            .enhanced_database
+                            .as_deref()
+                            .filter(|_| enhanced_routing);
+                        // Redirect the client to a different server
+                        info!(
+                            "Redirecting client {} to {}:{} (database {:?})",
+                            self.addr, redir.redirect_host, redir.redirect_port, enhanced_database
+                        );
+                        let routes: Vec<Option<&str>> = std::iter::once(enhanced_database)
+                            .chain(redir.extra_routes.iter().map(Option::as_deref))
+                            .collect();
+                        let response = build_routing_login_response(
+                            &redir.redirect_host,
+                            redir.redirect_port,
+                            &routes,
+                            redir.login_ack,
+                            redir.enhanced_routing_ack.filter(|_| enhanced_routing),
+                            redir.ack_before_routing,
+                        );
+                        self.record_to_store().await;
+                        Some(response)
+                    } else if auth_info.has_fedauth && auth_info.access_token_bytes.is_none() {
+                        self.awaiting_fedauth_token = true;
+                        self.is_authenticated = false;
+                        debug!(
+                            "FedAuth login without inline token from {}; sending challenge",
+                            self.addr
+                        );
+                        Some(build_fedauth_challenge_response(
+                            FEDAUTH_CHALLENGE_STS_URL,
+                            FEDAUTH_CHALLENGE_SPN,
+                        ))
+                    } else {
+                        self.awaiting_fedauth_token = false;
+                        self.is_authenticated = true;
 
-                    match parse_fedauth_token(packet_body) {
-                        Ok(token_bytes) => {
+                        if auth_info.has_fedauth {
+                            let token_len = auth_info
+                                .access_token_bytes
+                                .as_ref()
+                                .map(|v| v.len())
+                                .unwrap_or(0);
                             debug!(
-                                "Stored challenged access token ({} bytes) from {}",
-                                token_bytes.len(),
-                                self.addr
+                                "FedAuth detected with {} byte token from {}",
+                                token_len, self.addr
                             );
-                            self.received_token = Some(token_bytes);
-                            self.awaiting_fedauth_token = false;
-                            self.is_authenticated = true;
 
-                            self.record_to_store().await;
-                            Some(self.login_response_packet(true).await)
-                        }
-                        Err(e) => {
-                            warn!("Failed to parse FedAuthToken from {}: {}", self.addr, e);
-                            self.awaiting_fedauth_token = false;
-                            Some(build_error_response(&format!("FedAuth parse error: {}", e)))
-                        }
-                    }
-                }
-            }
-
-            PacketType::SqlBatch => {
-                if !self.is_authenticated {
-                    warn!(
-                        "Received SQL batch from {} before authentication",
-                        self.addr
-                    );
-                    Some(build_error_response("Not authenticated"))
-                } else {
-                    debug!("Handling SQL batch from {}", self.addr);
-
-                    // Extract packet body (skip header)
-                    let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                    self.record_transaction_descriptor_header(packet_body);
-                    self.record_to_store().await;
-
-                    // Parse SQL
-                    match parse_sql_batch(packet_body) {
-                        Ok(sql) => {
-                            info!("Executing SQL from {}: {}", self.addr, sql);
-
-                            // Look up query in registry. Cloned so the lock is
-                            // released before any artificial delay below.
-                            let (update_count, registered) = {
-                                let registry = self.query_registry.lock().await;
-                                let registered = registry.get(&sql).cloned().map(|r| {
-                                    (
-                                        r,
-                                        registry.data_classification(&sql).to_vec(),
-                                        registry.following_result_sets(&sql).to_vec(),
-                                        registry.trailing_info(&sql).to_vec(),
-                                    )
-                                });
-                                (registry.update_count(&sql), registered)
-                            };
-                            // `set_update_count` rejects non-delay response fields, so
-                            // only an empty response's delay, env changes, and close
-                            // policy are consulted here.
-                            let answer = match (update_count, registered) {
-                                (Some(rows), registered) => Some((
-                                    registered.and_then(|(response, ..)| response.delay),
-                                    build_update_count_response(rows),
-                                )),
-                                (
-                                    None,
-                                    Some((
-                                        response_data,
-                                        data_classification,
-                                        following_result_sets,
-                                        trailing_info,
-                                    )),
-                                ) => Some((
-                                    response_data.delay,
-                                    build_query_results(
-                                        &response_data,
-                                        &data_classification,
-                                        &following_result_sets,
-                                        &trailing_info,
-                                    ),
-                                )),
-                                (None, None) => None,
-                            };
-                            if let Some((delay, packet)) = answer {
-                                info!("Found registered response for query");
-                                match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                                    DelayOutcome::Attention(ack) => Some(ack),
-                                    DelayOutcome::Closed => None,
-                                    DelayOutcome::Elapsed => {
-                                        let registry = self.query_registry.lock().await;
-                                        self.close_after_response =
-                                            registry.closes_connection_after(&sql);
-                                        Some(prepend_env_changes(
-                                            packet,
-                                            registry.database_change(&sql),
-                                            registry.language_change(&sql),
-                                        ))
-                                    }
-                                }
-                            } else {
-                                info!("No registered response, returning empty result");
-                                // Return DONE token
-                                let response = build_done_token(0);
-
-                                let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                                let mut packet = BytesMut::with_capacity(total_length as usize);
-                                let resp_header =
-                                    PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                                resp_header.write(&mut packet);
-                                packet.extend_from_slice(&response);
-
-                                let registry = self.query_registry.lock().await;
-                                self.close_after_response = registry.closes_connection_after(&sql);
-                                Some(prepend_env_changes(
-                                    packet,
-                                    registry.database_change(&sql),
-                                    registry.language_change(&sql),
-                                ))
+                            if let Some(token_bytes) = auth_info.access_token_bytes {
+                                debug!(
+                                    "Stored access token ({} bytes) from {} for verification",
+                                    token_bytes.len(),
+                                    self.addr
+                                );
+                                self.received_token = Some(token_bytes);
                             }
                         }
-                        Err(e) => {
-                            warn!("Failed to parse SQL batch from {}: {}", self.addr, e);
-                            Some(build_error_response(&format!("Parse error: {}", e)))
+
+                        // Build response with LoginAck + optional FeatureExtAck + Done
+                        self.record_to_store().await;
+                        Some(self.login_response_packet(auth_info.has_fedauth).await)
+                    }
+                }
+
+                PacketType::FedAuthToken => {
+                    if !self.awaiting_fedauth_token {
+                        warn!(
+                            "Received unexpected FedAuthToken packet from {} without challenge",
+                            self.addr
+                        );
+                        Some(build_error_response("Unexpected FedAuth token"))
+                    } else {
+                        debug!("Handling FedAuthToken from {}", self.addr);
+                        let packet_body = &packet_data[PACKET_HEADER_SIZE..];
+
+                        match parse_fedauth_token(packet_body) {
+                            Ok(token_bytes) => {
+                                debug!(
+                                    "Stored challenged access token ({} bytes) from {}",
+                                    token_bytes.len(),
+                                    self.addr
+                                );
+                                self.received_token = Some(token_bytes);
+                                self.awaiting_fedauth_token = false;
+                                self.is_authenticated = true;
+
+                                self.record_to_store().await;
+                                Some(self.login_response_packet(true).await)
+                            }
+                            Err(e) => {
+                                warn!("Failed to parse FedAuthToken from {}: {}", self.addr, e);
+                                self.awaiting_fedauth_token = false;
+                                Some(build_error_response(&format!("FedAuth parse error: {}", e)))
+                            }
                         }
                     }
                 }
-            }
 
-            PacketType::RpcRequest => {
-                if !self.is_authenticated {
-                    warn!(
-                        "Received RPC request from {} before authentication",
-                        self.addr
-                    );
-                    Some(build_error_response("Not authenticated"))
-                } else {
-                    debug!("Handling RPC request from {}", self.addr);
+                PacketType::SqlBatch => {
+                    if !self.is_authenticated {
+                        warn!(
+                            "Received SQL batch from {} before authentication",
+                            self.addr
+                        );
+                        Some(build_error_response("Not authenticated"))
+                    } else {
+                        debug!("Handling SQL batch from {}", self.addr);
+
+                        // Extract packet body (skip header)
+                        let packet_body = &packet_data[PACKET_HEADER_SIZE..];
+                        self.record_transaction_descriptor_header(packet_body);
+                        self.record_to_store().await;
+
+                        // Parse SQL
+                        match parse_sql_batch(packet_body) {
+                            Ok(sql) => {
+                                info!("Executing SQL from {}: {}", self.addr, sql);
+
+                                // Look up query in registry. Cloned so the lock is
+                                // released before any artificial delay below.
+                                let (update_count, registered) = {
+                                    let registry = self.query_registry.lock().await;
+                                    let registered = registry.get(&sql).cloned().map(|r| {
+                                        (
+                                            r,
+                                            registry.data_classification(&sql).to_vec(),
+                                            registry.following_result_sets(&sql).to_vec(),
+                                            registry.trailing_info(&sql).to_vec(),
+                                        )
+                                    });
+                                    (registry.update_count(&sql), registered)
+                                };
+                                // `set_update_count` rejects non-delay response fields, so
+                                // only an empty response's delay, env changes, and close
+                                // policy are consulted here.
+                                let answer = match (update_count, registered) {
+                                    (Some(rows), registered) => Some((
+                                        registered.and_then(|(response, ..)| response.delay),
+                                        build_update_count_response(rows),
+                                    )),
+                                    (
+                                        None,
+                                        Some((
+                                            response_data,
+                                            data_classification,
+                                            following_result_sets,
+                                            trailing_info,
+                                        )),
+                                    ) => Some((
+                                        response_data.delay,
+                                        build_query_results(
+                                            &response_data,
+                                            &data_classification,
+                                            &following_result_sets,
+                                            &trailing_info,
+                                        ),
+                                    )),
+                                    (None, None) => None,
+                                };
+                                if let Some((delay, packet)) = answer {
+                                    info!("Found registered response for query");
+                                    match self
+                                        .wait_out_delay_or_attention(socket, delay, 1, false)
+                                        .await?
+                                    {
+                                        DelayOutcome::Attention(ack) => Some(ack),
+                                        DelayOutcome::Closed => None,
+                                        DelayOutcome::Elapsed => {
+                                            let registry = self.query_registry.lock().await;
+                                            self.close_after_response =
+                                                registry.closes_connection_after(&sql);
+                                            Some(prepend_env_changes(
+                                                packet,
+                                                registry.database_change(&sql),
+                                                registry.language_change(&sql),
+                                            ))
+                                        }
+                                    }
+                                } else {
+                                    info!("No registered response, returning empty result");
+                                    // Return DONE token
+                                    let response = build_done_token(0);
+
+                                    let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
+                                    let mut packet = BytesMut::with_capacity(total_length as usize);
+                                    let resp_header = PacketHeader::new(
+                                        PacketType::TabularResult,
+                                        total_length,
+                                        1,
+                                    );
+                                    resp_header.write(&mut packet);
+                                    packet.extend_from_slice(&response);
+
+                                    let registry = self.query_registry.lock().await;
+                                    self.close_after_response =
+                                        registry.closes_connection_after(&sql);
+                                    Some(prepend_env_changes(
+                                        packet,
+                                        registry.database_change(&sql),
+                                        registry.language_change(&sql),
+                                    ))
+                                }
+                            }
+                            Err(e) => {
+                                warn!("Failed to parse SQL batch from {}: {}", self.addr, e);
+                                Some(build_error_response(&format!("Parse error: {}", e)))
+                            }
+                        }
+                    }
+                }
+
+                PacketType::RpcRequest => {
+                    if !self.is_authenticated {
+                        warn!(
+                            "Received RPC request from {} before authentication",
+                            self.addr
+                        );
+                        Some(build_error_response("Not authenticated"))
+                    } else {
+                        debug!("Handling RPC request from {}", self.addr);
+                        let packet_body = &packet_data[PACKET_HEADER_SIZE..];
+                        self.record_transaction_descriptor_header(packet_body);
+                        self.record_to_store().await;
+
+                        let answer = self
+                            .prepared
+                            .answer(packet_body, &*self.query_registry.lock().await)?;
+                        match self
+                            .wait_out_delay_or_attention(socket, answer.delay, 1, false)
+                            .await?
+                        {
+                            DelayOutcome::Attention(ack) => Some(ack),
+                            DelayOutcome::Closed => None,
+                            DelayOutcome::Elapsed => Some(answer.response),
+                        }
+                    }
+                }
+
+                PacketType::Attention => {
+                    debug!("Handling Attention from {}", self.addr);
+                    self.delay_attention_ack().await;
+                    Some(build_attention_ack_packet())
+                }
+
+                PacketType::TransactionManager => {
+                    // Clients that connect with autocommit disabled (the default for
+                    // Python DB-API drivers) issue a TransactionManager request to
+                    // begin a transaction right after login. Answer it so their
+                    // connection setup can complete instead of blocking forever.
                     let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                    self.record_transaction_descriptor_header(packet_body);
+                    let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
+                    let flags = parse_transaction_manager_flags(packet_body);
+                    debug!(
+                        "Handling TransactionManager request (type {}) from {}",
+                        request_type, self.addr
+                    );
+                    self.transaction_manager_requests
+                        .push((request_type, flags));
                     self.record_to_store().await;
 
-                    let answer = self
-                        .prepared
-                        .answer(packet_body, &*self.query_registry.lock().await)?;
+                    let answer = answer_transaction_manager_request(
+                        &*self.query_registry.lock().await,
+                        request_type,
+                        flags,
+                        None,
+                    );
                     match self
-                        .wait_out_delay_or_attention(socket, answer.delay, 1)
+                        .wait_out_delay_or_attention(socket, answer.delay, 1, false)
                         .await?
                     {
                         DelayOutcome::Attention(ack) => Some(ack),
                         DelayOutcome::Closed => None,
-                        DelayOutcome::Elapsed => Some(answer.response),
-                    }
-                }
-            }
-
-            PacketType::Attention => {
-                debug!("Handling Attention from {}", self.addr);
-                self.delay_attention_ack().await;
-                Some(build_attention_ack_packet())
-            }
-
-            PacketType::TransactionManager => {
-                // Clients that connect with autocommit disabled (the default for
-                // Python DB-API drivers) issue a TransactionManager request to
-                // begin a transaction right after login. Answer it so their
-                // connection setup can complete instead of blocking forever.
-                let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                let request_type = parse_transaction_manager_request(packet_body).unwrap_or(0);
-                let flags = parse_transaction_manager_flags(packet_body);
-                debug!(
-                    "Handling TransactionManager request (type {}) from {}",
-                    request_type, self.addr
-                );
-                self.transaction_manager_requests
-                    .push((request_type, flags));
-                self.record_to_store().await;
-
-                let answer = answer_transaction_manager_request(
-                    &*self.query_registry.lock().await,
-                    request_type,
-                    flags,
-                    None,
-                );
-                match self
-                    .wait_out_delay_or_attention(socket, answer.delay, 1)
-                    .await?
-                {
-                    DelayOutcome::Attention(ack) => Some(ack),
-                    DelayOutcome::Closed => None,
-                    DelayOutcome::Elapsed => {
-                        let mut tokens = answer.tokens;
-                        if reset_ack_pending {
-                            let mut acked = build_reset_connection_envchange_token();
-                            acked.extend_from_slice(&tokens);
-                            tokens = acked;
-                            reset_ack_pending = false;
-                        }
-                        let mut first_id = 1;
-                        if let Some(delay) = answer.completion_delay {
-                            let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
-                            let (packets, next_id) =
-                                frame_packets(PacketType::TabularResult, &begun, first_id, false);
-                            socket.write_all(&packets).await?;
-                            socket.flush().await?;
-                            first_id = next_id;
-                            match self
-                                .wait_out_delay_or_attention(socket, Some(delay), first_id)
-                                .await?
-                            {
-                                DelayOutcome::Attention(ack) => Some(ack),
-                                DelayOutcome::Closed => None,
-                                DelayOutcome::Elapsed => Some(
+                        DelayOutcome::Elapsed => {
+                            let mut tokens = answer.tokens;
+                            if reset_ack_pending {
+                                let mut acked = build_reset_connection_envchange_token();
+                                acked.extend_from_slice(&tokens);
+                                tokens = acked;
+                                reset_ack_pending = false;
+                            }
+                            let mut first_id = 1;
+                            if let Some(delay) = answer.completion_delay {
+                                let begun =
+                                    tokens.split_to(tokens.len() - build_done_token(0).len());
+                                let (packets, next_id) = frame_packets(
+                                    PacketType::TabularResult,
+                                    &begun,
+                                    first_id,
+                                    false,
+                                );
+                                socket.write_all(&packets).await?;
+                                socket.flush().await?;
+                                first_id = next_id;
+                                match self
+                                    .wait_out_delay_or_attention(
+                                        socket,
+                                        Some(delay),
+                                        first_id,
+                                        false,
+                                    )
+                                    .await?
+                                {
+                                    DelayOutcome::Attention(ack) => Some(ack),
+                                    DelayOutcome::Closed => None,
+                                    DelayOutcome::Elapsed => Some(
+                                        frame_packets(
+                                            PacketType::TabularResult,
+                                            &tokens,
+                                            first_id,
+                                            true,
+                                        )
+                                        .0,
+                                    ),
+                                }
+                            } else {
+                                Some(
                                     frame_packets(
                                         PacketType::TabularResult,
                                         &tokens,
@@ -888,22 +944,18 @@ impl ConnectionProcessor {
                                         true,
                                     )
                                     .0,
-                                ),
+                                )
                             }
-                        } else {
-                            Some(
-                                frame_packets(PacketType::TabularResult, &tokens, first_id, true).0,
-                            )
                         }
                     }
                 }
-            }
 
-            other => {
-                warn!("Unexpected packet type {:?} from {}", other, self.addr);
-                return Err(ProtocolError::Protocol(format!(
-                    "Unexpected packet type {other:?}"
-                )));
+                other => {
+                    warn!("Unexpected packet type {:?} from {}", other, self.addr);
+                    return Err(ProtocolError::Protocol(format!(
+                        "Unexpected packet type {other:?}"
+                    )));
+                }
             }
         };
 
@@ -924,11 +976,19 @@ impl ConnectionProcessor {
     /// was racing a delayed response against further reads — and, if so,
     /// consumes it and returns its acknowledgment packet numbered from
     /// `first_id`. Returns `Ok(None)` without consuming anything when the
-    /// buffer holds an incomplete packet or a packet of any other type,
-    /// leaving it for the next ordinary [`process_packet`] call.
+    /// buffer holds an incomplete packet, a post-login `[MC-SMP]` prefix
+    /// (`allow_smp_prefix`), or a TDS packet of any other type, leaving it for
+    /// the next phase or [`process_packet`] call.
     ///
     /// [`process_packet`]: Self::process_packet
-    fn try_take_attention(&mut self, first_id: u8) -> Result<Option<BytesMut>, ProtocolError> {
+    fn try_take_attention(
+        &mut self,
+        first_id: u8,
+        allow_smp_prefix: bool,
+    ) -> Result<Option<BytesMut>, ProtocolError> {
+        if allow_smp_prefix && self.buffer.first() == Some(&SMP_ID) {
+            return Ok(None);
+        }
         if self.buffer.len() < PACKET_HEADER_SIZE {
             return Ok(None);
         }
@@ -1052,17 +1112,28 @@ impl ConnectionStore {
             .insert(processor.conn_id(), processor.smp_details.clone());
     }
 
-    pub(crate) fn update_smp_snapshot(
-        &mut self,
-        conn_id: u64,
-        details: &SmpConnectionDetails,
-        tx_headers: &[(u64, u32)],
-        tm_requests: &[(u16, Option<u8>)],
-    ) {
-        self.smp_details.insert(conn_id, details.clone());
+    pub(crate) fn apply_smp_delta(&mut self, conn_id: u64, delta: SmpTelemetryDelta) {
+        let entry = self.smp_details.entry(conn_id).or_default();
+        entry.mars_negotiated = delta.mars_negotiated;
+        entry.smp_syn_count = delta.smp_syn_count;
+        entry.smp_fin_count = delta.smp_fin_count;
+        entry.reset_connection_count = delta.reset_connection_count;
+        entry.fin_sids.extend(delta.fin_sids);
+        entry
+            .fins_on_active_requests
+            .extend(delta.fins_on_active_requests);
+        entry.opened_sids.extend(delta.opened_sids);
+        entry.tds_packets.extend(delta.tds_packets);
+        entry.syn_windows.extend(delta.syn_windows);
+        entry.client_acks.extend(delta.client_acks);
+        entry.protocol_violations.extend(delta.protocol_violations);
+        entry.rpc_calls.extend(delta.rpc_calls);
+        entry
+            .tm_requests_beside_pending
+            .extend(delta.tm_requests_beside_pending);
         if let Some(info) = self.connections.get_mut(&conn_id) {
-            info.transaction_descriptor_headers = tx_headers.to_vec();
-            info.transaction_manager_requests = tm_requests.to_vec();
+            info.transaction_descriptor_headers.extend(delta.tx_headers);
+            info.transaction_manager_requests.extend(delta.tm_requests);
         }
     }
 
@@ -1601,6 +1672,99 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<
     }
 }
 
+/// Tracks already-published telemetry vector lengths so each SMP frame publishes
+/// only its incremental delta (`O(1)` amortized per frame instead of `O(N^2)`).
+#[derive(Default)]
+struct SmpPublishedCursor {
+    fin_sids: usize,
+    fins_on_active_requests: usize,
+    opened_sids: usize,
+    tds_packets: usize,
+    syn_windows: usize,
+    client_acks: usize,
+    protocol_violations: usize,
+    rpc_calls: usize,
+    tm_requests_beside_pending: usize,
+    tx_headers: usize,
+    tm_requests: usize,
+}
+
+pub(crate) struct SmpTelemetryDelta {
+    mars_negotiated: bool,
+    smp_syn_count: u64,
+    smp_fin_count: u64,
+    reset_connection_count: u64,
+    fin_sids: Vec<u16>,
+    fins_on_active_requests: Vec<u16>,
+    opened_sids: Vec<u16>,
+    tds_packets: Vec<SmpTdsPacketRecord>,
+    syn_windows: Vec<(u16, u32)>,
+    client_acks: Vec<(u16, u32, u32)>,
+    protocol_violations: Vec<String>,
+    rpc_calls: Vec<(u16, RpcProcCall)>,
+    tm_requests_beside_pending: Vec<u16>,
+    tx_headers: Vec<(u64, u32)>,
+    tm_requests: Vec<(u16, Option<u8>)>,
+}
+
+impl SmpPublishedCursor {
+    fn from_initial(
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) -> Self {
+        Self {
+            fin_sids: details.fin_sids.len(),
+            fins_on_active_requests: details.fins_on_active_requests.len(),
+            opened_sids: details.opened_sids.len(),
+            tds_packets: details.tds_packets.len(),
+            syn_windows: details.syn_windows.len(),
+            client_acks: details.client_acks.len(),
+            protocol_violations: details.protocol_violations.len(),
+            rpc_calls: details.rpc_calls.len(),
+            tm_requests_beside_pending: details.tm_requests_beside_pending.len(),
+            tx_headers: tx_headers.len(),
+            tm_requests: tm_requests.len(),
+        }
+    }
+
+    fn take_delta(
+        &mut self,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) -> SmpTelemetryDelta {
+        fn tail<T: Clone>(slice: &[T], cursor: &mut usize) -> Vec<T> {
+            let start = (*cursor).min(slice.len());
+            *cursor = slice.len();
+            slice[start..].to_vec()
+        }
+        SmpTelemetryDelta {
+            mars_negotiated: details.mars_negotiated,
+            smp_syn_count: details.smp_syn_count,
+            smp_fin_count: details.smp_fin_count,
+            reset_connection_count: details.reset_connection_count,
+            fin_sids: tail(&details.fin_sids, &mut self.fin_sids),
+            fins_on_active_requests: tail(
+                &details.fins_on_active_requests,
+                &mut self.fins_on_active_requests,
+            ),
+            opened_sids: tail(&details.opened_sids, &mut self.opened_sids),
+            tds_packets: tail(&details.tds_packets, &mut self.tds_packets),
+            syn_windows: tail(&details.syn_windows, &mut self.syn_windows),
+            client_acks: tail(&details.client_acks, &mut self.client_acks),
+            protocol_violations: tail(&details.protocol_violations, &mut self.protocol_violations),
+            rpc_calls: tail(&details.rpc_calls, &mut self.rpc_calls),
+            tm_requests_beside_pending: tail(
+                &details.tm_requests_beside_pending,
+                &mut self.tm_requests_beside_pending,
+            ),
+            tx_headers: tail(tx_headers, &mut self.tx_headers),
+            tm_requests: tail(tm_requests, &mut self.tm_requests),
+        }
+    }
+}
+
 /// Switches a post-login connection into the server-side `[MC-SMP]` multiplexing loop.
 async fn run_post_login_smp<S>(
     socket: S,
@@ -1618,6 +1782,11 @@ where
         prefix: buffered,
         inner: socket,
     };
+    let mut cursor = SmpPublishedCursor::from_initial(
+        &processor.smp_details,
+        &processor.transaction_descriptor_headers,
+        &processor.transaction_manager_requests,
+    );
     let store_for_cb = Arc::clone(&connection_store);
     let res = run_smp_connection(
         stream,
@@ -1628,16 +1797,9 @@ where
         &mut processor.transaction_manager_requests,
         |details, tx_headers, tm_requests| {
             let store = Arc::clone(&store_for_cb);
-            let details = details.clone();
-            let tx_headers = tx_headers.to_vec();
-            let tm_requests = tm_requests.to_vec();
+            let delta = cursor.take_delta(details, tx_headers, tm_requests);
             async move {
-                store.lock().await.update_smp_snapshot(
-                    conn_id,
-                    &details,
-                    &tx_headers,
-                    &tm_requests,
-                );
+                store.lock().await.apply_smp_delta(conn_id, delta);
             }
         },
     )
@@ -3918,6 +4080,248 @@ mod tests {
                 .unwrap()
                 .protocol_violations
                 .is_empty()
+        );
+
+        // 3. Delayed LOGIN7 (LOGIN_DELAY_KEY) with coalesced PRELOGIN + LOGIN7 + SYN + DATA:
+        //    buffered SMP bytes must survive the login delay without being parsed as a TDS header.
+        let delayed_server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        delayed_server.query_registry().lock().await.register(
+            LOGIN_DELAY_KEY,
+            crate::query_response::QueryResponse::new(Vec::new(), Vec::new())
+                .with_delay(Duration::from_millis(80)),
+        );
+        let delayed_addr = delayed_server.local_addr();
+        let delayed_store = delayed_server.connection_store();
+        let (delayed_tx, delayed_rx) = tokio::sync::oneshot::channel();
+        let delayed_task = tokio::spawn(delayed_server.run_with_shutdown(delayed_rx));
+
+        {
+            let mut client = TcpStream::connect(delayed_addr).await.unwrap();
+            let coalesced = [&mars_prelogin[..], &login7, &syn_frame, &data_frame].concat();
+            client.write_all(&coalesced).await.unwrap();
+            read_tds_reply(&mut client).await; // PreLogin reply
+            read_tds_reply(&mut client).await; // Delayed Login7 reply
+            let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+                .await
+                .expect("coalesced SYN+DATA after delayed LOGIN7 must produce SMP DATA reply")
+                .unwrap();
+            let decoded = SmpHeader::decode(&smp_hdr).unwrap();
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
+            let mut payload = vec![0u8; decoded.payload_len()];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
+        }
+
+        delayed_tx.send(()).unwrap();
+        let _ = delayed_task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !delayed_store.lock().await.is_transport_closed(0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("delayed login connection must close");
+        assert!(
+            delayed_store
+                .lock()
+                .await
+                .smp_details(0)
+                .unwrap()
+                .protocol_violations
+                .is_empty()
+        );
+    }
+
+    /// MS-TDS 2.2.5.3.3 requires rejecting a Trace Activity header on requests
+    /// when the negotiated TDS version is below 7.4 — on non-MARS connections
+    /// as well as MARS, across SQL batch, RPC, and transaction manager requests.
+    #[tokio::test]
+    async fn non_mars_rejects_trace_activity_below_tds_74_for_all_request_kinds() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+
+        // ALL_HEADERS carrying TransactionDescriptor (18 bytes) + Trace Activity (26 bytes).
+        let trace_all_headers = || -> Vec<u8> {
+            let mut h = 48u32.to_le_bytes().to_vec();
+            h.extend_from_slice(&18u32.to_le_bytes());
+            h.extend_from_slice(&2u16.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes());
+            h.extend_from_slice(&1u32.to_le_bytes());
+            h.extend_from_slice(&26u32.to_le_bytes());
+            h.extend_from_slice(&3u16.to_le_bytes());
+            h.extend_from_slice(&[0u8; 20]);
+            h
+        };
+        let batch_trace = [
+            trace_all_headers(),
+            "SELECT 1"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ]
+        .concat();
+        // Spec-framed sp_executesql (ProcID 10) carrying `@stmt = 'SELECT 1'`.
+        let mut rpc_trace = trace_all_headers();
+        rpc_trace.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0]);
+        let sql_utf16: Vec<u8> = "SELECT 1"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let sql_len = u16::try_from(sql_utf16.len()).unwrap();
+        rpc_trace.push(0);
+        rpc_trace.push(0);
+        rpc_trace.push(0xE7);
+        rpc_trace.extend_from_slice(&sql_len.to_le_bytes());
+        rpc_trace.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+        rpc_trace.extend_from_slice(&sql_len.to_le_bytes());
+        rpc_trace.extend_from_slice(&sql_utf16);
+        let tm_trace = [
+            trace_all_headers(),
+            TM_BEGIN_XACT.to_le_bytes().to_vec(),
+            vec![0, 0],
+        ]
+        .concat();
+
+        let requests = [
+            ("SqlBatch", PacketType::SqlBatch, batch_trace),
+            ("RpcRequest", PacketType::RpcRequest, rpc_trace),
+            (
+                "TransactionManager",
+                PacketType::TransactionManager,
+                tm_trace,
+            ),
+        ];
+
+        // Below TDS 7.4 (7.3B): all three request kinds reject with ERROR 50000 + DONE_ERROR,
+        // and RESETCONNECTION still prepends ENVCHANGE 18 ahead of the rejection.
+        for (kind, pkt_type, body) in &requests {
+            for (reset_bit, expected_tokens) in [
+                (0x00u8, vec!["ERROR 50000", "DONE"]),
+                (0x08u8, vec!["ENVCHANGE 18", "ERROR 50000", "DONE"]),
+            ] {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                let mut processor = ConnectionProcessor::new_with_config(
+                    0,
+                    "127.0.0.1:1".parse().unwrap(),
+                    registry,
+                    None,
+                    None,
+                    SmpMockConfig {
+                        login_ack_tds_version: 0x730B_0003,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                processor.is_authenticated = true;
+                processor.buffer_mut().extend_from_slice(&packet(
+                    *pkt_type,
+                    0x01 | reset_bit,
+                    body,
+                ));
+                let reply = processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let payload = message_payload(&reply);
+                assert_eq!(
+                    token_names(&payload),
+                    expected_tokens,
+                    "TDS 7.3 {kind} (reset=0x{reset_bit:02x}) must reject Trace Activity"
+                );
+                // Terminal DONE carries DONE_ERROR (0x0002).
+                let done = &payload[payload.len() - 13..];
+                assert_eq!(done[0], 0xFD);
+                assert_eq!(u16::from_le_bytes([done[1], done[2]]) & 0x0002, 0x0002);
+            }
+        }
+
+        // Control: under TDS 7.4 (default), all three requests execute normally.
+        for (kind, pkt_type, body) in &requests {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(*pkt_type, 0x01, body));
+            let reply = processor
+                .process_packet(&mut tokio::io::empty())
+                .await
+                .unwrap()
+                .unwrap();
+            let payload = message_payload(&reply);
+            if *pkt_type == PacketType::TransactionManager {
+                assert_eq!(
+                    token_names(&payload),
+                    ["ENVCHANGE 8", "DONE"],
+                    "TDS 7.4 {kind}"
+                );
+            } else {
+                assert_eq!(payload[0], 0x81, "TDS 7.4 {kind} must return COLMETADATA");
+            }
+        }
+    }
+
+    /// Per-frame SMP telemetry publication must emit only incremental `O(1)`
+    /// deltas rather than cloning the full history on every frame, while
+    /// producing the exact cumulative snapshot in `ConnectionStore`.
+    #[test]
+    fn smp_delta_publication_appends_incrementally_without_cloning_history() {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let mut processor = ConnectionProcessor::new_with_config(
+            7,
+            "127.0.0.1:1".parse().unwrap(),
+            registry,
+            None,
+            None,
+            SmpMockConfig::default(),
+            true,
+        );
+        let mut store = ConnectionStore::new();
+        store.store(&processor);
+
+        let mut cursor = SmpPublishedCursor::from_initial(
+            &processor.smp_details,
+            &processor.transaction_descriptor_headers,
+            &processor.transaction_manager_requests,
+        );
+        let mut total_delta_acks = 0usize;
+        let mut total_delta_packets = 0usize;
+        for i in 1..=2_000u32 {
+            processor.smp_details.client_acks.push((0, i, i + 4));
+            if i % 10 == 0 {
+                processor.smp_details.tds_packets.push(SmpTdsPacketRecord {
+                    sid: 0,
+                    packet_type: 1,
+                    status: 1,
+                    length: 30,
+                    transaction_descriptor: Some((0, 1)),
+                });
+                processor.transaction_descriptor_headers.push((0, 1));
+            }
+            let delta = cursor.take_delta(
+                &processor.smp_details,
+                &processor.transaction_descriptor_headers,
+                &processor.transaction_manager_requests,
+            );
+            // Each step must emit only the newly appended items (1 ACK, 0 or 1 packet),
+            // never the full accumulated history.
+            assert_eq!(delta.client_acks.len(), 1);
+            assert_eq!(delta.tds_packets.len(), usize::from(i % 10 == 0));
+            assert_eq!(delta.tx_headers.len(), usize::from(i % 10 == 0));
+            total_delta_acks += delta.client_acks.len();
+            total_delta_packets += delta.tds_packets.len();
+            store.apply_smp_delta(7, delta);
+        }
+
+        assert_eq!(total_delta_acks, 2_000);
+        assert_eq!(total_delta_packets, 200);
+        assert_eq!(store.smp_details(7), Some(&processor.smp_details));
+        assert_eq!(
+            store.get(7).unwrap().transaction_descriptor_headers,
+            processor.transaction_descriptor_headers
         );
     }
 }

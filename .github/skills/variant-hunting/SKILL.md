@@ -54,7 +54,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        running past the body, and invalid option enum values across every transport listener
        (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
        `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
-       into the same read as the preceding phase; for multi-packet request reassemblers, cross
+       into the same read as the preceding phase — including when the preceding phase is delayed
+       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers; for
+       version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
+       7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
+       multiplexed and non-multiplexed paths with both older and newer negotiated versions; for
+       multi-packet request reassemblers, cross
        every unfinished request type interrupted by every other packet type (including `ATTENTION`
        and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`

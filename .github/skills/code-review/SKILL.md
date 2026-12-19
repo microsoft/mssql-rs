@@ -519,9 +519,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   message grammar), check that the mock validates it without silent fallbacks
   (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
   pairwise payload non-overlap, or multi-packet reassemblers that silently clear an unfinished
-  request on a packet-type change) or answer-only error arms, preserves unread buffered bytes
-  across protocol-phase handoffs (such as `PRELOGIN` → `LOGIN7` → `[MC-SMP]`), records violations
-  in one place, and applies the spec-named reaction (close or reject); a rule whose reaction is unverified is recorded and
+  request on a packet-type change) or answer-only error arms,   preserves unread buffered bytes across protocol-phase handoffs (including during delayed
+  handshakes so mid-delay readers do not misparse next-phase framing), enforces configured
+  protocol versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths,
+  publishes per-frame telemetry via `O(1)` incremental deltas rather than cloning full histories,
+  records violations in one place, and applies the spec-named reaction (close or reject); a rule whose reaction is unverified is recorded and
   answered as before. Check that every normal emitting site — timers and background tasks
   included — stays conformant (e.g., negotiated packet size, response ordering) in every
   state and under holds, stalls, and delays unless an explicit per-test or
