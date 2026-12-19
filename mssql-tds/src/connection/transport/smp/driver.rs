@@ -381,18 +381,23 @@ impl SmpDriver {
                                 break;
                             };
                             dequeued += 1;
-                            let stamped = {
+                            let (stamped, drop_unstamped) = {
                                 let mut core =
                                     entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                                 core.mark_closing();
                                 // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN
                                 // never reached the wire (e.g., opened behind Shutdown).
                                 if core.is_syn_stamped() {
-                                    core.stamp_fin()
+                                    (core.stamp_fin(), false)
                                 } else {
-                                    None
+                                    (None, true)
                                 }
                             };
+                            if drop_unstamped {
+                                self.remove_sid_if_same(&entry);
+                                entry.recv_waker.wake();
+                                entry.send_window_notify.notify_waiters();
+                            }
                             if let Some((hdr, _)) = stamped {
                                 let mut raw = [0u8; SMP_HEADER_SIZE];
                                 hdr.encode(&mut raw);
@@ -705,7 +710,6 @@ impl SmpDriver {
                     done_tx: Some(done_tx),
                     ..
                 }
-                | SmpDriverCmd::Fin { done_tx, .. }
                 | SmpDriverCmd::Shutdown {
                     graceful: true,
                     done_tx,
@@ -714,9 +718,16 @@ impl SmpDriver {
                         "SMP connection closed".to_string(),
                     )));
                 }
-                SmpDriverCmd::Data { done_tx: None, .. }
-                | SmpDriverCmd::Syn { .. }
-                | SmpDriverCmd::Ack { .. } => {}
+                SmpDriverCmd::Fin { entry, done_tx } => {
+                    self.drop_unstamped_session(&entry);
+                    let _ = done_tx.send(Err(Error::ConnectionClosed(
+                        "SMP connection closed".to_string(),
+                    )));
+                }
+                SmpDriverCmd::Syn { entry } => {
+                    self.drop_unstamped_session(&entry);
+                }
+                SmpDriverCmd::Data { done_tx: None, .. } | SmpDriverCmd::Ack { .. } => {}
             }
             drained += 1;
         }
@@ -845,13 +856,8 @@ impl SmpDriver {
                         (None, true)
                     }
                 };
-                if drop_unstamped_sid
-                    && self
-                        .shared
-                        .get_session(entry.sid)
-                        .is_some_and(|cur| Arc::ptr_eq(&cur, &entry))
-                {
-                    self.shared.remove_sid(entry.sid);
+                if drop_unstamped_sid {
+                    self.remove_sid_if_same(&entry);
                 }
                 match stamped {
                     Some((hdr, recycle_sid)) => {
@@ -863,7 +869,7 @@ impl SmpDriver {
                             "SMP TX FIN"
                         );
                         if recycle_sid {
-                            self.shared.remove_sid(hdr.sid);
+                            self.remove_sid_if_same(&entry);
                         }
                         CmdOutcome::Frame(OutFrame::fin(hdr, &entry, done_tx))
                     }
@@ -1067,8 +1073,41 @@ impl SmpDriver {
         self.drain_remaining_cmds();
     }
 
-    /// Drains any remaining queued commands so their [`SendCreditGuard`]s and
-    /// waiters fail cleanly immediately rather than lingering until receiver drop.
+    /// Removes `entry.sid` from the shared session table only if that exact
+    /// `Arc` instance still occupies the slot, so a stale command can never
+    /// evict a newer session reusing the numeric SID.
+    fn remove_sid_if_same(&self, entry: &Arc<SmpSessionEntry>) {
+        if self
+            .shared
+            .get_session(entry.sid)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, entry))
+        {
+            self.shared.remove_sid(entry.sid);
+        }
+    }
+
+    /// Closes a rejected or drained session whose `SYN` never reached the wire
+    /// and releases its table registration using instance-identity discipline.
+    fn drop_unstamped_session(&self, entry: &Arc<SmpSessionEntry>) {
+        let unstamped = {
+            let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+            if core.is_syn_stamped() {
+                false
+            } else {
+                core.mark_closing();
+                true
+            }
+        };
+        if unstamped {
+            self.remove_sid_if_same(entry);
+            entry.recv_waker.wake();
+            entry.send_window_notify.notify_waiters();
+        }
+    }
+
+    /// Drains any remaining queued commands so their [`SendCreditGuard`]s,
+    /// unstamped `SYN` registrations, and waiters fail cleanly immediately
+    /// rather than lingering until receiver drop.
     fn drain_remaining_cmds(&mut self) {
         while let Some(cmd) = self.try_next_cmd() {
             self.shared.cmd_taken();
@@ -1077,13 +1116,17 @@ impl SmpDriver {
                     done_tx: Some(done_tx),
                     ..
                 }
-                | SmpDriverCmd::Fin { done_tx, .. }
                 | SmpDriverCmd::Shutdown { done_tx, .. } => {
                     let _ = done_tx.send(Err(self.shared.dead_error()));
                 }
-                SmpDriverCmd::Data { done_tx: None, .. }
-                | SmpDriverCmd::Syn { .. }
-                | SmpDriverCmd::Ack { .. } => {}
+                SmpDriverCmd::Fin { entry, done_tx } => {
+                    self.drop_unstamped_session(&entry);
+                    let _ = done_tx.send(Err(self.shared.dead_error()));
+                }
+                SmpDriverCmd::Syn { entry } => {
+                    self.drop_unstamped_session(&entry);
+                }
+                SmpDriverCmd::Data { done_tx: None, .. } | SmpDriverCmd::Ack { .. } => {}
             }
         }
     }
@@ -5049,5 +5092,222 @@ mod tests {
             gb_rx.await.unwrap(),
             Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
         ));
+    }
+
+    /// Rejecting or draining an unstamped `Syn` (during pending graceful
+    /// `poll_shutdown`, multi-poll `shutdown_sessions`, or terminal
+    /// `drain_remaining_cmds`) marks the session closing, wakes any waiters, and
+    /// removes its session-table registration immediately using `Arc::ptr_eq`
+    /// instance identity so a stale `Syn` sharing a recycled SID never evicts a
+    /// live session.
+    #[tokio::test]
+    async fn late_syn_during_teardown_and_drain_releases_registration_without_evicting_live_sid() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Successive late opens after graceful-shutdown snapshot while
+        // `poll_shutdown` is pending: rejected SYNs release their table entries
+        // immediately with zero extra wire bytes, plus a stale-SID control.
+        let (mut stream, log) = ScriptedStream::new(true);
+        stream.writes.extend([
+            WriteAction::AcceptAll, // SYN 0
+            WriteAction::AcceptAll, // FIN 0
+        ]);
+        stream.shutdowns.extend([
+            ShutdownAction::Pending, // Poll 1: enter ShuttingDown
+            ShutdownAction::Pending, // Poll 2: drain late SYNs 1 & 2
+            ShutdownAction::Pending, // Poll 3: stale-SID 0 SYN control
+            ShutdownAction::Ok,      // Poll 4: finish shutdown
+        ]);
+        let shared = Arc::new(SmpShared::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+
+        let live_0 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert_eq!(shared.active_sid_count(), 1);
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut_tx,
+            }
+        ));
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        let writes_at_shutdown = log.lock().unwrap().written.len();
+        assert_eq!(shared.active_sid_count(), 1);
+
+        // Two successive late opens after graceful shutdown already snapshotted
+        // `all_sessions()` and entered `WriteState::ShuttingDown`.
+        let late_1 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        let late_2 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        assert_eq!((late_1.sid, late_2.sid), (1, 2));
+        assert_eq!(shared.active_sid_count(), 3);
+
+        let recv_wake = WakeCounter::new();
+        late_1
+            .recv_waker
+            .register(&Waker::from(Arc::clone(&recv_wake)));
+        let send_notified = late_1.send_window_notify.notified();
+        tokio::pin!(send_notified);
+        send_notified.as_mut().enable();
+        let send_wake = WakeCounter::new();
+        let send_waker = Waker::from(Arc::clone(&send_wake));
+        let mut send_cx = Context::from_waker(&send_waker);
+        assert!(send_notified.as_mut().poll(&mut send_cx).is_pending());
+
+        // Driver poll drains both late SYNs while shutdown remains pending.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(!shared.has_queued_cmds());
+        assert_eq!(shared.active_sid_count(), 1);
+        assert!(shared.get_session(1).is_none());
+        assert!(shared.get_session(2).is_none());
+        assert!(late_1.core.lock().unwrap().is_closing());
+        assert!(late_2.core.lock().unwrap().is_closing());
+        assert!(!late_1.core.lock().unwrap().can_reserve_send());
+        assert!(recv_wake.count() >= 1);
+        assert!(send_wake.count() >= 1);
+        assert_eq!(
+            log.lock().unwrap().written.len(),
+            writes_at_shutdown,
+            "rejecting late SYNs must write zero extra wire bytes"
+        );
+
+        // Stale-SID control: an unstamped `Syn` for a different Arc with sid == 0
+        // must NOT evict `live_0`, and a stamped `Syn` for `live_0` itself is a no-op.
+        let stale_0 = Arc::new(SmpSessionEntry::new(
+            0,
+            SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ));
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Syn {
+                entry: Arc::clone(&stale_0),
+            }
+        ));
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Syn {
+                entry: Arc::clone(&live_0),
+            }
+        ));
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(stale_0.core.lock().unwrap().is_closing());
+        assert_eq!(shared.active_sid_count(), 1);
+        assert!(Arc::ptr_eq(
+            &shared
+                .get_session(0)
+                .expect("live_0 must remain registered"),
+            &live_0
+        ));
+        assert_eq!(log.lock().unwrap().written.len(), writes_at_shutdown);
+
+        // Finish graceful shutdown cleanly.
+        assert!(driver.poll_loop(&mut cx).is_ready());
+        shut_rx.await.unwrap().unwrap();
+
+        // 2. Variant: `drain_remaining_cmds` on fatal write error also removes
+        // queued unstamped `Syn` registrations without evicting a live SID.
+        let (mut s2, _) = ScriptedStream::new(true);
+        s2.writes.extend([
+            WriteAction::AcceptAll, // SYN 0
+            WriteAction::Err(ErrorKind::BrokenPipe),
+        ]);
+        let sh2 = Arc::new(SmpShared::new());
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let mut drv2 = SmpDriver::new(Box::new(s2), Arc::clone(&sh2), rx2);
+        let live2_0 = open_session(&sh2, &tx2, INITIAL_SMP_WINDOW);
+        assert!(drv2.poll_loop(&mut cx).is_pending());
+
+        let data_rx = enqueue_data(&sh2, &tx2, &live2_0, b"boom", None, true).unwrap();
+        let drained_late = open_session(&sh2, &tx2, INITIAL_SMP_WINDOW);
+        assert_eq!(drained_late.sid, 1);
+        let stale2_0 = Arc::new(SmpSessionEntry::new(
+            0,
+            SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ));
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Syn {
+                entry: Arc::clone(&stale2_0),
+            }
+        ));
+        assert_eq!(sh2.active_sid_count(), 2);
+
+        assert!(drv2.poll_loop(&mut cx).is_ready());
+        assert!(matches!(
+            data_rx.await.unwrap(),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe
+        ));
+        assert!(sh2.get_session(1).is_none());
+        assert!(drained_late.core.lock().unwrap().is_closing());
+        assert!(stale2_0.core.lock().unwrap().is_closing());
+        assert_eq!(sh2.active_sid_count(), 1);
+        assert!(Arc::ptr_eq(
+            &sh2.get_session(0).expect("live2_0 must not be evicted"),
+            &live2_0
+        ));
+
+        // 3. Variant: unstamped session swept in `shutdown_sessions` (with no
+        // trailing `Syn` command) is removed from the session table immediately
+        // when skipped during graceful teardown.
+        let (mut s3, _) = ScriptedStream::new(true);
+        s3.writes.extend([
+            WriteAction::AcceptAll, // SYN 0
+            WriteAction::AcceptAll, // FIN 0
+        ]);
+        s3.shutdowns
+            .extend([ShutdownAction::Pending, ShutdownAction::Ok]);
+        let sh3 = Arc::new(SmpShared::new());
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let mut drv3 = SmpDriver::new(Box::new(s3), Arc::clone(&sh3), rx3);
+        let live3_0 = open_session(&sh3, &tx3, INITIAL_SMP_WINDOW);
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+
+        let (shut3_tx, shut3_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh3,
+            &tx3,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut3_tx,
+            }
+        ));
+        // Registered before `stamp_cmd(Shutdown)` snapshots `all_sessions()`,
+        // with no `Syn` command enqueued so only `shutdown_sessions` sees it.
+        let unstamped3_1 = sh3
+            .open_session_entry(
+                SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(unstamped3_1.sid, 1);
+        assert_eq!(sh3.active_sid_count(), 2);
+
+        // Poll 1 processes both entries regardless of HashMap order and parks
+        // in `WriteState::ShuttingDown`: SID 1 is removed immediately while
+        // live SID 0 stays registered.
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+        assert!(
+            sh3.get_session(1).is_none(),
+            "unstamped session skipped by shutdown_sessions must be removed immediately"
+        );
+        assert!(unstamped3_1.core.lock().unwrap().is_closing());
+        assert!(Arc::ptr_eq(
+            &sh3.get_session(0).expect("live3_0 still registered"),
+            &live3_0
+        ));
+        assert!(drv3.poll_loop(&mut cx).is_ready());
+        shut3_rx.await.unwrap().unwrap();
     }
 }

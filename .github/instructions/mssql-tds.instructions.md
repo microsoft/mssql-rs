@@ -59,18 +59,23 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   an unstamped entry, asserting zero wire frames for the unstamped ID and clean table/credit
   cleanup, and falsify by removing the open-committed guard at each site.
 - Attach coalesced duplicate control-frame waiters to the active batch flush by session instance
-  identity: when a batching driver dequeues a duplicate idempotent close/control command in the
-  same unflushed batch as the first command for that entity — or removes an unstamped entry from a
-  shared ID table — match by entity instance identity (`Arc::ptr_eq` / pointer address), never bare
-  numeric IDs that can wrap and recycle across sessions, so a stale duplicate neither evicts a new
-  session reusing the ID nor inherits the new session's batch failure. *Audit question:* can a
-  coalesced duplicate close waiter resolve `Ok(())` while its own entity's first close frame is
-  still pending/failing, or collide on a recycled numeric ID to evict another session or inherit
-  its batch error? *Required test shape:* coalesce two close commands for the same session across
-  pending write/flush and write/flush error streams (both as first and subsequent frames in a
-  batch), add recycled-ID controls with a stale entry sharing the same numeric ID (asserting zero
-  eviction and immediate `Ok(())` unaffected by the live session's batch error), and falsify each
-  identity check independently.
+  identity, and release rejected unstamped open registrations under the same identity check: when
+  a batching driver dequeues a duplicate idempotent close/control command in the same unflushed
+  batch as the first command for that entity — or rejects/drains an unstamped open or close command
+  during graceful teardown or terminal drain — close the unstamped entry, wake its waiters, and
+  remove it from the shared ID table only if `Arc::ptr_eq` matches the slot owner, never by bare
+  numeric IDs that can wrap and recycle across sessions, so neither stale duplicates nor late
+  teardown opens leak registrations, evict a live session reusing the ID, or inherit its batch
+  failure. *Audit question:* can a coalesced duplicate close waiter resolve `Ok(())` while its own
+  entity's first close frame is still pending/failing, can a late open command rejected during
+  pending teardown or terminal drain leak its session-table registration, or can a recycled numeric
+  ID collide to evict another live session or inherit its batch error? *Required test shape:*
+  coalesce two close commands for the same session across pending write/flush and write/flush error
+  streams (both as first and subsequent frames in a batch), queue successive late opens after
+  graceful-shutdown snapshotting (and on terminal drain) asserting immediate table cleanup with
+  zero wire bytes, add recycled-ID controls with a stale entry sharing a live numeric ID (asserting
+  zero eviction and immediate `Ok(())` unaffected by the live session's batch error), and falsify
+  each identity and cleanup check independently.
 - Preserve relational constructor invariants across asymmetric clamping: when a configuration type
   holds coupled bounds with different upper limits (such as a fixed `base == max` range where
   `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting

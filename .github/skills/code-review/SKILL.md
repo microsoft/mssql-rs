@@ -517,13 +517,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   shutdown test, peer half-close tests for staged shutdown behind both pending `Writing` and
   `Flushing` (checking FIFO order), last-sender-drop tests during wedged `Writing` and `Flushing`,
   and ungraceful-escalation tests during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
-- **Coalesced duplicate close commands and unstamped-entry cleanups must match by session
-  instance identity, not recycled numeric ID.** When a batching driver attaches a duplicate close
-  waiter to the active batch flush or removes an unstamped entry from a shared ID table, ask
-  whether a recycled numeric ID can let a stale entry evict a live session or inherit its batch
-  error, or let a duplicate resolve before its own batch flushes; require coalesced duplicate-close
-  tests across pending/failing writes, a post-flush immediate-success control, and recycled-ID
-  stale-entry controls falsifying `Arc::ptr_eq` / instance-identity matching.
+- **Coalesced duplicate close commands and rejected/drained unstamped-entry cleanups must release
+  table registrations by session instance identity, not recycled numeric ID.** When a batching
+  driver attaches a duplicate close waiter to the active batch flush, rejects a late open command
+  during graceful teardown, or drains queued open commands on exit, ask whether rejected unstamped
+  open commands leak their shared-table registrations, whether a recycled numeric ID can let a
+  stale entry evict a live session or inherit its batch error, or whether a duplicate close resolves
+  before its own batch flushes; require coalesced duplicate-close tests across pending/failing
+  writes, late-open teardown and terminal-drain cleanup tests asserting immediate table removal, a
+  post-flush immediate-success control, and recycled-ID stale-entry controls falsifying
+  `Arc::ptr_eq` / instance-identity matching.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
