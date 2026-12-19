@@ -1,8 +1,8 @@
 name: PR Linked Issue Check
 
-# Ensures every pull request references either a GitHub issue or an Azure
-# DevOps work item in its description, mirroring the check used in
-# microsoft/mssql-python.
+# Requires a GitHub issue or Azure DevOps work item link in the PR description,
+# except for automated LEGO localization PRs opened by csigs. Mirrors the check
+# used in microsoft/mssql-python.
 
 on:
   pull_request:
@@ -14,6 +14,7 @@ permissions: {}
 
 jobs:
   check:
+    if: github.event.pull_request.user.login != 'csigs'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read

@@ -160,7 +160,7 @@ impl OperationAccess<'_> {
                 Error::ConnectionClosed(_)
                     | Error::SessionNotRecoverable(_)
                     | Error::SessionRecoveryFailed { .. }
-                    | Error::ReconnectionValidationFailed(_)
+                    | Error::ReconnectionValidationFailed { .. }
             )
         {
             lease.client_mut().mark_connection_dead();

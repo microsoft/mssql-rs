@@ -14,7 +14,7 @@ use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::datatypes::tds_value_serializer::{TdsTypeContext, TdsValueSerializer};
 use crate::error::Error;
-use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
+use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::sql_identifier::{
     TABLE_INDEX, build_multipart_name, escape_identifier, parse_bulk_copy_target_identifier,
 };
@@ -530,8 +530,9 @@ impl<'a> StreamingBulkLoadWriter<'a> {
         self.packet_writer.code_page_conversion_loss()
     }
 
-    pub(crate) fn send_incomplete(&self) -> bool {
-        self.packet_writer.send_incomplete()
+    /// The message state, for settling a load that failed partway.
+    pub(crate) fn take_message(&mut self) -> SuspendedMessage {
+        self.packet_writer.take_message()
     }
 
     /// End streaming - write DONE token and finalize packet.
@@ -1920,5 +1921,104 @@ mod ae_colmetadata_tests {
                 net.buffer
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dropped_send_tests {
+    use super::*;
+    use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType, TypeLength};
+    use crate::datatypes::sqldatatypes::TdsDataType;
+    use crate::io::packet_writer::tests::{CommitStall, MockNetworkWriter};
+    use crate::message::messages::PacketType;
+    use crate::token::tokens::SqlCollation;
+
+    /// Dropping a pending `StreamingBulkLoadWriter` future mid-stream or during
+    /// `finish()` must propagate `PacketWriter`'s drop-safe commit reconciliation
+    /// through `take_message()` for atomic transports while preserving
+    /// `send_incomplete()` on non-atomic byte streams.
+    #[tokio::test]
+    async fn streaming_bulk_load_writer_take_message_reconciles_dropped_sends() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let column = BulkCopyColumnMetadata::new(
+            "payload",
+            SqlDbType::VarBinary,
+            TdsDataType::BigVarBinary as u8,
+        )
+        .with_length(128, TypeLength::Variable(128));
+
+        // 1. Mid-stream overflow during `write_column_value` on an atomic transport.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(64, stall);
+            let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+            let mut writer = StreamingBulkLoadWriter::new(
+                &mut packet_writer,
+                "T".to_string(),
+                vec![column.clone()],
+                collation,
+            );
+            writer.begin().await.unwrap();
+            let big_cell = ColumnValues::Bytes(vec![0xAB; 80]);
+            poll_pending_then_drop(writer.write_column_value(0, &big_cell));
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+        }
+
+        // 2. Final EOM packet during `finish()` on an atomic transport.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(256, stall);
+            let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+            let mut writer = StreamingBulkLoadWriter::new(
+                &mut packet_writer,
+                "T".to_string(),
+                vec![column.clone()],
+                collation,
+            );
+            writer.begin().await.unwrap();
+            let small_cell = ColumnValues::Bytes(vec![0xCD; 4]);
+            writer.write_column_value(0, &small_cell).await.unwrap();
+            poll_pending_then_drop(writer.finish());
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+        }
+
+        // 3. Non-atomic byte stream stalled during `finish()` still reports `send_incomplete()`.
+        let mut mock = MockNetworkWriter::pending_non_atomic(256);
+        let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+        let mut writer = StreamingBulkLoadWriter::new(
+            &mut packet_writer,
+            "T".to_string(),
+            vec![column],
+            collation,
+        );
+        writer.begin().await.unwrap();
+        let small_cell = ColumnValues::Bytes(vec![0xEF; 4]);
+        writer.write_column_value(0, &small_cell).await.unwrap();
+        poll_pending_then_drop(writer.finish());
+        let message = writer.take_message();
+        drop(writer);
+        assert!(message.send_incomplete());
+        assert!(!message.nothing_sent());
+        assert!(!message.message_complete());
     }
 }

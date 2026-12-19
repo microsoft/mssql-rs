@@ -127,7 +127,7 @@ impl AuthMetadata {
 pub(crate) struct ConnectSpec {
     context: ClientContext,
     expected_auth: AuthBinding,
-    managed_identity_tenant: Option<String>,
+    entra_tenant: Option<String>,
     managed_identity_principal_id: Option<String>,
 }
 
@@ -137,7 +137,7 @@ impl ConnectSpec {
         Self {
             context,
             expected_auth,
-            managed_identity_tenant: None,
+            entra_tenant: None,
             managed_identity_principal_id: None,
         }
     }
@@ -152,13 +152,26 @@ impl ConnectSpec {
         Self {
             context,
             expected_auth,
-            managed_identity_tenant: Some(tenant),
+            entra_tenant: Some(tenant),
             managed_identity_principal_id: principal_id,
         }
     }
 
-    pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
-        self.managed_identity_tenant.as_deref()
+    pub(crate) fn service_principal(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        tenant: String,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            entra_tenant: Some(tenant),
+            managed_identity_principal_id: None,
+        }
+    }
+
+    pub(crate) fn entra_tenant(&self) -> Option<&str> {
+        self.entra_tenant.as_deref()
     }
 
     pub(crate) fn managed_identity_principal_id(&self) -> Option<&str> {
@@ -175,9 +188,11 @@ impl ConnectSpec {
     pub(super) fn validate_pool(&self) -> PoolResult<()> {
         let context = self.context();
         let supported = match context.tds_authentication_method {
-            TdsAuthenticationMethod::Password => self.managed_identity_tenant.is_none(),
+            TdsAuthenticationMethod::Password => {
+                self.entra_tenant.is_none() && self.managed_identity_principal_id.is_none()
+            }
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
-                self.managed_identity_tenant.is_some()
+                self.entra_tenant.is_some()
                     && context.password.is_empty()
                     && if context.user_name.is_empty() {
                         self.managed_identity_principal_id
@@ -190,6 +205,13 @@ impl ConnectSpec {
                                 .is_ok_and(|client_id| !client_id.is_nil())
                     }
             }
+            TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
+                self.entra_tenant.is_some()
+                    && self.managed_identity_principal_id.is_none()
+                    && uuid::Uuid::try_parse(&context.user_name)
+                        .is_ok_and(|client_id| !client_id.is_nil())
+                    && !context.password.is_empty()
+            }
             _ => false,
         };
         if !supported
@@ -199,7 +221,7 @@ impl ConnectSpec {
         {
             return Err(PoolError::InvalidRequest {
                 field: "authentication",
-                reason: "only SQL password or prepared managed identity is enabled",
+                reason: "only SQL password or prepared Entra authentication is enabled",
             });
         }
         if context.column_encryption_setting != ColumnEncryptionSetting::Disabled {
@@ -274,7 +296,7 @@ impl OpenedConnection {
 
     pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
         self.auth.verify_binding(spec.expected_auth())?;
-        match (&self.auth.expiry, spec.managed_identity_tenant()) {
+        match (&self.auth.expiry, spec.entra_tenant()) {
             (TokenExpiry::NonToken, None) => Ok(()),
             (TokenExpiry::Known(validity), Some(_)) if self.recovery.is_some() => {
                 validity.verify(margin)

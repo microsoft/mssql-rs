@@ -283,7 +283,8 @@ def _extract_first_step_from_lines(
     value: str | None = None
     continue_on_error = False
 
-    for line in lines[steps_idx + 1 :]:
+    for idx in range(steps_idx + 1, len(lines)):
+        line = lines[idx]
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -292,6 +293,22 @@ def _extract_first_step_from_lines(
             if indent < steps_indent or (indent == steps_indent and not stripped.startswith("- ")):
                 break
             if stripped.startswith("- "):
+                if re.fullmatch(
+                    r"- \$\{\{ if eq\(parameters\.(macOSRemoteSql|remoteSql), true\) \}\}:",
+                    stripped,
+                ):
+                    # The macOS-latest pool is the non-remote branch.
+                    for branch_idx in range(idx + 1, len(lines)):
+                        branch = lines[branch_idx]
+                        branch_text = branch.strip()
+                        if not branch_text or branch_text.startswith("#"):
+                            continue
+                        branch_indent = len(branch) - len(branch.lstrip(" "))
+                        if branch_indent <= indent:
+                            if branch_indent == indent and branch_text == "- ${{ else }}:":
+                                return _extract_first_step_from_lines(lines, branch_idx, indent)
+                            break
+                    return None, None, False
                 in_first = True
                 first_indent = indent
                 m_script = re.match(r"^-\s+script:\s*(.+)$", stripped)
@@ -1081,26 +1098,40 @@ jobs:
   steps:
   - script: bash .pipeline/scripts/configure-macos-dns.sh
     continueOnError: true
+- job: Conditional_Hosted_Unwired
+  pool:
+    ${{ if eq(parameters.macOSRemoteSql, true) }}:
+      name: Shared
+    ${{ else }}:
+      vmImage: macOS-latest
+  steps:
+  - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+    - script: bash .pipeline/scripts/configure-macos-dns.sh
+  - ${{ else }}:
+    - template: templates/unwired-steps.yml
 """,
                 encoding="utf-8",
                 newline="\n",
             )
             discovered = _discover_hosted_macos_jobs(pipe, root)
             names = [str(entry["job"]) for entry in discovered]
-            self.assertEqual(names, ["Direct_Unwired", "Template_Unwired", "ContinueOnError_Bad"])
+            self.assertEqual(names, [
+                "Direct_Unwired", "Template_Unwired", "ContinueOnError_Bad", "Conditional_Hosted_Unwired",
+            ])
             with self.assertRaises(AssertionError) as ctx:
                 self._assert_all_wired(discovered, allowlist={})
             msg = str(ctx.exception)
             self.assertIn("Direct_Unwired", msg)
             self.assertIn("Template_Unwired", msg)
             self.assertIn("ContinueOnError_Bad", msg)
-            # Allowing all 3 passes, whereas a stale allowlist entry fails.
+            self.assertIn("Conditional_Hosted_Unwired", msg)
             self._assert_all_wired(
                 discovered,
                 allowlist={
                     (".pipeline/sample.yml", "Direct_Unwired"): "synthetic",
                     (".pipeline/sample.yml", "Template_Unwired"): "synthetic",
                     (".pipeline/sample.yml", "ContinueOnError_Bad"): "synthetic",
+                    (".pipeline/sample.yml", "Conditional_Hosted_Unwired"): "synthetic",
                 },
             )
             with self.assertRaises(AssertionError):

@@ -5,19 +5,19 @@
 
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
-    FEATURE_EXT_SESSION_RECOVERY, MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketStatus,
-    PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
-    build_attention_ack_packet, build_done_token, build_error_response, build_feature_ext_ack,
+    FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
+    answer_transaction_manager_request, build_attention_ack_packet,
+    build_attention_ack_packet_from, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
     build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
-    build_routing_login_response, build_transaction_manager_response,
-    build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
+    build_reset_connection_envchange_token, build_routing_login_response,
+    build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
+    frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
     parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request,
+    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
-    TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_ROLLBACK_DELAY_KEY,
 };
 use bytes::BytesMut;
 use native_tls::Identity;
@@ -34,21 +34,6 @@ use tracing::{debug, error, info, warn};
 
 const FEDAUTH_CHALLENGE_STS_URL: &str = "https://login.microsoftonline.com/test-tenant/";
 const FEDAUTH_CHALLENGE_SPN: &str = "https://database.windows.net/";
-
-fn prepend_reset_ack(packet: &mut BytesMut) -> Result<(), ProtocolError> {
-    const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
-    let length = packet.len() + RESET_ACK.len();
-    if length > MAX_PACKET_SIZE {
-        return Err(ProtocolError::InvalidPacketSize(length));
-    }
-    let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
-    acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
-    acknowledged[2..4].copy_from_slice(&(length as u16).to_be_bytes());
-    acknowledged.extend_from_slice(&RESET_ACK);
-    acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
-    *packet = acknowledged;
-    Ok(())
-}
 
 /// Outcome of [`ConnectionProcessor::wait_out_delay_or_attention`].
 enum DelayOutcome {
@@ -344,11 +329,7 @@ impl ConnectionProcessor {
         }
         response.extend_from_slice(&build_done_token(0));
 
-        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-        let mut packet = BytesMut::with_capacity(total_length as usize);
-        PacketHeader::new(PacketType::TabularResult, total_length, 1).write(&mut packet);
-        packet.extend_from_slice(&response);
-        packet
+        frame_message(PacketType::TabularResult, response)
     }
 
     /// Waits out `delay` (if any) before a registered response is sent,
@@ -361,6 +342,7 @@ impl ConnectionProcessor {
         &mut self,
         socket: &mut S,
         delay: Option<Duration>,
+        first_id: u8,
     ) -> Result<DelayOutcome, ProtocolError>
     where
         S: AsyncRead + Unpin + Send,
@@ -372,6 +354,11 @@ impl ConnectionProcessor {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
+            if let Some(ack) = self.try_take_attention(first_id)? {
+                debug!("Attention arrived during delay; abandoning the delayed response");
+                self.delay_attention_ack().await;
+                return Ok(DelayOutcome::Attention(ack));
+            }
             tokio::select! {
                 () = &mut sleep => return Ok(DelayOutcome::Elapsed),
                 read_result = socket.read_buf(&mut self.buffer) => {
@@ -380,12 +367,7 @@ impl ConnectionProcessor {
                         debug!("Connection closed while a response was delayed");
                         return Ok(DelayOutcome::Closed);
                     }
-                    if let Some(ack) = self.try_take_attention()? {
-                        debug!("Attention arrived during delay; abandoning the delayed response");
-                        self.delay_attention_ack().await;
-                        return Ok(DelayOutcome::Attention(ack));
-                    }
-                    // Not a (complete) Attention — keep waiting out the remaining delay.
+                    // Next iteration inspects self.buffer via try_take_attention.
                 }
             }
         }
@@ -436,16 +418,9 @@ impl ConnectionProcessor {
                 return Ok(None);
             }
 
-            let header = {
-                let mut buf_clone = self.buffer.clone();
-                match PacketHeader::parse(&mut buf_clone) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        warn!("Failed to parse packet header: {}", e);
-                        return Ok(None);
-                    }
-                }
-            };
+            // An unparsable header never completes, so close the connection
+            // rather than wait on it.
+            let header = PacketHeader::parse(&mut &self.buffer[..])?;
 
             if self.buffer.len() < header.length as usize {
                 debug!(
@@ -503,7 +478,7 @@ impl ConnectionProcessor {
             && self.query_registry.lock().await.reset_connection_ack();
 
         // Process the packet and build response
-        let mut response = match header.packet_type {
+        let response = match header.packet_type {
             PacketType::Login7 => {
                 debug!("Handling Login7 from {}", self.addr);
 
@@ -513,7 +488,7 @@ impl ConnectionProcessor {
                     .await
                     .get(LOGIN_DELAY_KEY)
                     .and_then(|r| r.delay);
-                match self.wait_out_delay_or_attention(socket, delay).await? {
+                match self.wait_out_delay_or_attention(socket, delay, 1).await? {
                     DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                     DelayOutcome::Closed => return Ok(None),
                     DelayOutcome::Elapsed => {}
@@ -521,7 +496,7 @@ impl ConnectionProcessor {
 
                 // Parse Login7 packet body (skip header) for authentication info
                 let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                let (auth_info, carries_session_state) = parse_login7(packet_body);
+                let (auth_info, recovery) = parse_login7(packet_body);
                 self.user_agent = auth_info.user_agent.clone();
 
                 // Log the server name sent by client (important for verifying redirection behavior)
@@ -541,7 +516,7 @@ impl ConnectionProcessor {
                 self.fedauth_workflow = auth_info.fedauth_workflow;
                 self.login_details = LoginDetails {
                     data_classification_requested: auth_info.data_classification_version,
-                    recovery_login: carries_session_state,
+                    recovery_login: recovery.carries_session_state,
                 };
 
                 // Check if redirection is configured
@@ -673,46 +648,61 @@ impl ConnectionProcessor {
 
                             // Look up query in registry. Cloned so the lock is
                             // released before any artificial delay below.
-                            let registered = {
+                            let (update_count, registered) = {
                                 let registry = self.query_registry.lock().await;
-                                registry.get(&sql).cloned().map(|r| {
+                                let registered = registry.get(&sql).cloned().map(|r| {
                                     (
                                         r,
                                         registry.data_classification(&sql).to_vec(),
                                         registry.following_result_sets(&sql).to_vec(),
                                         registry.trailing_info(&sql).to_vec(),
                                     )
-                                })
+                                });
+                                (registry.update_count(&sql), registered)
                             };
-                            if let Some((
-                                response_data,
-                                data_classification,
-                                following_result_sets,
-                                trailing_info,
-                            )) = registered
-                            {
+                            // `set_update_count` rejects non-delay response fields, so
+                            // only an empty response's delay, env changes, and close
+                            // policy are consulted here.
+                            let answer = match (update_count, registered) {
+                                (Some(rows), registered) => Some((
+                                    registered.and_then(|(response, ..)| response.delay),
+                                    build_update_count_response(rows),
+                                )),
+                                (
+                                    None,
+                                    Some((
+                                        response_data,
+                                        data_classification,
+                                        following_result_sets,
+                                        trailing_info,
+                                    )),
+                                ) => Some((
+                                    response_data.delay,
+                                    build_query_results(
+                                        &response_data,
+                                        &data_classification,
+                                        &following_result_sets,
+                                        &trailing_info,
+                                    ),
+                                )),
+                                (None, None) => None,
+                            };
+                            if let Some((delay, packet)) = answer {
                                 info!("Found registered response for query");
-                                match self
-                                    .wait_out_delay_or_attention(socket, response_data.delay)
-                                    .await?
-                                {
-                                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                                    DelayOutcome::Closed => return Ok(None),
-                                    DelayOutcome::Elapsed => {}
+                                match self.wait_out_delay_or_attention(socket, delay, 1).await? {
+                                    DelayOutcome::Attention(ack) => Some(ack),
+                                    DelayOutcome::Closed => None,
+                                    DelayOutcome::Elapsed => {
+                                        let registry = self.query_registry.lock().await;
+                                        self.close_after_response =
+                                            registry.closes_connection_after(&sql);
+                                        Some(prepend_env_changes(
+                                            packet,
+                                            registry.database_change(&sql),
+                                            registry.language_change(&sql),
+                                        ))
+                                    }
                                 }
-                                // build_query_results already wraps in a packet, so return directly
-                                let packet = build_query_results(
-                                    &response_data,
-                                    &data_classification,
-                                    &following_result_sets,
-                                    &trailing_info,
-                                );
-                                self.close_after_response = self
-                                    .query_registry
-                                    .lock()
-                                    .await
-                                    .closes_connection_after(&sql);
-                                Some(packet)
                             } else {
                                 info!("No registered response, returning empty result");
                                 // Return DONE token
@@ -725,7 +715,13 @@ impl ConnectionProcessor {
                                 resp_header.write(&mut packet);
                                 packet.extend_from_slice(&response);
 
-                                Some(packet)
+                                let registry = self.query_registry.lock().await;
+                                self.close_after_response = registry.closes_connection_after(&sql);
+                                Some(prepend_env_changes(
+                                    packet,
+                                    registry.database_change(&sql),
+                                    registry.language_change(&sql),
+                                ))
                             }
                         }
                         Err(e) => {
@@ -778,19 +774,18 @@ impl ConnectionProcessor {
                     {
                         info!("Found registered response for RPC request");
                         match self
-                            .wait_out_delay_or_attention(socket, response_data.delay)
+                            .wait_out_delay_or_attention(socket, response_data.delay, 1)
                             .await?
                         {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
+                            DelayOutcome::Attention(ack) => Some(ack),
+                            DelayOutcome::Closed => None,
+                            DelayOutcome::Elapsed => Some(build_query_results(
+                                &response_data,
+                                &data_classification,
+                                &following_result_sets,
+                                &trailing_info,
+                            )),
                         }
-                        Some(build_query_results(
-                            &response_data,
-                            &data_classification,
-                            &following_result_sets,
-                            &trailing_info,
-                        ))
                     } else {
                         info!("No registered response for RPC request, returning empty result");
                         // A test can still delay this answer via the reserved
@@ -805,19 +800,20 @@ impl ConnectionProcessor {
                             .await
                             .get(RPC_DELAY_KEY)
                             .and_then(|r| r.delay);
-                        match self.wait_out_delay_or_attention(socket, delay).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
+                        match self.wait_out_delay_or_attention(socket, delay, 1).await? {
+                            DelayOutcome::Attention(ack) => Some(ack),
+                            DelayOutcome::Closed => None,
+                            DelayOutcome::Elapsed => {
+                                let response = build_done_token(0);
+                                let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
+                                let mut packet = BytesMut::with_capacity(total_length as usize);
+                                let resp_header =
+                                    PacketHeader::new(PacketType::TabularResult, total_length, 1);
+                                resp_header.write(&mut packet);
+                                packet.extend_from_slice(&response);
+                                Some(packet)
+                            }
                         }
-                        let response = build_done_token(0);
-                        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(total_length as usize);
-                        let resp_header =
-                            PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                        resp_header.write(&mut packet);
-                        packet.extend_from_slice(&response);
-                        Some(packet)
                     }
                 }
             }
@@ -844,82 +840,74 @@ impl ConnectionProcessor {
                     .push((request_type, flags));
                 self.record_to_store().await;
 
-                let delay_key = match request_type {
-                    TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
-                    TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
-                    TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
-                    _ => None,
-                };
-                if let Some(delay_key) = delay_key {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(delay_key)
-                        .and_then(|r| r.delay);
-                    match self.wait_out_delay_or_attention(socket, delay).await? {
-                        DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                        DelayOutcome::Closed => return Ok(None),
-                        DelayOutcome::Elapsed => {}
-                    }
-                }
-
-                let mut tokens = build_transaction_manager_response_for(
+                let answer = answer_transaction_manager_request(
+                    &*self.query_registry.lock().await,
                     request_type,
-                    flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
+                    flags,
+                    None,
                 );
-                let mut packet_id = 1;
-                if request_type == TM_BEGIN_XACT {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(TM_BEGIN_COMPLETION_DELAY_KEY)
-                        .and_then(|r| r.delay);
-                    if delay.is_some() {
-                        let envchange = tokens.split_to(tokens.len() - build_done_token(0).len());
-                        let length = (PACKET_HEADER_SIZE + envchange.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(usize::from(length));
-                        let mut header = PacketHeader::new(PacketType::TabularResult, length, 1);
-                        header.status = PacketStatus::normal();
-                        header.write(&mut packet);
-                        packet.extend_from_slice(&envchange);
+                match self
+                    .wait_out_delay_or_attention(socket, answer.delay, 1)
+                    .await?
+                {
+                    DelayOutcome::Attention(ack) => Some(ack),
+                    DelayOutcome::Closed => None,
+                    DelayOutcome::Elapsed => {
+                        let mut tokens = answer.tokens;
                         if reset_ack_pending {
-                            prepend_reset_ack(&mut packet)?;
+                            let mut acked = build_reset_connection_envchange_token();
+                            acked.extend_from_slice(&tokens);
+                            tokens = acked;
                             reset_ack_pending = false;
                         }
-                        socket.write_all(&packet).await?;
-                        socket.flush().await?;
-                        packet_id = 2;
-                        match self.wait_out_delay_or_attention(socket, delay).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
+                        let mut first_id = 1;
+                        if let Some(delay) = answer.completion_delay {
+                            let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
+                            let (packets, next_id) =
+                                frame_packets(PacketType::TabularResult, &begun, first_id, false);
+                            socket.write_all(&packets).await?;
+                            socket.flush().await?;
+                            first_id = next_id;
+                            match self
+                                .wait_out_delay_or_attention(socket, Some(delay), first_id)
+                                .await?
+                            {
+                                DelayOutcome::Attention(ack) => Some(ack),
+                                DelayOutcome::Closed => None,
+                                DelayOutcome::Elapsed => Some(
+                                    frame_packets(
+                                        PacketType::TabularResult,
+                                        &tokens,
+                                        first_id,
+                                        true,
+                                    )
+                                    .0,
+                                ),
+                            }
+                        } else {
+                            Some(
+                                frame_packets(PacketType::TabularResult, &tokens, first_id, true).0,
+                            )
                         }
                     }
                 }
-
-                let total_length = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                let mut packet = BytesMut::with_capacity(total_length as usize);
-                let resp_header =
-                    PacketHeader::new(PacketType::TabularResult, total_length, packet_id);
-                resp_header.write(&mut packet);
-                packet.extend_from_slice(&tokens);
-
-                Some(packet)
             }
 
-            _ => {
-                debug!(
-                    "Ignoring packet type {:?} from {}",
-                    header.packet_type, self.addr
-                );
-                None
+            other => {
+                warn!("Unexpected packet type {:?} from {}", other, self.addr);
+                return Err(ProtocolError::Protocol(format!(
+                    "Unexpected packet type {other:?}"
+                )));
             }
         };
 
-        if reset_ack_pending && let Some(packet) = response.as_mut() {
-            prepend_reset_ack(packet)?;
+        let response = if reset_ack_pending {
+            response.map(prepend_reset_connection_ack)
+        } else {
+            response
+        };
+        if let Some(response) = &response {
+            debug_assert_packets_fit(response);
         }
 
         Ok(response)
@@ -928,29 +916,23 @@ impl ConnectionProcessor {
     /// Checks whether a complete `Attention` (0x06) packet is now sitting at
     /// the front of the buffer — having arrived while [`process_packet`]
     /// was racing a delayed response against further reads — and, if so,
-    /// consumes it and returns its acknowledgment packet. Returns `Ok(None)`
-    /// without consuming anything when the buffer holds an incomplete packet
-    /// or a packet of any other type, leaving it for the next ordinary
-    /// [`process_packet`] call.
+    /// consumes it and returns its acknowledgment packet numbered from
+    /// `first_id`. Returns `Ok(None)` without consuming anything when the
+    /// buffer holds an incomplete packet or a packet of any other type,
+    /// leaving it for the next ordinary [`process_packet`] call.
     ///
     /// [`process_packet`]: Self::process_packet
-    fn try_take_attention(&mut self) -> Result<Option<BytesMut>, ProtocolError> {
+    fn try_take_attention(&mut self, first_id: u8) -> Result<Option<BytesMut>, ProtocolError> {
         if self.buffer.len() < PACKET_HEADER_SIZE {
             return Ok(None);
         }
-        let header = {
-            let mut buf_clone = self.buffer.clone();
-            match PacketHeader::parse(&mut buf_clone) {
-                Ok(h) => h,
-                Err(_) => return Ok(None),
-            }
-        };
+        let header = PacketHeader::parse(&mut &self.buffer[..])?;
         if header.packet_type != PacketType::Attention || self.buffer.len() < header.length as usize
         {
             return Ok(None);
         }
         let _ = self.buffer.split_to(header.length as usize);
-        Ok(Some(build_attention_ack_packet()))
+        Ok(Some(build_attention_ack_packet_from(first_id)))
     }
 }
 
@@ -1492,13 +1474,55 @@ async fn handle_prelogin_negotiation(
 /// are exchanged over the encrypted channel.
 /// Always supports FedAuth and username/password authentication.
 async fn handle_strict_encrypted_connection(
-    mut socket: TlsStream<TcpStream>,
+    socket: TlsStream<TcpStream>,
     addr: SocketAddr,
     conn_id: u64,
     query_registry: Arc<Mutex<QueryRegistry>>,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
 ) -> Result<(), ProtocolError> {
+    handle_strict_stream(
+        socket,
+        addr,
+        conn_id,
+        query_registry,
+        connection_store,
+        redirection,
+    )
+    .await
+}
+
+/// Splits a complete PreLogin packet off `buffer`, propagating malformed headers
+/// or unexpected initial packet types so the connection closes instead of stalling.
+fn take_prelogin_packet(buffer: &mut BytesMut) -> Result<Option<BytesMut>, ProtocolError> {
+    if buffer.len() < PACKET_HEADER_SIZE {
+        return Ok(None);
+    }
+    let header = PacketHeader::parse(&mut &buffer[..])?;
+    if header.packet_type != PacketType::PreLogin {
+        return Err(ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Expected PreLogin, got {:?}", header.packet_type),
+        )));
+    }
+    let length = usize::from(header.length);
+    if buffer.len() < length {
+        return Ok(None);
+    }
+    Ok(Some(buffer.split_to(length)))
+}
+
+async fn handle_strict_stream<S>(
+    mut socket: S,
+    addr: SocketAddr,
+    conn_id: u64,
+    query_registry: Arc<Mutex<QueryRegistry>>,
+    connection_store: Arc<Mutex<ConnectionStore>>,
+    redirection: Option<Arc<RedirectionConfig>>,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     let redir_config = redirection.as_deref().cloned();
     let mut processor = ConnectionProcessor::new_with_redirection(
         conn_id,
@@ -1522,33 +1546,19 @@ async fn handle_strict_encrypted_connection(
 
         // In strict mode, we need to handle PreLogin first, then other packets
         if !prelogin_handled {
-            // Check if we have enough data for a packet header
-            if processor.buffer_mut().len() >= PACKET_HEADER_SIZE {
-                let mut buf_clone = processor.buffer_mut().clone();
-                if let Ok(header) = PacketHeader::parse(&mut buf_clone)
-                    && header.packet_type == PacketType::PreLogin
-                {
-                    // Wait for full PreLogin packet
-                    if processor.buffer_mut().len() >= header.length as usize {
-                        debug!("Handling PreLogin in strict mode");
-                        let _ = processor.buffer_mut().split_to(header.length as usize);
+            if take_prelogin_packet(processor.buffer_mut())?.is_some() {
+                debug!("Handling PreLogin in strict mode");
 
-                        // Send PreLogin response - strict mode already has encryption, always include FedAuth
-                        let response = build_prelogin_response_with_fedauth(true, true);
-                        debug!(
-                            "Sending {} bytes PreLogin response (strict mode)",
-                            response.len()
-                        );
-                        socket.write_all(&response).await?;
-                        prelogin_handled = true;
-                        continue;
-                    }
-                }
+                // Send PreLogin response - strict mode already has encryption, always include FedAuth
+                let response = build_prelogin_response_with_fedauth(true, true);
+                debug!(
+                    "Sending {} bytes PreLogin response (strict mode)",
+                    response.len()
+                );
+                socket.write_all(&response).await?;
+                prelogin_handled = true;
             }
-            // If we got here and haven't handled PreLogin yet, continue reading
-            if !prelogin_handled {
-                continue;
-            }
+            continue;
         }
 
         // Process other packets (Login7, SqlBatch, etc.)
@@ -1558,6 +1568,9 @@ async fn handle_strict_encrypted_connection(
                 response.len()
             );
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1604,6 +1617,9 @@ async fn handle_encrypted_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} encrypted bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1657,6 +1673,9 @@ async fn handle_encrypted_tds_wrapped_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} encrypted bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1705,6 +1724,9 @@ async fn handle_unencrypted_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1742,17 +1764,8 @@ async fn handle_connection(
 
         // Process all complete packets in the buffer
         while buffer.len() >= PACKET_HEADER_SIZE {
-            // Parse packet header
-            let header = {
-                let mut buf_clone = buffer.clone();
-                match PacketHeader::parse(&mut buf_clone) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        warn!("Failed to parse packet header: {}", e);
-                        break;
-                    }
-                }
-            };
+            // Parse packet header; propagate malformed headers to close the connection.
+            let header = PacketHeader::parse(&mut &buffer[..])?;
 
             // Check if we have the full packet
             if buffer.len() < header.length as usize {
@@ -1892,9 +1905,11 @@ async fn handle_connection(
                     Some(packet)
                 }
 
-                _ => {
-                    warn!("Unhandled packet type: {:?}", header.packet_type);
-                    None
+                other => {
+                    warn!("Unhandled packet type: {:?}", other);
+                    return Err(ProtocolError::Protocol(format!(
+                        "Unhandled packet type {other:?}"
+                    )));
                 }
             };
 
@@ -1914,51 +1929,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_ack_accepts_responses_through_the_advertised_packet_limit() {
-        for size in [4089, 4090] {
+    fn reset_ack_reframes_responses_around_the_advertised_packet_limit() {
+        use crate::protocol::test_oracle::message_payload;
+
+        for size in [4089, 4090, 4091, 4096] {
             let body = vec![0xAD; size - PACKET_HEADER_SIZE];
             let original = packet(PacketType::TabularResult, 0x01, &body);
-            let mut response = BytesMut::from(original.as_slice());
+            let response = prepend_reset_connection_ack(BytesMut::from(original.as_slice()));
 
-            prepend_reset_ack(&mut response).unwrap();
-
-            assert_eq!(response.len(), size + 6);
-            assert_eq!(
-                usize::from(u16::from_be_bytes([response[2], response[3]])),
-                response.len()
-            );
-            assert_eq!(&response[..2], &original[..2]);
-            assert_eq!(
-                &response[4..PACKET_HEADER_SIZE],
-                &original[4..PACKET_HEADER_SIZE]
-            );
-            assert_eq!(
-                &response[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
-                &[0xE3, 3, 0, 0x12, 0, 0]
-            );
-            assert_eq!(&response[PACKET_HEADER_SIZE + 6..], body.as_slice());
-        }
-    }
-
-    #[test]
-    fn reset_ack_rejects_oversized_responses_without_mutating_them() {
-        for (size, header_length) in [
-            (4091, 4091u16),
-            (4096, 4096),
-            (65_535, 65_535),
-            (65_636, 100),
-        ] {
-            // The checked fixture helper cannot build a response whose length field wrapped.
-            let mut original = packet(PacketType::TabularResult, 0x01, &[]);
-            original.resize(size, 0xAD);
-            original[2..4].copy_from_slice(&header_length.to_be_bytes());
-            let mut response = BytesMut::from(original.as_slice());
-
-            assert!(matches!(
-                prepend_reset_ack(&mut response),
-                Err(ProtocolError::InvalidPacketSize(length)) if length == size + 6
-            ));
-            assert_eq!(&response[..], original.as_slice());
+            debug_assert_packets_fit(&response);
+            let payload = message_payload(&response);
+            assert_eq!(payload.len(), body.len() + 6, "size {size}");
+            assert_eq!(&payload[..6], &[0xE3, 3, 0, 0x12, 0, 0], "size {size}");
+            assert_eq!(&payload[6..], body.as_slice(), "size {size}");
         }
     }
 
@@ -2051,7 +2034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opted_in_reset_requests_are_acknowledged_before_the_reply() {
+    async fn reset_connection_ack_toggle_controls_batch_acknowledgement() {
         const COLMETADATA: u8 = 0x81;
         const ENVCHANGE: u8 = 0xE3;
         const RESET_CONNECTION: u8 = 0x08;
@@ -2075,10 +2058,23 @@ mod tests {
                 .unwrap()
         }
 
-        // Not opted in: a reset request gets the ordinary reply.
+        // Enabled by default: a reset request is acknowledged before the reply.
+        let default_acknowledged = reply(&mut processor, batch(RESET_CONNECTION)).await;
+        assert_eq!(
+            &default_acknowledged[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
+            &[ENVCHANGE, 3, 0, 0x12, 0, 0]
+        );
+
+        // Disabled via toggle: a reset request gets the ordinary reply.
+        registry.lock().await.set_reset_connection_ack(false);
         let plain = reply(&mut processor, batch(RESET_CONNECTION)).await;
         assert_eq!(plain[PACKET_HEADER_SIZE], COLMETADATA);
+        assert_eq!(
+            &default_acknowledged[PACKET_HEADER_SIZE + 6..],
+            &plain[PACKET_HEADER_SIZE..]
+        );
 
+        // Re-enabled: both reset flags prepend ENVCHANGE type 18.
         registry.lock().await.set_reset_connection_ack(true);
         for status in [RESET_CONNECTION, RESET_CONNECTION_SKIP_TRAN] {
             let acknowledged = reply(&mut processor, batch(status)).await;
@@ -2103,6 +2099,9 @@ mod tests {
 
     #[tokio::test]
     async fn transaction_reset_ack_precedes_begin_including_delayed_completion() {
+        use crate::protocol::{TM_BEGIN_XACT, build_transaction_manager_response_for};
+        use crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY;
+
         const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
         let expected = build_transaction_manager_response_for(TM_BEGIN_XACT, false);
         for enabled in [false, true] {
@@ -2167,5 +2166,679 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_packet_header_length_closes_connection_without_stalling() {
+        use tokio::io::AsyncWriteExt;
+
+        let bad_header = |packet_type: u8, length: u16| -> [u8; 8] {
+            let [hi, lo] = length.to_be_bytes();
+            [packet_type, 0x01, hi, lo, 0, 0, 1, 0]
+        };
+
+        // 1. Plain MockTdsServer: invalid header length both during PreLogin and
+        //    after PreLogin (ConnectionProcessor::process_packet) closes the socket.
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        for length in [0u16, 7, 4097, u16::MAX] {
+            // PreLogin phase.
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&bad_header(0x12, length)).await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("plain PreLogin stalled on length {length}"))
+                .unwrap();
+            assert_eq!(n, 0, "plain PreLogin length {length} must close socket");
+
+            // Post-PreLogin phase (process_packet).
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            // Minimal valid PreLogin packet (header 8 + terminator 0xFF = 9 bytes).
+            client
+                .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
+                .await
+                .unwrap();
+            let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
+            client.read_exact(&mut resp_hdr).await.unwrap();
+            let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
+            let mut resp_body = vec![0u8; resp_len - PACKET_HEADER_SIZE];
+            client.read_exact(&mut resp_body).await.unwrap();
+
+            client.write_all(&bad_header(0x10, length)).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("post-PreLogin stalled on length {length}"))
+                .unwrap();
+            assert_eq!(n, 0, "post-PreLogin length {length} must close socket");
+        }
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+
+        // 2. Strict-mode stream handler: invalid header length during PreLogin,
+        //    unexpected packet type before PreLogin, and invalid header after PreLogin.
+        let strict_cases: &[(&str, bool, [u8; 8])] = &[
+            ("strict PreLogin length 7", false, bad_header(0x12, 7)),
+            ("strict PreLogin length 4097", false, bad_header(0x12, 4097)),
+            ("strict non-PreLogin first", false, bad_header(0x01, 8)),
+            ("strict post-PreLogin length 7", true, bad_header(0x10, 7)),
+            (
+                "strict post-PreLogin length 4097",
+                true,
+                bad_header(0x10, 4097),
+            ),
+        ];
+        for (case, do_prelogin, wire) in strict_cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                store,
+                None,
+            ));
+
+            if *do_prelogin {
+                client
+                    .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
+                    .await
+                    .unwrap();
+                let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
+                client.read_exact(&mut resp_hdr).await.unwrap();
+                let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
+                let mut resp_body = vec![0u8; resp_len - PACKET_HEADER_SIZE];
+                client.read_exact(&mut resp_body).await.unwrap();
+            }
+
+            client.write_all(wire).await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("{case}: stalled instead of closing"))
+                .unwrap();
+            assert_eq!(n, 0, "{case}: must close socket");
+            assert!(handler.await.unwrap().is_err(), "{case}: must return Err");
+        }
+
+        // 3. Mid-delay malformed header (try_take_attention) fails immediately.
+        let mut registry = QueryRegistry::new();
+        registry.register(
+            "SELECT SLOW",
+            crate::query_response::QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        let mut processor = ConnectionProcessor::new(
+            0,
+            "127.0.0.1:1".parse().unwrap(),
+            Arc::new(Mutex::new(registry)),
+            None,
+        );
+        processor.is_authenticated = true;
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("SELECT SLOW"),
+        ));
+        let (mut server_io, mut client_io) = tokio::io::duplex(256);
+        client_io.write_all(&bad_header(0x06, 4097)).await.unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            processor.process_packet(&mut server_io),
+        )
+        .await
+        .expect("mid-delay invalid header must not wait out the 10s delay");
+        assert!(matches!(res, Err(ProtocolError::Protocol(_))));
+
+        // 4. Legacy handle_connection closes on invalid header length instead of stalling.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server_sock, peer) = listener.accept().await.unwrap();
+        let legacy = tokio::spawn(handle_connection(
+            server_sock,
+            peer,
+            Arc::new(Mutex::new(QueryRegistry::new())),
+        ));
+        client.write_all(&bad_header(0x12, 4097)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+            .await
+            .expect("legacy handle_connection stalled on length 4097")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(legacy.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn sql_batch_applies_env_changes_update_count_and_combinations() {
+        use crate::protocol::TM_COMMIT_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{InfoMessage, QueryResponse, TM_COMMIT_ERROR_KEY, TM_INFO_KEY};
+
+        let mut registry = QueryRegistry::new();
+        registry.set_database_change("USE appdb", "appdb");
+        registry.set_language_change("USE appdb", "Ab");
+        registry.close_connection_after("USE appdb");
+        registry.register("SELECT 1", QueryResponse::select_one());
+        registry.set_database_change("SELECT 1", "db");
+        registry.set_update_count("UPDATE T SET A = 1", 7);
+        registry.close_connection_after("UPDATE T SET A = 1");
+        registry.register(
+            "UPDATE SLOW",
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        registry.set_update_count("UPDATE SLOW", 2);
+        registry.set_database_change("UPDATE SLOW", "db");
+        registry.close_connection_after("UPDATE SLOW");
+        registry.register(
+            TM_COMMIT_ERROR_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()),
+        );
+        registry.register(
+            TM_INFO_KEY,
+            QueryResponse::new(Vec::new(), Vec::new())
+                .with_info_tokens(vec![InfoMessage::new(50010, 10, "hi")]),
+        );
+
+        let mut processor = ConnectionProcessor::new(
+            0,
+            "127.0.0.1:1".parse().unwrap(),
+            Arc::new(Mutex::new(registry)),
+            None,
+        );
+        processor.is_authenticated = true;
+
+        // 1. Unregistered batch with Database + Language ENVCHANGE (Database first).
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("USE appdb"),
+        ));
+        let reply = processor
+            .process_packet(&mut tokio::io::empty())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message_payload(&reply),
+            [
+                0xE3, 0x0D, 0x00, 0x01, 0x05, b'a', 0, b'p', 0, b'p', 0, b'd', 0, b'b', 0, 0x00,
+                0xE3, 0x07, 0x00, 0x02, 0x02, b'A', 0, b'b', 0, 0x00, 0xFD, 0x00, 0x00, 0xC1, 0x00,
+                0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert!(processor.close_requested());
+        processor.close_after_response = false;
+
+        // 2. Registered batch with Database ENVCHANGE + RESETCONNECTION (reset ack first).
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01 | 0x08,
+            &batch_body("SELECT 1"),
+        ));
+        let reply = processor
+            .process_packet(&mut tokio::io::empty())
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = message_payload(&reply);
+        assert_eq!(&payload[..6], &[0xE3, 3, 0, 0x12, 0, 0]);
+        assert_eq!(
+            &payload[6..16],
+            &[0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00]
+        );
+        assert_eq!(payload[16], 0x81); // ColMetadata
+
+        // 3. Update-count-only registration honors row count + close_connection_after.
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("UPDATE T SET A = 1"),
+        ));
+        let reply = processor
+            .process_packet(&mut tokio::io::empty())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message_payload(&reply),
+            [0xFD, 0x10, 0x00, 0xC5, 0x00, 7, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(processor.close_requested());
+        processor.close_after_response = false;
+
+        // 4. Update-count with registered delay honors the delay (interruptible by Attention).
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("UPDATE SLOW"),
+        ));
+        let (mut server_io, mut client_io) = tokio::io::duplex(256);
+        client_io
+            .write_all(&packet(PacketType::Attention, 0x01, &[]))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_millis(500),
+            processor.process_packet(&mut server_io),
+        )
+        .await
+        .expect("delayed update count interrupted by Attention")
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            message_payload(&reply),
+            [0xFD, 0x20, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        // 4b. Delayed update-count that elapses normally also emits ENVCHANGE + DONE_COUNT + close.
+        registry_update_delay_check(&mut processor).await;
+
+        // 5. TM_COMMIT_ERROR_KEY + TM_INFO_KEY + RESETCONNECTION combination.
+        let mut commit_body = Vec::from(4u32.to_le_bytes());
+        commit_body.extend_from_slice(&TM_COMMIT_XACT.to_le_bytes());
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::TransactionManager,
+            0x01 | 0x08,
+            &commit_body,
+        ));
+        let reply = processor
+            .process_packet(&mut tokio::io::empty())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            token_names(&message_payload(&reply)),
+            ["ENVCHANGE 18", "INFO 50010", "ERROR 3902", "DONE"]
+        );
+    }
+
+    async fn registry_update_delay_check(processor: &mut ConnectionProcessor) {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        {
+            let mut reg = processor.query_registry.lock().await;
+            reg.register(
+                "UPDATE SHORT",
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(5)),
+            );
+            reg.set_update_count("UPDATE SHORT", 2);
+            reg.set_database_change("UPDATE SHORT", "db");
+            reg.close_connection_after("UPDATE SHORT");
+        }
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("UPDATE SHORT"),
+        ));
+        let (mut server_io, _client_io) = tokio::io::duplex(256);
+        let reply = processor
+            .process_packet(&mut server_io)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message_payload(&reply),
+            [
+                0xE3, 0x07, 0x00, 0x01, 0x02, b'd', 0, b'b', 0, 0x00, 0xFD, 0x10, 0x00, 0xC5, 0x00,
+                2, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert!(processor.close_requested());
+        processor.close_after_response = false;
+    }
+
+    #[tokio::test]
+    async fn unsupported_and_unexpected_packet_types_close_connection_without_stalling() {
+        use tokio::io::AsyncWriteExt;
+
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        // 0x07 (BulkLoad, unsupported in this mock), 0x04 (server-only TabularResult),
+        // and 0x12 (unexpected PreLogin after PreLogin completed) must all disconnect promptly.
+        for (case, packet_type) in [
+            ("BulkLoad 0x07", 0x07u8),
+            ("TabularResult 0x04", 0x04u8),
+            ("post-handshake PreLogin 0x12", 0x12u8),
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
+                .await
+                .unwrap();
+            let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
+            client.read_exact(&mut resp_hdr).await.unwrap();
+            let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
+            let mut resp_body = vec![0u8; resp_len - PACKET_HEADER_SIZE];
+            client.read_exact(&mut resp_body).await.unwrap();
+
+            client
+                .write_all(&[packet_type, 0x01, 0x00, 0x08, 0, 0, 1, 0])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("{case} stalled instead of closing socket"))
+                .unwrap();
+            assert_eq!(n, 0, "{case} must close socket");
+        }
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn delayed_begin_attention_continues_response_packet_sequence() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{
+            InfoMessage, QueryResponse, TM_BEGIN_COMPLETION_DELAY_KEY, TM_INFO_KEY,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        for (case, extra_info, expected_ack_id) in [
+            ("single early packet", false, 2u8),
+            ("multi-packet early prefix", true, 3u8),
+        ] {
+            let mut registry = QueryRegistry::new();
+            registry.register(
+                TM_BEGIN_COMPLETION_DELAY_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+            );
+            if extra_info {
+                // >4,088 bytes of INFO tokens force `begun` across 2 packets (IDs 1 and 2).
+                let big_msg = "i".repeat(2_200);
+                registry.register(
+                    TM_INFO_KEY,
+                    QueryResponse::new(Vec::new(), Vec::new())
+                        .with_info_tokens(vec![InfoMessage::new(50010, 10, big_msg)]),
+                );
+            }
+            let mut processor = ConnectionProcessor::new(
+                0,
+                "127.0.0.1:1".parse().unwrap(),
+                Arc::new(Mutex::new(registry)),
+                None,
+            );
+            processor.is_authenticated = true;
+
+            let mut body = Vec::from(4u32.to_le_bytes());
+            body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::TransactionManager,
+                0x01 | 0x08, // EOM | RESETCONNECTION
+                &body,
+            ));
+
+            let (mut server_io, mut client_io) = tokio::io::duplex(16_384);
+            let client_task = tokio::spawn(async move {
+                let mut early = Vec::new();
+                // Read until the first non-EOM packet(s) arrive, then send Attention.
+                let mut tmp = [0u8; 4096];
+                let expected_early_packets = usize::from(expected_ack_id - 1);
+                let mut seen_packets = 0usize;
+                let mut offset = 0usize;
+                while seen_packets < expected_early_packets {
+                    let n = client_io.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    early.extend_from_slice(&tmp[..n]);
+                    while early.len() >= offset + PACKET_HEADER_SIZE {
+                        let len =
+                            usize::from(u16::from_be_bytes([early[offset + 2], early[offset + 3]]));
+                        if early.len() < offset + len {
+                            break;
+                        }
+                        assert_eq!(early[offset + 1] & 0x01, 0, "{case}: early packet EOM");
+                        offset += len;
+                        seen_packets += 1;
+                    }
+                }
+                client_io
+                    .write_all(&packet(PacketType::Attention, 0x01, &[]))
+                    .await
+                    .unwrap();
+                early
+            });
+
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                processor.process_packet(&mut server_io),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: Attention did not interrupt delayed BEGIN"))
+            .unwrap()
+            .unwrap();
+            drop(server_io);
+            let early = client_task.await.unwrap();
+
+            assert_eq!(reply[6], expected_ack_id, "{case}: DONE_ATTN packet ID");
+            assert_eq!(reply[1] & 0x01, 0x01, "{case}: DONE_ATTN must carry EOM");
+
+            // Full wire sequence passes the independent MS-TDS 2.2.3.1 packet-ID oracle.
+            let combined = [&early[..], &reply[..]].concat();
+            let payload = message_payload(&combined);
+            let expected_tokens: &[&str] = if extra_info {
+                &["ENVCHANGE 18", "INFO 50010", "ENVCHANGE 8", "DONE"]
+            } else {
+                &["ENVCHANGE 18", "ENVCHANGE 8", "DONE"]
+            };
+            assert_eq!(token_names(&payload), expected_tokens, "{case}");
+            assert_eq!(
+                u16::from_le_bytes([payload[payload.len() - 12], payload[payload.len() - 11]]),
+                0x0020,
+                "{case}: final DONE carries DONE_ATTN"
+            );
+        }
+    }
+
+    /// Cancelling a reset-carrying request during its initial delay still leads
+    /// `DONE_ATTN` with `ENVCHANGE` type 18 across SQL batch, registered RPC,
+    /// unmatched (`RPC_DELAY_KEY`) RPC, and transaction-manager delays, and
+    /// respects `set_reset_connection_ack(false)`.
+    #[tokio::test]
+    async fn cancelled_reset_requests_acknowledge_reset_across_all_delayed_paths() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{QueryResponse, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY};
+        use tokio::io::AsyncWriteExt;
+
+        let mut registry = QueryRegistry::new();
+        registry.register(
+            "SELECT SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        registry.close_connection_after("SELECT SLOW");
+        registry.register(
+            "RPC SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        registry.register(
+            RPC_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        registry.register(
+            TM_BEGIN_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        let registry = Arc::new(Mutex::new(registry));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry.clone(), None);
+        processor.is_authenticated = true;
+
+        let rpc_body = |text: &str| -> Vec<u8> {
+            let mut body = Vec::from(4u32.to_le_bytes());
+            body.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            body
+        };
+        let mut begin_body = Vec::from(4u32.to_le_bytes());
+        begin_body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+
+        let cases = [
+            (
+                "delayed SqlBatch + RESETCONNECTION",
+                PacketType::SqlBatch,
+                0x08u8,
+                batch_body("SELECT SLOW"),
+            ),
+            (
+                "delayed registered RPC + RESETCONNECTIONSKIPTRAN",
+                PacketType::RpcRequest,
+                0x10u8,
+                rpc_body("RPC SLOW"),
+            ),
+            (
+                "delayed unmatched RPC (RPC_DELAY_KEY) + RESETCONNECTION",
+                PacketType::RpcRequest,
+                0x08u8,
+                rpc_body("sp_datatype_info"),
+            ),
+            (
+                "delayed TransactionManager BEGIN + RESETCONNECTION",
+                PacketType::TransactionManager,
+                0x08u8,
+                begin_body,
+            ),
+        ];
+
+        for (case, pkt_type, reset_bit, body) in cases {
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(pkt_type, 0x01 | reset_bit, &body));
+            let (mut server_io, mut client_io) = tokio::io::duplex(256);
+            client_io
+                .write_all(&packet(PacketType::Attention, 0x01, &[]))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                processor.process_packet(&mut server_io),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: Attention timed out"))
+            .unwrap()
+            .unwrap();
+            let payload = message_payload(&reply);
+            assert_eq!(token_names(&payload), ["ENVCHANGE 18", "DONE"], "{case}");
+            assert_eq!(
+                u16::from_le_bytes([payload[payload.len() - 12], payload[payload.len() - 11]]),
+                0x0020,
+                "{case}: DONE_ATTN"
+            );
+            assert!(
+                !processor.close_requested(),
+                "{case}: cancelled query must not close"
+            );
+        }
+
+        // With reset ack disabled, a cancelled reset request gets only DONE_ATTN.
+        registry.lock().await.set_reset_connection_ack(false);
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01 | 0x08,
+            &batch_body("SELECT SLOW"),
+        ));
+        let (mut server_io, mut client_io) = tokio::io::duplex(256);
+        client_io
+            .write_all(&packet(PacketType::Attention, 0x01, &[]))
+            .await
+            .unwrap();
+        let reply = processor
+            .process_packet(&mut server_io)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token_names(&message_payload(&reply)), ["DONE"]);
+    }
+
+    #[tokio::test]
+    async fn coalesced_closing_batch_does_not_answer_following_packet() {
+        use tokio::io::AsyncWriteExt;
+
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let registry = server.query_registry();
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                "SELECT CLOSE_NOW",
+                crate::query_response::QueryResponse::select_one(),
+            );
+            reg.close_connection_after("SELECT CLOSE_NOW");
+            reg.register(
+                "SELECT AFTER_CLOSE",
+                crate::query_response::QueryResponse::select_one(),
+            );
+        }
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // PreLogin
+        client
+            .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
+            .await
+            .unwrap();
+        let mut hdr = [0u8; PACKET_HEADER_SIZE];
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+
+        // Login7 (minimal 94-byte body)
+        let login = packet(PacketType::Login7, 0x01, &[0u8; 94]);
+        client.write_all(&login).await.unwrap();
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+
+        // Send closing batch and follow-up batch in ONE write so both land in one read_buf.
+        let both = [
+            packet(PacketType::SqlBatch, 0x01, &batch_body("SELECT CLOSE_NOW")),
+            packet(
+                PacketType::SqlBatch,
+                0x01,
+                &batch_body("SELECT AFTER_CLOSE"),
+            ),
+        ]
+        .concat();
+        client.write_all(&both).await.unwrap();
+
+        // Read the closing batch's response.
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        let mut body = vec![0u8; len - PACKET_HEADER_SIZE];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(body[0], 0x81);
+
+        // Next read must be immediate EOF — the coalesced follow-up batch must not be answered.
+        let mut extra = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut extra))
+            .await
+            .expect("server must close immediately after closing batch")
+            .unwrap();
+        assert_eq!(n, 0, "coalesced follow-up batch must not be answered");
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
     }
 }
