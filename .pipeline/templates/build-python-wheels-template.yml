@@ -30,7 +30,7 @@ parameters:
   displayName: 'PEP 440 version to stamp into [project].version (empty = do not stamp)'
 # ACES macOS agents have no tool cache for UsePythonVersion@0; there
 # prepare-macos-aces.sh puts a Homebrew Python venv on PATH instead. The wheel
-# is abi3-py310, so the interpreter version does not change its tag.
+# is abi3-py311, so the interpreter version does not change its tag.
 - name: usePythonVersionTask
   type: boolean
   default: true
