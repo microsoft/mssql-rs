@@ -517,10 +517,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A test server must be a strict oracle by default in both directions, and every
   caller and exit must enforce it.** For each rule the spec puts on the peer (including
   message grammar), check that the mock validates it without silent fallbacks
-  (`unwrap_or(default)`, permissive `bool` option-directory parsers, or multi-packet
-  reassemblers that silently clear an unfinished request on a packet-type change) or
-  answer-only error arms, records violations in one place, and applies the spec-named
-  reaction (close or reject); a rule whose reaction is unverified is recorded and
+  (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
+  pairwise payload non-overlap, or multi-packet reassemblers that silently clear an unfinished
+  request on a packet-type change) or answer-only error arms, preserves unread buffered bytes
+  across protocol-phase handoffs (such as `PRELOGIN` → `LOGIN7` → `[MC-SMP]`), records violations
+  in one place, and applies the spec-named reaction (close or reject); a rule whose reaction is unverified is recorded and
   answered as before. Check that every normal emitting site — timers and background tasks
   included — stays conformant (e.g., negotiated packet size, response ordering) in every
   state and under holds, stalls, and delays unless an explicit per-test or

@@ -563,6 +563,7 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
     }
 
     let mut mars_requested = None;
+    let mut non_empty_ranges: Vec<(usize, usize, u8)> = Vec::with_capacity(entries.len());
     for (index, &(token, offset, length)) in entries.iter().enumerate() {
         if index > 0 && token == PL_VERSION {
             return Err(ProtocolError::Protocol(
@@ -578,6 +579,9 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
                  for directory end {data_start} and body length {} (MS-TDS 2.2.6.5)",
                 packet_body.len()
             )));
+        }
+        if length > 0 {
+            non_empty_ranges.push((offset, end, token));
         }
         if token == PL_MARS {
             if mars_requested.is_some() {
@@ -600,6 +604,20 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
                     )));
                 }
             });
+        }
+    }
+
+    // Reject pairwise intersections between non-empty option payloads while
+    // permitting valid adjacent (including out-of-order) payload ranges.
+    non_empty_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in non_empty_ranges.windows(2) {
+        let (start_a, end_a, tok_a) = pair[0];
+        let (start_b, end_b, tok_b) = pair[1];
+        if end_a > start_b {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{tok_a:02x} ({start_a}..{end_a}) overlaps option \
+                 0x{tok_b:02x} ({start_b}..{end_b}) (MS-TDS 2.2.6.5)"
+            )));
         }
     }
 
@@ -2523,6 +2541,10 @@ mod tests {
         let with_empty_opt = [
             0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x00, 0xFF,
         ];
+        // Valid adjacent out-of-order payloads: MARS at 11..12, VERSION at 12..18.
+        let reversed_adjacent = [
+            0x00, 0x00, 0x0C, 0x00, 0x06, 0x04, 0x00, 0x0B, 0x00, 0x01, 0xFF,
+        ];
         for (case, body, expected) in [
             (
                 "VERSION only (no MARS)",
@@ -2536,6 +2558,11 @@ mod tests {
             ),
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
+            (
+                "adjacent reversed payloads (MARS before VERSION)",
+                [&reversed_adjacent[..], &[1], &version].concat(),
+                true,
+            ),
         ] {
             assert_eq!(
                 parse_prelogin_mars_requested(&body).expect(case),
@@ -2550,6 +2577,27 @@ mod tests {
             (
                 "MARS without VERSION",
                 vec![0x04, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x01],
+            ),
+            (
+                "MARS aliasing VERSION minor-version byte",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x0C, 0x00, 0x01, 0xFF, 0x10, 0x01,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
+            (
+                "partial tail overlap between VERSION and ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x10, 0x00, 0x02, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x02,
+                ],
+            ),
+            (
+                "identical non-empty ranges for VERSION and INSTOPT",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x0B, 0x00, 0x06, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
             ),
             (
                 "VERSION not first",

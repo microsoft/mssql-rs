@@ -1494,34 +1494,41 @@ async fn handle_prelogin_negotiation(
     supports_tls: bool,
     smp_config: &SmpMockConfig,
 ) -> Result<(TcpStream, bool, bool), ProtocolError> {
-    let mut buffer = BytesMut::with_capacity(4096);
-
-    // Read full PreLogin packet
-    let header = loop {
-        let n = socket.read_buf(&mut buffer).await?;
-        if n == 0 {
-            return Err(ProtocolError::Io(std::io::Error::new(
+    // Read exact header + body bytes so any coalesced follow-up packet
+    // (LOGIN7 or TDS-wrapped TLS ClientHello) stays intact in `socket`.
+    let mut header_bytes = [0u8; PACKET_HEADER_SIZE];
+    socket.read_exact(&mut header_bytes).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            ProtocolError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Connection closed during PreLogin",
-            )));
+            ))
+        } else {
+            ProtocolError::Io(err)
         }
-        debug!("Received {} bytes from {} (PreLogin)", n, addr);
-        if buffer.len() >= PACKET_HEADER_SIZE {
-            let header = PacketHeader::parse(&mut &buffer[..])?;
-            if header.packet_type != PacketType::PreLogin {
-                return Err(ProtocolError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Expected PreLogin, got {:?}", header.packet_type),
-                )));
-            }
-            if buffer.len() >= header.length as usize {
-                break header;
-            }
+    })?;
+    let header = PacketHeader::parse(&mut &header_bytes[..])?;
+    if header.packet_type != PacketType::PreLogin {
+        return Err(ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Expected PreLogin, got {:?}", header.packet_type),
+        )));
+    }
+    let body_len = usize::from(header.length) - PACKET_HEADER_SIZE;
+    let mut prelogin_body = vec![0u8; body_len];
+    socket.read_exact(&mut prelogin_body).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Connection closed during PreLogin",
+            ))
+        } else {
+            ProtocolError::Io(err)
         }
-    };
+    })?;
+    debug!("Received {} bytes from {} (PreLogin)", header.length, addr);
 
-    let prelogin_body = &buffer[PACKET_HEADER_SIZE..header.length as usize];
-    let client_mars = parse_prelogin_mars_requested(prelogin_body)?;
+    let client_mars = parse_prelogin_mars_requested(&prelogin_body)?;
     let mars_negotiated = client_mars && smp_config.mars_supported;
 
     debug!(
@@ -1547,6 +1554,53 @@ async fn handle_prelogin_negotiation(
     Ok((socket, supports_tls, mars_negotiated))
 }
 
+/// Replays bytes already buffered during the login phase ahead of `inner` so
+/// coalesced post-LOGIN7 SMP frames (valid, partial, or malformed) are never lost.
+struct PrefixedStream<S> {
+    prefix: BytesMut,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            let chunk = self.prefix.split_to(take);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Switches a post-login connection into the server-side `[MC-SMP]` multiplexing loop.
 async fn run_post_login_smp<S>(
     socket: S,
@@ -1559,9 +1613,14 @@ where
 {
     let conn_id = processor.conn_id();
     let config = processor.smp_config.clone();
+    let buffered = std::mem::take(&mut processor.buffer);
+    let stream = PrefixedStream {
+        prefix: buffered,
+        inner: socket,
+    };
     let store_for_cb = Arc::clone(&connection_store);
     let res = run_smp_connection(
-        socket,
+        stream,
         query_registry,
         config,
         &mut processor.smp_details,
@@ -1667,29 +1726,30 @@ where
 
         debug!("Received {} encrypted bytes from {} (strict mode)", n, addr);
 
-        // In strict mode, we need to handle PreLogin first, then other packets
+        // In strict mode, we need to handle PreLogin first, then other packets.
+        // Fall through once PreLogin finishes so coalesced LOGIN7 bytes drain immediately.
         if !prelogin_handled {
-            if let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? {
-                debug!("Handling PreLogin in strict mode");
-                let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..])?;
-                let mars_negotiated = client_mars && smp_config.mars_supported;
-                processor.smp_details.mars_negotiated = mars_negotiated;
+            let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? else {
+                continue;
+            };
+            debug!("Handling PreLogin in strict mode");
+            let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..])?;
+            let mars_negotiated = client_mars && smp_config.mars_supported;
+            processor.smp_details.mars_negotiated = mars_negotiated;
 
-                // Send PreLogin response - strict mode already has encryption, always include FedAuth
-                let response = build_prelogin_response_full(
-                    true,
-                    true,
-                    mars_negotiated,
-                    smp_config.prelogin_major_version,
-                );
-                debug!(
-                    "Sending {} bytes PreLogin response (strict mode)",
-                    response.len()
-                );
-                socket.write_all(&response).await?;
-                prelogin_handled = true;
-            }
-            continue;
+            // Send PreLogin response - strict mode already has encryption, always include FedAuth
+            let response = build_prelogin_response_full(
+                true,
+                true,
+                mars_negotiated,
+                smp_config.prelogin_major_version,
+            );
+            debug!(
+                "Sending {} bytes PreLogin response (strict mode)",
+                response.len()
+            );
+            socket.write_all(&response).await?;
+            prelogin_handled = true;
         }
 
         // Process other packets (Login7, SqlBatch, etc.)
@@ -3578,6 +3638,13 @@ mod tests {
                     0, 0, 0x02,
                 ],
             ),
+            (
+                "MARS overlapping VERSION payload",
+                &[
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x0C, 0x00, 0x01, 0xFF, 0x10, 0x01,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
         ];
 
         // 1. Plain MockTdsServer
@@ -3653,5 +3720,204 @@ mod tests {
                 "strict PreLogin must not set mars_negotiated on {case}"
             );
         }
+    }
+
+    /// Bytes already read into `ConnectionProcessor`'s buffer after `LOGIN7`
+    /// (such as a coalesced SMP `SYN` + `DATA`, a partial SMP frame, or a
+    /// malformed SMP frame) must be preserved across the handoff into
+    /// `run_smp_connection` on both plain and strict-TLS connections.
+    #[tokio::test]
+    async fn smp_handoff_preserves_buffered_frames_coalesced_after_login7() {
+        use crate::smp::{SMP_HEADER_SIZE, SmpHeader};
+
+        let mars_prelogin = [
+            0x12, 1, 0, 0x20, 0, 0, 1, 0, 0, 0, 0x10, 0, 6, 1, 0, 0x16, 0, 1, 4, 0, 0x17, 0, 1,
+            0xFF, 16, 0, 0, 0, 0, 0, 2, 1,
+        ];
+        let login7 = packet(PacketType::Login7, 0x01, &[0u8; 94]);
+        let encode_frame = |hdr: SmpHeader, payload: &[u8]| -> Vec<u8> {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            hdr.encode(&mut raw);
+            [&raw[..], payload].concat()
+        };
+        let mut batch_all_headers = 22u32.to_le_bytes().to_vec();
+        batch_all_headers.extend_from_slice(&18u32.to_le_bytes());
+        batch_all_headers.extend_from_slice(&2u16.to_le_bytes());
+        batch_all_headers.extend_from_slice(&0u64.to_le_bytes());
+        batch_all_headers.extend_from_slice(&1u32.to_le_bytes());
+        batch_all_headers.extend("SELECT 1".encode_utf16().flat_map(u16::to_le_bytes));
+        let select_1_pkt = packet(PacketType::SqlBatch, 0x01, &batch_all_headers);
+        let syn_frame = encode_frame(SmpHeader::syn(0, 4), &[]);
+        let data_frame = encode_frame(SmpHeader::data(0, select_1_pkt.len(), 1, 4), &select_1_pkt);
+        let mut bad_smid_frame = syn_frame.clone();
+        bad_smid_frame[0] = 0x52;
+
+        async fn read_tds_reply(client: &mut TcpStream) {
+            let mut hdr = [0u8; PACKET_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut hdr))
+                .await
+                .expect("timed out reading TDS reply header")
+                .unwrap();
+            let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+            let mut body = vec![0u8; len - PACKET_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut body))
+                .await
+                .expect("timed out reading TDS reply body")
+                .unwrap();
+        }
+
+        // 1. Plain connection: coalesced LOGIN7 + SYN + DATA answers SELECT 1 on SID 0,
+        //    coalesced LOGIN7 + partial SYN followed by tail opens SID 0, and
+        //    coalesced LOGIN7 + malformed SMP frame closes and records the violation.
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let store = server.connection_store();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        // 1a. Complete SYN + DATA coalesced with LOGIN7 (and PRELOGIN coalesced too).
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let coalesced = [&mars_prelogin[..], &login7, &syn_frame, &data_frame].concat();
+            client.write_all(&coalesced).await.unwrap();
+            read_tds_reply(&mut client).await; // PreLogin reply
+            read_tds_reply(&mut client).await; // Login7 reply
+            let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+                .await
+                .expect("coalesced SYN+DATA after LOGIN7 must produce SMP DATA reply")
+                .unwrap();
+            let decoded = SmpHeader::decode(&smp_hdr).unwrap();
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
+            let mut payload = vec![0u8; decoded.payload_len()];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81); // COLMETADATA
+        }
+
+        // 1b. Partial SMP frame coalesced with LOGIN7, finished on the next write.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&mars_prelogin).await.unwrap();
+            read_tds_reply(&mut client).await;
+            let combined = [&syn_frame[..], &data_frame[..]].concat();
+            let (head, tail) = combined.split_at(10);
+            client
+                .write_all(&[&login7[..], head].concat())
+                .await
+                .unwrap();
+            read_tds_reply(&mut client).await;
+            client.write_all(tail).await.unwrap();
+            let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+                .await
+                .expect("partial SMP frame coalesced after LOGIN7 must complete")
+                .unwrap();
+            let decoded = SmpHeader::decode(&smp_hdr).unwrap();
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
+            let mut payload = vec![0u8; decoded.payload_len()];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
+        }
+
+        // 1c. Malformed SMP frame coalesced with LOGIN7 closes and records the violation.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&mars_prelogin).await.unwrap();
+            read_tds_reply(&mut client).await;
+            client
+                .write_all(&[&login7[..], &bad_smid_frame[..]].concat())
+                .await
+                .unwrap();
+            read_tds_reply(&mut client).await;
+            let mut extra = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut extra))
+                .await
+                .expect("malformed coalesced SMP frame must close connection")
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let locked = store.lock().await;
+                if locked.all().len() == 3
+                    && locked
+                        .all()
+                        .keys()
+                        .all(|&id| locked.is_transport_closed(id))
+                {
+                    break;
+                }
+                drop(locked);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 3 plain connections must close");
+        let locked = store.lock().await;
+        let ids: Vec<u64> = locked.all().keys().copied().collect();
+        assert!(
+            locked
+                .smp_details(ids[0])
+                .unwrap()
+                .protocol_violations
+                .is_empty()
+        );
+        assert!(
+            locked
+                .smp_details(ids[1])
+                .unwrap()
+                .protocol_violations
+                .is_empty()
+        );
+        assert_eq!(
+            locked.smp_details(ids[2]).unwrap().protocol_violations,
+            &["Invalid SMP SMID: 0x52"]
+        );
+        drop(locked);
+
+        // 2. Strict-TLS stream: coalesced PRELOGIN + LOGIN7 + SYN + DATA in one write.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(local).await.unwrap();
+        let (server_sock, peer) = listener.accept().await.unwrap();
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let strict_store = Arc::new(Mutex::new(ConnectionStore::new()));
+        let handler = tokio::spawn(handle_strict_stream(
+            server_sock,
+            peer,
+            0,
+            registry,
+            Arc::clone(&strict_store),
+            None,
+            Arc::new(SmpMockConfig::default()),
+        ));
+        let all = [&mars_prelogin[..], &login7, &syn_frame, &data_frame].concat();
+        client.write_all(&all).await.unwrap();
+        read_tds_reply(&mut client).await; // PreLogin reply
+        read_tds_reply(&mut client).await; // Login7 reply
+        let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+            .await
+            .expect("strict-TLS coalesced PRELOGIN+LOGIN7+SYN+DATA must answer")
+            .unwrap();
+        let decoded = SmpHeader::decode(&smp_hdr).unwrap();
+        assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
+        let mut payload = vec![0u8; decoded.payload_len()];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
+        drop(client);
+        handler.await.unwrap().unwrap();
+        assert!(
+            strict_store
+                .lock()
+                .await
+                .smp_details(0)
+                .unwrap()
+                .protocol_violations
+                .is_empty()
+        );
     }
 }

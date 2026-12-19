@@ -46,13 +46,17 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        cross `max` BMP units, `max + 1` BMP units, supplementary surrogate-pair strings whose
        scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
-     - *Option-directory handshakes and multi-packet reassemblers:* for option directories (such as
-       `PRELOGIN`), cross missing or non-first required tokens, wrong fixed token lengths, missing
-       terminators, truncated entries, duplicate tokens, option ranges overlapping the directory or
+     - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
+       directories (such as `PRELOGIN`), cross missing or non-first required tokens, wrong fixed
+       token lengths, missing terminators, truncated entries, duplicate tokens, option ranges
+       overlapping the directory, pairwise overlapping non-empty option payloads (including
+       containment and partial tail overlap) alongside valid adjacent out-of-order ranges, ranges
        running past the body, and invalid option enum values across every transport listener
-       (plain, wrapped TLS, strict TLS); for multi-packet request reassemblers, cross every
-       unfinished request type interrupted by every other packet type (including `ATTENTION` and
-       mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
+       (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
+       `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
+       into the same read as the preceding phase; for multi-packet request reassemblers, cross
+       every unfinished request type interrupted by every other packet type (including `ATTENTION`
+       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against

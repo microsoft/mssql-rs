@@ -21,24 +21,31 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
-  path, and never silently ignore accepted packet types.** Whenever a packet-header, frame,
-  PRELOGIN option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
-  `TERMINATOR`, non-overlapping in-bounds option data ranges, and exact 1-byte `0x00`/`0x01`
-  `MARS` option without duplicates), or request-body/parameter parser rejects malformed peer input,
-  every connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
+  path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
+  packet types.** Whenever a packet-header, frame, PRELOGIN option-directory (`MS-TDS 2.2.6.5`:
+  required first 6-byte `VERSION` token, `0xFF` `TERMINATOR`, pairwise non-overlapping in-bounds
+  non-empty option data ranges after the directory, and exact 1-byte `0x00`/`0x01` `MARS` option
+  without duplicates), or request-body/parameter parser rejects malformed peer input, every
+  connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
   mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
   rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
-  unconsumed bytes pinned at the head of the buffer. Similarly, never silently discard an
-  unfinished multi-packet request when a different packet type arrives mid-message (`MS-TDS
-  2.2.1.7` requires `EOM | IGNORE` before ending an incomplete request): reject packet-type
-  changes mid-message with a `ProtocolError` on both SMP and non-SMP paths, never accept a request
-  packet type in the header parser without a live response or disconnect path, and reject
-  unexpected packet types in the dispatcher rather than falling into a wildcard returning
-  `Ok(None)` that stalls clients. Pin each path, malformed PRELOGIN directory (missing/non-first
-  `VERSION`, missing `TERMINATOR`, overlapping/out-of-bounds option data, invalid `MARS`),
-  mid-message packet-type change, and unexpected packet type with a socket-level test asserting
-  immediate EOF, and test malformed request headers/parameters separately from valid lookup misses
-  so both outcomes stay distinct.
+  unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
+  protocol phases (such as `PRELOGIN` → `LOGIN7` or `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), never
+  discard bytes already read into the previous phase's buffer: read exact phase lengths or replay
+  buffered trailing bytes ahead of the underlying stream so coalesced valid, partial, and
+  malformed follow-up frames are handled identically to separate writes. Similarly, never silently
+  discard an unfinished multi-packet request when a different packet type arrives mid-message
+  (`MS-TDS 2.2.1.7` requires `EOM | IGNORE` before ending an incomplete request): reject
+  packet-type changes mid-message with a `ProtocolError` on both SMP and non-SMP paths, never
+  accept a request packet type in the header parser without a live response or disconnect path,
+  and reject unexpected packet types in the dispatcher rather than falling into a wildcard
+  returning `Ok(None)` that stalls clients. Pin each path, malformed PRELOGIN directory
+  (missing/non-first `VERSION`, missing `TERMINATOR`, directory-overlapping, pairwise-overlapping,
+  and out-of-bounds option payloads alongside valid adjacent ranges, invalid `MARS`), coalesced
+  phase-handoff reads (valid, partial, and malformed trailing frames on plain and strict-TLS
+  listeners), mid-message packet-type change, and unexpected packet type with a socket-level test
+  asserting immediate EOF or expected response, and test malformed request headers/parameters
+  separately from valid lookup misses so both outcomes stay distinct.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
