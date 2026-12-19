@@ -208,6 +208,14 @@ impl<C: Send + 'static> PerKeyPool<C> {
         (state.demand, state.retiring, state.pending.len())
     }
 
+    #[cfg(test)]
+    pub(super) fn poison_state(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = self.state.lock().unwrap();
+            panic!("pool state poison probe");
+        }));
+    }
+
     pub(super) fn inactive(&self) -> PoolResult<bool> {
         if self.busy()? {
             return Ok(false);
@@ -248,7 +256,19 @@ impl<C: Send + 'static> PerKeyPool<C> {
         now: Instant,
         close: bool,
     ) -> PoolResult<Retirement<C>> {
-        self.refresh(now, close, true)
+        self.refresh(now, close, true, false)
+    }
+
+    pub(super) fn retire_cached_if_settled(
+        self: &Arc<Self>,
+        now: Instant,
+    ) -> PoolResult<Option<Retirement<C>>> {
+        let mut state = lock(&self.state)?;
+        if state.demand != 0 || state.retiring != 0 || !state.pending.is_empty() {
+            return Ok(None);
+        }
+        self.refresh_locked(&mut state, now, false, true, true)
+            .map(Some)
     }
 
     fn refresh(
@@ -256,20 +276,33 @@ impl<C: Send + 'static> PerKeyPool<C> {
         now: Instant,
         close: bool,
         prune_idle: bool,
+        retire_all: bool,
     ) -> PoolResult<Retirement<C>> {
         let mut state = lock(&self.state)?;
-        let mut retirement = Retirement::new(self.clone(), &mut state)?;
+        self.refresh_locked(&mut state, now, close, prune_idle, retire_all)
+    }
+
+    fn refresh_locked(
+        self: &Arc<Self>,
+        state: &mut State<C>,
+        now: Instant,
+        close: bool,
+        prune_idle: bool,
+        retire_all: bool,
+    ) -> PoolResult<Retirement<C>> {
+        let mut retirement = Retirement::new(self.clone(), state)?;
         if close {
             state.accepting = false;
             retirement.cancel = Some(state.cancel.clone());
         }
-        self.reap(&mut state, now, close, &mut retirement);
+        self.reap(state, now, close, &mut retirement);
         if prune_idle {
             self.slots.retain(|slot, _| {
                 match lock(&slot.cached) {
                     Ok(mut cached) => {
                         if cached.as_ref().is_some_and(|entry| {
                             close
+                                || retire_all
                                 || now.saturating_duration_since(entry.returned)
                                     >= self.config.idle_timeout()
                         }) {
@@ -466,7 +499,7 @@ impl<C: Send + 'static> Future for AcquireSlot<C> {
         let _ = this.cancelled.as_mut().poll(cx);
         let _ = this.deadline.as_mut().poll(cx);
         let pool = this.pool.clone();
-        let retirement = match pool.refresh(Instant::now(), false, false) {
+        let retirement = match pool.refresh(Instant::now(), false, false, false) {
             Ok(retirement) => retirement,
             Err(error) => return Poll::Ready(Err(error)),
         };
@@ -605,7 +638,7 @@ impl<C: Send + 'static> Drop for AcquireSlot<C> {
         if let Some(cancel) = registration_cancel {
             cancel.cancel();
         }
-        match self.pool.refresh(Instant::now(), false, false) {
+        match self.pool.refresh(Instant::now(), false, false, false) {
             Ok(retirement) => drop(retirement),
             Err(error) => {
                 tracing::error!(%error, "pool acquisition retirement failed");

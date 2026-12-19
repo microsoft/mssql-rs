@@ -7,16 +7,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::*;
 use crate::async_errors::OperationalError;
 use crate::async_handle::{CLOSE_TIMEOUT, CloseMode};
+use crate::connection_key::prepare_exact_token_connection;
 use crate::pool::connection::{
-    AuthBinding, AuthMetadata, ConnectSpec, OpenedConnection, PoolKey, TokenExpiry,
+    AuthBinding, AuthMetadata, ConnectSpec, OpenedConnection, PoolKey, ResolvedAccessToken,
+    TokenExpiry,
 };
 use crate::pool::error::OpenError;
 use async_trait::async_trait;
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::core::CancelHandle;
 use mssql_tds::test_client_support::{
-    done_no_more, env_change_reset_connection, tds_client_from_tokens_capturing,
+    ScriptedToken, done_more_with_count, done_no_more, env_change_reset_connection,
+    tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
 };
+use tokio::sync::Semaphore;
 
 struct Factory {
     clients: Mutex<VecDeque<OpenedConnection>>,
@@ -49,6 +53,279 @@ fn manager() -> AsyncPoolManager {
     let manager = AsyncPoolManager::new(config.clone()).unwrap();
     manager.enable(config).unwrap();
     manager
+}
+
+fn prepared_exact(
+    token_id: u8,
+    expires_on: Option<chrono::DateTime<chrono::Utc>>,
+    application_name: &str,
+) -> (PoolKey, ConnectSpec) {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.application_name = application_name.into();
+    prepare_exact_token_connection(
+        context,
+        ResolvedAccessToken::new(
+            String::from_utf8(vec![b'a' + token_id; 32]).unwrap(),
+            expires_on,
+        )
+        .unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .into_parts()
+}
+
+fn exact_opened(
+    client: mssql_tds::connection::tds_client::TdsClient,
+    spec: &ConnectSpec,
+) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec.expected_auth().clone(),
+            expiry: spec.exact_token_expiry().unwrap().clone(),
+        },
+    )
+}
+
+fn exact_factory(
+    spec: &ConnectSpec,
+    tokens: Vec<ScriptedToken>,
+    destroyed: Arc<AtomicUsize>,
+) -> Factory {
+    let permits = tokens.len();
+    Factory {
+        clients: Mutex::new(VecDeque::from([exact_opened(
+            tds_client_from_tokens_gated(tokens, Arc::new(Semaphore::new(permits)), destroyed),
+            spec,
+        )])),
+        calls: AtomicUsize::new(0),
+    }
+}
+
+async fn acquire_exact(
+    manager: &AsyncPoolManager,
+    key: PoolKey,
+    spec: &ConnectSpec,
+    factory: &Factory,
+) -> crate::pool::session::PoolLease {
+    manager
+        .acquire(
+            key,
+            spec,
+            factory,
+            isolation(None).unwrap(),
+            AcquireControl::from_timeout(Instant::now(), CLOSE_TIMEOUT, CancellationToken::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
+    Python::attach(|py| {
+        let start = PyCFunction::new_closure(py, None, None, move |args, _| {
+            let provider = args.get_item(0)?.unbind();
+            let budget = Duration::from_secs_f64(args.get_item(1)?.extract::<f64>()?);
+            let preexpired = args.get_item(2)?.extract::<bool>()?;
+            let factory = AsyncPythonEntraIdTokenFactory::new(args.py(), provider)?;
+            let cancellation = CancellationToken::new();
+            let control = if preexpired {
+                AcquireControl::new(Instant::now(), cancellation.clone())
+            } else {
+                AcquireControl::from_timeout(Instant::now(), budget, cancellation.clone())
+                    .map_err(map_pool_error)?
+            };
+            let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- No transport is opened by this preparation test.
+            context.connect_retry_count = 0;
+            let future = pyo3_async_runtimes::tokio::future_into_py(args.py(), async move {
+                let prepared = resolve_exact_token_connection(
+                    context,
+                    &factory,
+                    "https://database.windows.net/",
+                    "",
+                    &control,
+                    Duration::ZERO,
+                )
+                .await?;
+                let (_, spec) = prepared.into_parts();
+                Ok((
+                    spec.context().access_token.is_some(),
+                    matches!(spec.exact_token_expiry(), Some(TokenExpiry::Known(_))),
+                ))
+            })?;
+            let cancel = PyCFunction::new_closure(args.py(), None, None, move |_, _| {
+                cancellation.cancel();
+                Ok::<(), PyErr>(())
+            })?;
+            Ok::<_, PyErr>((future.unbind(), cancel.unbind()))
+        })
+        .unwrap();
+        let globals = PyDict::new(py);
+        globals.set_item("start", start).unwrap();
+        globals
+            .set_item("OperationalError", py.get_type::<OperationalError>())
+            .unwrap();
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import asyncio
+import contextvars
+import time
+
+marker = contextvars.ContextVar("marker")
+
+async def run():
+    calls = 0
+
+    class Provider:
+        async def get_token(self, scope):
+            nonlocal calls
+            calls += 1
+            assert marker.get() == "caller-context"
+            await asyncio.sleep(0)
+            result = type("TokenResult", (), {})()
+            result.token = chr(113) * 32
+            result.expires_on = int(time.time()) + 3600
+            return result
+
+    marker.set("caller-context")
+    future, _ = start(Provider(), 5, False)
+    assert await future == (True, True)
+    assert calls == 1
+
+    class ProviderWithoutExpiry:
+        async def get_token(self, scope):
+            result = type("TokenResult", (), {})()
+            result.token = chr(114) * 32
+            return result
+
+    future, _ = start(ProviderWithoutExpiry(), 5, False)
+    assert await future == (True, False)
+
+    prestart_calls = 0
+    class PreStartProvider:
+        async def get_token(self, scope):
+            nonlocal prestart_calls
+            prestart_calls += 1
+
+    future, _ = start(PreStartProvider(), 5, True)
+    try:
+        await future
+        assert False
+    except OperationalError as error:
+        assert error.pool_reason == "AcquireTimeout"
+        assert "ResolveToken" in str(error)
+    assert prestart_calls == 0
+
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    class SlowProvider:
+        async def get_token(self, scope):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    future, cancel = start(SlowProvider(), 5, False)
+    await asyncio.wait_for(entered.wait(), 1)
+    cancel()
+    try:
+        await future
+        assert False
+    except asyncio.CancelledError:
+        pass
+    await asyncio.wait_for(cancelled.wait(), 1)
+
+asyncio.run(run())
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn prepared_exact_token_rotation_composes_family_from_physical_settings() {
+    let manager = manager();
+    let (first_key, first_spec) = prepared_exact(1, None, "application");
+    let (rotated_key, rotated_spec) = prepared_exact(2, None, "application");
+    let (expiry_key, expiry_spec) = prepared_exact(
+        2,
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        "application",
+    );
+    let (isolated_key, isolated_spec) = prepared_exact(3, None, "other-application");
+    assert_ne!(first_key, rotated_key);
+    assert_ne!(rotated_key, expiry_key);
+    assert_ne!(first_key, isolated_key);
+    let first_destroyed = Arc::new(AtomicUsize::new(0));
+    let first_factory = exact_factory(&first_spec, vec![done_no_more()], first_destroyed.clone());
+    acquire_exact(&manager, first_key, &first_spec, &first_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+
+    let isolated_destroyed = Arc::new(AtomicUsize::new(0));
+    let isolated_factory = exact_factory(
+        &isolated_spec,
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        isolated_destroyed.clone(),
+    );
+    acquire_exact(
+        &manager,
+        isolated_key.clone(),
+        &isolated_spec,
+        &isolated_factory,
+    )
+    .await
+    .return_quiescent()
+    .unwrap();
+
+    let rotated_destroyed = Arc::new(AtomicUsize::new(0));
+    let rotated_factory = exact_factory(
+        &rotated_spec,
+        vec![done_no_more()],
+        rotated_destroyed.clone(),
+    );
+    acquire_exact(&manager, rotated_key, &rotated_spec, &rotated_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(first_destroyed.load(Ordering::SeqCst), 1);
+
+    let expiry_factory = exact_factory(
+        &expiry_spec,
+        vec![done_no_more()],
+        Arc::new(AtomicUsize::new(0)),
+    );
+    acquire_exact(&manager, expiry_key, &expiry_spec, &expiry_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(rotated_destroyed.load(Ordering::SeqCst), 1);
+
+    let isolated_hit = Factory {
+        clients: Mutex::new(VecDeque::new()),
+        calls: AtomicUsize::new(0),
+    };
+    acquire_exact(&manager, isolated_key, &isolated_spec, &isolated_hit)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(isolated_hit.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(isolated_destroyed.load(Ordering::SeqCst), 0);
 }
 
 #[test]

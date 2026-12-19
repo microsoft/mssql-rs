@@ -402,7 +402,7 @@ async fn initialize(
     reuse: bool,
     margin: Duration,
 ) -> PoolResult<OpenedConnection> {
-    connection.verify_auth(spec, margin)?;
+    connection.prepare_auth(spec, margin)?;
     let client = connection.client_mut();
     if !quiescent(client) {
         return Err(PoolError::InvalidSession);
@@ -467,6 +467,7 @@ impl AsyncPoolManager {
             }
             slot = slot.retry().await?;
         }
+        spec.verify_open_auth(margin)?;
         let connection = slot
             .run(AcquireStage::Open, async {
                 let cancel = OperationCancel::new();

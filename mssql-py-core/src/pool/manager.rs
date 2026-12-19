@@ -59,7 +59,34 @@ struct State<C: Send + 'static> {
     generation: u64,
     config: PoolConfig,
     pools: HashMap<PoolKey, Arc<PerKeyPool<C>>>,
+    exact_families: HashMap<Box<[u8]>, Vec<PoolKey>>,
     last_sweep: Instant,
+}
+
+impl<C: Send + 'static> State<C> {
+    fn insert_pool(&mut self, key: PoolKey, pool: Arc<PerKeyPool<C>>) {
+        if let Some(family) = key.exact_token_family() {
+            self.exact_families
+                .entry(family.into())
+                .or_default()
+                .push(key.clone());
+        }
+        self.pools.insert(key, pool);
+    }
+
+    fn remove_pool(&mut self, key: &PoolKey) -> Option<Arc<PerKeyPool<C>>> {
+        let pool = self.pools.remove(key)?;
+        if let Some(family) = key.exact_token_family() {
+            let remove_family = self.exact_families.get_mut(family).is_some_and(|keys| {
+                keys.retain(|candidate| candidate != key);
+                keys.is_empty()
+            });
+            if remove_family {
+                self.exact_families.remove(family);
+            }
+        }
+        Some(pool)
+    }
 }
 
 /// Pure Rust lifecycle manager. The default payload owns a TDS client by value;
@@ -82,6 +109,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 generation: 0,
                 config,
                 pools: HashMap::new(),
+                exact_families: HashMap::new(),
                 last_sweep: Instant::now(),
             }),
             activity: Arc::default(),
@@ -125,6 +153,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 }
             }
             removed.extend(state.pools.drain().map(|(_, pool)| pool));
+            state.exact_families.clear();
         }
         let generation = state.generation.checked_add(1).ok_or(PoolError::Internal {
             reason: "generation overflow",
@@ -207,7 +236,9 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         control: AcquireControl,
     ) -> PoolResult<Option<(AcquireSlot<C>, Admission)>> {
         let mut retirements = Vec::new();
+        let mut keyed_retirements = Vec::new();
         let mut evicted = Vec::new();
+        let mut preparation_error = None;
         let admission;
         let mut state = lock(&self.state)?;
         match state.lifecycle {
@@ -218,10 +249,33 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
         let now = Instant::now();
+        let mut exact_candidates = Vec::new();
+        if let Some(family) = key.exact_token_family() {
+            for other_key in state
+                .exact_families
+                .get(family)
+                .into_iter()
+                .flatten()
+                .filter(|other| **other != key)
+            {
+                let pool = state.pools.get(other_key).ok_or(PoolError::Internal {
+                    reason: "exact-token family index is inconsistent",
+                })?;
+                if !pool.busy()? {
+                    exact_candidates.push(other_key.clone());
+                }
+            }
+        }
         let interval = state.config.idle_timeout().max(Duration::from_secs(1));
         if now.saturating_duration_since(state.last_sweep) >= interval {
             let mut inactive = Vec::new();
             for (other_key, pool) in &state.pools {
+                if exact_candidates
+                    .iter()
+                    .any(|candidate| candidate == other_key)
+                {
+                    continue;
+                }
                 if *other_key != key {
                     if Arc::strong_count(pool) == 1 && pool.inactive()? {
                         inactive.push(other_key.clone());
@@ -231,7 +285,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 }
             }
             for victim in inactive {
-                evicted.extend(state.pools.remove(&victim));
+                evicted.extend(state.remove_pool(&victim));
             }
             state.last_sweep = now;
         }
@@ -244,17 +298,66 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                     self.activity.clone(),
                     self.runtime.id(),
                 )?;
-                state.pools.insert(key, pool.clone());
+                state.insert_pool(key.clone(), pool.clone());
                 pool
             }
         };
         let request = pool.request(control)?;
         retirements.push(pool.maintain(now, false)?);
-        drop(state);
-        drop(evicted);
-        for retirement in retirements {
-            retirement.finish()?;
+        // Keep one settled generation; busy generations remain tracked until a
+        // later admission can retire them.
+        for victim in exact_candidates {
+            if let Some(pool) = state.pools.get(&victim) {
+                let retirement = match pool.retire_cached_if_settled(now) {
+                    Ok(Some(retirement)) => retirement,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        preparation_error = Some(error);
+                        break;
+                    }
+                };
+                keyed_retirements.push((victim, pool.clone(), retirement));
+            }
         }
+        drop(state);
+        let mut error = preparation_error;
+        let mut completed_keyed = Vec::new();
+        for (key, pool, retirement) in keyed_retirements {
+            if let Err(failure) = retirement.finish() {
+                error = Some(failure);
+            }
+            completed_keyed.push((key, pool));
+        }
+        for retirement in retirements {
+            if let Err(failure) = retirement.finish() {
+                error = Some(failure);
+            }
+        }
+        for (key, pool) in completed_keyed {
+            match lock(&self.state) {
+                Ok(mut state) => {
+                    let current = state.pools.get(&key);
+                    let inactive = match pool.inactive() {
+                        Ok(inactive) => inactive,
+                        Err(failure) => {
+                            error = Some(failure);
+                            false
+                        }
+                    };
+                    let removable = current.is_some_and(|current| Arc::ptr_eq(current, &pool))
+                        && Arc::strong_count(&pool) == 2
+                        && inactive;
+                    if removable {
+                        evicted.extend(state.remove_pool(&key));
+                    }
+                }
+                Err(failure) => error = Some(failure),
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        drop(evicted);
         Ok(Some((request, admission)))
     }
 

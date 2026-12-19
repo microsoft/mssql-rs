@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     process::Command,
+    sync::Arc,
 };
 
 use super::*;
@@ -555,6 +556,340 @@ fn process_keys_are_private() {
             .to_owned()
     };
     assert_ne!(child("1"), child("2"));
+}
+
+fn exact_context() -> ClientContext {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    context.connect_retry_count = 0;
+    context
+}
+
+fn opaque_token(id: u8) -> String {
+    String::from_utf8(vec![b'a' + id; 32]).unwrap()
+}
+
+type ContextMutation = (&'static str, fn(&mut ClientContext));
+
+#[test]
+fn exact_token_preparation_reuses_only_identical_tokens() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(1);
+    let first = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let same = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let different = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(opaque_token(2), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_eq!(first.key, same.key);
+    assert_eq!(first.spec.expected_auth(), same.spec.expected_auth());
+    assert_ne!(first.key, different.key);
+    assert_ne!(first.spec.expected_auth(), different.spec.expected_auth());
+    assert!(
+        first
+            .spec
+            .context()
+            .access_token
+            .as_ref()
+            .is_some_and(|actual| actual.as_bytes() == token.as_bytes())
+    );
+    assert_eq!(format!("{first:?}"), "PreparedSqlConnection([REDACTED])");
+    assert_eq!(
+        format!("{:?}", ResolvedAccessToken::new(token, None).unwrap()),
+        "ResolvedAccessToken([REDACTED])"
+    );
+}
+
+#[test]
+fn exact_token_expiry_knowledge_is_explicit_and_conservative() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(3);
+    let unknown = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let known_expiry = chrono::Utc::now() + chrono::Duration::hours(1);
+    let known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), Some(known_expiry)).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let later_known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token, Some(known_expiry + chrono::Duration::minutes(1))).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_ne!(unknown.key, known.key);
+    assert_eq!(known.key, later_known.key);
+    assert!(matches!(
+        unknown.spec.exact_token_expiry(),
+        Some(TokenExpiry::UnknownRawToken)
+    ));
+    assert!(matches!(
+        known.spec.exact_token_expiry(),
+        Some(TokenExpiry::Known(validity)) if validity.utc == known_expiry
+    ));
+    let expired_token = opaque_token(4);
+    let error = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(
+            expired_token.clone(),
+            Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+        )
+        .unwrap(),
+        margin,
+    )
+    .unwrap_err();
+    Python::attach(|py| {
+        assert!(error.is_instance_of::<crate::async_errors::OperationalError>(py));
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("pool_reason")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "TokenExpired"
+        );
+    });
+    assert!(!error.to_string().contains(&expired_token));
+}
+
+#[test]
+fn exact_token_key_partitions_every_admitted_physical_setting() {
+    let margin = Duration::ZERO;
+    let token = opaque_token(5);
+    let baseline = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let cases: Vec<ContextMutation> = vec![
+        ("data_source", |context| {
+            context.data_source = "tcp:other.example,1433".into()
+        }),
+        ("failover_partner", |context| {
+            context.failover_partner = "tcp:partner.example,1433".into()
+        }),
+        ("database", |context| {
+            context.database = "CaseSensitiveDatabase".into()
+        }),
+        ("application_name", |context| {
+            context.application_name = "CaseSensitiveApplication".into()
+        }),
+        ("application_intent", |context| {
+            context.application_intent = ApplicationIntent::ReadOnly
+        }),
+        ("language", |context| context.language = "British".into()),
+        ("workstation_id", |context| {
+            context.workstation_id = "different-workstation".into()
+        }),
+        ("server_spn", |context| {
+            context.server_spn = Some("MSSQLSvc/other.example:1433".into())
+        }),
+        ("login_server_name", |context| {
+            context.login_server_name = Some("other.example".into())
+        }),
+        ("encryption", |context| {
+            context.encryption_options.mode = EncryptionSetting::PreferOff
+        }),
+        ("trust_server_certificate", |context| {
+            context.encryption_options.trust_server_certificate = true
+        }),
+        ("host_name_in_certificate", |context| {
+            context.encryption_options.host_name_in_cert = Some("other.example".into())
+        }),
+        ("server_certificate", |context| {
+            context.encryption_options.server_certificate = Some("certificate.pem".into())
+        }),
+        ("packet_size", |context| context.packet_size = 4096),
+        ("ip_address_preference", |context| {
+            context.ipaddress_preference = IPAddressPreference::IPv6First
+        }),
+        ("keep_alive", |context| context.keep_alive_in_ms = 31_000),
+        ("keep_alive_interval", |context| {
+            context.keep_alive_interval_in_ms = 2_000
+        }),
+        ("connect_timeout", |context| context.connect_timeout = 16),
+        ("login_timeout", |context| context.login_timeout = Some(17)),
+        ("connect_retry_interval", |context| {
+            context.connect_retry_interval = 11
+        }),
+        ("ssrp_timeout", |context| context.ssrp_timeout_ms = 2_000),
+        ("library_name", |context| {
+            context.library_name = "different-library".into()
+        }),
+        ("driver_version", |context| {
+            context.driver_version =
+                mssql_tds::connection::client_context::DriverVersion::new(9, 8, 7)
+        }),
+        ("user_agent_library", |context| {
+            context.user_agent.library_name = "different-user-agent".into()
+        }),
+        ("user_agent_version", |context| {
+            context.user_agent.driver_version = "9.8.7".into()
+        }),
+        ("user_agent_runtime", |context| {
+            context.user_agent.runtime = "different-runtime".into()
+        }),
+        ("user_agent_application_id", |context| {
+            context.user_agent.application_id = 1
+        }),
+        ("user_agent_driver_properties", |context| {
+            context.user_agent.driver_properties = 1
+        }),
+    ];
+    for (field, mutate) in cases {
+        let mut context = exact_context();
+        mutate(&mut context);
+        let changed = prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            margin,
+        )
+        .unwrap();
+        assert_ne!(baseline.key, changed.key, "{field}");
+    }
+    let mut enabled = exact_context();
+    enabled.multi_subnet_failover = Some(true);
+    let enabled = prepare_exact_token_connection(
+        enabled,
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let mut disabled = exact_context();
+    disabled.multi_subnet_failover = Some(false);
+    let disabled = prepare_exact_token_connection(
+        disabled,
+        ResolvedAccessToken::new(token, None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    assert_ne!(enabled.key, disabled.key, "multi_subnet_failover");
+}
+
+struct NeverSecurityContextProvider;
+
+impl mssql_tds::security::SecurityContextProvider for NeverSecurityContextProvider {
+    fn create_context(
+        &self,
+        _: &mssql_tds::security::IntegratedAuthConfig,
+        _: &str,
+        _: u16,
+    ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+    {
+        unreachable!()
+    }
+}
+
+#[derive(Clone)]
+struct NeverTokenFactory;
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::client_context::EntraIdTokenFactory for NeverTokenFactory {
+    async fn create_token(
+        &self,
+        _: String,
+        _: String,
+        _: TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn exact_token_preparation_rejects_unfingerprinted_physical_features() {
+    use mssql_tds::connection::client_context::{ColumnEncryptionSetting, VectorVersion};
+    use mssql_tds::token::data_classification::DataClassificationVersion;
+
+    let token = opaque_token(6);
+    let cases: Vec<ContextMutation> = vec![
+        ("access_token", |context| {
+            context.access_token = Some("already-installed".into())
+        }),
+        ("attach_db_file", |context| {
+            context.attach_db_file = "database.mdf".into()
+        }),
+        ("auth_method_map", |context| {
+            context.auth_method_map.insert(
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+                Box::new(NeverTokenFactory),
+            );
+        }),
+        ("change_password", |context| {
+            context.change_password = "changed".into()
+        }),
+        ("column_encryption", |context| {
+            context.column_encryption_setting = ColumnEncryptionSetting::Enabled
+        }),
+        ("enlist", |context| context.enlist = true),
+        ("integrated_fallback", |context| {
+            context.entra_integrated_sspi_fallback = true
+        }),
+        ("mars", |context| context.mars_enabled = true),
+        ("new_password", |context| {
+            context.new_password = "changed".into()
+        }),
+        ("password", |context| context.password = "changed".into()),
+        ("pooling", |context| context.pooling = true),
+        ("replication", |context| context.replication = true),
+        ("data_classification", |context| {
+            context.requested_data_classification_version =
+                Some(DataClassificationVersion::Version1)
+        }),
+        ("security_context_provider", |context| {
+            context.security_context_provider = Some(Arc::new(NeverSecurityContextProvider))
+        }),
+        ("user_instance", |context| context.user_instance = true),
+        ("user_name", |context| context.user_name = "changed".into()),
+        ("vector_version", |context| {
+            context.vector_version = VectorVersion::V1
+        }),
+    ];
+    for (field, mutate) in cases {
+        let mut context = exact_context();
+        mutate(&mut context);
+        let error = prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), invalid_options().to_string(), "{field}");
+        assert!(!error.to_string().contains(&token), "{field}");
+    }
+}
+
+#[test]
+fn exact_token_preparation_rejects_transparent_recovery() {
+    let token = opaque_token(7);
+    let error = prepare_exact_token_connection(
+        ClientContext::with_data_source("tcp:localhost,1433"),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), invalid_options().to_string());
+    assert!(!error.to_string().contains(&token));
 }
 
 // Hex letters make the uppercase spelling a real normalization case.
