@@ -121,6 +121,7 @@ unsafe fn free_env(handle: SqlHandle) -> SqlReturn {
 /// # Safety
 /// `handle` must be a live `DbcHandle` created by `alloc_dbc`.
 unsafe fn free_dbc(handle: SqlHandle) -> SqlReturn {
+    mssql_tds::diag_counters::flush_op_log();
     eprintln!(
         "S2DIAG pid={} {} {}",
         std::process::id(),

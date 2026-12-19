@@ -570,6 +570,7 @@ pub unsafe extern "C" fn SQLExecDirectW(
     statement_text: *const SqlWChar,
     text_length: SqlInteger,
 ) -> SqlReturn {
+    mssql_tds::diag_counters::op_boundary();
     unsafe { super::exec_direct::sql_exec_direct_w(statement_handle, statement_text, text_length) }
 }
 

@@ -2306,6 +2306,10 @@ impl NetworkTransport {
                     return Err(error.into());
                 }
             };
+            crate::diag_counters::READ_BUF_PTR.store(
+                self.tds_read_buffer.working_buffer.as_ptr() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             crate::diag_counters::add(&crate::diag_counters::PKT_READS, 1);
             crate::diag_counters::add(&crate::diag_counters::PKT_READ_BYTES, bytes_read as u64);
             crate::diag_counters::read_bucket(bytes_read);

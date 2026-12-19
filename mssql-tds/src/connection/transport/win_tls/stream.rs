@@ -410,6 +410,12 @@ where
                 let started = std::time::Instant::now();
                 let decrypted = record.decrypt(enc_in, plain_out);
                 diag::add(&diag::TLS_DECRYPT, 1);
+                diag::TLS_ENC_PTR
+                    .store(enc_in.as_ptr() as u64, std::sync::atomic::Ordering::Relaxed);
+                diag::TLS_PLAIN_PTR.store(
+                    plain_out.as_ptr() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 diag::add(&diag::TLS_DECRYPT_NS, started.elapsed().as_nanos() as u64);
                 match decrypted {
                     Ok(Decrypted::Ok) => continue, // back to step 1 to drain

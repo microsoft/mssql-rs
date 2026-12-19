@@ -115,6 +115,11 @@ fn sql_bind_col_safe(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
+    mssql_tds::diag_counters::note_bind(
+        column_number,
+        target_value_ptr as usize,
+        strlen_or_ind_ptr as usize,
+    );
     // Validated under the STMT lock, exactly as before, but the actual write
     // now lands on the effective ARD's own DescState (AB#47437: the ARD is
     // the single source of truth `SQLBindCol` and `SQLSetDescFieldW` share,

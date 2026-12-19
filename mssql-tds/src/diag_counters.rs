@@ -164,3 +164,71 @@ pub fn thread_cycles() -> u64 {
         0
     }
 }
+
+pub static READ_BUF_PTR: AtomicU64 = AtomicU64::new(0);
+pub static TLS_ENC_PTR: AtomicU64 = AtomicU64::new(0);
+pub static TLS_PLAIN_PTR: AtomicU64 = AtomicU64::new(0);
+
+static OP_STATE: std::sync::Mutex<OpState> = std::sync::Mutex::new(OpState {
+    index: 0,
+    fetch_cycles: 0,
+    fetch_calls: 0,
+    binds: String::new(),
+    log: String::new(),
+});
+
+struct OpState {
+    index: u64,
+    fetch_cycles: u64,
+    fetch_calls: u64,
+    binds: String,
+    log: String,
+}
+
+/// Records one `SQLBindCol` target, for the per-operation address log.
+pub fn note_bind(column: u16, target: usize, indicator: usize) {
+    if target == 0 {
+        return;
+    }
+    if let Ok(mut state) = OP_STATE.lock() {
+        state
+            .binds
+            .push_str(&format!("{column}:{target:x}:{indicator:x},"));
+    }
+}
+
+/// Closes the current operation's log line at an execute boundary.
+pub fn op_boundary() {
+    let Ok(mut state) = OP_STATE.lock() else {
+        return;
+    };
+    let cycles = DRV_FETCH_CYCLES.load(Relaxed);
+    let calls = DRV_FETCH_CALLS.load(Relaxed);
+    let (dc, dn) = (cycles - state.fetch_cycles, calls - state.fetch_calls);
+    if dn > 0 {
+        let line = format!(
+            "op={} fetch_cyc={dc} fetch_calls={dn} rbuf={:x} enc={:x} plain={:x} binds={}\n",
+            state.index,
+            READ_BUF_PTR.load(Relaxed),
+            TLS_ENC_PTR.load(Relaxed),
+            TLS_PLAIN_PTR.load(Relaxed),
+            state.binds
+        );
+        state.log.push_str(&line);
+    }
+    state.index += 1;
+    state.fetch_cycles = cycles;
+    state.fetch_calls = calls;
+    state.binds.clear();
+}
+
+/// Writes the per-operation log to `%S2_ADDR_DIR%\addr-<pid>.txt`, if set.
+pub fn flush_op_log() {
+    op_boundary();
+    let Ok(dir) = std::env::var("S2_ADDR_DIR") else {
+        return;
+    };
+    let Ok(state) = OP_STATE.lock() else { return };
+    let path = std::path::Path::new(&dir).join(format!("addr-{}.txt", std::process::id()));
+    let _ = std::fs::write(path, &state.log);
+}
