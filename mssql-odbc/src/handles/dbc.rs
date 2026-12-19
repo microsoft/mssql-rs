@@ -316,6 +316,8 @@ pub(crate) struct DbcState {
     /// which its `OnLoginAck` also rewrites on a recovery login
     /// (`sqlctokn.cpp:3296-3298`). Cleared on disconnect.
     pub(crate) server_version: Option<mssql_tds::core::Version>,
+    /// Effective idle connection resiliency settings, cleared with the session.
+    pub(crate) connect_retry: Option<ConnectRetrySettings>,
 }
 
 impl DbcState {
@@ -326,6 +328,32 @@ impl DbcState {
             .and_then(|settings| settings.long_as_max)
             .or(self.vendor_overrides.long_as_max)
             .unwrap_or(crate::api::odbc_types::SQL_XL_OFF)
+    }
+}
+
+/// Effective `ConnectRetryCount` / `ConnectRetryInterval` for a session,
+/// mirroring msodbcsql's `conninfo.bConnectRetryCount` / `bConnectRetryInterval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectRetrySettings {
+    pub(crate) count: u8,
+    pub(crate) interval: u8,
+}
+
+impl ConnectRetrySettings {
+    pub(crate) fn effective(
+        configured_count: u32,
+        configured_interval: u32,
+        recovery_acknowledged: bool,
+    ) -> Self {
+        let narrow = |v: u32| u8::try_from(v).unwrap_or(u8::MAX);
+        Self {
+            count: if recovery_acknowledged {
+                narrow(configured_count)
+            } else {
+                0
+            },
+            interval: narrow(configured_interval),
+        }
     }
 }
 
@@ -426,6 +454,7 @@ impl std::fmt::Debug for DbcState {
             .field("current_catalog", &self.current_catalog)
             .field("stmt_query_timeout", &self.stmt_query_timeout)
             .field("identity", &self.identity)
+            .field("connect_retry", &self.connect_retry)
             .field("database_user_name", &self.database_user_name)
             .field("alias_types", &self.alias_types)
             .finish()
@@ -538,6 +567,7 @@ impl DbcHandle {
                 last_collation_code_page: None,
                 last_char_set: None,
                 server_version: None,
+                connect_retry: None,
             }),
         }
     }
