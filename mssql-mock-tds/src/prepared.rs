@@ -496,6 +496,34 @@ fn read_non_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8],
     read_b_varchar(data)
 }
 
+fn read_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, rest) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len != 0 {
+        return Err(rpc_error(format!(
+            "{field} must be zero-length, got {char_len} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+        )));
+    }
+    Ok(rest)
+}
+
+fn read_bounded_b_varchar<'a>(
+    data: &'a [u8],
+    max_chars: u8,
+    field: &str,
+) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, _) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len > max_chars {
+        return Err(rpc_error(format!(
+            "{field} length {char_len} exceeds maximum {max_chars} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+        )));
+    }
+    read_b_varchar(data)
+}
+
 fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
     let len_bytes: [u8; 2] = data
         .get(..2)
@@ -714,7 +742,7 @@ fn skip_vector_value(max_len: u16, scale: u8, data: &[u8]) -> Result<&[u8], Prot
 /// Validates an `IMAGE`/`TEXT`/`NTEXT` row value in `BulkLoadBCP`
 /// (`MS-TDS 2.2.5.4.2` / `2.2.6.8`): 1-byte `TEXTPTR` length (`0` = NULL;
 /// otherwise `textptr` + 8-byte timestamp + `u32` data length + payload).
-fn skip_bcp_lob_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
+fn skip_bcp_lob_value(type_id: u8, max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
     let (&textptr_len, rest) = data
         .split_first()
         .ok_or_else(|| rpc_error("Truncated BulkLoad LOB textptr length"))?;
@@ -731,6 +759,11 @@ fn skip_bcp_lob_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError>
     if data_len > max_len {
         return Err(rpc_error(format!(
             "BulkLoad LOB length {data_len} exceeds max length {max_len}"
+        )));
+    }
+    if type_id == NTEXT && !data_len.is_multiple_of(2) {
+        return Err(rpc_error(format!(
+            "BulkLoad NTEXT byte length {data_len} must be even (UTF-16LE)"
         )));
     }
     let len =
@@ -765,11 +798,12 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
     const TVP_FLAG_DEFAULT: u16 = 0x0200;
     const MAX_TVP_COLUMNS: usize = 1024;
 
-    // MS-TDS 2.2.5.5.3: DbName, OwningSchema, and TypeName are B_VARCHAR and
-    // may all be empty when a stored procedure supplies the TVP metadata.
-    let rest = read_b_varchar(rest)?;
-    let rest = read_b_varchar(rest)?;
-    let rest = read_b_varchar(rest)?;
+    // MS-TDS 2.2.5.5.3.1: DbName MUST be zero-length; OwningSchema and TypeName
+    // are limited to 128 Unicode characters and may be empty when stored-procedure
+    // metadata supplies the TVP type.
+    let rest = read_empty_b_varchar(rest, "TVP DbName")?;
+    let rest = read_bounded_b_varchar(rest, 128, "TVP OwningSchema")?;
+    let rest = read_bounded_b_varchar(rest, 128, "TVP TypeName")?;
     let &[c0, c1, ref after_count @ ..] = rest else {
         return Err(rpc_error("Truncated TVP column count"));
     };
@@ -803,7 +837,8 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             )));
         }
         let (spec, after_type) = parse_type_spec(col_type, &rest[7..])?;
-        rest = read_b_varchar(after_type)?;
+        // MS-TDS 2.2.5.5.3.1: ColName MUST be a zero-length string in the TVP.
+        rest = read_empty_b_varchar(after_type, "TVP ColName")?;
         cols.push(spec);
         defaulted.push(flags & TVP_FLAG_DEFAULT != 0);
     }
@@ -835,6 +870,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                     )));
                 }
                 rest = after_cnt;
+                let mut seen_ou = vec![false; col_count];
                 for _ in 0..count {
                     let &[o0, o1, order_flags, ref next @ ..] = rest else {
                         return Err(rpc_error("Truncated TVP_ORDER_UNIQUE entry"));
@@ -845,6 +881,12 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                             "Invalid TVP_ORDER_UNIQUE column ordinal {ord}"
                         )));
                     }
+                    if seen_ou[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "Duplicate TVP_ORDER_UNIQUE column ordinal {ord} (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    seen_ou[ord - 1] = true;
                     if defaulted[ord - 1] {
                         return Err(rpc_error(format!(
                             "TVP_ORDER_UNIQUE ordinal {ord} references a defaulted column \
@@ -1043,9 +1085,9 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 return Err(rpc_error("Truncated SQL_VARIANT max length"));
             };
             let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
-            if max_len == 0 || max_len > 8016 {
+            if max_len == 0 || max_len > 8009 {
                 return Err(rpc_error(format!(
-                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8016)"
+                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8009, MS-TDS 2.2.5.4.2)"
                 )));
             }
             Ok((TdsTypeSpec::UnsupportedSsVariant(max_len), next))
@@ -1079,6 +1121,11 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 return Err(rpc_error("Truncated BulkLoad LOB max length"));
             };
             let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
+            if max_len > MAX_LONG_LOB_BYTES {
+                return Err(rpc_error(format!(
+                    "Invalid BulkLoad LOB max length: {max_len} (MS-TDS 2.2.5.4.2)"
+                )));
+            }
             let after_collation = if matches!(type_id, TEXT | NTEXT) {
                 after_len
                     .get(5..)
@@ -1195,9 +1242,10 @@ fn read_typed_value(
             RpcParamValue::Other,
             skip_vector_value(max_len, scale, data)?,
         )),
-        TdsTypeSpec::UnsupportedBcpLob { max_len, .. } => {
-            Ok((RpcParamValue::Other, skip_bcp_lob_value(max_len, data)?))
-        }
+        TdsTypeSpec::UnsupportedBcpLob { type_id, max_len } => Ok((
+            RpcParamValue::Other,
+            skip_bcp_lob_value(type_id, max_len, data)?,
+        )),
     }
 }
 
@@ -1254,6 +1302,11 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
             (RpcParamValue::Other, rest)
         }
         TVP => {
+            if is_by_ref {
+                return Err(rpc_error(
+                    "Output TVP parameters (fByRefValue) are not supported (MS-TDS 2.2.5.5.3.1)",
+                ));
+            }
             let rest = skip_tvp_rpc_param(after_type)?;
             unsupported = Some("RPC parameter TDS type 0xf3 is not supported by the mock".into());
             (RpcParamValue::Other, rest)
@@ -2682,6 +2735,36 @@ mod tests {
                     0, 0, 0xF5, 20, 0, 0, 16, 0, 0xA9, 0x01, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0,
                 ],
+            ),
+            (
+                "TVP non-empty DbName (01 78 00 00 00 FF FF 00 00)",
+                vec![0, 0, 0xF3, 1, b'x', 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP non-empty column ColName (01 78 00)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 1, b'x', 0,
+                    0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP truncated column ColName",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38,
+                ],
+            ),
+            (
+                "TVP OwningSchema exceeding 128 UTF-16 units",
+                [
+                    &[0, 0, 0xF3, 0, 129][..],
+                    &[b'a', 0].repeat(129),
+                    &[0, 0xFF, 0xFF, 0x00, 0x00],
+                ]
+                .concat(),
+            ),
+            (
+                "TVP output parameter (fByRefValue = 0x01)",
+                vec![0, 0x01, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
                 "TVP undefined optional metadata token 0x12",

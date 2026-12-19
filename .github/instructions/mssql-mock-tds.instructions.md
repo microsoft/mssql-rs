@@ -23,7 +23,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets. Whenever the mock rejects
   a spec-valid wire feature it does not execute (such as unimplemented TDS data types or
   multi-command request batching), verify every token ID, column flag bit, header format/version,
-  optional-name rule, and per-base-type property/value width against the exact `[MS-TDS]` section
+  required-zero field (such as TVP `DbName` and `ColName`), identifier length cap, max-length
+  bound (such as 2 GB `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
+  per-base-type property/value width against the exact `[MS-TDS]` section
   (and sibling `mssql-tds` encoder/decoder) rather than checking only outer byte bounds, validate
   its full metadata/value framing and the entire remaining message (all parameters, trailing
   commands, rows, and terminal tokens) before classifying valid unimplemented input as

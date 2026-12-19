@@ -5266,7 +5266,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 27] = [
+    let malformed: [(&str, Vec<u8>); 30] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5388,6 +5388,27 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0,
                 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad IMAGE max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 0x00, 0x00, 0x00, 0x80, 1, 1, 0, b't', 0, 1,
+                b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad TEXT max_len = 0xFFFFFFFF exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x23, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad NTEXT max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x63, 0x00, 0x00, 0x00, 0x80, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
     ];
