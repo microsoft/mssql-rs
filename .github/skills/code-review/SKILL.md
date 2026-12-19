@@ -524,9 +524,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   open commands leak their shared-table registrations, whether a recycled numeric ID can let a
   stale entry evict a live session or inherit its batch error, or whether a duplicate close resolves
   before its own batch flushes; require coalesced duplicate-close tests across pending/failing
-  writes, late-open teardown and terminal-drain cleanup tests asserting immediate table removal, a
-  post-flush immediate-success control, and recycled-ID stale-entry controls falsifying
-  `Arc::ptr_eq` / instance-identity matching.
+  writes, late-open teardown, terminal-drain, and isolated direct pre-open close tests asserting
+  immediate table removal and pre-registered reader/send-window waiter wakeups, a post-flush
+  immediate-success control, and recycled-ID stale-entry controls falsifying `Arc::ptr_eq` /
+  instance-identity matching.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=

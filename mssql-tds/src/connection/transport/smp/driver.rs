@@ -394,9 +394,7 @@ impl SmpDriver {
                                 }
                             };
                             if drop_unstamped {
-                                self.remove_sid_if_same(&entry);
-                                entry.recv_waker.wake();
-                                entry.send_window_notify.notify_waiters();
+                                self.remove_and_wake_sid(&entry);
                             }
                             if let Some((hdr, _)) = stamped {
                                 let mut raw = [0u8; SMP_HEADER_SIZE];
@@ -857,7 +855,7 @@ impl SmpDriver {
                     }
                 };
                 if drop_unstamped_sid {
-                    self.remove_sid_if_same(&entry);
+                    self.remove_and_wake_sid(&entry);
                 }
                 match stamped {
                     Some((hdr, recycle_sid)) => {
@@ -869,7 +867,7 @@ impl SmpDriver {
                             "SMP TX FIN"
                         );
                         if recycle_sid {
-                            self.remove_sid_if_same(&entry);
+                            self.remove_and_wake_sid(&entry);
                         }
                         CmdOutcome::Frame(OutFrame::fin(hdr, &entry, done_tx))
                     }
@@ -1074,9 +1072,10 @@ impl SmpDriver {
     }
 
     /// Removes `entry.sid` from the shared session table only if that exact
-    /// `Arc` instance still occupies the slot, so a stale command can never
-    /// evict a newer session reusing the numeric SID.
-    fn remove_sid_if_same(&self, entry: &Arc<SmpSessionEntry>) {
+    /// `Arc` instance still occupies the slot, and wakes its reader and
+    /// send-window waiters so no waiter can remain parked after table removal
+    /// (later `mark_dead` cannot reach an entry already removed from the table).
+    fn remove_and_wake_sid(&self, entry: &Arc<SmpSessionEntry>) {
         if self
             .shared
             .get_session(entry.sid)
@@ -1084,6 +1083,8 @@ impl SmpDriver {
         {
             self.shared.remove_sid(entry.sid);
         }
+        entry.recv_waker.wake();
+        entry.send_window_notify.notify_waiters();
     }
 
     /// Closes a rejected or drained session whose `SYN` never reached the wire
@@ -1099,9 +1100,7 @@ impl SmpDriver {
             }
         };
         if unstamped {
-            self.remove_sid_if_same(entry);
-            entry.recv_waker.wake();
-            entry.send_window_notify.notify_waiters();
+            self.remove_and_wake_sid(entry);
         }
     }
 
@@ -3577,6 +3576,65 @@ mod tests {
             shared2.get_session(0).is_none(),
             "FIN on unstamped session removes SID without emitting wire FIN"
         );
+
+        // 3. Direct pre-SYN FIN alone (no preceding failing DATA to mask
+        // send-window wakes) wakes both pre-registered reader and send-window
+        // waiters while removing the SID without writing wire bytes.
+        let unstamped_solo = shared2
+            .open_session_entry(
+                SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+                |_| true,
+            )
+            .unwrap();
+        let solo_sid = unstamped_solo.sid;
+        assert!(!unstamped_solo.core.lock().unwrap().is_syn_stamped());
+
+        let solo_recv_wake = WakeCounter::new();
+        unstamped_solo
+            .recv_waker
+            .register(&Waker::from(Arc::clone(&solo_recv_wake)));
+        let solo_send_notified = unstamped_solo.send_window_notify.notified();
+        tokio::pin!(solo_send_notified);
+        solo_send_notified.as_mut().enable();
+        let solo_send_wake = WakeCounter::new();
+        let solo_send_waker = Waker::from(Arc::clone(&solo_send_wake));
+        let mut solo_send_cx = Context::from_waker(&solo_send_waker);
+        assert!(
+            solo_send_notified
+                .as_mut()
+                .poll(&mut solo_send_cx)
+                .is_pending()
+        );
+
+        let (solo_fin_tx, solo_fin_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared2,
+            &cmd_tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&unstamped_solo),
+                done_tx: solo_fin_tx,
+            }
+        ));
+        assert!(driver2.poll_loop(&mut cx).is_pending());
+        solo_fin_rx.await.unwrap().unwrap();
+        assert!(log2.lock().unwrap().writes.is_empty());
+        assert!(shared2.get_session(solo_sid).is_none());
+        assert!(unstamped_solo.core.lock().unwrap().is_closing());
+        assert_eq!(
+            solo_recv_wake.count(),
+            1,
+            "pre-SYN FIN must wake pre-registered reader waiter"
+        );
+        assert_eq!(
+            solo_send_wake.count(),
+            1,
+            "pre-SYN FIN must wake pre-registered send-window waiter"
+        );
+        assert!(matches!(
+            solo_send_notified.as_mut().poll(&mut solo_send_cx),
+            Poll::Ready(())
+        ));
     }
 
     /// Graceful shutdown drains inbound bytes from a backpressured peer while

@@ -72,10 +72,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   ID collide to evict another live session or inherit its batch error? *Required test shape:*
   coalesce two close commands for the same session across pending write/flush and write/flush error
   streams (both as first and subsequent frames in a batch), queue successive late opens after
-  graceful-shutdown snapshotting (and on terminal drain) asserting immediate table cleanup with
-  zero wire bytes, add recycled-ID controls with a stale entry sharing a live numeric ID (asserting
-  zero eviction and immediate `Ok(())` unaffected by the live session's batch error), and falsify
-  each identity and cleanup check independently.
+  graceful-shutdown snapshotting (and on terminal drain) plus an isolated direct pre-open close
+  (with no preceding failing data command to mask wakes), asserting immediate table cleanup, zero
+  wire bytes, and wakeups for pre-registered reader and send-window waiters, add recycled-ID
+  controls with a stale entry sharing a live numeric ID (asserting zero eviction and immediate
+  `Ok(())` unaffected by the live session's batch error), and falsify each identity, cleanup, and
+  waiter-wake check independently.
 - Preserve relational constructor invariants across asymmetric clamping: when a configuration type
   holds coupled bounds with different upper limits (such as a fixed `base == max` range where
   `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
