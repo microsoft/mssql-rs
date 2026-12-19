@@ -3218,10 +3218,11 @@ mod tests {
         use crate::api::more_results::sql_more_results;
         use mssql_tds::test_client_support::done_more_with_count;
 
-        for fractional_truncated in [false, true] {
+        for (fractional_truncated, block_cursor) in [(false, false), (true, false), (false, true)] {
             let h = TestHandles::with_env_dbc_stmt();
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().execute_block_cursor = block_cursor;
             let mut client = tds_client_from_tokens(vec![
                 done_more_with_count(0),
                 done_more_with_count(2),
@@ -3249,7 +3250,10 @@ mod tests {
             {
                 let state = stmt.inner.lock().unwrap();
                 assert_eq!(state.row_count, 0);
-
+                // A count leaves outputs to the call reading the return tokens;
+                // a block cursor requested at staging defers them to the
+                // terminal SQLMoreResults on a count-first batch too.
+                assert_eq!(state.outputs_await_more_results, block_cursor);
                 assert!(state.has_state(STMT_STATE_CURSOR_OPEN));
                 assert_eq!(state.diag_records.len(), usize::from(fractional_truncated));
                 if fractional_truncated {
@@ -3258,6 +3262,10 @@ mod tests {
             }
             assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_SUCCESS);
             assert_eq!(stmt.inner.lock().unwrap().row_count, 2);
+            assert_eq!(
+                stmt.inner.lock().unwrap().outputs_await_more_results,
+                block_cursor
+            );
             assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
         }
     }

@@ -528,6 +528,74 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         }
     }
 
+    // A count-first batch under a block cursor also reports on the terminal
+    // SQLMoreResults. msodbcsql's execute lands on a separate result carrying
+    // the 01000 (SQLRowCount -1) and reaches the count one SQLMoreResults later
+    // than this driver (parity deviation 57).
+    for (const char* rows : {"SELECT 1", "SELECT 1 WHERE 1 = 0"}) {
+        const std::string name = "#outputs" + std::to_string(++proc);
+        ExecDirect("CREATE PROCEDURE " + name + " @v varchar(8) OUTPUT AS "
+                   "SET NOCOUNT OFF; DECLARE @t TABLE (a int); INSERT @t VALUES (1); "
+                   "SET NOCOUNT ON; " + rows + "; SET @v='abcdefgh'");
+        const bool empty = std::string(rows) != "SELECT 1";
+        for (bool invalid_conversion : {false, true}) {
+            SCOPED_TRACE(std::string("count first ") + rows +
+                         (invalid_conversion ? " 22018" : " 01004"));
+            std::array<char, 4> output = {};
+            SQLLEN length = -1;
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT,
+                                          invalid_conversion ? SQL_C_SLONG : SQL_C_CHAR,
+                                          SQL_VARCHAR, 8, 0, output.data(), output.size(),
+                                          &length),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                       reinterpret_cast<SQLPOINTER>(2), 0),
+                          SQL_HANDLE_STMT, stmt_);
+            auto positioned = [&](SQLSMALLINT expected_columns, SQLLEN expected_count) {
+                SQLSMALLINT columns = -1;
+                ASSERT_SQL_OK(SQLNumResultCols(stmt_, &columns), SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(expected_columns, columns);
+                if (expected_columns == 0) {
+                    SQLLEN count = 0;
+                    ASSERT_SQL_OK(SQLRowCount(stmt_, &count), SQL_HANDLE_STMT, stmt_);
+                    EXPECT_EQ(expected_count, count);
+                }
+            };
+            const SQLRETURN execute_rc = Direct("{call " + name + "(?)}");
+            if (msodbcsql) {
+                EXPECT_EQ(SQL_SUCCESS_WITH_INFO, execute_rc);
+                EXPECT_EQ("01000", StmtDiagState());
+                positioned(0, -1);
+                ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+            } else {
+                EXPECT_EQ(SQL_SUCCESS, execute_rc);
+            }
+            EXPECT_EQ("", StmtDiagState());
+            positioned(0, 1);
+            ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+            EXPECT_EQ("", StmtDiagState());
+            positioned(1, 0);
+            if (!empty) {
+                EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+                EXPECT_EQ("", StmtDiagState());
+            }
+            EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+            EXPECT_EQ("", StmtDiagState());
+            EXPECT_EQ(-1, length);
+            const SQLRETURN rc = SQLMoreResults(stmt_);
+            EXPECT_EQ(invalid_conversion ? SQL_ERROR : SQL_NO_DATA, rc);
+            if (invalid_conversion || kNoDataDiagnosticsVisible) {
+                EXPECT_EQ(invalid_conversion ? "22018" : "01004", StmtDiagState());
+            }
+            EXPECT_EQ(invalid_conversion ? 0 : 8, length);
+            EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                       reinterpret_cast<SQLPOINTER>(1), 0),
+                          SQL_HANDLE_STMT, stmt_);
+        }
+    }
+
     // Under NOCOUNT OFF the trailing assignment's DONEINPROC carries a count
     // (SELECT-tagged), and msodbcsql stops reading there, leaving the report to
     // the terminal SQLMoreResults with or without an earlier DML count; PRINT

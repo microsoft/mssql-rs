@@ -101,7 +101,10 @@ on the `master` branch.
   Cross the axes: measure every row-set shape under each
   cursor setting, since a shape can change which call reports only under one
   setting. Every branch that opens a batch (row set first, count or message
-  first) must set the same reporting state. Pin each driver's reporting call in e2e. A test
+  first) must set the same reporting state; pin each branch under each cause
+  that defers reporting (a block cursor on a count-first batch, not only on a
+  row-set-first one). When a measured rule is reverted, invert its assertions
+  instead of deleting them, so a reintroduction fails. Pin each driver's reporting call in e2e. A test
   that accepts the diagnostic from whichever call happens to post it cannot
   fail when delivery moves.
 - Take any application setting an execute depends on (rowset size, bindings,

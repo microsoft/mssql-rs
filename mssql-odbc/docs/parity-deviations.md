@@ -1954,7 +1954,10 @@ msodbcsql build is measured.
     only when `SQLMoreResults` ends the batch, so a truncated or unconvertible
     output is reported there (`SQL_NO_DATA` with `01004`, or `SQL_ERROR` with
     `22018`), whether or not the row set is empty, and the fetches report
-    nothing. Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server
+    nothing. When the batch starts with a count, msodbcsql's execute lands on a
+    separate result carrying the `01000` (`SQLRowCount` -1) and reaches the
+    count one `SQLMoreResults` later; this driver's execute lands on the count.
+    Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server
     17.00.4025 LocalDB. Pinned by
     `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce` in
     `tests/e2e/tests/output_params_test.cpp`; see

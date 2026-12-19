@@ -346,7 +346,6 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             // Surface this no-row statement's own affected-row count for
             // SQLRowCount now that we are positioned on it.
             stmt_state.row_count = row_count;
-
             stmt_state.reset_row_stream();
             // A stale `true` here (inherited from a previous result set this
             // statement fetched to exhaustion) would make SQLFetch report
@@ -814,7 +813,15 @@ mod tests {
                 SQL_SUCCESS
             );
             assert_eq!(row_count(&handles), 2);
-
+            // A count does not defer outputs; only a counted DONEINPROC ahead of
+            // the return tokens or a block cursor does (msodbcsql 18.07.0001).
+            assert!(
+                !unsafe { handle_from_raw::<StmtHandle>(handles.stmt) }
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .outputs_await_more_results
+            );
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
             assert_eq!(row_count(&handles), -1, "later result: {later_result}");
             if later_result {
