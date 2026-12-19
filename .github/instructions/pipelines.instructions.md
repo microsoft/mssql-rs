@@ -65,6 +65,8 @@ In shell tests with stubbed tools, check whether the script prepends a host dire
 
 On shared agents, use the same explicit job-local Python interpreter for package installs, builds, verification, and test steps. Later PATH prepends can select a previous job's executable; put a competing executable first when testing the invocation. Keep hosted-image system workarounds off shared pools unless the job restores the original state.
 
+When raising a native binding's Python minimum, check which interpreter each CI job actually uses inside its image, including alternate triggers and helper-created virtual environments. Test the launched commands with an older system Python first on `PATH`, then smoke-test venv creation and native-library loading in the published image.
+
 When a fixture executes a YAML step's script, does it supply the selected branch's `env:` values, or only substitute macros in the script body? Exercise each supported interpreter choice, including an explicit path with spaces. For steps with sequential artifact waits, check the outer timeout against the sum of those waits and leave time for transfers and cleanup.
 
 Check the full pipeline-helper suite when a job moves behind a compile-time branch. An audit that discovers a hosted pool must inspect the first step of that same branch, including any delegated template.

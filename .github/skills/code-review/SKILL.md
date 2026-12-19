@@ -321,6 +321,8 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 
 ## Where Reviews Have Failed to Look
 
+- **Language minimum changes:** Which interpreter does each CI consumer actually launch inside its published image? Trace native builds, test virtual environments, and alternate triggers, not just wheel tags or dev images. Check the launcher with an older Python on `PATH` and smoke-test the published image.
+
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 

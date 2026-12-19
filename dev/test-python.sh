@@ -10,7 +10,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PY_CORE_DIR="$PROJECT_ROOT/mssql-py-core"
 MOCK_TDS_PY_DIR="$PROJECT_ROOT/mssql-mock-tds-py"
 MSSQL_PYTHON_DIR="${MSSQL_PYTHON_DIR:-$PROJECT_ROOT/../mssql-python}"
-VENV_DIR="$PROJECT_ROOT/.venv-pycore"
+VENV_DIR="${PYCORE_TEST_VENV_DIR:-$PROJECT_ROOT/.venv-pycore}"
 
 # Parse command line arguments
 SKIP_INTEGRATION=false

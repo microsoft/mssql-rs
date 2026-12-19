@@ -212,6 +212,78 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("Run Rust unit tests (mssql-py-core)", "containerized-pycore-rust-test.sh"),
+        ("Run SQL-auth pool-key contracts (mssql-py-core)", "containerized-pycore-rust-test.sh --pool-key-only"),
+        ("Test Python bindings (mssql-py-core)", "containerized-python-test.sh --coverage"),
+        ("Build extensions and verify Python recovery authentication", "bash -c"),
+    ],
+)
+def test_linux_python_builds_select_the_managed_runtime(run_wrapper, name, command):
+    template = load_template("build-template-container.yml")
+    step = next(step for step in wrapper_steps(template) if step["displayName"] == name)
+    result, args, _ = run_wrapper(
+        {}, step["script"].replace("${{ parameters.additionalPythonTestArgs }}", "--coverage")
+    )
+    assert result.returncode == 0, result.stderr
+    launcher = "/workspace/.pipeline/scripts/run-with-ci-python.sh"
+    expected = shlex.split(command)
+    if expected[0] == "bash":
+        expected.append("source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py")
+    else:
+        expected[0] = "/workspace/.pipeline/scripts/" + expected[0]
+    assert args[-len(expected) - 2:] == ["bash", launcher, *expected]
+
+
+@pytest.mark.parametrize("install_exit", [0, 7])
+def test_ci_python_selects_the_managed_interpreter_before_running_the_consumer(tmp_path, install_exit):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the containerized Python test regression tests")
+    launcher = (_ROOT / ".pipeline" / "scripts" / "run-with-ci-python.sh").read_text(encoding="utf-8")
+    scripts = {
+        "run.sh": launcher.replace("/usr/bin/python3", '"$PWD/bin/python3"'),
+        "bin/python3": (
+            '[[ "$*" == "-m venv $3" ]] || exit 98\n'
+            'mkdir -p "$3/bin"; cp bin/bootstrap "$3/bin/python"; cp bin/uv "$3/bin/uv"'
+        ),
+        "bin/bootstrap": '[[ "$*" == "-m pip --disable-pip-version-check --quiet install uv=="* ]]',
+        "bin/uv": f"""case "$*" in
+  '--no-config python install --no-bin 3.11') exit {install_exit} ;;
+  '--no-config python find --managed-python 3.11') printf '%s\\n' "$PWD/managed python/bin/python3" ;;
+  *) exit 99 ;;
+esac
+""",
+        "managed python/bin/python3": """printf '%s\\0' "$LD_LIBRARY_PATH" "$@" > consumer-args""",
+    }
+    for name, script in scripts.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + script + "\n", encoding="utf-8", newline="\n")
+    (tmp_path / "invoke.sh").write_text(
+        'chmod +x bin/* "managed python/bin/python3"; mkdir tmp; export TMPDIR="$PWD/tmp"; '
+        'export PATH="$PWD/bin:$PATH" LD_LIBRARY_PATH=/existing/lib; '
+        'bash run.sh python3 "one argument"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == install_exit, result.stdout + result.stderr
+    args = tmp_path / "consumer-args"
+    if install_exit:
+        assert not args.exists()
+    else:
+        library_path, argument, trailing = args.read_bytes().split(b"\0")
+        assert library_path.endswith(b"/managed python/lib:/existing/lib")
+        assert argument == b"one argument"
+        assert trailing == b""
+
+
 def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(run_wrapper):
     gate = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
     steps = load_template("build-template-container.yml")["steps"]
@@ -228,11 +300,6 @@ def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(ru
     assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
         "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
     ]
-    assert args[-3:] == [
-        "bash", "-c",
-        "source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py",
-    ]
-
     result, args, _ = run_wrapper(
         {"BUILD_REASON": "PullRequest"},
         full["script"].replace("${{ parameters.additionalPythonTestArgs }}", "--coverage"),
@@ -256,17 +323,17 @@ def test_containerized_python_test_verifies_the_full_suite_report_only_when_requ
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the containerized Python test regression tests")
     script = (_ROOT / ".pipeline" / "scripts" / "containerized-python-test.sh").read_text(encoding="utf-8")
-    path_prepend = 'export PATH="/usr/local/bin:$PATH"'
     assert script.count("/workspace") == 2
-    assert script.count(path_prepend) == 1
-    script = script.replace("/workspace", ".").replace(path_prepend, 'export PATH="$PWD/bin:$PATH"')
+    script = script.replace("/workspace", ".")
     (tmp_path / "run.sh").write_text(script, encoding="utf-8", newline="\n")
     stubs = {
         "bin/update-ca-certificates": "",
         "bin/python3": f'printf "%s\\0" "$@" > verifier-args\nexit {verifier_exit}',
         "home/.cargo/env": "",
         ".pipeline/scripts/ensure-rust-toolchain.sh": "",
-        "dev/test-python.sh": 'printf "%s\\0" "$@" > suite-args\n[[ ! -e verifier-args ]]',
+        "dev/test-python.sh": (
+            'printf "%s\\0" "$PYCORE_TEST_VENV_DIR" "$@" > suite-args\n[[ ! -e verifier-args ]]'
+        ),
     }
     for name, body in stubs.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -284,7 +351,9 @@ def test_containerized_python_test_verifies_the_full_suite_report_only_when_requ
         [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == expected_exit, result.stdout + result.stderr
-    assert (tmp_path / "suite-args").read_bytes().split(b"\0")[:-1] == [b"--coverage"]
+    assert (tmp_path / "suite-args").read_bytes().split(b"\0")[:-1] == [
+        b"/tmp/pycore-python-venv", b"--coverage"
+    ]
     verifier = tmp_path / "verifier-args"
     assert verifier.exists() == verified
     if verified:
