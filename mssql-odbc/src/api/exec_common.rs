@@ -2351,10 +2351,26 @@ pub(super) fn finish_execute(
         SQL_SUCCESS
     };
     if output_rc == SQL_ERROR {
+        // msodbcsql then presents a result without columns and no cursor
+        // (`SQLNumResultCols` 0, `SQLDescribeCol` `07005`), and the terminal
+        // `SQLMoreResults` describes a prepared statement's row set again
+        // (measured on 18.07.0001). `begin_result_set` keeps that row set as
+        // the prepared first row set, and the batch stays exhausted.
         if let Ok(mut stmt_state) = stmt.inner.lock() {
-            super::close_cursor::reset_cursor_state(&mut stmt_state);
+            stmt_state.begin_result_set(Vec::new());
+            stmt_state.reset_row_stream();
+            stmt_state.clear_state(STMT_STATE_CURSOR_OPEN);
         }
-        super::ird::clear_ird_classification(stmt);
+        if populate_ird(stmt, &[], None).is_err()
+            && let Ok(mut stmt_state) = stmt.inner.lock()
+        {
+            post_sql_error(
+                &mut stmt_state,
+                SQLSTATE_HY000,
+                0,
+                "Internal error refreshing result-set metadata",
+            );
+        }
         return SQL_ERROR;
     }
     if has_server_info || output_rc != SQL_SUCCESS {
@@ -2690,86 +2706,171 @@ mod tests {
     #[test]
     fn finish_execute_completes_empty_rpc_result_and_delivers_outputs() {
         use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::col_attribute::sql_col_attribute_w;
+        use crate::api::describe_col::sql_describe_col_w;
         use crate::api::more_results::sql_more_results;
-        use crate::api::odbc_types::{SQL_C_SLONG, SQL_PARAM_OUTPUT};
+        use crate::api::num_result_cols::sql_num_result_cols;
+        use crate::api::odbc_types::{SQL_C_SLONG, SQL_DESC_COUNT, SQL_PARAM_OUTPUT};
+        use crate::handles::DescHandle;
+        use crate::handles::stmt::STMT_STATE_PREPARED;
         use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
         use mssql_tds::query::result::ReturnValue;
         use mssql_tds::test_client_support::{info, return_status, return_value};
         use mssql_tds::token::tokenitems::ReturnValueStatus;
 
-        let handles = TestHandles::with_env_dbc_stmt();
-        handles.mark_dbc_connected();
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
-        let mut buffers = [-1i32; 2];
-        let mut lengths = [-1; 2];
-        for (index, (buffer, length)) in buffers.iter_mut().zip(&mut lengths).enumerate() {
+        // A prepared call whose empty row set reaches the return tokens; with an
+        // unconvertible output, msodbcsql 18.07 fails the execute, presents a
+        // result without columns, and describes the row set again once the
+        // terminal SQLMoreResults ends the batch.
+        for invalid_conversion in [false, true] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            handles.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            let mut buffers = [-1i32; 2];
+            let mut lengths = [-1; 2];
+            for (index, (buffer, length)) in buffers.iter_mut().zip(&mut lengths).enumerate() {
+                assert_eq!(
+                    unsafe {
+                        sql_bind_parameter(
+                            handles.stmt,
+                            u16::try_from(index + 1).unwrap(),
+                            SQL_PARAM_OUTPUT,
+                            SQL_C_SLONG,
+                            SQL_INTEGER,
+                            0,
+                            0,
+                            std::ptr::from_mut(buffer).cast(),
+                            4,
+                            length,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            }
+            {
+                let mut stmt_state = stmt.inner.lock().unwrap();
+                stmt_state.call_returns_status = true;
+                stmt_state.set_state(STMT_STATE_PREPARED);
+            }
+            let value = if invalid_conversion {
+                ColumnValues::String(SqlString::new(b"abc".to_vec(), EncodingType::Utf8))
+            } else {
+                ColumnValues::Int(73)
+            };
+            let mut client = tds_client_from_tokens(vec![
+                col_metadata(int_columns(1)),
+                info(50000, 10, "completion warning"),
+                done_in_proc_more(),
+                return_status(17),
+                return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@P2".to_owned(),
+                    value,
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }),
+                done_proc_no_more(),
+            ]);
+            dbc.runtime
+                .block_on(client.execute("SELECT 1 WHERE 1 = 0".to_string(), ()))
+                .unwrap();
+            let client = lease_for_test(dbc, handles.stmt, client);
+
             assert_eq!(
-                unsafe {
-                    sql_bind_parameter(
+                finish_execute(dbc, stmt, handles.stmt, client, "SQLExecute"),
+                if invalid_conversion {
+                    SQL_ERROR
+                } else {
+                    SQL_SUCCESS_WITH_INFO
+                }
+            );
+
+            assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+            {
+                let stmt_state = stmt.inner.lock().unwrap();
+                assert!(stmt_state.batch_exhausted);
+                // msodbcsql 18.07 delivers outputs at execute when the row set is empty.
+                assert!(stmt_state.pending_output_params.is_none());
+                assert!(
+                    stmt_state
+                        .diag_records
+                        .iter()
+                        .any(|record| record.native_error == 50000)
+                );
+                assert_eq!(
+                    stmt_state
+                        .diag_records
+                        .iter()
+                        .any(|record| record.sql_state == *b"22018"),
+                    invalid_conversion
+                );
+            }
+            if invalid_conversion {
+                assert_eq!(buffers[0], 17);
+                assert_eq!(lengths[1], 0);
+            } else {
+                assert_eq!(buffers, [17, 73]);
+                assert_eq!(lengths, [4, 4]);
+            }
+            let ird = unsafe { handle_from_raw::<DescHandle>(handles.ird()) };
+            let describe = |expected: usize| {
+                let mut columns = -1;
+                assert_eq!(
+                    unsafe { sql_num_result_cols(handles.stmt, &raw mut columns) },
+                    SQL_SUCCESS
+                );
+                assert_eq!(usize::try_from(columns).unwrap(), expected);
+                let mut count = -1;
+                assert_eq!(
+                    unsafe {
+                        sql_col_attribute_w(
+                            handles.stmt,
+                            0,
+                            SQL_DESC_COUNT,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &raw mut count,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(usize::try_from(count).unwrap(), expected);
+                let mut data_type = 0;
+                let describe_rc = unsafe {
+                    sql_describe_col_w(
                         handles.stmt,
-                        u16::try_from(index + 1).unwrap(),
-                        SQL_PARAM_OUTPUT,
-                        SQL_C_SLONG,
-                        SQL_INTEGER,
+                        1,
+                        std::ptr::null_mut(),
                         0,
-                        0,
-                        std::ptr::from_mut(buffer).cast(),
-                        4,
-                        length,
+                        std::ptr::null_mut(),
+                        &raw mut data_type,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                     )
-                },
-                SQL_SUCCESS
-            );
+                };
+                assert_eq!(
+                    describe_rc,
+                    if expected == 0 {
+                        SQL_ERROR
+                    } else {
+                        SQL_SUCCESS
+                    }
+                );
+                assert_eq!(ird.inner.lock().unwrap().records.len(), expected);
+            };
+            describe(usize::from(!invalid_conversion));
+            buffers.fill(-2);
+            lengths.fill(-2);
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+            assert_eq!(buffers, [-2, -2]);
+            assert_eq!(lengths, [-2, -2]);
+            describe(1);
         }
-        stmt.inner.lock().unwrap().call_returns_status = true;
-        let mut client = tds_client_from_tokens(vec![
-            col_metadata(int_columns(1)),
-            info(50000, 10, "completion warning"),
-            done_in_proc_more(),
-            return_status(17),
-            return_value(ReturnValue {
-                param_ordinal: 0,
-                param_name: "@P2".to_owned(),
-                value: ColumnValues::Int(73),
-                column_metadata: Box::new(int_columns(1).remove(0)),
-                status: ReturnValueStatus::OutputParam,
-            }),
-            done_proc_no_more(),
-        ]);
-        dbc.runtime
-            .block_on(client.execute("SELECT 1 WHERE 1 = 0".to_string(), ()))
-            .unwrap();
-        let client = lease_for_test(dbc, handles.stmt, client);
-
-        assert_eq!(
-            finish_execute(dbc, stmt, handles.stmt, client, "SQLExecute"),
-            SQL_SUCCESS_WITH_INFO
-        );
-
-        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-        {
-            let stmt_state = stmt.inner.lock().unwrap();
-            assert!(stmt_state.result_set_exhausted);
-            assert!(stmt_state.batch_exhausted);
-            // msodbcsql 18.07 delivers outputs at execute when the row set is empty.
-            assert!(stmt_state.pending_output_params.is_none());
-            assert!(
-                stmt_state
-                    .diag_records
-                    .iter()
-                    .any(|record| record.native_error == 50000)
-            );
-        }
-        assert_eq!(buffers, [17, 73]);
-        assert_eq!(lengths, [4, 4]);
-        buffers.fill(-2);
-        lengths.fill(-2);
-        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
-        assert_eq!(buffers, [-2, -2]);
-        assert_eq!(lengths, [-2, -2]);
     }
-
     #[test]
     fn finish_execute_poisoned_stmt_releases_only_completed_empty_result() {
         for batch_done in [true, false] {
