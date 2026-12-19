@@ -339,6 +339,40 @@ esac
 
 
 @pytest.mark.skipif(os.name == "nt", reason="The Python test runner uses a POSIX virtual environment")
+@pytest.mark.parametrize("version", [(3, 10), (3, 11)])
+def test_python_test_runner_checks_python_before_creating_venv(tmp_path, version):
+    script = tmp_path / "test-python.sh"
+    script.write_bytes((_ROOT / "dev" / "test-python.sh").read_bytes())
+    interpreter = tmp_path / "python3"
+    execute_with_version = f"import sys; sys.version_info = {version!r}; exec(sys.argv[1])"
+    interpreter.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$1 $2" == "-m venv" ]]; then\n'
+        '    printf "%s\\0" "$@" > "$PYCORE_TEST_VENV_DIR.args"\n'
+        '    mkdir "$3"\n'
+        '    exit 73\n'
+        "fi\n"
+        f'exec {shlex.quote(sys.executable)} -I -c {shlex.quote(execute_with_version)} "$3"\n',
+        encoding="utf-8",
+    )
+    interpreter.chmod(0o755)
+    env_dir = tmp_path / "new venv"
+    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run([_BASH, str(script), "--skip-integration"], env=env,
+                            capture_output=True, text=True, timeout=30)
+    calls = env_dir.with_suffix(".args")
+    if version == (3, 10):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Python 3.11+ is required on PATH" in result.stderr
+        assert not env_dir.exists()
+        assert not calls.exists()
+    else:
+        assert result.returncode == 73, result.stdout + result.stderr
+        assert env_dir.is_dir()
+        assert calls.read_bytes().split(b"\0") == [b"-m", b"venv", os.fsencode(env_dir), b""]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The Python test runner uses a POSIX virtual environment")
 @pytest.mark.parametrize("with_pip", [False, True])
 def test_python_test_runner_checks_reused_venv(tmp_path, with_pip):
     script = tmp_path / "dev" / "test-python.sh"
@@ -349,13 +383,29 @@ def test_python_test_runner_checks_reused_venv(tmp_path, with_pip):
     for name in ("valid_cert.pem", "key.pem"):
         (certs / name).touch()
     env_dir = tmp_path / "existing venv"
-    venv.create(env_dir, with_pip=with_pip)
+    venv.create(env_dir)
     (env_dir / "keep").touch()
     calls = tmp_path / "calls"
-    pip = env_dir / "bin" / "pip"
-    pip.write_text('#!/bin/bash\nprintf "%s\\0" "$@" > "$PYCORE_TEST_VENV_DIR/../calls"\nexit 73\n')
+    if with_pip:
+        # Provide an importable pip module but no pip launcher, as with inherited site packages.
+        purelib = subprocess.check_output(
+            [env_dir / "bin" / "python", "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+        package = Path(purelib) / "pip"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "__main__.py").write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.prefix).parent.joinpath('calls').write_bytes(b'\\0'.join(map(os.fsencode, sys.argv[1:])) + b'\\0')\n"
+            "sys.exit(73)\n",
+            encoding="utf-8",
+        )
+    pip = tmp_path / "pip"
+    pip.write_text("#!/bin/bash\nexit 74\n", encoding="utf-8")
     pip.chmod(0o755)
-    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PYTHONNOUSERSITE": "1"}
+    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PATH": f"{tmp_path}:{os.environ['PATH']}"}
     supported = with_pip and sys.version_info >= (3, 11)
 
     for _ in range(2):

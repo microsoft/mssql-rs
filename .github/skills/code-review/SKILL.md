@@ -329,8 +329,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   a Dockerfile syntax check cannot catch a missing package.
 - **Which interpreter does each consumer actually launch after a language minimum changes?**
   Trace native builds, lint, opt-in suites, and nested `PATH` changes in the published image.
-  Exercise both fresh and reused local environments: reject an old interpreter or missing
-  runtime package before setup mutates the environment, and verify a healthy environment still works.
+  Exercise both fresh and reused local environments: reject an old interpreter before creating
+  the environment and reject a reused environment missing a required module. Verify that installs
+  use the environment's Python even if a tool launcher is missing and another copy is on `PATH`.
 - **Non-PR tool setup can escape green PR validation.** Would reverting only the runner
   image leave tool setup broken but PR checks green? Require a wiring test that derives the
   expected tool architecture from the selected image, checks task passthrough and unchanged

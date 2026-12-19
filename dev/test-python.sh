@@ -46,12 +46,17 @@ if [ ! -d "$VENV_DIR" ]; then
     echo "Virtual environment created."
 fi
 
-if [ ! -f "$VENV_DIR/bin/activate" ] || ! "$VENV_DIR/bin/python" -I -c \
+VENV_PYTHON="$(cd -- "$VENV_DIR" && pwd)/bin/python"
+if [ ! -f "$VENV_DIR/bin/activate" ] || ! "$VENV_PYTHON" -I -c \
     'import pip, sys; sys.exit(sys.version_info < (3, 11) or sys.prefix == sys.base_prefix)'; then
     echo "Error: $VENV_DIR requires Python 3.11+ with pip in the virtual environment." >&2
     echo "Move it aside or set PYCORE_TEST_VENV_DIR to a fresh path, then rerun with Python 3.11+ on PATH." >&2
     exit 1
 fi
+
+venv_pip() {
+    "$VENV_PYTHON" -I -m pip "$@"
+}
 
 # Generate mock TDS server certificates if they don't exist
 CERT_DIR="$PROJECT_ROOT/tests/test_certificates"
@@ -66,11 +71,11 @@ source "$VENV_DIR/bin/activate"
 
 # Upgrade pip
 echo "Upgrading pip..."
-pip install --upgrade pip -q
+venv_pip install --upgrade pip -q
 
 # Install dependencies
 echo "Installing dependencies (maturin, pytest, pytest-asyncio, python-dotenv, patchelf, pyarrow)..."
-pip install maturin pytest pytest-asyncio python-dotenv patchelf pyarrow -q
+venv_pip install maturin pytest pytest-asyncio python-dotenv patchelf pyarrow -q
 
 # Navigate to mssql-py-core directory
 cd "$PY_CORE_DIR"
@@ -138,7 +143,7 @@ if [ "$RUN_MSSQL_PYTHON" = true ]; then
     
     # Install additional dependencies for mssql-python mode
     echo "Installing mssql-python build dependencies (pybind11, wheel, setuptools)..."
-    pip install pybind11 wheel setuptools -q
+    venv_pip install pybind11 wheel setuptools -q
     
     # Install build dependencies on Linux (ODBC driver, cmake needed for ddbc_bindings)
     if [[ "$(uname -s)" == "Linux" ]]; then
@@ -181,7 +186,7 @@ if [ "$RUN_MSSQL_PYTHON" = true ]; then
     # 3. Install mssql-python and run tests
     echo ""
     echo "Installing mssql-python..."
-    pip install -e "$MSSQL_PYTHON_DIR" -q
+    venv_pip install -e "$MSSQL_PYTHON_DIR" -q
     
     # Run driver tests
     echo ""
