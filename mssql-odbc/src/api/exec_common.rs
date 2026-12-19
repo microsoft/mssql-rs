@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::MutexGuard;
 use std::time::Duration;
 
-use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementId, TdsClient};
+use mssql_tds::connection::tds_client::{ExecuteOptions, StatementId, TdsClient};
 use mssql_tds::core::CancelHandle;
 use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StreamedSqlType};
@@ -2161,7 +2161,7 @@ pub(super) fn finish_execute(
     mut client: WireLease,
     op: &str,
 ) -> SqlReturn {
-    let metadata = client.get_metadata().clone();
+    let metadata = super::col_attribute::result_metadata(&client);
     let data_classification = super::data_classification::capture(&client);
     let has_result_set = !metadata.is_empty();
 

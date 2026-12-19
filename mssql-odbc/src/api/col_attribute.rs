@@ -6,6 +6,7 @@
 //! Field values come from the same `ColumnMetadata` mapping `SQLDescribeColW`
 //! uses, so the two APIs cannot report different types for the same column.
 
+use mssql_tds::connection::tds_client::{ResultSet, TdsClient};
 use mssql_tds::datatypes::sqldatatypes::TdsDataType;
 use mssql_tds::query::metadata::ColumnMetadata;
 use tracing::{debug, error};
@@ -39,6 +40,31 @@ use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::free_errors;
 use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
+
+/// The current result's column metadata, as `SQLColAttribute` reports it.
+/// Taken when the result's COLMETADATA has just been read, which is when
+/// msodbcsql records the same value.
+pub(super) fn result_metadata(client: &TdsClient) -> Vec<ColumnMetadata> {
+    let mut metadata = client.get_metadata().clone();
+    report_connection_case_sensitivity(&mut metadata, client.case_sensitive_collation_seen());
+    metadata
+}
+
+/// msodbcsql reports `SQL_DESC_CASE_SENSITIVE` for a `char`, `varchar` or
+/// `varchar(max)` column from the connection's sticky case-sensitivity flag,
+/// not from the column's collation (`sqlctokn.cpp:1019-1040`), the flag
+/// `SQL_IDENTIFIER_CASE` also reports. Unicode, `text` and every other type keep
+/// the server's per-column bit.
+fn report_connection_case_sensitivity(metadata: &mut [ColumnMetadata], case_sensitive: bool) {
+    for column in metadata {
+        if matches!(
+            column.data_type,
+            TdsDataType::BigChar | TdsDataType::BigVarChar
+        ) {
+            column.set_case_sensitive(case_sensitive);
+        }
+    }
+}
 
 /// Gets a descriptor field for a result-set column.
 ///
@@ -1726,5 +1752,181 @@ mod tests {
             )
         };
         assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    /// msodbcsql replaces the case bit of `char`/`varchar` columns with the
+    /// connection's flag in either direction, and leaves every other type,
+    /// including the legacy `VarChar`/`Char`/`Text` tokens, with the server's
+    /// bit (`sqlctokn.cpp:768`, `1019-1040`).
+    #[test]
+    fn only_char_and_varchar_columns_take_the_connections_case_sensitivity() {
+        const TYPES: [TdsDataType; 7] = [
+            TdsDataType::BigChar,
+            TdsDataType::BigVarChar,
+            TdsDataType::NVarChar,
+            TdsDataType::NChar,
+            TdsDataType::VarChar,
+            TdsDataType::Text,
+            TdsDataType::Int4,
+        ];
+        for connection in [false, true] {
+            let mut columns = int_columns(TYPES.len());
+            for (column, data_type) in columns.iter_mut().zip(TYPES) {
+                column.data_type = data_type;
+                column.set_case_sensitive(!connection);
+            }
+            report_connection_case_sensitivity(&mut columns, connection);
+            let reported: Vec<bool> = columns.iter().map(|c| c.is_case_sensitive()).collect();
+            let mut expected = vec![!connection; TYPES.len()];
+            expected[..2].fill(connection);
+            assert_eq!(
+                reported, expected,
+                "connection case-sensitive: {connection}"
+            );
+        }
+    }
+
+    /// AB#49812: the mock server sends every column with its case bit clear,
+    /// so `varchar(max)` reporting 1 can only come from the connection.
+    #[test]
+    fn varchar_columns_report_the_connections_case_sensitivity_after_execute_and_more_results() {
+        use crate::api::exports::{SQLExecDirectW, SQLFreeStmt, SQLMoreResults};
+        use crate::api::odbc_types::{SQL_CLOSE, SQL_NTS};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::{ColumnDefinition, QueryResponse, ResultSetResponse, SqlDataType};
+        use mssql_tds::token::tokens::SqlCollation;
+
+        const QUERY: &str = "SELECT V, N";
+        let response = || {
+            QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("v", SqlDataType::VarCharMax),
+                    ColumnDefinition::new("n", SqlDataType::NVarChar),
+                ],
+                Vec::new(),
+            )
+        };
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let server = crate::test_support::connect_mock_server(dbc, QUERY, response());
+        server.register_result_sets(
+            QUERY,
+            vec![
+                ResultSetResponse::new(response(), Vec::new()),
+                ResultSetResponse::new(response(), Vec::new()),
+            ],
+        );
+        let sql: Vec<u16> = QUERY.encode_utf16().chain(std::iter::once(0)).collect();
+        let execute = || {
+            assert_eq!(
+                unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+                SQL_SUCCESS
+            )
+        };
+        let case_sensitive = || {
+            (
+                numeric(&h, 1, SQL_DESC_CASE_SENSITIVE),
+                numeric(&h, 2, SQL_DESC_CASE_SENSITIVE),
+            )
+        };
+
+        execute();
+        assert_eq!(case_sensitive(), (0, 0), "case-insensitive login");
+        assert_eq!(unsafe { SQLFreeStmt(h.stmt, SQL_CLOSE) }, SQL_SUCCESS);
+
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .expect("closing the cursor leaves the client idle")
+            .set_database_collation_for_test(
+                SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
+            );
+        execute();
+        assert_eq!(case_sensitive(), (1, 0), "first result set");
+        assert_eq!(unsafe { SQLMoreResults(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(case_sensitive(), (1, 0), "second result set");
+    }
+
+    #[test]
+    fn a_parameter_arrays_varchar_column_reports_the_connections_case_sensitivity() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAMSET_SIZE, SQL_C_LONG, SQL_INTEGER, SQL_PARAM_INPUT,
+        };
+        use mssql_tds::connection::tds_client::PreparedStatement;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_in_proc_more, done_proc_in_batch_more, done_proc_no_more,
+            return_status, tds_client_from_tokens,
+        };
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        h.mark_dbc_connected();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::BigVarChar;
+        let mut client = tds_client_from_tokens(vec![
+            col_metadata(columns.clone()),
+            done_in_proc_more(),
+            return_status(0),
+            done_proc_in_batch_more(),
+            col_metadata(columns),
+            done_in_proc_more(),
+            return_status(0),
+            done_proc_no_more(),
+        ]);
+        client.set_database_collation_for_test(
+            SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
+        );
+        let id = client.register_prepared_handle_for_test(42);
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+
+        let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
+        let mut values = [1i32, 2];
+        let mut indicators = [0isize; 2];
+        unsafe {
+            assert_eq!(
+                crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), i32::try_from(sql.len()).unwrap()),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_LONG,
+                    SQL_INTEGER,
+                    0,
+                    0,
+                    values.as_mut_ptr().cast(),
+                    4,
+                    indicators.as_mut_ptr(),
+                ),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_PARAMSET_SIZE, 2 as SqlPointer, 0),
+                SQL_SUCCESS
+            );
+        }
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.apply_parameter_definition_changes();
+            state.prepared.as_mut().unwrap().stmt =
+                PreparedStatement::materialized_for_test("SELECT @P1", id);
+        }
+        assert_eq!(
+            unsafe { crate::api::SQLExecute(h.stmt) },
+            SQL_SUCCESS,
+            "{:?}",
+            stmt.inner.lock().unwrap().diag_records
+        );
+        assert_eq!(numeric(&h, 1, SQL_DESC_CASE_SENSITIVE), 1);
     }
 }

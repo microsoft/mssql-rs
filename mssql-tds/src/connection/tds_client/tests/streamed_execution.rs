@@ -935,6 +935,29 @@ async fn adopting_a_recovered_session_advances_the_database_change_count() {
     );
 }
 
+/// msodbcsql keeps its case-sensitivity flags on the connection across a
+/// recovery, even when the recovered login lands in a case-insensitive
+/// database.
+#[tokio::test]
+async fn adopting_a_recovered_session_keeps_the_case_sensitive_flag() {
+    let mut client = create_test_client_with_tokens(vec![done_no_more()]);
+    client.negotiated_settings.case_sensitive_collation_seen = true;
+    let mut recovered = crate::handler::handler_factory::create_test_negotiated_settings_internal();
+    recovered.case_sensitive_collation_seen = false;
+
+    client
+        .adopt_recovered_session(
+            AnyTransport::dynamic(TestTransport::with_tokens(vec![done_no_more()])),
+            recovered,
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .expect("adopting a recovered session must succeed");
+
+    assert!(client.case_sensitive_collation_seen());
+}
+
 /// Regression: the cursor RPCs consume their responses via `drain_stream`
 /// but never call `begin_command`, so settling only there left a cursor op
 /// issued after an abandoned carrier to be condemned on its first token —

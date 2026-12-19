@@ -20,6 +20,22 @@
 #include <cstdio>
 #include <random>
 #include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <odbcss.h>
+#define POOL_RESET_CONNECTION_ATTR SQL_COPT_SS_RESET_CONNECTION
+#define POOL_RESET_CONNECTION_YES SQL_RESET_YES
+#else
+#ifndef SQL_ATTR_RESET_CONNECTION
+#define SQL_ATTR_RESET_CONNECTION 116
+#endif
+#ifndef SQL_RESET_CONNECTION_YES
+#define SQL_RESET_CONNECTION_YES 1
+#endif
+#define POOL_RESET_CONNECTION_ATTR SQL_ATTR_RESET_CONNECTION
+#define POOL_RESET_CONNECTION_YES SQL_RESET_CONNECTION_YES
+#endif
 
 namespace {
 
@@ -241,6 +257,65 @@ struct ProbeConnection {
     }
 };
 
+// "1" when the current database's collation ignores case, "0" when it does not
+// (_CS_ and _BIN2). Bit 0 of ComparisonStyle is IgnoreCase.
+constexpr const char* kIgnoresCaseQuery =
+    "SELECT CONVERT(int, COLLATIONPROPERTY(CONVERT(sysname, "
+    "DATABASEPROPERTYEX(DB_NAME(), 'Collation')), 'ComparisonStyle')) & 1";
+
+// A database with |collation| under a name unique to this process (see
+// UniqueSuffix), dropped on scope exit. When CREATE DATABASE fails, `created`
+// is false with the server's reason in `error`, and `denied` says whether the
+// login lacks the permission (error 262). Only a denial is a reason to skip; any
+// other failure is a real one.
+struct CollatedDatabase {
+    SQLHSTMT stmt;
+    std::string name = "odbc_idcase_" + UniqueSuffix();
+    bool created = false;
+    bool denied = false;
+    std::string error;
+
+    CollatedDatabase(SQLHSTMT statement, const std::string& collation) : stmt(statement) {
+        SqlTString sql =
+            ODBCTestUtils::ToSqlTStr("CREATE DATABASE [" + name + "] COLLATE " + collation);
+        created = SQL_SUCCEEDED(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
+        if (!created) {
+            SQLTCHAR state[6] = {};
+            SQLTCHAR message[1024] = {};
+            SQLINTEGER native = 0;
+            SQLSMALLINT length = 0;
+            if (SQL_SUCCEEDED(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, 1, state, &native, message,
+                                            static_cast<SQLSMALLINT>(std::size(message)),
+                                            &length))) {
+                denied = native == 262;
+                error = ODBCTestUtils::ToNarrow(SqlTString(message));
+            }
+        }
+        SQLFreeStmt(stmt, SQL_CLOSE);
+    }
+
+    ~CollatedDatabase() {
+        if (!created) return;
+        ExecIgnore(stmt, "USE [master]");
+        // Safe to force only because the name is unique to this process.
+        ExecIgnore(stmt, "ALTER DATABASE [" + name + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
+        ExecIgnore(stmt, "DROP DATABASE IF EXISTS [" + name + "]");
+    }
+};
+
+// SQL_IDENTIFIER_CASE and SQL_QUOTED_IDENTIFIER_CASE agree for both drivers
+// while quoted identifiers are on.
+void ExpectIdentifierCase(SQLHDBC dbc, SQLUSMALLINT expected, const char* when) {
+    for (SQLUSMALLINT infoType : {SQL_IDENTIFIER_CASE, SQL_QUOTED_IDENTIFIER_CASE}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(expected, GetInfoU16(dbc, infoType, &rc, &len))
+            << when << ", info type " << infoType;
+        EXPECT_EQ(SQL_SUCCESS, rc) << when << ", info type " << infoType;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUSMALLINT)), len) << when;
+    }
+}
+
 }  // namespace
 
 class GetInfoLiveTest : public ODBCTest {
@@ -248,7 +323,7 @@ protected:
     void SetUp() override {
         ODBCTest::SetUp();
         if (!ODBCTestConfig::Instance().HasConnection()) {
-            FAIL() << "No connection configured – set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
+            GTEST_FAIL() << "No connection configured – set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
         }
         Connect();
     }
@@ -796,8 +871,6 @@ TEST_F(GetInfoLiveTest, WorkItem48149U16ValuesMatchMsodbcsql) {
         {SQL_NULL_COLLATION, SQL_NC_LOW, "SQL_NULL_COLLATION"},
         {SQL_CORRELATION_NAME, SQL_CN_ANY, "SQL_CORRELATION_NAME"},
         {SQL_GROUP_BY, SQL_GB_GROUP_BY_CONTAINS_SELECT, "SQL_GROUP_BY"},
-        {SQL_IDENTIFIER_CASE, SQL_IC_MIXED, "SQL_IDENTIFIER_CASE"},
-        {SQL_QUOTED_IDENTIFIER_CASE, SQL_IC_MIXED, "SQL_QUOTED_IDENTIFIER_CASE"},
         {SQL_MAX_CATALOG_NAME_LEN, 128, "SQL_MAX_CATALOG_NAME_LEN"},
         {SQL_MAX_COLUMNS_IN_GROUP_BY, 0, "SQL_MAX_COLUMNS_IN_GROUP_BY"},
         {SQL_MAX_COLUMNS_IN_INDEX, 16, "SQL_MAX_COLUMNS_IN_INDEX"},
@@ -1235,6 +1308,155 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
                   SQL_HANDLE_DBC, dbc_);
     EXPECT_EQ(target, GetInfoString(dbc_, SQL_DATABASE_NAME, &rc, nullptr));
     EXPECT_EQ(SQL_SUCCESS, rc);
+}
+
+// AB#49812: the identifier case follows the login database's collation, so the
+// suite may run against a case-sensitive ODBC_TEST_DATABASE.
+ODBC_TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
+    const SQLUSMALLINT expected =
+        QueryScalarString(stmt_, kIgnoresCaseQuery) == "1" ? SQL_IC_MIXED : SQL_IC_SENSITIVE;
+    ExpectIdentifierCase(dbc_, expected, "login database");
+}
+
+// AB#49812: both drivers answer SQL_IC_SENSITIVE once the connection has used a
+// database whose collation compares case-sensitively, and keep answering it
+// after moving back: msodbcsql sets the flag from each database collation and
+// never clears it (sqlcinfo.cpp:1082-1094, sqlctokn.cpp:2994-2998). The flag
+// belongs to the connection, so a fresh one starts case-insensitive again.
+TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
+    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+        GTEST_SKIP() << "the login database is case-sensitive, so every connection starts "
+                        "at SQL_IC_SENSITIVE; IdentifierCaseMatchesTheLoginDatabase covers it";
+    }
+    const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
+    CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
+    if (cs.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << cs.error;
+    ASSERT_TRUE(cs.created) << "CREATE DATABASE failed: " << cs.error;
+    ExpectIdentifierCase(dbc_, SQL_IC_MIXED, "case-insensitive login database");
+
+    ExecDirect("USE [" + cs.name + "]");
+    EXPECT_EQ("0", QueryScalarString(stmt_, kIgnoresCaseQuery));
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after USE of a _CS_ database");
+
+    ExecDirect("USE [" + loginDatabase + "]");
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after USE back to the login database");
+
+    ProbeConnection other;
+    ASSERT_TRUE(other.Open(ODBCTestUtils::BuildConnectionString()))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, other.dbc);
+    ExpectIdentifierCase(other.dbc, SQL_IC_MIXED, "a fresh connection");
+    SqlTString catalog = ODBCTestUtils::ToSqlTStr(cs.name);
+    ASSERT_SQL_OK(SQLSetConnectAttr(other.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    const_cast<SQLTCHAR*>(catalog.c_str()), SQL_NTS),
+                  SQL_HANDLE_DBC, other.dbc);
+    ExpectIdentifierCase(other.dbc, SQL_IC_SENSITIVE, "after SQL_ATTR_CURRENT_CATALOG");
+}
+
+// A connection that logs in to a binary-collation (_BIN2) database reports
+// SQL_IC_SENSITIVE before it runs anything. Asked before the first query, so
+// the answer comes from the login collation alone.
+TEST_F(GetInfoLiveTest, IdentifierCaseIsSensitiveOnLoginToABinaryDatabase) {
+    CollatedDatabase bin2(stmt_, "Latin1_General_BIN2");
+    if (bin2.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << bin2.error;
+    ASSERT_TRUE(bin2.created) << "CREATE DATABASE failed: " << bin2.error;
+
+    // The first Database= keyword wins, per SQLDriverConnect.
+    ProbeConnection direct;
+    ASSERT_TRUE(direct.Open(ODBCTestUtils::ToSqlTStr("Database=" + bin2.name + ";") +
+                            ODBCTestUtils::BuildConnectionString()))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, direct.dbc);
+    ExpectIdentifierCase(direct.dbc, SQL_IC_SENSITIVE, "login to a _BIN2 database");
+    EXPECT_EQ(bin2.name, QueryScalarString(direct.stmt, "SELECT DB_NAME()"));
+}
+
+// msodbcsql sets the flag while reading the batch's tokens, so the USE ahead of
+// an open result already counts before the cursor is read or closed.
+TEST_F(GetInfoLiveTest, IdentifierCaseCountsAUseAheadOfAnOpenResult) {
+    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+        GTEST_SKIP() << "the login database is case-sensitive";
+    }
+    CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
+    if (cs.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << cs.error;
+    ASSERT_TRUE(cs.created) << "CREATE DATABASE failed: " << cs.error;
+
+    ExecDirect("USE [" + cs.name + "]; SELECT 1 UNION ALL SELECT 2");
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "on the USE's result");
+    ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+    SQLSMALLINT columns = 0;
+    ASSERT_SQL_OK(SQLNumResultCols(stmt_, &columns), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(1, columns);
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "with the SELECT's cursor open");
+    EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "on the first row");
+    EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_)) << "cursor must survive SQLGetInfo";
+    SQLCloseCursor(stmt_);
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after closing the cursor");
+}
+
+// A pool's check-in reset returns the session to its login database, but the
+// flag is the connection's: msodbcsql never clears it, so the next borrower
+// still sees SQL_IC_SENSITIVE.
+TEST_F(GetInfoLiveTest, IdentifierCaseSurvivesAPooledConnectionReset) {
+    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+        GTEST_SKIP() << "the login database is case-sensitive";
+    }
+    const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
+    CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
+    if (cs.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << cs.error;
+    ASSERT_TRUE(cs.created) << "CREATE DATABASE failed: " << cs.error;
+
+    ExecDirect("USE [" + cs.name + "]");
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, POOL_RESET_CONNECTION_ATTR,
+                                    reinterpret_cast<SQLPOINTER>(
+                                        static_cast<SQLULEN>(POOL_RESET_CONNECTION_YES)),
+                                    SQL_IS_UINTEGER),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(loginDatabase, QueryScalarString(stmt_, "SELECT DB_NAME()"))
+        << "the reset must have reached the server";
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after a pooled connection reset");
+}
+
+// msodbcsql reports SQL_DESC_CASE_SENSITIVE for a char or varchar column from
+// the connection's case-sensitivity flag rather than the column's collation
+// (sqlctokn.cpp:1019-1040); nchar and nvarchar keep the column's own bit.
+TEST_F(GetInfoLiveTest, VarcharColumnCaseSensitivityFollowsTheConnection) {
+    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+        GTEST_SKIP() << "the login database is case-sensitive";
+    }
+    const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
+    CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
+    if (cs.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << cs.error;
+    ASSERT_TRUE(cs.created) << "CREATE DATABASE failed: " << cs.error;
+
+    auto columnCaseSensitivity = [&] {
+        ExecDirect(
+            "SELECT CAST('a' AS varchar(10)) COLLATE Latin1_General_CS_AS, "
+            "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CS_AS, "
+            "CAST('a' AS varchar(max)) COLLATE Latin1_General_CI_AS, "
+            "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS, "
+            "CAST('a' AS char(10)) COLLATE Latin1_General_CS_AS, "
+            "CAST('a' AS char(10)) COLLATE Latin1_General_CI_AS");
+        std::vector<SQLLEN> reported;
+        for (SQLUSMALLINT column = 1; column <= 6; ++column) {
+            SQLLEN value = -1;
+            EXPECT_SQL_OK(SQLColAttribute(stmt_, column, SQL_DESC_CASE_SENSITIVE, nullptr, 0,
+                                          nullptr, &value),
+                          SQL_HANDLE_STMT, stmt_);
+            reported.push_back(value);
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        return reported;
+    };
+
+    EXPECT_EQ((std::vector<SQLLEN>{SQL_FALSE, SQL_TRUE, SQL_FALSE, SQL_FALSE, SQL_FALSE,
+                                   SQL_FALSE}),
+              columnCaseSensitivity())
+        << "case-insensitive connection";
+    ExecDirect("USE [" + cs.name + "]");
+    ExecDirect("USE [" + loginDatabase + "]");
+    EXPECT_EQ((std::vector<SQLLEN>{SQL_TRUE, SQL_TRUE, SQL_TRUE, SQL_FALSE, SQL_TRUE, SQL_TRUE}),
+              columnCaseSensitivity())
+        << "after using a _CS_ database";
 }
 
 // ===================================================================

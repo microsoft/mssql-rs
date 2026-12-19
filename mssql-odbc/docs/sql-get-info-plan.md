@@ -16,6 +16,7 @@ the behavior is tested. The owning user story is
 | [AB#49637](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49637) | New | Report the single concurrent activity accurately; retain and document unknown-length long-data support. |
 | [AB#49811](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49811) | Active | Answer the deprecated `SQL_ODBC_SAG_CLI_CONFORMANCE` (12) and cross-check msodbcsql's table for other identifiers it answers that this driver rejects. |
 | [AB#49810](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49810) | Active | Make `SQL_GETDATA_EXTENSIONS` truthful and record each bit that differs from msodbcsql. See [GetData extensions](#getdata-extensions). |
+| [AB#49812](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49812) | Active | Report `SQL_IDENTIFIER_CASE` and `SQL_QUOTED_IDENTIFIER_CASE` from the database collation. See [Identifier case](#identifier-case). |
 
 [AB#46406](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46406),
 `SQLGetTypeInfoW`, is another closed child of AB#46381. It is deliberately
@@ -206,6 +207,82 @@ These are implementation gaps, not deliberate deviations, so
 implements its behavior; `SQL_GETDATA_EXTENSIONS_SUPPORTED` in `odbc_types.rs`
 names the tests that must change with it.
 
+## Identifier case
+
+`SQL_IDENTIFIER_CASE` and `SQL_QUOTED_IDENTIFIER_CASE` report
+`SQL_IC_SENSITIVE` once the connection has reported a database collation that
+compares case-sensitively, and `SQL_IC_MIXED` otherwise. Before AB#49812 both
+were fixed at `SQL_IC_MIXED`, which is wrong for a `_CS_` or `_BIN2` database,
+where `Orders` and `orders` are different objects.
+
+msodbcsql sets `SERVCAP_ANSICASESENSITIVE` from every database-collation
+`ENVCHANGE`, at login and on each database change, when the collation's
+`fIgnoreCase` bit is clear (`sqlctokn.cpp:2994-2998`; `DWCompFlagsFromTDSCollation`
+in `Sql/Common/include/tdssort.h`). It never clears the flag, and `sqlcinfo.cpp:1082-1094`
+answers both information types from it. The answer is therefore sticky: after
+`USE` from a case-sensitive database back to a case-insensitive one, the
+connection still reports `SQL_IC_SENSITIVE` until it disconnects.
+
+Measured with retail msodbcsql18 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`) against
+SQL Server 16.0.1230.4, whose server collation is
+`SQL_Latin1_General_CP1_CI_AS`:
+
+| Connection | Both information types |
+|---|---|
+| Login to a `SQL_Latin1_General_CP1_CI_AS` or `Latin1_General_CI_AI` database | `SQL_IC_MIXED` |
+| Login to a `Latin1_General_CS_AS`, `SQL_Latin1_General_CP1_CS_AS` or `Latin1_General_BIN2` database | `SQL_IC_SENSITIVE` |
+| `USE` or `SQL_ATTR_CURRENT_CATALOG` from a case-insensitive to a case-sensitive database | `SQL_IC_SENSITIVE` |
+| `USE` back to a case-insensitive database | Still `SQL_IC_SENSITIVE` |
+| A result set still open after `USE` in the same batch | `SQL_IC_SENSITIVE` |
+| Driver Manager pooled reuse of a connection that used a case-sensitive database | Still `SQL_IC_SENSITIVE` |
+
+This driver was measured the same way and matches every row. The author chose
+exact parity over following the current database on 2026-12-14:
+`SQL_IC_SENSITIVE` is also the safe answer, because an application that
+preserves identifier case works in both kinds of database.
+
+`mssql-tds` records the flag in `NegotiatedSettings`, set from the login
+collation and every collation `ENVCHANGE`. It survives a connection reset and
+is carried across session recovery. The DBC records it at login and again from
+each lease as it returns or parks, so `SQLGetInfo` can answer while a statement
+holds the client. `SQLDisconnect` clears it. A `SQLGetInfo` call on another
+thread while one call holds the client answers from the value recorded before
+that call; a database change inside the call shows once the call returns or
+parks the client, as for `SQL_DBMS_VER` and `SQL_COLLATION_SEQ`. The value
+never moves back to `SQL_IC_MIXED`, so the answer is one the connection had
+before the call ended.
+
+The Driver Manager did not pool this driver in the local measurement, because
+the DSN named the DLL by path rather than a registered driver: the second
+checkout was a new physical connection. The e2e suite instead issues the reset
+the Driver Manager sends on pooled reuse (`SQL_COPT_SS_RESET_CONNECTION` on
+Windows, `SQL_ATTR_RESET_CONNECTION` elsewhere) and checks both drivers still
+answer `SQL_IC_SENSITIVE`. Unit tests pin the two halves:
+`SQL_ATTR_RESET_CONNECTION` keeps the flag on the DBC, and
+`NegotiatedSettings::restore_login_defaults` keeps it on the client.
+
+### Column case sensitivity
+
+The same flag drives `SQL_DESC_CASE_SENSITIVE` for `char`, `varchar` and
+`varchar(max)` result columns. msodbcsql overwrites the server's per-column
+case bit for `SQLBIGCHAR` and `SQLBIGVARCHAR` with `SERVCAP_ANSICASESENSITIVE`
+when it reads COLMETADATA (`sqlctokn.cpp:1019-1040`). `nchar`, `nvarchar`,
+`text`, the legacy `SQLCHARACTER`/`SQLVARCHAR` tokens and every other type keep
+the server's bit (`sqlctokn.cpp:768`). Measured with msodbcsql18 18.7.1.1:
+
+| Connection | `varchar` `_CS_` | `nvarchar` `_CS_` | `varchar(max)` `_CI_` | `nvarchar` `_CI_` | `char` `_CS_` | `char` `_CI_` |
+|---|---:|---:|---:|---:|---:|---:|
+| Case-insensitive login | 0 | 1 | 0 | 0 | 0 | 0 |
+| After `USE` of a case-sensitive database and back | 1 | 1 | 1 | 0 | 1 | 1 |
+
+Before AB#49812 this driver reported the column's own bit for every type, so
+it differed in the `char` and `varchar` columns of both rows. The driver now
+applies the connection flag when it captures each result's metadata: after
+execute, after a parameter array and on `SQLMoreResults`, so
+`SQLColAttribute` reports it.
+`SQLGetDescField` on the IRD still rejects `SQL_DESC_CASE_SENSITIVE` with
+`HY091` for every column except native JSON; that gap predates AB#49812.
+
 ## Capability ledger
 
 Capability masks describe this driver rather than copying features that only
@@ -252,6 +329,7 @@ a durable owner:
 | `SQL_PARAM_ARRAY_ROW_COUNTS` | This driver reports `SQL_PARC_NO_BATCH`; retail msodbcsql reports `SQL_PARC_BATCH`. | Execution semantics and measurement are recorded in `docs/parameters_plan.md`. |
 | Invalid/reserved ID `65000` | Both driver cores return `HY096`. The Windows Driver Manager instead answers `SQL_SUCCESS` before exposing either driver's result; Unix forwards `HY096`. | Residual validation belongs to AB#47996; the Rust unit test pins the driver core and `ReservedInfoTypeFollowsDriverManagerContract` pins the public surface. |
 | `SQL_INFO_SS_NETLIB_NAMEW` (1199), `SQL_INFO_SS_NETLIB_NAMEA` (1200) | msodbcsql answers the legacy network-library module name, `"DBNETLIB"` (`sqlcinfo.cpp:481-482`, the narrow variant converted to the ANSI code page at `:929`); this driver returns `HY096`. The name describes SQL Server Native Client's network library, which this driver does not have, and the narrow variant returns ANSI bytes through the wide entry point. | Found by the AB#49811 sweep and left unimplemented; AB#46381 owns the decision if a consumer needs it. |
+| `SQL_QUOTED_IDENTIFIER_CASE` with `QuotedId=No` | msodbcsql leaves the value at `0`, which is not a defined `SQL_IC_*` value, when quoted identifiers are off (`sqlcinfo.cpp:1082-1085`; measured with retail 18.7.1.1). This driver accepts `QuotedId` but ignores it and keeps `QUOTED_IDENTIFIER` on, so it reports the same value as `SQL_IDENTIFIER_CASE`, which describes the session it opened. | Follows from the unimplemented `SQL_COPT_SS_QUOTED_IDENT` / `QuotedId` support listed in [attributes_plan.md](attributes_plan.md); implementing that support must also return `0` here. Found by AB#49812. |
 | `SQL_MAX_STATEMENT_LEN`, `SQL_MAX_CHAR_LITERAL_LEN`, `SQL_MAX_BINARY_LITERAL_LEN` with an explicit `PacketSize=` over an encrypted connection | Measured against retail msodbcsql18 18.6.2.1: requesting `PacketSize=16384` reports back 16192 (`SQLGetConnectAttr(SQL_ATTR_PACKET_SIZE)` and the derived `128*x` limits both reflect the reduced number), a TLS-driven reduction not visible in the static source reading above. mssql-odbc always reports the requested/configured size, never a negotiated one. | AB#47996 owns residual SQLGetInfo parity; `MaxLengthsUseTheConnectionStringPacketSize` is skipped on the msodbcsql comparison leg (`SKIP_IF_COMPARING_MSODBCSQL`) rather than asserting a value retail doesn't guarantee. |
 
 `SQL_CURSOR_COMMIT_BEHAVIOR` predates the pipeline slices. Its deliberate
@@ -302,3 +380,33 @@ ODBC 3.8 and 3.0, and `GetDataExtensionsDescribeThisDriver` pins this driver's
 connection mode. The any-order, any-column and earlier-bound-column cases run
 on both drivers. The last-bound-column and block cases skip the msodbcsql run
 until AB#51614 aligns their results.
+
+Identifier case is pinned at each layer. In `mssql-tds`, the
+`execution_context` tests cover the flag for `_CI_AS`, `_CI_AI`,
+`_CI_AS_KS_WS`, `_CS_AS`, `_CS_AI`, `_BIN2` and SQL `_CS_` collations and its
+stickiness, so only `fIgnoreCase` decides it, and further tests cover login
+seeding, connection reset and session recovery. In the driver,
+`identifier_case_follows_the_session_across_leases_and_disconnect` drives
+connect, lease return, a later case-insensitive database and disconnect, and
+`identifier_case_is_sensitive_while_a_case_sensitive_logins_first_lease_is_out`
+logs in to a case-sensitive mock database and asks while the first lease is out.
+`identifier_case_reads_the_parked_client`,
+`publish_parked_lease_records_a_case_sensitive_collation` and
+`reset_connection_keeps_the_case_sensitive_collation_flag` pin the remaining
+paths. E2E `IdentifierCaseMatchesTheLoginDatabase` derives the expected value
+from the login database's collation, so the suite also passes with a
+case-sensitive `ODBC_TEST_DATABASE`. `IdentifierCaseFollowsACaseSensitiveDatabase`,
+`IdentifierCaseIsSensitiveOnLoginToABinaryDatabase`,
+`IdentifierCaseCountsAUseAheadOfAnOpenResult`,
+`IdentifierCaseSurvivesAPooledConnectionReset` and
+`VarcharColumnCaseSensitivityFollowsTheConnection` create private databases
+and assert the same values on both drivers. They skip only when `CREATE
+DATABASE` is denied (error 262); any other failure fails the test.
+
+Column case sensitivity is pinned by
+`only_char_and_varchar_columns_take_the_connections_case_sensitivity` for the
+type rule, by
+`varchar_columns_report_the_connections_case_sensitivity_after_execute_and_more_results`
+against the mock server, and by
+`a_parameter_arrays_varchar_column_reports_the_connections_case_sensitivity`
+for the parameter-array path.
