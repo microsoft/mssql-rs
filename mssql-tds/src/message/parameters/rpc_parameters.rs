@@ -320,7 +320,7 @@ struct NumericDeclaration {
 pub struct RpcParameter {
     /// The name of the parameter, if applicable. For positional
     /// parameters, this will be `None`.
-    pub(crate) name: Option<String>,
+    pub(crate) name: Option<Cow<'static, str>>,
 
     /// Options for the parameter. This is a bitmask
     /// represents whether the parameter is input, output, or both, as well as the encryption setting.
@@ -368,6 +368,18 @@ pub struct RpcParameter {
 impl RpcParameter {
     /// Creates a new RPC parameter.
     pub fn new(name: Option<String>, options: StatusFlags, value: SqlType) -> Self {
+        Self::new_with_name(name.map(Cow::Owned), options, value)
+    }
+
+    /// [`Self::new`] for a caller that can lend a name for the life of the
+    /// process: drivers name every parameter of every execute, and a borrowed
+    /// name saves that allocation.
+    #[doc(hidden)]
+    pub fn new_with_name(
+        name: Option<Cow<'static, str>>,
+        options: StatusFlags,
+        value: SqlType,
+    ) -> Self {
         Self {
             name,
             options,
@@ -416,7 +428,7 @@ impl RpcParameter {
 
     fn with_value(name: Option<String>, options: StatusFlags, value: RpcValue) -> Self {
         Self {
-            name,
+            name: name.map(Cow::Owned),
             options,
             value,
             type_metadata: None,
@@ -465,7 +477,11 @@ impl RpcParameter {
     pub(crate) fn tvp_parameter_ref(&self, fallback: TvpParameterRef) -> TvpParameterRef {
         self.odbc_ordinal()
             .map(TvpParameterRef::OdbcOrdinal)
-            .or_else(|| self.name.clone().map(TvpParameterRef::Name))
+            .or_else(|| {
+                self.name
+                    .as_deref()
+                    .map(|name| TvpParameterRef::Name(name.to_owned()))
+            })
             .unwrap_or(fallback)
     }
 
@@ -521,7 +537,9 @@ impl RpcParameter {
         // Streamed parameters are validated as named before they open.
         let parameter = ordinal
             .map(TvpParameterRef::OdbcOrdinal)
-            .unwrap_or_else(|| TvpParameterRef::Name(self.name.unwrap_or_default()));
+            .unwrap_or_else(|| {
+                TvpParameterRef::Name(self.name.map(Cow::into_owned).unwrap_or_default())
+            });
         Some((table.columns, parameter))
     }
 
