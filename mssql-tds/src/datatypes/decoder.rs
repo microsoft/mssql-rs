@@ -8,6 +8,7 @@ use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::{fmt::Debug, io::Error, vec};
+use tokio::io::ReadBuf;
 
 use super::{
     sql_string::{SqlString, get_encoding_type},
@@ -668,7 +669,7 @@ impl PlpChunkStreamReader {
     fn try_read_buffered_inner(
         &mut self,
         bytes: &[u8],
-        mut out: Option<&mut [u8]>,
+        mut out: Option<&mut ReadBuf<'_>>,
         out_len: usize,
     ) -> TdsResult<Option<(usize, usize)>> {
         let mut position = 0;
@@ -698,12 +699,12 @@ impl PlpChunkStreamReader {
                 return Ok(None);
             };
             if let Some(output) = out.as_deref_mut() {
-                let Some(target) = output.get_mut(written..written + to_read) else {
+                if output.remaining() < to_read {
                     return Err(crate::error::Error::ProtocolError(
                         "Buffered PLP output range was unavailable".to_string(),
                     ));
-                };
-                target.copy_from_slice(payload);
+                }
+                output.put_slice(payload);
             }
             position = end;
             self.chunk_remaining -= to_read;
@@ -731,9 +732,9 @@ impl PlpChunkStreamReader {
     fn try_read_buffered(
         &mut self,
         bytes: &[u8],
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<(usize, usize)>> {
-        let out_len = out.len();
+        let out_len = out.remaining();
         let mut probe = self.clone();
         if probe
             .try_read_buffered_inner(bytes, None, out_len)?
@@ -778,45 +779,53 @@ impl PlpChunkStreamReader {
         self.accept_chunk_length(chunk_len)
     }
 
-    pub(crate) async fn read_into<T>(&mut self, reader: &mut T, out: &mut [u8]) -> TdsResult<usize>
+    pub(crate) async fn read_into<T>(
+        &mut self,
+        reader: &mut T,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<usize>
     where
         T: TdsPacketReader + Send + Sync,
     {
         // Supports the msodbcsql-style cbRequest==0 pattern to consume a
         // pending terminator after all data bytes were already read.
-        if out.is_empty() {
+        if out.remaining() == 0 {
             let _ = self.ensure_active_chunk(reader).await?;
             return Ok(0);
         }
 
-        let mut written = 0;
-        while written < out.len() {
+        let initial = out.filled().len();
+        while out.remaining() > 0 {
             if !self.ensure_active_chunk(reader).await? {
                 break;
             }
 
-            let to_read = std::cmp::min(out.len() - written, self.chunk_remaining);
-            let slice = &mut out[written..written + to_read];
-            let bytes_read = reader.read_bytes(slice).await?;
+            let to_read = out.remaining().min(self.chunk_remaining);
+            // SAFETY: read_bytes_uninit only writes initialized bytes and never
+            // de-initializes any previously initialized part of the buffer.
+            let slice = unsafe { &mut out.unfilled_mut()[..to_read] };
+            let bytes_read = reader.read_bytes_uninit(slice).await?;
 
-            if to_read > 0 && bytes_read == 0 {
+            if bytes_read == 0 {
                 return Err(crate::error::Error::ProtocolError(
                     "PLP stream read made no progress while bytes were requested".to_string(),
                 ));
             }
 
+            // SAFETY: read_bytes_uninit guarantees this prefix on success.
+            unsafe { out.assume_init(bytes_read) };
+            out.advance(bytes_read);
             self.chunk_remaining -= bytes_read;
             self.total_read += bytes_read;
-            written += bytes_read;
         }
 
         // If we ended exactly on a chunk boundary after filling caller buffer,
         // consume a pending zero-length terminator now to align with msodbcsql.
-        if written == out.len() && self.chunk_remaining == 0 && !self.reached_end {
+        if out.remaining() == 0 && self.chunk_remaining == 0 && !self.reached_end {
             let _ = self.ensure_active_chunk(reader).await?;
         }
 
-        Ok(written)
+        Ok(out.filled().len() - initial)
     }
 
     pub(crate) async fn skip_to_end<T>(&mut self, reader: &mut T) -> TdsResult<()>
@@ -860,7 +869,7 @@ impl PlpChunkStreamReader {
 ///     Some(mut s) => {
 ///         let mut buf = [0u8; 4096];
 ///         while !s.reached_end() {
-///             let n = s.read_into(&mut tds_reader, &mut buf).await?;
+///             let n = s.read_into(&mut tds_reader, &mut ReadBuf::new(&mut buf)).await?;
 ///             // use s.plp_type() and s.collation() for type/encoding decisions
 ///         }
 ///     }
@@ -942,7 +951,7 @@ impl PlpColumnStream {
     pub(crate) fn try_read_buffered(
         &mut self,
         bytes: &[u8],
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<(usize, usize)>> {
         self.inner.try_read_buffered(bytes, out)
     }
@@ -974,7 +983,11 @@ impl PlpColumnStream {
     }
 
     /// Incrementally reads PLP payload bytes into `out`.
-    pub(crate) async fn read_into<T>(&mut self, reader: &mut T, out: &mut [u8]) -> TdsResult<usize>
+    pub(crate) async fn read_into<T>(
+        &mut self,
+        reader: &mut T,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<usize>
     where
         T: TdsPacketReader + Send + Sync,
     {
@@ -3778,6 +3791,7 @@ mod test {
         },
         sqldatatypes::TdsDataType,
     };
+    use tokio::io::ReadBuf;
 
     fn legacy_lob_wire(payload: &[u8]) -> Vec<u8> {
         let mut wire = vec![16u8];
@@ -3843,7 +3857,9 @@ mod test {
 
         let mut out = [0_u8; 4];
         assert_eq!(
-            stream.try_read_buffered(&first, &mut out).unwrap(),
+            stream
+                .try_read_buffered(&first, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((8, 4))
         );
         assert_eq!(out, [0, 1, 2, 3]);
@@ -3852,13 +3868,17 @@ mod test {
 
         let remaining = &first[8..];
         assert_eq!(
-            stream.try_read_buffered(remaining, &mut out).unwrap(),
+            stream
+                .try_read_buffered(remaining, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((4, 4))
         );
         assert_eq!(out, [4, 5, 6, 7]);
 
         assert_eq!(
-            stream.try_read_buffered(&remaining[4..], &mut out).unwrap(),
+            stream
+                .try_read_buffered(&remaining[4..], &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((6, 2))
         );
         assert_eq!(&out[..2], &[8, 9]);
@@ -3873,14 +3893,21 @@ mod test {
         bytes.extend([1, 2]);
         let mut out = [0_u8; 4];
 
-        assert_eq!(stream.try_read_buffered(&bytes, &mut out).unwrap(), None);
+        assert_eq!(
+            stream
+                .try_read_buffered(&bytes, &mut ReadBuf::new(&mut out))
+                .unwrap(),
+            None
+        );
         assert_eq!(stream.total_read(), 0);
         assert!(!stream.reached_end());
 
         bytes.extend([3, 4]);
         bytes.extend(0_u32.to_le_bytes());
         assert_eq!(
-            stream.try_read_buffered(&bytes, &mut out).unwrap(),
+            stream
+                .try_read_buffered(&bytes, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((12, 4))
         );
         assert_eq!(out, [1, 2, 3, 4]);
@@ -4959,6 +4986,7 @@ mod test {
     }
 
     mod decode_into_tests {
+        use tokio::io::ReadBuf;
 
         use byteorder::{ByteOrder, LittleEndian};
         use std::borrow::Cow;
@@ -6158,16 +6186,25 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 2];
-            let n1 = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n1 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n1, 2);
             assert_eq!(&out, b"ab");
 
-            let n2 = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n2 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n2, 2);
             assert_eq!(&out, b"cd");
 
             let mut out_last = [0u8; 2];
-            let n3 = stream.read_into(&mut reader, &mut out_last).await.unwrap();
+            let n3 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out_last))
+                .await
+                .unwrap();
             assert_eq!(n3, 1);
             assert_eq!(out_last[0], b'e');
             assert_eq!(stream.total_read(), 5);
@@ -6175,7 +6212,10 @@ mod test {
 
             // cbRequest == 0 style call should consume pending terminator.
             let mut empty: [u8; 0] = [];
-            let n4 = stream.read_into(&mut reader, &mut empty).await.unwrap();
+            let n4 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut empty))
+                .await
+                .unwrap();
             assert_eq!(n4, 0);
             assert!(stream.reached_end());
         }
@@ -6197,7 +6237,10 @@ mod test {
                 .expect("not null");
 
             let mut one = [0u8; 1];
-            let n = stream.read_into(&mut reader, &mut one).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut one))
+                .await
+                .unwrap();
             assert_eq!(n, 1);
             assert_eq!(one[0], b'a');
 
@@ -6221,7 +6264,10 @@ mod test {
                 .expect("not null");
 
             let mut partial = [0u8; 3];
-            let n = stream.read_into(&mut reader, &mut partial).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut partial))
+                .await
+                .unwrap();
             assert_eq!(n, 3);
             assert_eq!(&partial, b"012");
             assert!(!stream.reached_end());
@@ -6248,7 +6294,10 @@ mod test {
             let mut collected = Vec::new();
             let mut chunk = [0u8; 4];
             loop {
-                let n = stream.read_into(&mut reader, &mut chunk).await.unwrap();
+                let n = stream
+                    .read_into(&mut reader, &mut ReadBuf::new(&mut chunk))
+                    .await
+                    .unwrap();
                 if n == 0 {
                     break;
                 }
@@ -6415,7 +6464,7 @@ mod test {
             bytes.extend(0u32.to_le_bytes());
             let mut out = [0u8; 2];
             let err = stream
-                .try_read_buffered_inner(&bytes, Some(&mut out), 4)
+                .try_read_buffered_inner(&bytes, Some(&mut ReadBuf::new(&mut out)), 4)
                 .unwrap_err();
             assert!(matches!(err, crate::error::Error::ProtocolError(_)));
         }
@@ -6428,7 +6477,7 @@ mod test {
             let mut out = [0u8; 4];
             assert_eq!(
                 stream
-                    .try_read_buffered_inner(&bytes, Some(&mut out), 4)
+                    .try_read_buffered_inner(&bytes, Some(&mut ReadBuf::new(&mut out)), 4)
                     .unwrap(),
                 None
             );
@@ -6516,7 +6565,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::BigVarBinary);
             let mut out = vec![0u8; payload.len()];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, payload.len());
             assert_eq!(&out, payload);
             assert!(stream.reached_end());
@@ -6533,7 +6585,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::NVarChar);
             let mut out = vec![0u8; 2];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 2);
             assert!(stream.reached_end());
         }
@@ -6560,7 +6615,10 @@ mod test {
             assert_eq!(stream.plp_type(), PartialLengthType::BigVarChar);
             assert!(stream.collation().is_some());
             let mut out = vec![0u8; 5];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 5);
             assert_eq!(&out, b"hello");
             assert!(stream.reached_end());
@@ -6592,7 +6650,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::Json);
             let mut out = vec![0u8; 2];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 2);
             assert!(stream.reached_end());
         }
@@ -6608,7 +6669,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::Udt);
             let mut out = vec![0u8; 3];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 3);
             assert!(stream.reached_end());
         }
@@ -6677,7 +6741,10 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 1];
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("PLP chunk exceeds declared length"),
@@ -6700,7 +6767,10 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 4];
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("PLP stream ended before declared length was reached"),
@@ -6724,10 +6794,13 @@ mod test {
             let mut total = 0usize;
             let mut out = [0u8; 1];
             loop {
-                let read = stream.read_into(&mut reader, &mut out).await.expect(
-                    "streaming past the removed chunk-count cap must not fail: a chunk count \
+                let read = stream
+                    .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                    .await
+                    .expect(
+                        "streaming past the removed chunk-count cap must not fail: a chunk count \
                      limit rejects large LOBs that the protocol allows",
-                );
+                    );
                 if read == 0 {
                     break;
                 }
@@ -6748,7 +6821,10 @@ mod test {
             let mut reader = ByteReader::new(vec![1, 0, 0, 0]);
             let mut out = [0u8; 1];
 
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string().contains("PLP accumulated size"),
                 "unexpected error: {err}"

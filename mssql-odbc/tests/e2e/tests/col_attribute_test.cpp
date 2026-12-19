@@ -6,7 +6,7 @@
 //
 // Verifies:
 //   1.  NullHandle                        - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2.  FreshStatementReturnsSequenceError- no active stmt → HY010
+//   2.  FreshStatementReturnsSequenceError- no active stmt → DM HY010
 //   3.  InvalidColumnOrdinal              - column 0 and past-end → 07009
 //   4.  UnknownFieldIdentifier            - unreported field id → HY091
 //   5.  DescCountIgnoresColumnNumber      - SQL_DESC_COUNT describes the result set
@@ -44,6 +44,7 @@
 //   37. TypeCreatedAfterTheReadIsNamedAfterADatabaseChange - re-read on a database change
 //   38. LookupOnTheSessionBeginsNoImplicitTransaction - the application's setting is kept
 //   39. UnicodeNamesAndByteLengths - Unicode metadata fields and byte-counted lengths
+//   40. NoColumnResultIsNotCursorSpecification - result without columns: count 0, fields → 07005
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -176,6 +177,9 @@ TEST(ColAttributeTest, NullHandle) {
     EXPECT_EQ(SQL_INVALID_HANDLE, rc);
 }
 
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report HY007; the unit tests in
+// src/api/col_attribute.rs and src/api/cancel.rs cover that path.
 ODBC_TEST_F_MODES(ColAttributeLiveTest, FreshStatementReturnsSequenceError,
                   odbc_concurrency::kAllModes) {
     SQLLEN value = 0;
@@ -207,6 +211,24 @@ ODBC_TEST_F_MODES(ColAttributeLiveTest, InvalidColumnOrdinal, odbc_concurrency::
                       SQL_HANDLE_STMT, stmt_);
     }
     SQLCloseCursor(stmt_);
+}
+
+// A result without columns is not a cursor specification: both drivers count
+// zero columns and report 07005 for a column field (msodbcsql's
+// SQLColAttributeW, sqlcdesc.cpp). Both Driver Managers pass these calls to
+// the driver: unixODBC leaves a statement executed successfully in S5
+// (DriverManager/SQLExecDirect.c).
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NoColumnResultIsNotCursorSpecification,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("DECLARE @unused INT");
+    EXPECT_EQ(0, NumericAttr(stmt_, 1, SQL_DESC_COUNT));
+    for (SQLUSMALLINT col : {static_cast<SQLUSMALLINT>(1), static_cast<SQLUSMALLINT>(2)}) {
+        SQLLEN value = 0;
+        SQLRETURN rc =
+            SQLColAttribute(stmt_, col, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
+        EXPECT_EQ(SQL_ERROR, rc) << "column " << col;
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07005");
+    }
 }
 
 // An identifier this driver does not report is rejected rather than answered

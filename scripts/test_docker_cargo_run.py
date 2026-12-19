@@ -8,7 +8,9 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import uuid
+import venv
 from pathlib import Path
 
 import pytest
@@ -212,16 +214,295 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
-def test_recovery_container_does_not_mount_host_python(run_wrapper):
-    steps = wrapper_steps(load_template("build-template-container.yml"))
-    recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
-    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, recovery["script"])
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("Run Clippy", "containerized-clippy.sh"),
+        ("Run Rust unit tests (mssql-py-core)", "containerized-pycore-rust-test.sh"),
+        ("Run SQL-auth pool-key contracts (mssql-py-core)", "containerized-pycore-rust-test.sh --pool-key-only"),
+        ("Test Python bindings (mssql-py-core)", "containerized-python-test.sh --coverage"),
+        ("Build extensions and verify Python recovery authentication", "bash -c"),
+    ],
+)
+def test_linux_python_builds_select_the_managed_runtime(run_wrapper, name, command):
+    template = load_template("build-template-container.yml")
+    step = next(step for step in wrapper_steps(template) if step["displayName"] == name)
+    result, args, _ = run_wrapper(
+        {}, step["script"].replace("${{ parameters.additionalPythonTestArgs }}", "--coverage")
+    )
+    assert result.returncode == 0, result.stderr
+    launcher = "/workspace/.pipeline/scripts/run-with-ci-python.sh"
+    expected = shlex.split(command)
+    if expected[0] == "bash":
+        expected.append("source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py")
+    else:
+        expected[0] = "/workspace/.pipeline/scripts/" + expected[0]
+    assert args[-len(expected) - 2:] == ["bash", launcher, *expected]
+
+
+def test_longhaul_uses_ci_python_for_both_suites(run_wrapper, tmp_path):
+    template = load_template("test-longhaul-template.yml")
+    step = next(step for step in template["steps"] if step.get("displayName") == "Run Long-Haul BCP Test")
+    gate = "${{ if eq(parameters.includeInfraStages, true) }}"
+    stages = load_template("validation-stages.yml")["stages"]
+    stage = next(item for group in stages for item in group.get(gate, []) if item.get("stage") == "LongHaul")
+    callers = [
+        entry["parameters"] for job in stage["jobs"] for entry in job["steps"]
+        if entry.get("template") == "test-longhaul-template.yml"
+    ]
+    assert sorted(params["testSelector"] for params in callers) == [
+        '-m "longhaul" -k "arrow"', '-m "longhaul" -k "not arrow"'
+    ]
+
+    for params in callers:
+        script = step["script"].replace("$(SQL_PASSWORD)", "")
+        for name, value in params.items():
+            script = script.replace("${{ parameters." + name + " }}", str(value))
+        result, args, _ = run_wrapper({}, script)
+        assert result.returncode == 0, result.stderr
+        assert args[-5:-1] == [
+            "bash", "/workspace/.pipeline/scripts/run-with-ci-python.sh", "bash", "-c"
+        ]
+        assert (
+            f'pytest tests/ -v {params["testSelector"]} --ignore=tests/mssql_python '
+            f'--junitxml={params["resultsFile"]}'
+        ) in args[-1]
+
+    for file, body in {
+        "bin/update-ca-certificates": "exit 0",
+        "bin/python3": 'printf "%s\\0" "$@" > "$HOME/venv-args"; exit 73',
+        "system/python3": "exit 74",
+        "home/.cargo/env": "",
+    }.items():
+        path = tmp_path / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+    (tmp_path / "mssql-py-core").mkdir()
+    (tmp_path / "longhaul.sh").write_text(
+        'chmod +x bin/* system/python3; export HOME="$PWD/home" PATH="$PWD/bin:$PWD/system:$PATH"\n'
+        + args[-1].replace("/usr/local/bin", "$PWD/system").replace("/workspace", "$PWD"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./longhaul.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 73, result.stdout + result.stderr
+    assert (tmp_path / "home" / "venv-args").read_bytes() == b"-m\0venv\0/tmp/longhaul-venv\0"
+
+
+@pytest.mark.parametrize("install_exit", [0, 7])
+def test_ci_python_selects_the_managed_interpreter_before_running_the_consumer(tmp_path, install_exit):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the containerized Python test regression tests")
+    launcher = (_ROOT / ".pipeline" / "scripts" / "run-with-ci-python.sh").read_text(encoding="utf-8")
+    scripts = {
+        "run.sh": launcher.replace("/usr/bin/python3", '"$PWD/bin/python3"'),
+        "bin/python3": (
+            '[[ "$*" == "-m venv $3" ]] || exit 98\n'
+            'mkdir -p "$3/bin"; cp bin/bootstrap "$3/bin/python"; cp bin/uv "$3/bin/uv"'
+        ),
+        "bin/bootstrap": '[[ "$*" == "-m pip --disable-pip-version-check --quiet install uv=="* ]]',
+        "bin/uv": f"""case "$*" in
+  '--no-config python install --no-bin 3.11') exit {install_exit} ;;
+  '--no-config python find --managed-python 3.11') printf '%s\\n' "$PWD/managed python/bin/python3" ;;
+  *) exit 99 ;;
+esac
+""",
+        "managed python/bin/python3": """printf '%s\\0' "$LD_LIBRARY_PATH" "$@" > consumer-args""",
+    }
+    for name, script in scripts.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + script + "\n", encoding="utf-8", newline="\n")
+    (tmp_path / "invoke.sh").write_text(
+        'chmod +x bin/* "managed python/bin/python3"; mkdir tmp; export TMPDIR="$PWD/tmp"; '
+        'export PATH="$PWD/bin:$PATH" LD_LIBRARY_PATH=/existing/lib; '
+        'bash run.sh python3 "one argument"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == install_exit, result.stdout + result.stderr
+    args = tmp_path / "consumer-args"
+    if install_exit:
+        assert not args.exists()
+    else:
+        library_path, argument, trailing = args.read_bytes().split(b"\0")
+        assert library_path.endswith(b"/managed python/lib:/existing/lib")
+        assert argument == b"one argument"
+        assert trailing == b""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The Python test runner uses a POSIX virtual environment")
+@pytest.mark.parametrize("version", [(3, 10), (3, 11)])
+def test_python_test_runner_checks_python_before_creating_venv(tmp_path, version):
+    script = tmp_path / "test-python.sh"
+    script.write_bytes((_ROOT / "dev" / "test-python.sh").read_bytes())
+    interpreter = tmp_path / "python3"
+    execute_with_version = f"import sys; sys.version_info = {version!r}; exec(sys.argv[1])"
+    interpreter.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$1 $2" == "-m venv" ]]; then\n'
+        '    printf "%s\\0" "$@" > "$PYCORE_TEST_VENV_DIR.args"\n'
+        '    mkdir "$3"\n'
+        '    exit 73\n'
+        "fi\n"
+        f'exec {shlex.quote(sys.executable)} -I -c {shlex.quote(execute_with_version)} "$3"\n',
+        encoding="utf-8",
+    )
+    interpreter.chmod(0o755)
+    env_dir = tmp_path / "new venv"
+    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run([_BASH, str(script), "--skip-integration"], env=env,
+                            capture_output=True, text=True, timeout=30)
+    calls = env_dir.with_suffix(".args")
+    if version == (3, 10):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Python 3.11+ is required on PATH" in result.stderr
+        assert not env_dir.exists()
+        assert not calls.exists()
+    else:
+        assert result.returncode == 73, result.stdout + result.stderr
+        assert env_dir.is_dir()
+        assert calls.read_bytes().split(b"\0") == [b"-m", b"venv", os.fsencode(env_dir), b""]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The Python test runner uses a POSIX virtual environment")
+@pytest.mark.parametrize("with_pip", [False, True])
+def test_python_test_runner_checks_reused_venv(tmp_path, with_pip):
+    script = tmp_path / "dev" / "test-python.sh"
+    script.parent.mkdir()
+    script.write_bytes((_ROOT / "dev" / "test-python.sh").read_bytes())
+    certs = tmp_path / "tests" / "test_certificates"
+    certs.mkdir(parents=True)
+    for name in ("valid_cert.pem", "key.pem"):
+        (certs / name).touch()
+    env_dir = tmp_path / "existing venv"
+    venv.create(env_dir)
+    (env_dir / "keep").touch()
+    calls = tmp_path / "calls"
+    if with_pip:
+        # Provide an importable pip module but no pip launcher, as with inherited site packages.
+        purelib = subprocess.check_output(
+            [env_dir / "bin" / "python", "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+        package = Path(purelib) / "pip"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "__main__.py").write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.prefix).parent.joinpath('calls').write_bytes(b'\\0'.join(map(os.fsencode, sys.argv[1:])) + b'\\0')\n"
+            "sys.exit(73)\n",
+            encoding="utf-8",
+        )
+    pip = tmp_path / "pip"
+    pip.write_text("#!/bin/bash\nexit 74\n", encoding="utf-8")
+    pip.chmod(0o755)
+    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    supported = with_pip and sys.version_info >= (3, 11)
+
+    for _ in range(2):
+        result = subprocess.run(
+            [_BASH, str(script), "--skip-integration"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert (env_dir / "keep").is_file()
+        if supported:
+            assert result.returncode == 73, result.stdout + result.stderr
+            assert calls.read_bytes() == b"install\0--upgrade\0pip\0-q\0"
+            calls.unlink()
+        else:
+            assert result.returncode == 1, result.stdout + result.stderr
+            assert "requires Python 3.11+ with pip" in result.stderr
+            assert str(env_dir) in result.stderr
+            assert not calls.exists()
+
+
+def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(run_wrapper):
+    gate = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
+    steps = load_template("build-template-container.yml")["steps"]
+    recovery, publish = next(step[gate] for step in steps if gate in step)
+    full = next(step for step in steps if step.get("displayName") == "Test Python bindings (mssql-py-core)")
+    assert recovery["condition"] == "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))"
+    assert publish["condition"] == "and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))"
+    assert full["condition"] == "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
+    assert full["env"][gate] == {"REQUIRE_PYTHON_RECOVERY_AUTH": "true"}
+
+    result, args, _ = run_wrapper({"BUILD_REASON": "IndividualCI"}, recovery["script"])
     assert result.returncode == 0, result.stderr
     mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "-v"]
     assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
         "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
     ]
-    assert args[-2:] == ["bash", "/workspace/.pipeline/scripts/run_recovery_auth_tests.sh"]
+    result, args, _ = run_wrapper(
+        {"BUILD_REASON": "PullRequest"},
+        full["script"].replace("${{ parameters.additionalPythonTestArgs }}", "--coverage"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "REQUIRE_PYTHON_RECOVERY_AUTH" in [
+        args[index + 1] for index, arg in enumerate(args) if arg == "-e"
+    ]
+    assert args[-2:] == ["/workspace/.pipeline/scripts/containerized-python-test.sh", "--coverage"]
+
+
+@pytest.mark.parametrize(
+    ("require", "verifier_exit", "expected_exit", "verified"),
+    [("true", 0, 0, True), ("true", 7, 7, True), (None, 0, 0, False)],
+)
+def test_containerized_python_test_verifies_the_full_suite_report_only_when_required(
+    tmp_path, require, verifier_exit, expected_exit, verified
+):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the containerized Python test regression tests")
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-python-test.sh").read_text(encoding="utf-8")
+    assert script.count("/workspace") == 2
+    script = script.replace("/workspace", ".")
+    (tmp_path / "run.sh").write_text(script, encoding="utf-8", newline="\n")
+    stubs = {
+        "bin/update-ca-certificates": "",
+        "bin/python3": f'printf "%s\\0" "$@" > verifier-args\nexit {verifier_exit}',
+        "home/.cargo/env": "",
+        ".pipeline/scripts/ensure-rust-toolchain.sh": "",
+        "dev/test-python.sh": (
+            'printf "%s\\0" "$PYCORE_TEST_VENV_DIR" "$@" > suite-args\n[[ ! -e verifier-args ]]'
+        ),
+    }
+    for name, body in stubs.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+    setup = "unset REQUIRE_PYTHON_RECOVERY_AUTH; "
+    if require is not None:
+        setup += f"export REQUIRE_PYTHON_RECOVERY_AUTH={require}; "
+    (tmp_path / "invoke.sh").write_text(
+        setup + 'chmod +x bin/* dev/test-python.sh; export HOME="$PWD/home" PATH="$PWD/bin:$PATH"; '
+        "bash ./run.sh --coverage\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    assert (tmp_path / "suite-args").read_bytes().split(b"\0")[:-1] == [
+        b"/tmp/pycore-python-venv", b"--coverage"
+    ]
+    verifier = tmp_path / "verifier-args"
+    assert verifier.exists() == verified
+    if verified:
+        assert verifier.read_bytes().split(b"\0")[:-1] == [
+            b".pipeline/scripts/run_recovery_auth_tests.py",
+            b"--verify-report",
+            b"mssql-py-core/pytest-results.xml",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -232,9 +513,11 @@ def test_recovery_container_does_not_mount_host_python(run_wrapper):
             {
                 "Build in Container",
                 "Build JavaScript bindings",
-                "Build extensions and verify Python recovery authentication",
             },
-            {"Run SQL-auth pool-key contracts (mssql-py-core)"},
+            {
+                "Build extensions and verify Python recovery authentication",
+                "Run SQL-auth pool-key contracts (mssql-py-core)",
+            },
         ),
         ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
         ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),

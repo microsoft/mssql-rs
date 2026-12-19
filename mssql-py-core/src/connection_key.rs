@@ -435,20 +435,27 @@ fn fingerprint(
     auth: PooledAuth,
     secret: &[u8; 32],
 ) -> PyResult<PreparedSqlConnection> {
-    let (auth_mode, tenant) = match &auth {
-        PooledAuth::SqlPassword => ("sql-password", None),
-        PooledAuth::SystemAssignedIdentity { tenant, .. } => {
-            ("system-assigned-managed-identity", Some(tenant.as_str()))
-        }
-        PooledAuth::UserAssignedIdentity { tenant } => {
-            ("user-assigned-managed-identity", Some(tenant.as_str()))
-        }
-        PooledAuth::ServicePrincipal { tenant } => {
-            ("client-secret-service-principal", Some(tenant.as_str()))
-        }
+    let (auth_mode, tenant, principal_id) = match &auth {
+        PooledAuth::SqlPassword => ("sql-password", None, None),
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => (
+            "system-assigned-managed-identity",
+            Some(tenant.as_str()),
+            Some(principal_id.as_str()),
+        ),
+        PooledAuth::UserAssignedIdentity { tenant } => (
+            "user-assigned-managed-identity",
+            Some(tenant.as_str()),
+            None,
+        ),
+        PooledAuth::ServicePrincipal { tenant } => (
+            "client-secret-service-principal",
+            Some(tenant.as_str()),
+            None,
+        ),
     };
-    // The secret is fingerprinted only through the process key; the binding,
-    // and therefore the key, follows secret rotation.
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
         .then(|| std::mem::take(&mut context.password));
     let mut credential_fingerprint = client_secret
@@ -456,7 +463,7 @@ fn fingerprint(
         .map(|value| hmac_sha256(secret, value.as_bytes()))
         .transpose()
         .map_err(|_| PyRuntimeError::new_err("Credential fingerprint failed"))?;
-    let auth_descriptor = match &auth {
+    let mut auth_descriptor = match &auth {
         PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
             &context.user_name,
@@ -493,20 +500,29 @@ fn fingerprint(
             &context.user_name,
             credential_fingerprint.as_ref(),
         )),
-    };
-    if let Some(value) = &mut credential_fingerprint {
-        value.fill(0);
     }
-    let mut auth_descriptor = auth_descriptor.map_err(|_| invalid_options())?;
+    .map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
     auth_descriptor.fill(0);
     let binding =
         binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
 
-    let mut descriptor = connection_descriptor(&context, auth_mode, tenant, Some(&binding))?;
+    let mut descriptor = connection_descriptor(
+        &context,
+        auth_mode,
+        tenant,
+        principal_id,
+        Some(&binding),
+        credential_fingerprint
+            .as_ref()
+            .map(|fingerprint| fingerprint.as_slice()),
+    )?;
     let key = hmac_sha256(secret, &descriptor);
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+    if let Some(value) = &mut credential_fingerprint {
+        value.fill(0);
+    }
     let key = PoolKey::new(Box::new(key))
         .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
     let binding = AuthBinding::new(Box::new(binding))
@@ -568,14 +584,22 @@ fn fingerprint_exact_token(
         &context,
         auth_mode,
         default_credential_tenant,
+        None,
         Some(&binding),
+        None,
     )?;
     let key = hmac_sha256(secret, &descriptor);
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
-    let mut family_descriptor =
-        connection_descriptor(&context, family_mode, default_credential_tenant, None)?;
+    let mut family_descriptor = connection_descriptor(
+        &context,
+        family_mode,
+        default_credential_tenant,
+        None,
+        None,
+        None,
+    )?;
     let family = hmac_sha256(secret, &family_descriptor);
     family_descriptor.fill(0);
     let family = family.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
@@ -595,7 +619,9 @@ fn connection_descriptor(
     context: &ClientContext,
     auth_mode: &str,
     tenant: Option<&str>,
+    principal_id: Option<&str>,
     auth_binding: Option<&[u8]>,
+    credential_fingerprint: Option<&[u8]>,
 ) -> PyResult<Vec<u8>> {
     let encryption = match context.encryption_options.mode {
         EncryptionSetting::PreferOff => "optional",
@@ -621,7 +647,7 @@ fn connection_descriptor(
         .map(|path| path.to_str().ok_or_else(invalid_options))
         .transpose()?;
     serde_json::to_vec(&(
-        "mssql-python/async-pool/v3",
+        "mssql-python/async-pool/v4",
         (
             "endpoint",
             &context.data_source,
@@ -634,6 +660,9 @@ fn connection_descriptor(
             "login",
             auth_mode,
             tenant,
+            principal_id,
+            &context.user_name,
+            &context.password,
             auth_binding,
             &context.database,
             &context.application_name,
@@ -643,6 +672,7 @@ fn connection_descriptor(
             &context.server_spn,
             &context.login_server_name,
         ),
+        ("credential", credential_fingerprint),
         (
             "tls",
             encryption,

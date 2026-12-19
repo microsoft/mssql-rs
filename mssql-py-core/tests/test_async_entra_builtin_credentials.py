@@ -23,6 +23,9 @@ try:
 except ImportError:
     mssql_mock_tds = None
 
+# Upper bound for native references to settle, not a performance target; shared CI
+# agents have missed a 2 s bound by under a millisecond.
+SETTLE_TIMEOUT_SECONDS = 10
 
 MODES = [
     ("ActiveDirectoryDefault", "DefaultAzureCredential", {}),
@@ -533,7 +536,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
             asyncio.run(run())
     finally:
         release_native.set()
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
     while references[0]() is not None:
         collector.collect_python_references()
         gc.collect()

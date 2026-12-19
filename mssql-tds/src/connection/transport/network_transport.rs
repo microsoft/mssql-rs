@@ -12,6 +12,7 @@ use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
     parallel_connect_resolving_with,
 };
+use crate::connection::transport::read_ahead::ReadAheadStream;
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::connection_provider::tds_connection_provider::{
     Diagnosis, DiagnosticStop, PARSER_REGISTRY,
@@ -893,7 +894,10 @@ async fn create_transport_for_version(
 
             let tls_stage = tls_stage();
             let encrypted_stream = ssl_handler
-                .enable_ssl_async(stream, NegotiatedEncryptionSetting::Strict)
+                .enable_ssl_async(
+                    Box::new(ReadAheadStream::new(stream)),
+                    NegotiatedEncryptionSetting::Strict,
+                )
                 .await
                 .inspect_err(|e| connect_stage::record_error(&tls_stage, e))?;
             tls_stage.record(connect_stage::OK, true);
@@ -1117,6 +1121,18 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so an SMP driver never merges frames into one write on
+    /// such a stream (`[MC-SMP] 2.1`).
+    ///
+    /// No default: a stream wrapping another must forward to it, since a
+    /// default of `false` would misreport `TlsOverTdsStream` as non-delimiting
+    /// after a login-only TLS handshake leaves it wrapping a message-type named
+    /// pipe.
+    fn delimits_writes(&self) -> bool;
 }
 
 impl Stream for TcpStream {
@@ -1128,23 +1144,32 @@ impl Stream for TcpStream {
         // No-op for plain TCP streams
     }
 
+    /// Non-blocking 1-byte `MSG_PEEK` on an idle connection: EOF or an error is
+    /// dead; WouldBlock or pending data is alive, and the data stays for the
+    /// next read. Like msodbcsql's `SNICheckConnection`, it never consumes
+    /// data: msodbcsql also peeks on Unix, and polls with `WSAPoll` on Windows.
     fn is_connection_dead(&self) -> bool {
-        // Non-blocking socket poll to detect a dead connection.
-        // try_read will consume a byte if data is available, but this is safe because
-        // is_connection_dead() is only called on idle connections (before sending a new
-        // command, when no TDS response data is expected on the socket).
-        // WouldBlock means the socket is alive (no data available, connection still open).
-        // Ok(0) means EOF (server closed connection). Any other error means broken.
-        // Ok(n > 0) means unexpected data — treat connection as alive; the data loss is
-        // not an issue because the connection state is already invalid if unsolicited data
-        // arrives.
-        match self.try_read(&mut [0u8; 1]) {
+        match peek_one_byte(self) {
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => false,
             Ok(0) => true,
             Err(_) => true,
             Ok(_) => false,
         }
     }
+
+    fn delimits_writes(&self) -> bool {
+        false
+    }
+}
+
+/// Peeks the kernel socket directly; tokio and mio state is not touched. Going
+/// through tokio's `try_read` instead had two costs. With readiness clear it
+/// returns WouldBlock without a syscall, so on a `current_thread` runtime whose
+/// driver has not turned since the peer closed, a dead socket reads as alive.
+/// On Windows its WouldBlock makes mio cancel and re-arm the socket's AFD poll
+/// on the calling thread, ahead of the send.
+fn peek_one_byte(stream: &TcpStream) -> std::io::Result<usize> {
+    socket2::SockRef::from(stream).peek(&mut [std::mem::MaybeUninit::uninit(); 1])
 }
 
 impl Stream for Box<dyn Stream> {
@@ -1166,6 +1191,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -1270,6 +1299,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
@@ -1619,6 +1652,7 @@ impl NetworkTransport {
             .take()
             .expect("Stream already taken")
             .into_inner()?;
+        let base_stream: Box<dyn Stream> = Box::new(ReadAheadStream::new(base_stream));
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
         // This is required because TLS packets must be framed within TDS packets during the handshake
@@ -2473,7 +2507,12 @@ impl NetworkTransport {
     async fn discard_paused_plp(&mut self, mut plp_state: PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, &mut plp_state, &mut buffer).await?;
+            let read = read_active_plp_bytes_internal(
+                self,
+                &mut plp_state,
+                &mut ReadBuf::new(&mut buffer),
+            )
+            .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding a PLP value".to_string(),
@@ -2490,7 +2529,9 @@ impl NetworkTransport {
     async fn discard_active_plp(&mut self, plp_state: &mut PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, plp_state, &mut buffer).await?;
+            let read =
+                read_active_plp_bytes_internal(self, plp_state, &mut ReadBuf::new(&mut buffer))
+                    .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding an active PLP value"
@@ -3085,7 +3126,9 @@ impl TdsPacketReader for NetworkTransport {
 
 impl NetworkTransport {
     /// Parses the token `offset` bytes past the read position when it is a
-    /// DONE-family, RETURNSTATUS or INFO token held whole in the current packet.
+    /// DONE-family, RETURNSTATUS, INFO or unencrypted RETURNVALUE token (of a
+    /// type `buffered_return_value_token` supports) held whole in the current
+    /// packet.
     /// Consumes nothing, so a caller can check a run of tokens before committing.
     pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
         crate::io::token_stream::buffered_tail_token(
@@ -3310,7 +3353,7 @@ impl NetworkTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         loop {
             if let Some((used, written)) = plp_state
@@ -3754,7 +3797,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
         let attention_stream = self.stream.as_ref().cloned();
@@ -3902,7 +3945,7 @@ impl TdsTokenStreamReader for NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         NetworkTransport::read_active_plp_bytes(
             self,
@@ -4610,6 +4653,10 @@ pub(crate) mod tests {
         fn tls_handshake_completed(&mut self) {
             // No-op for duplex streams
         }
+
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) fn create_readable_network_transport(
@@ -4672,6 +4719,9 @@ pub(crate) mod tests {
     impl Stream for ErroringStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     struct HookTrackingStream {
@@ -4765,6 +4815,10 @@ pub(crate) mod tests {
         fn channel_binding_token(&self) -> Option<Vec<u8>> {
             Some(vec![1, 2, 3])
         }
+
+        fn delimits_writes(&self) -> bool {
+            self.inner.delimits_writes()
+        }
     }
 
     #[tokio::test]
@@ -4804,6 +4858,138 @@ pub(crate) mod tests {
                 if message.contains("still holds it")
         ));
         drop(outstanding.into_inner().unwrap());
+    }
+
+    /// An EOF stream with configurable write boundaries.
+    struct Delimiting {
+        delimits: bool,
+        first_read_capacity: Option<Arc<Mutex<Option<usize>>>>,
+    }
+
+    impl AsyncRead for Delimiting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(capacity) = &self.first_read_capacity {
+                capacity.lock().unwrap().get_or_insert(buf.remaining());
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Delimiting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Delimiting {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            self.delimits
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_tls_reads_through_read_ahead() {
+        let first_read_capacity = Arc::new(Mutex::new(None));
+        let stream = Box::new(Delimiting {
+            delimits: false,
+            first_read_capacity: Some(Arc::clone(&first_read_capacity)),
+        });
+        let context = ClientContext::default();
+        let result = create_transport_for_version(
+            stream,
+            TdsVersion::V8_0,
+            &context.transport_context,
+            context.encryption_options,
+            EncryptionSetting::Strict,
+        )
+        .await;
+
+        assert!(result.is_err(), "the test peer closes on the first read");
+        assert_eq!(*first_read_capacity.lock().unwrap(), Some(18 * 1024));
+    }
+
+    #[tokio::test]
+    async fn negotiated_tls_reads_through_read_ahead() {
+        let first_read_capacity = Arc::new(Mutex::new(None));
+        let context = ClientContext::default();
+        let mut transport = create_transport_for_version(
+            Box::new(Delimiting {
+                delimits: false,
+                first_read_capacity: Some(Arc::clone(&first_read_capacity)),
+            }),
+            TdsVersion::V7_4,
+            &context.transport_context,
+            context.encryption_options,
+            EncryptionSetting::On,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*first_read_capacity.lock().unwrap(), None);
+
+        assert!(
+            transport.enable_ssl().await.is_err(),
+            "test peer returns EOF"
+        );
+        assert_eq!(*first_read_capacity.lock().unwrap(), Some(18 * 1024));
+    }
+
+    /// Whether SQL Server reads each write on its own belongs to the physical
+    /// stream, so each wrapper the transport can hold reports its inner stream's
+    /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
+    /// around a named pipe (`[MC-SMP] 2.1`).
+    #[test]
+    fn every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes() {
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
+
+        for delimits in [true, false] {
+            let leaf = || -> Box<dyn Stream> {
+                Box::new(Delimiting {
+                    delimits,
+                    first_read_capacity: None,
+                })
+            };
+            let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
+            let wrappers: [(&str, Box<dyn Stream>); 5] = [
+                ("Box<dyn Stream>", leaf()),
+                ("SharedStream", Box::new(SharedStream::new(leaf()))),
+                ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
+                ("ExtractableStream", Box::new(extractable)),
+                ("ReadAheadStream", Box::new(ReadAheadStream::new(leaf()))),
+            ];
+            for (wrapper, stream) in &wrappers {
+                assert_eq!(
+                    stream.delimits_writes(),
+                    delimits,
+                    "{wrapper} over a stream whose writes are delimited: {delimits}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_does_not_delimit_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        assert!(!client.unwrap().delimits_writes());
     }
 
     #[tokio::test]
@@ -5275,20 +5461,24 @@ pub(crate) mod tests {
             },
             plp_stream: stream.unwrap(),
         };
-        let mut out = vec![0; 1300];
+        let mut storage = vec![std::mem::MaybeUninit::uninit(); 1301];
+        let mut out = ReadBuf::uninit(&mut storage);
+        out.put_slice(&[42]);
 
         assert!(matches!(
             transport.try_read_buffered_plp(&mut plp_state, &mut out),
             Ok(None)
         ));
+        assert_eq!(out.filled(), &[42]);
         assert_eq!(
             transport
                 .read_active_plp_bytes(&mut plp_state, None, None, &mut out)
                 .await
                 .unwrap(),
-            out.len()
+            1300
         );
-        assert!(out.iter().all(|byte| *byte == 0xAB));
+        assert_eq!(out.filled()[0], 42);
+        assert_eq!(out.filled()[1..], [0xAB; 1300]);
     }
 
     #[tokio::test]
@@ -5969,6 +6159,193 @@ pub(crate) mod tests {
 
             // Dead
             assert!(boxed.is_connection_dead());
+        }
+    }
+
+    /// The probe peeks the socket outside tokio and mio, so these pin that it
+    /// neither loses a read wakeup, consumes data, nor depends on the runtime
+    /// having turned its I/O driver since the peer acted.
+    mod liveness_probe_tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        use tokio::net::TcpListener;
+
+        async fn connected_pair() -> (TcpStream, std::net::TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let server = server.into_std().unwrap();
+            server.set_nonblocking(false).unwrap();
+            server.set_nodelay(true).unwrap();
+            (client, server)
+        }
+
+        fn spin_for(delay: Duration) {
+            let start = Instant::now();
+            while start.elapsed() < delay {
+                std::hint::spin_loop();
+            }
+        }
+
+        /// Blocks the test's thread instead of awaiting, so a `current_thread`
+        /// runtime cannot turn its I/O driver and refresh readiness meanwhile.
+        fn let_peer_act() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        /// Readiness left clear by a WouldBlock, as after a fully drained reply.
+        fn drain_tokio_readiness(client: &TcpStream) {
+            let mut buf = [0u8; 64];
+            loop {
+                match client.try_read(&mut buf) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                    Ok(n) if n > 0 => continue,
+                    other => panic!("unexpected read result: {other:?}"),
+                }
+            }
+        }
+
+        /// Fails once the deadline passes without polling the read again.
+        /// `tokio::time::timeout` polls the read before its timer, so a read
+        /// whose data arrived but whose wakeup was lost would pass on the
+        /// timer's own wakeup.
+        async fn read_or_lost_wakeup(
+            read: impl std::future::Future<Output = std::io::Result<usize>>,
+            what: &str,
+        ) {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_secs(1)) => panic!("read wakeup lost {what}"),
+                result = read => {
+                    result.unwrap();
+                }
+            }
+        }
+
+        async fn probe_then_round_trip_race() {
+            const ITERATIONS: u32 = 1000;
+            let (mut client, mut server) = connected_pair().await;
+            let peer = std::thread::spawn(move || {
+                let mut request = [0u8; 4];
+                for i in 0..ITERATIONS {
+                    server.read_exact(&mut request).unwrap();
+                    assert_eq!(u32::from_le_bytes(request), i);
+                    spin_for(Duration::from_micros(u64::from(i % 201)));
+                    server.write_all(&request).unwrap();
+                }
+            });
+            let mut reply = [0u8; 4];
+            for i in 0..ITERATIONS {
+                assert!(!client.is_connection_dead(), "iteration {i}");
+                client.write_all(&i.to_le_bytes()).await.unwrap();
+                read_or_lost_wakeup(client.read_exact(&mut reply), &format!("at iteration {i}"))
+                    .await;
+                assert_eq!(u32::from_le_bytes(reply), i);
+            }
+            peer.join().unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn probe_does_not_lose_read_wakeup_multi_thread() {
+            probe_then_round_trip_race().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn probe_does_not_lose_read_wakeup_current_thread() {
+            probe_then_round_trip_race().await;
+        }
+
+        async fn probe_with_cleared_readiness() {
+            let (mut client, mut server) = connected_pair().await;
+            drain_tokio_readiness(&client);
+            assert!(!client.is_connection_dead());
+
+            server.write_all(&[0x5A]).unwrap();
+            let mut byte = [0u8; 1];
+            read_or_lost_wakeup(
+                client.read_exact(&mut byte),
+                "after a probe with cleared readiness",
+            )
+            .await;
+            assert_eq!(byte, [0x5A]);
+
+            drain_tokio_readiness(&client);
+            drop(server);
+            let_peer_act();
+            assert!(client.is_connection_dead());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn probe_with_cleared_readiness_multi_thread() {
+            probe_with_cleared_readiness().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn probe_with_cleared_readiness_current_thread() {
+            probe_with_cleared_readiness().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unsolicited_bytes_stay_unread() {
+            let (mut client, mut server) = connected_pair().await;
+            server.write_all(&[0xAB, 0xCD]).unwrap();
+            client.readable().await.unwrap();
+
+            assert!(!client.is_connection_dead());
+            assert!(!client.is_connection_dead());
+            let mut bytes = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut bytes))
+                .await
+                .expect("probe consumed data")
+                .unwrap();
+            assert_eq!(bytes, [0xAB, 0xCD]);
+        }
+
+        /// Pending data reads as alive until it is consumed, as with
+        /// msodbcsql's Unix peek; the close is reported once it is reached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn data_before_fin_reads_alive_until_drained() {
+            let (mut client, mut server) = connected_pair().await;
+            server.write_all(&[0xEE]).unwrap();
+            drop(server);
+            let_peer_act();
+
+            assert!(!client.is_connection_dead());
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0xEE]);
+            assert!(client.is_connection_dead());
+        }
+
+        async fn idle_fin_and_rst_verdicts() {
+            let (client, server) = connected_pair().await;
+            assert!(!client.is_connection_dead(), "idle");
+            assert!(!client.is_connection_dead(), "idle, repeated");
+            drop(server);
+            let_peer_act();
+            assert!(client.is_connection_dead(), "FIN");
+            assert!(client.is_connection_dead(), "FIN, repeated");
+
+            let (client, server) = connected_pair().await;
+            socket2::SockRef::from(&server)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(server);
+            let_peer_act();
+            assert!(client.is_connection_dead(), "RST");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn idle_fin_and_rst_verdicts_multi_thread() {
+            idle_fin_and_rst_verdicts().await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn idle_fin_and_rst_verdicts_current_thread() {
+            idle_fin_and_rst_verdicts().await;
         }
     }
 
@@ -8416,7 +8793,8 @@ pub(crate) mod tests {
             transport_responding_after_attention(Vec::new(), completion_packet).await;
         let parent = CancelHandle::new();
         let child = parent.child_handle();
-        let mut out = [0_u8; 1];
+        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+        let mut out = ReadBuf::uninit(&mut storage);
 
         let result = {
             let mut read = std::pin::pin!(transport.read_active_plp_bytes(

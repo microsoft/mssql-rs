@@ -257,7 +257,6 @@ impl ConnectSpec {
         }
     }
 
-    /// Trusted tenant for driver-owned built-in Entra credentials.
     pub(crate) fn entra_tenant(&self) -> Option<&str> {
         match &self.auth {
             ConnectAuth::ManagedIdentity { tenant, .. }
@@ -324,15 +323,6 @@ impl ConnectSpec {
                                 .is_ok_and(|client_id| !client_id.is_nil())
                     }
             }
-            (TdsAuthenticationMethod::AccessToken, ConnectAuth::ExactToken { .. }) => {
-                context
-                    .access_token
-                    .as_ref()
-                    .is_some_and(|token| !token.is_empty())
-                    && context.user_name.is_empty()
-                    && context.password.is_empty()
-                    && context.connect_retry_count == 0
-            }
             (
                 TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
                 ConnectAuth::ServicePrincipal { .. },
@@ -341,6 +331,15 @@ impl ConnectSpec {
                     && uuid::Uuid::try_parse(&context.user_name)
                         .is_ok_and(|client_id| !client_id.is_nil())
                     && !context.password.is_empty()
+            }
+            (TdsAuthenticationMethod::AccessToken, ConnectAuth::ExactToken { .. }) => {
+                context
+                    .access_token
+                    .as_ref()
+                    .is_some_and(|token| !token.is_empty())
+                    && context.user_name.is_empty()
+                    && context.password.is_empty()
+                    && context.connect_retry_count == 0
             }
             _ => false,
         };
