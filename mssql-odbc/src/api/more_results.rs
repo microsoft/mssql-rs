@@ -16,7 +16,7 @@ use crate::api::output_params::write_back_output_params;
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult};
 
 use super::close_cursor::reset_cursor_state;
-use super::ird::{clear_ird_classification, populate_ird};
+use super::ird::{populate_ird, refresh_ended_batch_ird};
 use crate::api::exec_common::{is_continued_statement_error, post_claim_error};
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
@@ -138,7 +138,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             end_batch(&mut stmt_state);
             post_tds_error(&mut stmt_state, &e, SQLSTATE_HY000);
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            refresh_ird_after_batch_end(stmt);
             return SQL_ERROR;
         }
         if stmt_state.batch_exhausted && stmt_state.pending_row_counts.is_empty() {
@@ -171,9 +171,9 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             };
             end_batch(&mut stmt_state);
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            let ird_rc = refresh_ird_after_batch_end(stmt);
             debug!("SQLMoreResults: batch already known exhausted; returning SQL_NO_DATA");
-            return terminal_return(SQL_SUCCESS, output_rc);
+            return terminal_return(ird_rc, output_rc);
         }
         // A pure-DML batch queued one row count per statement; step through them
         // in memory (no cursor or connection) before falling back to the wire.
@@ -399,9 +399,16 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                 )
             };
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            let ird_rc = refresh_ird_after_batch_end(stmt);
             debug!("SQLMoreResults: no more result sets");
-            terminal_return(array_rc, output_rc)
+            terminal_return(
+                if ird_rc == SQL_ERROR {
+                    SQL_ERROR
+                } else {
+                    array_rc
+                },
+                output_rc,
+            )
         }
         Err(e) => {
             error!(%e, "SQLMoreResults: advance failed");
@@ -457,10 +464,27 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                     post_tds_error(&mut stmt_state, completion_error, SQLSTATE_HY000);
                 }
             }
-            clear_ird_classification(stmt);
+            refresh_ird_after_batch_end(stmt);
             SQL_ERROR
         }
     }
+}
+
+/// [`refresh_ended_batch_ird`], posting `HY000` when the IRD cannot be
+/// rebuilt so the call fails rather than leaving the last result described.
+fn refresh_ird_after_batch_end(stmt: &StmtHandle) -> SqlReturn {
+    if refresh_ended_batch_ird(stmt).is_ok() {
+        return SQL_SUCCESS;
+    }
+    if let Ok(mut stmt_state) = stmt.inner.lock() {
+        post_sql_error(
+            &mut stmt_state,
+            SQLSTATE_HY000,
+            0,
+            "Internal error refreshing result-set metadata",
+        );
+    }
+    SQL_ERROR
 }
 
 /// The return code of a `SQLMoreResults` call that found no further result.
@@ -494,7 +518,7 @@ fn terminal_return(array_rc: SqlReturn, output_rc: SqlReturn) -> SqlReturn {
 /// back in `GetIRDField` (`sqlcdesc.cpp:6046-6055`): measured on 18.07.0001,
 /// 1 column named `a` after `SELECT 1 AS a` then `SELECT 1 AS a, 2 AS b,
 /// 3 AS c`, 2 after a DML count then `SELECT 8, 9`, and 0 without a row set.
-/// Its IRD stays empty, as msodbcsql's does.
+/// Callers then rebuild the IRD from it (`refresh_ended_batch_ird`).
 fn end_batch(stmt_state: &mut StmtState) {
     let description = stmt_state.has_state(STMT_STATE_PREPARED).then(|| {
         stmt_state
@@ -878,6 +902,8 @@ mod tests {
             SQL_SUCCESS
         );
         assert_eq!(count, 2);
+        let ird = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ird()) };
+        assert_eq!(ird.inner.lock().unwrap().records.len(), 2);
         let mut data_type = 0;
         assert_eq!(
             unsafe {

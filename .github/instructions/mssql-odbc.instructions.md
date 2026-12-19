@@ -92,7 +92,9 @@ on the `master` branch.
   fail when delivery moves.
 - Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,
   the IRD) must read one description source. When a fix changes what one of
-  them answers in a statement state, assert the others in that same state.
+  them answers in a statement state, assert the others in that same state,
+  including the IRD's `SQL_DESC_COUNT` through `SQLGetStmtAttr`
+  (`SQL_ATTR_IMP_ROW_DESC`) and `SQLGetDescField` on both legs.
 - Record every deliberate deviation that meets the registry's
   [entry criteria](../../mssql-odbc/docs/parity-deviations.md#updating-this-document)
   in that file as part of the same change. The registry entry must state what

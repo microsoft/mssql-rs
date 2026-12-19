@@ -8,8 +8,8 @@
 //   4. DmlReturnsZeroColumns               - CREATE/INSERT → colCount = 0
 //   5. NullOutPtrIsTolerated               - null ColumnCountPtr → SQL_SUCCESS
 //   6. MultiStatementBatchReportsFirstResultSet - SELECT 1; SELECT 1,2,3 → colCount = 1,
-//      also from SQLColAttribute and SQLDescribeCol once SQLMoreResults ends the
-//      prepared batch
+//      also from SQLColAttribute, SQLDescribeCol and the IRD once SQLMoreResults
+//      ends the prepared batch
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -113,6 +113,13 @@ ODBC_TEST_F_MODES(NumResultColsLiveTest, MultiStatementBatchReportsFirstResultSe
     ASSERT_SQL_OK(SQLColAttribute(stmt_, 0, SQL_DESC_COUNT, nullptr, 0, nullptr, &count),
                   SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(1, count);
+    SQLHDESC ird = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_ROW_DESC, &ird, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLSMALLINT ird_count = -1;
+    ASSERT_SQL_OK(SQLGetDescField(ird, 0, SQL_DESC_COUNT, &ird_count, 0, nullptr),
+                  SQL_HANDLE_DESC, ird);
+    EXPECT_EQ(1, ird_count);
     SQLTCHAR name[16] = {};
     SQLSMALLINT name_length = 0;
     ASSERT_SQL_OK(SQLColAttribute(stmt_, 1, SQL_DESC_NAME, name, sizeof(name), &name_length,

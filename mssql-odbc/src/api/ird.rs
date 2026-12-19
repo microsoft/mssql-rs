@@ -32,17 +32,12 @@ use crate::handles::{DescHandle, StmtHandle, handle_from_raw};
 ///
 /// Wired into every place `column_metadata` advances to a new result set
 /// (`finish_execute`, `SQLMoreResults`'s three advancing arms), including
-/// with empty `metadata` for a no-column result — but deliberately *not*
-/// into `reset_cursor_state`'s cursor-close path (`SQLCloseCursor`,
-/// `SQLFreeStmt(SQL_CLOSE)`, and `SQLMoreResults`'s batch-end/error arms).
-/// Those already leave the IRD's data stale rather than emptied, matching
-/// the pre-existing gap that `get_desc_field.rs`/`set_desc_field.rs` answer
-/// every descriptor kind — IRD included — with no awareness of the owning
-/// statement's cursor state at all: `SQLDescribeColW`/`SQLColAttributeW`
-/// already refuse a closed cursor via `STMT_STATE_EXEC_CONTEXT` before ever
-/// reading `column_metadata`, so a well-behaved caller has no path to
-/// observe stale IRD data through the equivalent descriptor-field call
-/// either.
+/// with empty `metadata` for a no-column result, and into the end of a batch
+/// through [`refresh_ended_batch_ird`]. `SQLCloseCursor` and
+/// `SQLFreeStmt(SQL_CLOSE)` leave the IRD's data stale rather than emptied:
+/// `get_desc_field.rs`/`set_desc_field.rs` answer every descriptor kind with
+/// no awareness of the owning statement's cursor state, while
+/// `SQLDescribeColW`/`SQLColAttributeW` refuse a closed cursor (AB#52131).
 ///
 /// A poisoned IRD mutex fails the refresh (`Err`) rather than being logged
 /// and ignored: now that the IRD is a real, first-class metadata source
@@ -73,6 +68,23 @@ pub(super) fn populate_ird(
     Ok(())
 }
 
+/// Rebuilds the IRD once `SQLMoreResults` ends the batch, from the description
+/// the describe calls read (`StmtState::described_columns`): a prepared
+/// statement's first row set, otherwise no records. msodbcsql's IRD
+/// `SQL_DESC_COUNT` is 1 after `SQL_SUCCESS` then `SQL_NO_DATA` from a prepared
+/// `SELECT 1 AS a; SELECT 1 AS a, 2 AS b, 3 AS c` (measured on 18.07.0001).
+/// The copy is once per batch, outside the row path. Call without the STMT
+/// lock held.
+pub(super) fn refresh_ended_batch_ird(stmt: &StmtHandle) -> Result<(), ()> {
+    let columns = stmt
+        .inner
+        .lock()
+        .map_err(|_| ())?
+        .described_columns()
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    populate_ird(stmt, &columns, None)
+}
 /// The diagnostic `SQLNumResultCols`, `SQLDescribeCol` and `SQLColAttribute`
 /// post for a statement without an execution context. msodbcsql's IRD readers
 /// report `unprepared` for a statement that is neither prepared nor on a result
