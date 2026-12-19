@@ -25,7 +25,7 @@ Manager; the harness never links to the Rust driver.
 | `ODBC_BENCH_ENCRYPT` | `Mandatory` | `Encrypt` value |
 | `ODBC_BENCH_PACKET_SIZE` | `16192` | Cross-platform encrypted-lab value honored exactly by Microsoft ODBC 18.6.2.1 and both Rust builds; set through both ODBC attribute and connection keyword, then read back |
 | `ODBC_BENCH_PACKET_SIZE_KEYWORD` | `PacketSize` | `PacketSize` or Microsoft driver spelling `Packet Size` |
-| `ODBC_BENCH_SCENARIO` | all | Run only `narrow`, `wide`, `rowset`, `varwidth`, `getdata`, `write`, `pywrite`, `latency`, `params`, `lobwrite`, `cursorfetch`, `orm`, or `connect` |
+| `ODBC_BENCH_SCENARIO` | all | Run only `narrow`, `wide`, `rowset`, `varwidth`, `lobfetch`, `getdata`, `write`, `pywrite`, `latency`, `params`, `lobwrite`, `cursorfetch`, `orm`, or `connect` |
 | `ODBC_BENCH_WRITE_MODE` | `parameter_array` | Use one parameter-array execute, or `sequential` for a driver without array support. Applies to `write` only; `pywrite` always uses one parameter-array execute |
 | `ODBC_BENCH_CALLS` | catalog size | Override calls/operations per `latency`, `params`, `lobwrite`, `cursorfetch`, `orm`, and `connect` sample (1-1000000) for short local runs; the perf lab leaves it unset |
 
@@ -89,6 +89,7 @@ leg reads the same tables:
 - `dbo.mssql_odbc_bench_lobmax_10k_c3`
 - `dbo.mssql_odbc_bench_mixedlob_200k_c16`
 - `dbo.mssql_odbc_bench_variant_20k_c4`
+- `dbo.mssql_odbc_bench_boundlob_60k_c3`
 - `dbo.mssql_odbc_bench_param_array`
 - `dbo.mssql_odbc_bench_pyshape_c3`
 - `dbo.mssql_odbc_bench_pyshape_c10`
@@ -109,8 +110,8 @@ After both legs:
 
 ## Workloads
 
-Twenty-nine measurements, all of them C++ calls into the driver: sixteen over
-eleven tables, two `latency` ones that need no table, eight `params`/
+Thirty measurements, all of them C++ calls into the driver: seventeen over
+twelve tables, two `latency` ones that need no table, eight `params`/
 `lobwrite`/`cursorfetch` ones, three of them on temporary tables of the
 measuring connection, two `orm` ones (one on a temporary table), and one
 `connect` one.
@@ -118,10 +119,10 @@ Every id encodes the data shape, the row and column counts, and the access shape
 and is identical on all three driver legs. The shapes are drawn from what
 `mssql-python` asks a driver to do; nothing here runs Python.
 
-The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, and `mixedlob_200k_c16`
-tables are sized so one sample takes roughly a second on mssql-odbc. Same-commit
-runs with 100-300 ms samples drifted 5-13% between runs, wider than the 5%
-regression gate.
+The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, `mixedlob_200k_c16`, and
+`boundlob_60k_c3` tables are sized so one sample takes roughly a second on
+mssql-odbc. Same-commit runs with 100-300 ms samples drifted 5-13% between runs,
+wider than the 5% regression gate.
 
 ### `narrow` and `wide` — bound fetch at the fetchall cadence
 
@@ -176,7 +177,20 @@ bound-buffer path, PLP is not.
 
 **No `VARBINARY` column.** The current driver supports binary delivery and
 binary-to-character hex conversion. This workload retains its original column
-set for historical comparability; it does not measure binary delivery.
+set for historical comparability; `lobfetch` measures binary delivery.
+
+### `lobfetch` — bound `MAX` columns
+
+- `fetch/lob_60k_c3_max/bound_rowset_64`
+
+An `INT` identity plus `NVARCHAR(MAX)` bound as `SQL_C_WCHAR` and
+`VARBINARY(MAX)` bound as `SQL_C_BINARY`, both `NOT NULL`. Most values are
+1,024-4,095 bytes and fit in one 16,192-byte packet; one row in 25 of each
+column holds 20,000 bytes, which spans packets. Each slot holds the longest
+value, so nothing truncates and the workload measures bound PLP delivery rather
+than truncation. `getdata/*lob*` never reaches this path: it reads `MAX`
+columns with `SQLGetData`. Preflight checks the length and content of every
+value, not only the representative rows.
 
 ### `getdata` — row-at-a-time `SQLGetData`
 

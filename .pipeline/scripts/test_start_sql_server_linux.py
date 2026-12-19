@@ -203,7 +203,6 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
             "Build_Linux": 90,
             "Build_Linux_ARM": 90,
             "Build_MacOS": 90,
-            "Test_MacOS": 120,
         }
         for job_name, expected_minutes in expected.items():
             self.assertIn(job_name, jobs)

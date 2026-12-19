@@ -3,8 +3,9 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
-managed identity, caller-owned `token_provider` and caller-supplied raw access
-token pooling. It exposes no Deadpool objects or caller-supplied keys.
+managed identity, client-secret service principal, caller-owned
+`token_provider` and caller-supplied raw access token pooling. It exposes no
+Deadpool objects or caller-supplied keys.
 For a `token_provider`, the same private boundary resolves one opaque token per
 logical connect and freezes it into a key/open specification; a raw access token
 is already resolved and is frozen the same way. Default credential pooling
@@ -49,7 +50,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` and a caller-supplied raw access token are the admitted exact-token sources. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a client-secret service principal, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` and a caller-supplied raw access token are the admitted exact-token sources. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -269,9 +270,10 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 ## Authentication rollout boundary
 
 Pooled admission supports SQL password, system- or user-assigned managed
-identity in Azure Public, a caller-owned async `token_provider` and a
-caller-supplied raw access token, both keyed by the exact token.
-ActiveDirectoryDefault, other Entra and trusted modes stay gated.
+identity and client-secret service principal authentication in Azure Public,
+a caller-owned async `token_provider` and a caller-supplied raw access token,
+both keyed by the exact token. Certificate credentials, ActiveDirectoryDefault,
+other Entra and trusted modes stay gated.
 
 A raw access token arrives as the plain `access_token` context string; the
 ODBC `SQL_COPT_SS_ACCESS_TOKEN` structure is decoded once by mssql-python and
@@ -321,34 +323,45 @@ discarded before keying, so it never reaches the server or the pool. The bridge
 holds a separate pool attempt until that task settles, so `aclose()` joins it.
 
 For managed identity, the caller passes the trusted concrete tenant as
-`managed_identity_tenant` with `ActiveDirectoryMSI`; an empty `user_name`
-selects system-assigned identity, while a client UUID selects user-assigned
-identity. System-assigned identity also requires the trusted current ARM
-`principalId` as `managed_identity_principal_id`. Preparation rejects
-multi-tenant aliases, missing, nil or invalid UUIDs, a system principal supplied
-with user-assigned identity, and any password. It binds tenant, assignment mode,
-principal or selector, provider, authority and SQL scope before lookup,
-including hits. Replacing a system-assigned identity changes its ARM
+`entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
+managed-identity-only compatibility alias, and supplying both is rejected. An
+empty `user_name` selects system-assigned identity, while a client UUID selects
+user-assigned identity. System-assigned identity also requires the trusted
+current ARM `principalId` as `managed_identity_principal_id`. Preparation
+rejects multi-tenant aliases, missing, nil or invalid UUIDs, a system principal
+supplied with user-assigned identity, and any password. It binds tenant,
+assignment mode, principal or selector, provider, authority and SQL scope before
+lookup, including hits. Replacing a system-assigned identity changes its ARM
 `principalId`, so the next connect cannot address the previous principal's pool
 key. No identity is taken from JWT claims. Tenant comparison is case-insensitive
 text: a domain alias is not resolved to a GUID.
 
-Each pooled connect creates `ManagedIdentityCredential` through the existing
-`azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`
-and uses it for the physical open (pooled or disabled-at-admission). The scope
-ends once login completes; idle clients keep only the weak callback. Healthy
-hits acquire no token. Checkout and final locked publication check the configured
-margin against the login's UTC and monotonic validity; an ineligible cached client
-is destroyed and replaced through the current call's factory, never refreshed in
-place. Owned credentials close after their task settles. Provider failures chain
-a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
-nested chain or notes. Driver-generated tenant diagnostics remain available and
-`CancelledError` is preserved. A fresh token inside the
-margin fails closed; the pool cannot force the SDK to refresh its cache.
-System-assigned construction disables Azure Identity's workload-identity
-fallback, so environment `AZURE_CLIENT_ID` cannot select an unbound principal
-under the selector-free system-assigned key. Direct async authentication keeps
-its existing SDK selection behavior.
+For service principal authentication, the caller supplies `entra_tenant`,
+`ActiveDirectoryServicePrincipal`, a client UUID in `user_name` and a non-empty
+client secret in `password`. The canonical key and authentication binding include
+the mode, normalized tenant and client ID, and a process-keyed fingerprint of
+the secret. The raw secret is not serialized into either descriptor or exposed
+through diagnostics. Rotating it selects a different physical session.
+
+Each pooled connect creates a loop-bound operation adapter. A managed-identity
+physical open constructs `ManagedIdentityCredential` through the existing
+`azure.identity.aio` bridge; a service-principal physical open constructs
+`ClientSecretCredential` through the same bridge. Each call activates a fresh
+`OperationAuth` and uses it for the physical open (pooled or
+disabled-at-admission). FEDAUTHINFO Azure Public authority and tenant validation
+precedes credential construction. The scope ends once login completes; idle
+clients keep only the weak callback. Healthy hits acquire no token. Checkout and
+final locked publication check the configured margin against the login's UTC and
+monotonic validity; an ineligible cached client is destroyed and replaced through
+the current call's factory, never refreshed in place. Owned credentials close
+after their task settles. Provider failures chain a new sanitized `RuntimeError`,
+never the SDK exception's message, traceback, nested chain or notes.
+Driver-generated tenant diagnostics remain available and `CancelledError` is
+preserved. A fresh token inside the margin fails closed; the pool cannot force
+the SDK to refresh its cache. System-assigned construction disables Azure
+Identity's workload-identity fallback, so environment `AZURE_CLIENT_ID` cannot
+select an unbound principal under the selector-free system-assigned key. Direct
+async authentication keeps its existing SDK selection behavior.
 
 The bridge retains a separate pool attempt through Python task completion and
 owned-credential cleanup, even after the native acquisition is cancelled or

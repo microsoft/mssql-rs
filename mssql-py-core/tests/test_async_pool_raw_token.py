@@ -216,6 +216,7 @@ class ForbiddenProvider:
         ({"entra_id_token_factory": lambda *args: b""}, {}),
         ({}, {"token_provider": ForbiddenProvider()}),
         ({}, {"managed_identity_tenant": "test-tenant"}),
+        ({}, {"entra_tenant": "test-tenant"}),
         ({}, {"managed_identity_principal_id": CLIENT_ID}),
         ({"access_token": ""}, {}),
         ({"access_token": 5}, {}),
@@ -223,7 +224,8 @@ class ForbiddenProvider:
     ],
     ids=[
         "authentication", "sql-password-mode", "user", "password", "trusted",
-        "invalid-trusted", "token-factory", "token-provider", "mi-tenant", "mi-principal",
+        "invalid-trusted", "token-factory", "token-provider", "mi-tenant", "entra-tenant",
+        "mi-principal",
         "empty-token", "non-string-token", "bytes-token",
     ],
 )

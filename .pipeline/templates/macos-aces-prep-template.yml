@@ -1,0 +1,22 @@
+# Template: macos-aces-prep-template.yml
+#
+# First step of every macOS job on the ACES pool. See
+# .pipeline/scripts/prepare-macos-aces.sh for what the image lacks compared
+# with the hosted macOS-latest image.
+
+parameters:
+  - name: pythonVersion
+    type: string
+    default: '3.13'
+  - name: requirePwsh
+    type: boolean
+    default: false
+
+steps:
+  - script: bash .pipeline/scripts/prepare-macos-aces.sh
+    displayName: 'Prepare ACES macOS agent (Python ${{ parameters.pythonVersion }}, OpenSSL 3)'
+    workingDirectory: '$(Build.SourcesDirectory)'
+    env:
+      ACES_PYTHON_VERSION: ${{ parameters.pythonVersion }}
+      ACES_REQUIRE_PWSH: ${{ lower(parameters.requirePwsh) }}
+      AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)

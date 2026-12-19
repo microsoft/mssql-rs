@@ -154,13 +154,14 @@ fn collect_bound_tvp_cells(
             return Ok(());
         }
         // Bound cell buffers remain application-owned throughout Need Data.
-        let value = unsafe { bound_tvp_cell_to_value(&param.binding) }.map_err(|error| {
-            row_error(ParamBuildError::TvpCellConversion {
-                row: row_index,
-                column: column_index,
-                diagnostic: error.diag(),
-            })
-        })?;
+        let value = unsafe { bound_tvp_cell_to_value(&param.binding, param.client_encoding) }
+            .map_err(|error| {
+                row_error(ParamBuildError::TvpCellConversion {
+                    row: row_index,
+                    column: column_index,
+                    diagnostic: error.diag(),
+                })
+            })?;
         dae.tvp_cells.push(BufferedTvpCell {
             tvp_index,
             row_index,
@@ -306,6 +307,7 @@ fn sql_param_data_operation(
                 .current_param()
                 .filter(|param| {
                     param.binding.sql_type == crate::api::odbc_types::SQL_SS_JSON
+                        && param.target == DaeTarget::Parameter
                         && param.binding.c_type == crate::api::odbc_types::SQL_C_CHAR
                         && !param.client_encoding.is_utf8()
                         && param.is_buffered()
@@ -324,6 +326,7 @@ fn sql_param_data_operation(
                 });
             if dae.current_param().is_some_and(|param| {
                 param.binding.sql_type == crate::api::odbc_types::SQL_SS_JSON
+                    && param.target == DaeTarget::Parameter
                     && (!dae.progress.carry.is_empty()
                         || (dae.deferred
                             && param.binding.c_type == crate::api::odbc_types::SQL_C_WCHAR
@@ -2231,6 +2234,184 @@ mod tests {
                 assert_eq!(result, SQL_NEED_DATA, "{bytes:?}");
                 assert_eq!(token, 2usize as SqlPointer);
                 assert_eq!(state.dae.as_ref().unwrap().buffered[0].1, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn json_tvp_text_uses_nvarchar_rules_before_advancing_to_the_next_cell() {
+        use crate::api::exports::{SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_INTEGER, SQL_SS_JSON, SQL_SUCCESS,
+        };
+
+        for (c_type, code_page, mut pieces, expected) in [
+            (
+                SQL_C_WCHAR,
+                65001,
+                vec![vec![0x3d_u8, 0xd8]],
+                vec![0x3d, 0xd8],
+            ),
+            (
+                SQL_C_WCHAR,
+                65001,
+                vec![vec![0x5b, 0, 0x3d, 0xd8]],
+                vec![0x5b, 0, 0x3d, 0xd8],
+            ),
+            (SQL_C_WCHAR, 65001, vec![vec![0x5b]], vec![]),
+            (
+                SQL_C_WCHAR,
+                65001,
+                vec![vec![0x3d, 0xd8, 0]],
+                vec![0x3d, 0xd8],
+            ),
+            (
+                SQL_C_WCHAR,
+                65001,
+                vec![vec![0x3d, 0xd8], vec![0, 0xde]],
+                vec![0x3d, 0xd8, 0, 0xde],
+            ),
+            (SQL_C_WCHAR, 65001, vec![vec![0x5b], vec![0]], vec![]),
+            (
+                SQL_C_WCHAR,
+                65001,
+                vec![vec![0x5b, 0, 0xff], vec![0x5d, 0, 0xaa]],
+                vec![0x5b, 0, 0x5d, 0],
+            ),
+            (SQL_C_WCHAR, 65001, vec![vec![]], vec![]),
+            (SQL_C_CHAR, 65001, vec![vec![0xe2]], vec![0xe2]),
+            (SQL_C_CHAR, 932, vec![vec![0x82]], vec![0x82]),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut indicator = SQL_DATA_AT_EXEC;
+            let mut json = DaeParam::unbounded(0, 1usize as SqlPointer, None)
+                .with_binding_types(c_type, SQL_SS_JSON)
+                .with_target(DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 0,
+                    column_index: 0,
+                });
+            json.binding.strlen_or_ind_ptr = &raw mut indicator;
+            json.binding.octet_length_ptr = &raw mut indicator;
+            json.client_encoding =
+                crate::conversion::client_encoding::ClientEncoding::for_code_page(code_page)
+                    .unwrap();
+            json.set_buffered(true);
+            let mut trailing = DaeParam::unbounded(1, 2usize as SqlPointer, None)
+                .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+            trailing.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(
+                DaeState::new(
+                    crate::handles::wire::WireLease::detached_for_test(
+                        mssql_tds::test_client_support::tds_client_from_tokens(Vec::new()),
+                        h.stmt,
+                    ),
+                    None,
+                    None,
+                    vec![json, trailing],
+                )
+                .with_tvp_row_counts(std::collections::BTreeMap::from([(0, 1)]))
+                .deferred(Vec::new(), Some("SELECT ?, ?".into()), 0),
+            );
+            let mut token = std::ptr::null_mut();
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, 1usize as SqlPointer);
+            for bytes in &mut pieces {
+                assert_eq!(
+                    unsafe {
+                        SQLPutData(
+                            h.stmt,
+                            bytes.as_mut_ptr().cast(),
+                            SqlLen::try_from(bytes.len()).unwrap(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            }
+            let result = unsafe { SQLParamData(h.stmt, &mut token) };
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(result, SQL_NEED_DATA, "{pieces:?}");
+            assert_eq!(token, 2usize as SqlPointer);
+            assert_eq!(state.dae.as_ref().unwrap().tvp_cells[0].bytes, expected);
+        }
+    }
+
+    #[test]
+    fn json_tvp_wchar_declared_length_counts_odd_application_bytes() {
+        use crate::api::exports::{SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_WCHAR, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_SS_JSON, SQL_SUCCESS,
+        };
+
+        for (declared, second_put, close) in [
+            (6, SQL_SUCCESS, SQL_NEED_DATA),
+            (7, SQL_SUCCESS, SQL_ERROR),
+            (5, SQL_ERROR, SQL_ERROR),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut indicator = SQL_LEN_DATA_AT_EXEC_OFFSET - declared;
+            let mut json = DaeParam::unbounded(0, 1usize as SqlPointer, None)
+                .with_binding_types(SQL_C_WCHAR, SQL_SS_JSON)
+                .with_target(DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 0,
+                    column_index: 0,
+                });
+            json.binding.strlen_or_ind_ptr = &raw mut indicator;
+            json.binding.octet_length_ptr = &raw mut indicator;
+            json.set_buffered(true);
+            let mut trailing = DaeParam::unbounded(1, 2usize as SqlPointer, None)
+                .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+            trailing.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(
+                DaeState::new(
+                    crate::handles::wire::WireLease::detached_for_test(
+                        mssql_tds::test_client_support::tds_client_from_tokens(Vec::new()),
+                        h.stmt,
+                    ),
+                    None,
+                    None,
+                    vec![json, trailing],
+                )
+                .with_tvp_row_counts(std::collections::BTreeMap::from([(0, 1)]))
+                .deferred(Vec::new(), Some("SELECT ?, ?".into()), 0),
+            );
+            let mut token = std::ptr::null_mut();
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, 1usize as SqlPointer);
+            let mut first = [0x5b_u8, 0, 0xff];
+            let mut second = [0x5d_u8, 0, 0xaa];
+            assert_eq!(
+                unsafe { SQLPutData(h.stmt, first.as_mut_ptr().cast(), 3) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { SQLPutData(h.stmt, second.as_mut_ptr().cast(), 3) },
+                second_put,
+                "declared {declared}"
+            );
+            if second_put == SQL_SUCCESS {
+                assert_eq!(
+                    unsafe { SQLParamData(h.stmt, &mut token) },
+                    close,
+                    "declared {declared}"
+                );
+            }
+            let state = stmt.inner.lock().unwrap();
+            if close == SQL_NEED_DATA {
+                assert_eq!(token, 2usize as SqlPointer);
+                assert_eq!(
+                    state.dae.as_ref().unwrap().tvp_cells[0].bytes,
+                    [0x5b, 0, 0x5d, 0]
+                );
+            } else {
+                assert_eq!(
+                    state.diag_records[0].sql_state,
+                    ERR_DAE_LENGTH_MISMATCH.state
+                );
+                assert!(state.dae.is_none());
             }
         }
     }

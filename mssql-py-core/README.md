@@ -23,9 +23,9 @@ this package supplies its native components:
 
 ## Platforms
 
-Prebuilt wheels for CPython 3.10+:
+Prebuilt wheels for CPython 3.11+:
 
-- **Windows** — x64, and ARM64 (CPython 3.11+)
+- **Windows** — x64 and ARM64
 - **macOS 15+** — universal2 (x86_64 + arm64)
 - **Linux** — glibc (`manylinux_2_28`, `manylinux_2_34`) and musl
   (`musllinux_1_2`), on x86_64 and aarch64
@@ -174,16 +174,20 @@ For SDK authors integrating the native runtime:
   starts, pending transactions and unread cursor results remain available.
 - Internal async pooling uses a loop-bound native `_AsyncPool` adapter with
   explicit acquisition, cleanup and shutdown budgets. It supports SQL password
-  and system- or user-assigned managed identity with a trusted tenant
-  (`managed_identity_tenant`). System-assigned identity also requires its
-  trusted current ARM `principalId` (`managed_identity_principal_id`) so an
-  identity replacement cannot reuse the previous principal's session. Provider
-  failures raise `OperationalError` with a sanitized cause; SDK exception
-  messages, tracebacks and notes are not exposed.
+  plus system- or user-assigned managed identity and client-secret service
+  principal authentication with a trusted tenant (`entra_tenant`);
+  `managed_identity_tenant` remains a compatibility alias for managed identity.
+  System-assigned identity also requires its trusted current ARM `principalId`
+  (`managed_identity_principal_id`) so an identity replacement cannot reuse the
+  previous principal's session. The service-principal key and binding include a
+  process-keyed secret fingerprint, so credential rotation opens a different
+  physical session. Provider failures raise `OperationalError` with a sanitized
+  cause; SDK exception messages, tracebacks and notes are not exposed.
   Cancellation and driver-generated tenant diagnostics remain distinct.
   It does not enable a public pooling API or change
-  the sync pool. Trusted and other Entra pooling, MARS and Always Encrypted
-  remain unsupported; pooled transparent recovery is disabled. See the
+  the sync pool. Certificate credentials, trusted and other Entra pooling, MARS
+  and Always Encrypted remain unsupported; pooled transparent recovery is
+  disabled. See the
   [pool contract](https://github.com/microsoft/mssql-rs/blob/main/mssql-py-core/src/pool/README.md#authentication-rollout-boundary)
   for the current authentication boundary and lifecycle.
 - [Connection settings](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)

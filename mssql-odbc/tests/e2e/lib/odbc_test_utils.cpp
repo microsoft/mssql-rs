@@ -52,12 +52,13 @@ std::string NativeCodeset() {
     return "UTF-8";
 }
 
-std::string ConvertNativeTestText(const std::string& utf8, const std::string& encoding,
-                                  bool allowReplacement, bool* usedDefault) {
-    if (utf8.size() > (std::string{}.max_size() - 16) / 4) {
-        throw std::length_error("UTF-8 test value exceeds conversion buffer limit");
+std::string ConvertNativeTestText(const std::string& inputText, const std::string& encoding,
+                                  bool allowReplacement, bool* usedDefault,
+                                  const std::string& sourceEncoding = "UTF-8") {
+    if (inputText.size() > (std::string{}.max_size() - 16) / 4) {
+        throw std::length_error("test value exceeds conversion buffer limit");
     }
-    std::string result(utf8.size() * 4 + 16, '\0');
+    std::string result(inputText.size() * 4 + 16, '\0');
     struct Converter {
         iconv_t value;
         ~Converter() {
@@ -67,12 +68,12 @@ std::string ConvertNativeTestText(const std::string& utf8, const std::string& en
         }
     };
     while (true) {
-        Converter converter{iconv_open(encoding.c_str(), "UTF-8")};
+        Converter converter{iconv_open(encoding.c_str(), sourceEncoding.c_str())};
         if (converter.value == reinterpret_cast<iconv_t>(-1)) {
             throw std::runtime_error("iconv_open failed for " + encoding);
         }
-        char* input = const_cast<char*>(utf8.data());
-        size_t inputLeft = utf8.size();
+        char* input = const_cast<char*>(inputText.data());
+        size_t inputLeft = inputText.size();
         char* output = result.data();
         size_t outputLeft = result.size();
         bool attemptUsedDefault = false;
@@ -141,7 +142,7 @@ std::string ConvertNativeTestText(const std::string& utf8, const std::string& en
     }
 }
 
-std::string CodePageIconvName(unsigned codePage) {
+std::string CodePageIconvName(unsigned codePage, bool transliterate = true) {
     switch (codePage) {
         case 437:
         case 850:
@@ -166,7 +167,11 @@ std::string CodePageIconvName(unsigned codePage) {
     }
     std::string encoding = "CP" + std::to_string(codePage);
 #if defined(__GLIBC__) || defined(__APPLE__)
-    encoding += "//TRANSLIT";
+    if (transliterate) {
+        encoding += "//TRANSLIT";
+    }
+#else
+    (void)transliterate;
 #endif
     return encoding;
 }
@@ -402,6 +407,48 @@ std::string ODBCTestUtils::Utf8ToCodePage(const std::string& utf8, unsigned code
         return validated;
     }
     return ConvertNativeTestText(validated, CodePageIconvName(codePage), true, usedDefault);
+#endif
+}
+
+std::string ODBCTestUtils::ClientBytesToUtf8(const std::string& bytes, unsigned codePage) {
+    if (bytes.empty()) {
+        return {};
+    }
+#ifdef _WIN32
+    if (bytes.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::length_error("client test value exceeds Windows conversion limit");
+    }
+    const int inputSize = static_cast<int>(bytes.size());
+    const int wideSize = MultiByteToWideChar(
+        codePage, MB_ERR_INVALID_CHARS, bytes.data(), inputSize, nullptr, 0);
+    if (wideSize == 0) {
+        throw std::runtime_error("MultiByteToWideChar sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::wstring wide(wideSize, L'\0');
+    if (MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, bytes.data(), inputSize,
+                           wide.data(), wideSize) != wideSize) {
+        throw std::runtime_error("MultiByteToWideChar conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    const int byteSize = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wideSize, nullptr, 0, nullptr, nullptr);
+    if (byteSize == 0) {
+        throw std::runtime_error("WideCharToMultiByte sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::string result(byteSize, '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wideSize,
+                           result.data(), byteSize, nullptr, nullptr) != byteSize) {
+        throw std::runtime_error("WideCharToMultiByte conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    return result;
+#else
+    static const auto nativeEncoding = NativeCodeset();
+    const auto source = codePage == 0 ? nativeEncoding :
+                        codePage == 65001 ? "UTF-8" : CodePageIconvName(codePage, false);
+    return ConvertNativeTestText(bytes, "UTF-8", false, nullptr, source);
 #endif
 }
 

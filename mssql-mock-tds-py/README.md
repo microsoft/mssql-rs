@@ -11,7 +11,7 @@ not a public PyPI release workflow.
 
 ## Build from source
 
-Requires Python 3.9 or later and the repository's Rust toolchain. Non-Windows
+Requires Python 3.11 or later and the repository's Rust toolchain. Non-Windows
 builds also need OpenSSL development libraries. From a repository checkout,
 with a Python virtual environment activated:
 
@@ -46,9 +46,10 @@ flag, `request_count` (received SQL-batch/RPC headers), and `transport_closed`.
 Before triggering recovery, wait with a timeout for the initial connection's
 `transport_closed` flag.
 
-For pooled-reuse tests, call `set_reset_connection_ack(True)` before connecting
-so cached sessions can be reset on checkout. It is off by default, and models the
-protocol acknowledgement only, not real session cleanup.
+`RESETCONNECTION` requests are acknowledged by default so cached sessions can be
+reset on checkout; call `set_reset_connection_ack(False)` to model a server that
+omits the acknowledgement (`set_reset_connection_ack(True)` re-enables it). The
+acknowledgement models the protocol response only, not real session cleanup.
 
 These bindings do not expose the full Rust query-registration API. Unregistered
 queries receive an empty DONE response; the default registered queries include

@@ -349,6 +349,12 @@ fn parse_odbc_driver_version() -> DriverVersion {
 fn configure_driver_identity(context: &mut ClientContext) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
+    // Counted from the last response, as SqlClient's `CheckConnectionWindow`
+    // (5 ms) and JDBC (15 s) do; msodbcsql probes at most every 5 ms instead.
+    // 1 s per PR #947 review: idle disconnects never come that soon. ODBC
+    // recovers on the next request after one fails on a connection closed in
+    // the window (parity registry entry 55).
+    context.liveness_check_interval = std::time::Duration::from_secs(1);
     context
         .user_agent
         .set_library_name(ODBC_USER_AGENT_LIBRARY_NAME.to_string());
@@ -765,6 +771,10 @@ mod tests {
         assert_eq!(
             context.user_agent.driver_version,
             ODBC_DRIVER_VERSION_STRING
+        );
+        assert_eq!(
+            context.liveness_check_interval,
+            std::time::Duration::from_secs(1)
         );
     }
 
