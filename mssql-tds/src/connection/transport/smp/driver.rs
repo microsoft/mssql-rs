@@ -229,12 +229,11 @@ impl SmpDriver {
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
             io.stopped = true;
-            if let Terminal::Failed { active_tx, .. } = terminal {
-                // A graceful shutdown under way when the task failed hears why.
-                if active_tx.is_none()
-                    && let WriteState::ShuttingDown { done_tx } = &mut io.write
-                {
-                    *active_tx = done_tx.take();
+            if let Terminal::Failed { .. } = terminal {
+                // Any graceful shutdown under way when the task failed hears why,
+                // even when an explicit ungraceful Shutdown owns `active_tx`.
+                if let WriteState::ShuttingDown { done_tx } = &mut io.write {
+                    self.orphaned_done.extend(done_tx.take());
                 }
                 io.stream.abort();
             }
@@ -278,15 +277,26 @@ impl SmpDriver {
             LoopStep::BudgetReached => need_self_wake = true,
         }
 
+        let in_graceful_teardown = matches!(io.write, WriteState::ShuttingDown { .. })
+            || self.pending_shutdown_done.is_some()
+            || !self.shutdown_sessions.is_empty();
+
         // Observe command-channel closure (and immediate ungraceful shutdown)
-        // even while a write or flush is pending, so dropping the last sender
-        // cannot wedge the driver task and retain the stream indefinitely.
-        if matches!(
+        // during pending writes/flushes, and keep watching `cmd_rx` throughout
+        // graceful teardown so an explicit ungraceful `Shutdown` preempts a
+        // wedged `FIN` write/flush or `poll_shutdown` (while ignoring channel
+        // closure so graceful teardown completes if all senders drop).
+        if in_graceful_teardown {
+            io.stopped = true;
+            match self.poll_teardown_cmds(cx) {
+                LoopStep::Done => return false,
+                LoopStep::Pending => {}
+                LoopStep::BudgetReached => need_self_wake = true,
+            }
+        } else if matches!(
             io.write,
             WriteState::Writing { .. } | WriteState::Flushing { .. }
-        ) && self.pending_shutdown_done.is_none()
-            && self.shutdown_sessions.is_empty()
-        {
+        ) {
             match self.poll_cmd_closure(cx) {
                 LoopStep::Done => return false,
                 LoopStep::Pending => {}
@@ -300,10 +310,7 @@ impl SmpDriver {
         // write/flush/shutdown continues budgeted physical read draining (treating
         // peer EOF as half-close) so a backpressured or half-closing peer cannot
         // deadlock or abort outbound teardown.
-        if matches!(io.write, WriteState::ShuttingDown { .. })
-            || self.pending_shutdown_done.is_some()
-            || self.has_staged_graceful_shutdown()
-        {
+        if in_graceful_teardown || self.has_staged_graceful_shutdown() {
             io.stopped = true;
             if !self.peer_read_eof && !matches!(io.write, WriteState::Idle) {
                 match self.poll_drain_shutdown_reads(cx, io) {
@@ -660,6 +667,53 @@ impl SmpDriver {
                 }
                 Poll::Pending => return LoopStep::Pending,
             }
+        }
+        LoopStep::BudgetReached
+    }
+
+    /// Watches `staged_cmds` and `cmd_rx` during graceful teardown (up to
+    /// `MAX_FRAMES_PER_POLL` commands per poll): an explicit ungraceful
+    /// `Shutdown` immediately aborts the wedged stream and fails both shutdown
+    /// waiters, any other trailing command is rejected as closed (releasing its
+    /// [`SendCreditGuard`]), and channel closure (`None`) is ignored so graceful
+    /// teardown completes even after all senders drop.
+    fn poll_teardown_cmds(&mut self, cx: &mut Context<'_>) -> LoopStep {
+        let mut drained = 0usize;
+        while drained < MAX_FRAMES_PER_POLL {
+            let cmd = match self.poll_next_cmd(cx) {
+                Poll::Ready(Some(cmd)) => cmd,
+                Poll::Ready(None) | Poll::Pending => return LoopStep::Pending,
+            };
+            self.shared.cmd_taken();
+            match cmd {
+                SmpDriverCmd::Shutdown {
+                    graceful: false,
+                    done_tx,
+                } => {
+                    self.fail_and_abort_with_tx(
+                        FatalSmpError::Closed("SMP connection shut down".to_string()),
+                        Some(done_tx),
+                    );
+                    return LoopStep::Done;
+                }
+                SmpDriverCmd::Data {
+                    done_tx: Some(done_tx),
+                    ..
+                }
+                | SmpDriverCmd::Fin { done_tx, .. }
+                | SmpDriverCmd::Shutdown {
+                    graceful: true,
+                    done_tx,
+                } => {
+                    let _ = done_tx.send(Err(Error::ConnectionClosed(
+                        "SMP connection closed".to_string(),
+                    )));
+                }
+                SmpDriverCmd::Data { done_tx: None, .. }
+                | SmpDriverCmd::Syn { .. }
+                | SmpDriverCmd::Ack { .. } => {}
+            }
+            drained += 1;
         }
         LoopStep::BudgetReached
     }
@@ -4668,5 +4722,267 @@ mod tests {
         assert!(drv5.pop_staged_cmd().is_some());
         assert_eq!(drv5.staged_graceful_shutdowns, 0);
         assert!(!drv5.has_staged_graceful_shutdown());
+    }
+
+    /// An explicit `Shutdown { graceful: false }` sent during a wedged graceful
+    /// teardown — whether pending in `FIN` `Writing`, `FIN` `Flushing`, or
+    /// `WriteState::ShuttingDown` — immediately wakes and aborts the stream and
+    /// fails both shutdown waiters, while rejecting trailing non-abort commands
+    /// (releasing their `SendCreditGuard`s) and still allowing graceful teardown
+    /// to succeed when all senders drop without an explicit ungraceful `Shutdown`.
+    #[tokio::test]
+    async fn ungraceful_shutdown_preempts_wedged_graceful_teardown_and_rejects_trailing_cmds() {
+        #[derive(Clone, Copy)]
+        enum TeardownStage {
+            FinWriting,
+            FinFlushing,
+            ShuttingDown,
+        }
+
+        for stage in [
+            TeardownStage::FinWriting,
+            TeardownStage::FinFlushing,
+            TeardownStage::ShuttingDown,
+        ] {
+            let (mut stream, log) = ScriptedStream::new(true);
+            match stage {
+                TeardownStage::FinWriting => {
+                    stream.writes.push_back(WriteAction::AcceptAll); // SYN
+                    stream
+                        .writes
+                        .extend(std::iter::repeat_with(|| WriteAction::Pending).take(10));
+                }
+                TeardownStage::FinFlushing => {
+                    stream.writes.extend([
+                        WriteAction::AcceptAll, // SYN
+                        WriteAction::AcceptAll, // FIN writes
+                    ]);
+                    stream.flushes.push_back(FlushAction::Ok); // SYN flush
+                    stream
+                        .flushes
+                        .extend(std::iter::repeat_with(|| FlushAction::Pending).take(10));
+                }
+                TeardownStage::ShuttingDown => {
+                    stream.writes.extend([
+                        WriteAction::AcceptAll, // SYN
+                        WriteAction::AcceptAll, // FIN writes
+                    ]);
+                    stream
+                        .shutdowns
+                        .extend(std::iter::repeat_with(|| ShutdownAction::Pending).take(10));
+                }
+            }
+
+            let shared = Arc::new(SmpShared::new());
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+            let entry = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+            let handle = tokio::spawn(driver.run());
+            tokio::task::yield_now().await;
+
+            // Start graceful shutdown together with a racing trailing DATA that
+            // reserved credit before `FIN` marked the session closing.
+            let (graceful_tx, mut graceful_rx) = oneshot::channel();
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Shutdown {
+                    graceful: true,
+                    done_tx: graceful_tx,
+                }
+            ));
+            let trailing_data_rx =
+                enqueue_data(&shared, &cmd_tx, &entry, b"late-data", None, true).unwrap();
+            tokio::task::yield_now().await;
+            assert!(!shared.is_dead());
+            assert_eq!(log.lock().unwrap().abort_calls, 0);
+            assert!(graceful_rx.try_recv().is_err());
+
+            // The racing DATA must already be rejected while graceful teardown
+            // stays wedged, releasing its SendCreditGuard immediately.
+            assert!(matches!(
+                trailing_data_rx.await.unwrap(),
+                Err(Error::ConnectionClosed(m)) if m == "SMP connection closed"
+            ));
+            assert_eq!(
+                entry.core.lock().unwrap().reserved_sends(),
+                0,
+                "rejected trailing DATA must immediately release SendCreditGuard"
+            );
+
+            // Queue additional trailing commands while graceful teardown is
+            // parked: an extra graceful Shutdown, a Fin, and an Ack must also
+            // be rejected promptly without aborting graceful teardown.
+            let (extra_g_tx, extra_g_rx) = oneshot::channel();
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Shutdown {
+                    graceful: true,
+                    done_tx: extra_g_tx,
+                }
+            ));
+            let (extra_fin_tx, extra_fin_rx) = oneshot::channel();
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Fin {
+                    entry: Arc::clone(&entry),
+                    done_tx: extra_fin_tx,
+                }
+            ));
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Ack {
+                    entry: Arc::clone(&entry),
+                }
+            ));
+            tokio::task::yield_now().await;
+
+            assert!(matches!(
+                extra_g_rx.await.unwrap(),
+                Err(Error::ConnectionClosed(m)) if m == "SMP connection closed"
+            ));
+            assert!(matches!(
+                extra_fin_rx.await.unwrap(),
+                Err(Error::ConnectionClosed(m)) if m == "SMP connection closed"
+            ));
+            assert!(!shared.is_dead());
+            assert_eq!(log.lock().unwrap().abort_calls, 0);
+
+            // Now escalate with Shutdown { graceful: false } and drop cmd_tx:
+            // driver wakes from cmd_rx, aborts the stream, and fails BOTH waiters.
+            let (ungraceful_tx, ungraceful_rx) = oneshot::channel();
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Shutdown {
+                    graceful: false,
+                    done_tx: ungraceful_tx,
+                }
+            ));
+            drop(cmd_tx);
+
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("ungraceful Shutdown must wake and exit wedged graceful teardown")
+                .unwrap();
+            assert!(shared.is_dead());
+            assert_eq!(log.lock().unwrap().abort_calls, 1);
+            assert!(!shared.has_queued_cmds());
+            assert!(matches!(
+                ungraceful_rx.await.unwrap(),
+                Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+            ));
+            assert!(matches!(
+                graceful_rx.await.unwrap(),
+                Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+            ));
+        }
+
+        // Control: dropping all senders during pending FIN write/flush or
+        // poll_shutdown WITHOUT an ungraceful Shutdown still lets graceful
+        // teardown complete cleanly (0 aborts, Ok(())).
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+        let (mut s_ctrl, l_ctrl) = ScriptedStream::new(true);
+        s_ctrl.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // FIN pending on poll 1
+            WriteAction::AcceptAll, // FIN finishes on poll 2
+        ]);
+        s_ctrl.shutdowns.extend([
+            ShutdownAction::Pending, // poll_shutdown pending on poll 2
+            ShutdownAction::Ok,      // poll_shutdown finishes on poll 3
+        ]);
+        let sh_ctrl = Arc::new(SmpShared::new());
+        let (tx_ctrl, rx_ctrl) = mpsc::unbounded_channel();
+        let mut drv_ctrl = SmpDriver::new(Box::new(s_ctrl), Arc::clone(&sh_ctrl), rx_ctrl);
+        let _e_ctrl = open_session(&sh_ctrl, &tx_ctrl, INITIAL_SMP_WINDOW);
+        assert!(drv_ctrl.poll_loop(&mut cx).is_pending());
+
+        let (g_tx, g_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh_ctrl,
+            &tx_ctrl,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: g_tx,
+            }
+        ));
+        drop(tx_ctrl);
+
+        assert!(drv_ctrl.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_ctrl.lock().unwrap().abort_calls, 0);
+        assert!(drv_ctrl.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_ctrl.lock().unwrap().abort_calls, 0);
+        assert!(drv_ctrl.poll_loop(&mut cx).is_ready());
+        g_rx.await.unwrap().unwrap();
+        assert_eq!(l_ctrl.lock().unwrap().abort_calls, 0);
+        assert_eq!(l_ctrl.lock().unwrap().shutdown_calls, 2);
+
+        // Budget check: > MAX_FRAMES_PER_POLL trailing commands during wedged
+        // graceful teardown drain at most 8 per poll and self-wake before
+        // reaching the ungraceful Shutdown behind them.
+        let (mut s_b, l_b) = ScriptedStream::new(true);
+        s_b.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // FIN wedged
+            WriteAction::Pending,
+        ]);
+        let sh_b = Arc::new(SmpShared::new());
+        let (tx_b, rx_b) = mpsc::unbounded_channel();
+        let mut drv_b = SmpDriver::new(Box::new(s_b), Arc::clone(&sh_b), rx_b);
+        let e_b = open_session(&sh_b, &tx_b, INITIAL_SMP_WINDOW);
+        assert!(drv_b.poll_loop(&mut cx).is_pending());
+
+        let (gb_tx, gb_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh_b,
+            &tx_b,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: gb_tx,
+            }
+        ));
+        for _ in 0..9 {
+            assert!(send_cmd(
+                &sh_b,
+                &tx_b,
+                SmpDriverCmd::Ack {
+                    entry: Arc::clone(&e_b),
+                }
+            ));
+        }
+        let (ub_tx, ub_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh_b,
+            &tx_b,
+            SmpDriverCmd::Shutdown {
+                graceful: false,
+                done_tx: ub_tx,
+            }
+        ));
+
+        counter.reset();
+        assert!(drv_b.poll_loop(&mut cx).is_pending());
+        assert!(
+            counter.count() >= 1,
+            "teardown cmd drain must self-wake on budget"
+        );
+        assert_eq!(l_b.lock().unwrap().abort_calls, 0);
+
+        assert!(drv_b.poll_loop(&mut cx).is_ready());
+        assert_eq!(l_b.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            ub_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+        ));
+        assert!(matches!(
+            gb_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+        ));
     }
 }

@@ -502,15 +502,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   require a test queuing shutdown before a concurrent open plus direct unstamped commands,
   asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
 - **Full-duplex graceful shutdown deadlocks backpressured peers if physical reads stop early,
-  aborts on peer half-close if staged shutdowns stay in normal read mode, and active-write states
-  leak streams when channel closure is polled only in `Idle`.** When a background I/O driver stops
-  reading on graceful shutdown, stages commands during active writes, or polls `cmd_rx` only when
-  `Idle`, ask whether a peer blocked writing its response deadlocks shutdown, whether peer EOF
-  while graceful shutdown is staged behind a pending write or flush aborts outbound teardown, and
-  whether dropping the last command sender during a pending no-deadline write or flush wedges the
-  task forever; require a small-duplex backpressured-peer shutdown test, peer half-close tests for
-  staged shutdown behind both pending `Writing` and `Flushing` (checking FIFO order), and
-  last-sender-drop tests during wedged `Writing` and `Flushing`.
+  aborts on peer half-close if staged shutdowns stay in normal read mode, and active-write or
+  graceful-teardown states hang if `cmd_rx` is polled only in `Idle`.** When a background I/O
+  driver stops reading on graceful shutdown, stages commands during active writes, or skips
+  `cmd_rx` during pending writes or graceful teardown, ask whether a peer blocked writing its
+  response deadlocks shutdown, whether peer EOF while graceful shutdown is staged behind a pending
+  write or flush aborts outbound teardown, whether dropping the last command sender during a
+  pending no-deadline write or flush wedges the task forever, and whether an explicit ungraceful
+  shutdown can preempt a wedged teardown write, flush, or `poll_shutdown` (failing both shutdown
+  waiters without treating sender drop as fatal); require a small-duplex backpressured-peer
+  shutdown test, peer half-close tests for staged shutdown behind both pending `Writing` and
+  `Flushing` (checking FIFO order), last-sender-drop tests during wedged `Writing` and `Flushing`,
+  and ungraceful-escalation tests during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
 - **Coalesced duplicate close commands and unstamped-entry cleanups must match by session
   instance identity, not recycled numeric ID.** When a batching driver attaches a duplicate close
   waiter to the active batch flush or removes an unstamped entry from a shared ID table, ask

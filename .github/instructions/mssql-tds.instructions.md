@@ -108,52 +108,47 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   signature accepts only a relative timeout cannot honor it, so treat that signature as a red
   flag. Work budgets follow the same rule: a poll, frame or byte cap is one per operation,
   charged by every consumer and never reset per call or per inner state-machine arm — including
-  teardown and graceful-shutdown fan-out loops and partial-I/O (`Ok(small)` / `Interrupted`) read
-  and write loops inside a budgeted poll driver (hoist operation counters outside the outer loop so
-  consecutive frames/batches in one poll share the cap). *Audit question:* can a shutdown sweep, a
-  partial-read or partial-write loop (either on one large frame or across consecutive queued frames
-  when the counter resets per arm), or repeated `Interrupted` results spin unboundedly in a single
-  poll while holding the stream lock, or can a peer EOF observed on a poll that hit the command
-  budget abort a graceful shutdown still sitting past that budget in the command channel? *Required
-  test shape:* drive graceful teardown with more than twice the per-poll frame budget of active
-  sessions across both delimited and coalesced streams (asserting exact per-poll counts, self-wake,
-  and mid-shutdown abort preemption), drive 1-byte partial reads (plus `Interrupted`), 1-byte
-  single-frame partial writes, and multi-frame partial writes (including an exact-boundary frame
-  finish checking that the next queued frame is not prematurely stamped) asserting per-poll
-  operation caps and self-wake, and queue graceful shutdown past the command budget with peer EOF
-  on poll 1 (stopping inline I/O on deferred EOF so an intervening inline read on a half-closed
-  stream cannot record a fatal error before shutdown runs, plus both a non-shutdown control and a
-  continuous-enqueue post-EOF control proving EOF deferral is bounded to the channel-length
-  snapshot at EOF) — and keep any predicate queried under the stream lock over staged/queued
-  commands strictly `O(1)` via an incremental counter maintained on push/pop rather than rescanning
-  the queue every poll — falsifying each guard independently. Keep full-duplex
-  teardown draining physical reads while any outbound write, flush, or shutdown remains pending —
-  including once a graceful teardown command is already *staged* behind an active write/flush —
-  (treating peer EOF as half-close and budgeting reads per poll) so a backpressured or half-closing
-  peer cannot deadlock or abort graceful shutdown, and observe command-channel closure during active
-  `Writing`/`Flushing` states — not only `Idle` — so dropping the last sender never wedges the
-  driver task and retains the stream indefinitely. *Audit question:* can a backpressured peer
-  filling the receive buffer deadlock graceful shutdown, can peer half-close EOF while a graceful
-  shutdown is staged behind a pending write or flush abort outbound teardown, or can dropping the
-  last command sender during a no-deadline pending write/flush leave the driver task pending
-  forever? *Required test shape:* run graceful shutdown over a small-capacity duplex against a peer
-  writing more than the buffer capacity before reading client frames (plus budgeted drain,
-  half-close EOF during both active teardown and a *staged* graceful shutdown behind pending
-  `Writing` and `Flushing` with FIFO verification, and read-error legs), and drop the last
-  command sender during both wedged `Writing` and wedged `Flushing` (with empty and non-empty
-  trailing queues plus a staged graceful-shutdown control), falsifying each guard independently. Test with a delay injected at each wait
-  before the response, waits inside helpers included: the total stays within the budget plus a
-  small margin and fails with the timeout error, while rows that fit the budget still succeed.
-  For retries, distinguish hitting the attempt limit from running out of time before the
-  first attempt, between attempts or during the last one. Assert the error and admission count.
-  Non-blocking or inline fast paths that accept an `Option<Instant>` deadline only to forward it
-  on `Pending` must still reject an already-expired deadline (`Instant::now() >= deadline`) before
-  reserving credit, advancing sequence accounting, or writing to an immediately-ready stream.
-  *Audit question:* does every fast path accepting a deadline check expiration before mutating
-  state or emitting wire bytes when the stream completes synchronously? *Required test shape:* call
-  the fast path on an immediately-ready stream with an already-expired deadline, assert zero bytes
-  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
-  sequence), and falsify by deleting the deadline guard.
+  teardown fan-out and partial-I/O (`Ok(small)` / `Interrupted`) loops inside a budgeted poll
+  driver (hoist operation counters outside the outer loop so consecutive frames/batches in one
+  poll share the cap). Test with a delay injected at each wait before the response, waits inside
+  helpers included: the total stays within the budget plus a small margin and fails with the
+  timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
+  the attempt limit from running out of time before the first attempt, between attempts or during
+  the last one. Assert the error and admission count. Non-blocking or inline fast paths that
+  accept an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
+  already-expired deadline (`Instant::now() >= deadline`) before reserving credit, advancing
+  sequence accounting, or writing to an immediately-ready stream. *Audit question:* does every
+  fast path accepting a deadline check expiration before mutating state or emitting wire bytes
+  when the stream completes synchronously? *Required test shape:* call the fast path on an
+  immediately-ready stream with an already-expired deadline, assert zero bytes written and
+  unchanged accounting (verified by a subsequent valid call emitting the unskipped sequence), and
+  falsify by deleting the deadline guard.
+- Bound poll-driver teardown, partial I/O, half-close reads, and command-channel observation.
+  Inside a full-duplex poll driver, keep per-poll frame/operation caps enforced across graceful
+  teardown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted outside the
+  outer loop), and repeated `Interrupted` retries; keep any staged-queue predicate queried under
+  the stream lock strictly `O(1)` via an incremental push/pop counter; drain physical reads during
+  pending outbound teardown (including when graceful shutdown is *staged* behind a pending write
+  or flush, treating peer EOF as half-close); defer peer EOF across command-budget boundaries only
+  for the channel-length snapshot at EOF while immediately stopping inline I/O so an intervening
+  inline read cannot record a fatal error; observe command-channel closure during active
+  `Writing`/`Flushing` states so dropping the last sender never leaks the stream; and keep polling
+  the command channel during graceful teardown so an explicit ungraceful shutdown preempts a
+  wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters and rejecting
+  trailing non-abort commands while ignoring sender drop so graceful teardown finishes). *Audit
+  question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue scan exceed the
+  per-poll work cap; can a backpressured or half-closing peer deadlock or abort an active, staged,
+  or past-budget graceful shutdown; or can dropping the last sender during a wedged write/flush or
+  escalating to an ungraceful shutdown during wedged graceful teardown hang without aborting?
+  *Required test shape:* drive > 2× budget multi-poll teardown across delimited and coalesced
+  streams (including mid-shutdown abort preemption), single- and multi-frame partial reads/writes
+  (plus `Interrupted` and exact-boundary idle yield), small-duplex backpressured shutdown plus
+  peer half-close EOF during active, staged (`Writing`/`Flushing`), and past-budget shutdown
+  (with intervening inline read, non-shutdown EOF, and continuous-enqueue controls), last-sender
+  drop during wedged `Writing`/`Flushing` (plus graceful-teardown sender-drop control), and
+  explicit ungraceful shutdown preemption during wedged teardown `Writing`, `Flushing`, and
+  `ShuttingDown` (asserting both shutdown waiters fail and trailing commands are rejected with
+  credits released), falsifying each guard independently.
 - Serialize paired per-entity flags and shared aggregate counters. Updating a per-entity atomic
   flag and a shared connection-wide counter (or packed count+epoch word) in separate unsynchronized
   steps lets a concurrent clear or opposing toggle interleave between them, underflowing the count
