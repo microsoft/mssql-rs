@@ -1946,7 +1946,8 @@ where
                 continue;
             }
             debug!("Handling PreLogin in strict mode");
-            let client_mars = parse_prelogin_mars_requested(&prelogin_body)?;
+            let client_mars =
+                crate::protocol::parse_prelogin_mars_requested_for_mode(&prelogin_body, true)?;
             prelogin_body.clear();
             let mars_negotiated = client_mars && smp_config.mars_supported;
             processor.smp_details.mars_negotiated = mars_negotiated;
@@ -3902,10 +3903,10 @@ mod tests {
                 ],
             ),
             (
-                "ENCRYPT_CLIENT_CERT with ENCRYPT_NOT_SUP (0x82)",
+                "zero-length client THREADID (server-only)",
                 &[
-                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
-                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
                 ],
             ),
             (
@@ -3913,6 +3914,24 @@ mod tests {
                 &[
                     0x00, 0x00, 0x10, 0x00, 0x06, 0x08, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
                     0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x00, 0x01,
+                ],
+            ),
+        ];
+        // MS-TDS 2.2.6.5: ENCRYPTION option values apply only to TDS 7.x and
+        // are ignored by the server in TDS 8.0 strict-TLS mode.
+        let pre_tls_invalid_encryption_bodies: &[(&str, &[u8])] = &[
+            (
+                "ENCRYPT_CLIENT_CERT with ENCRYPT_NOT_SUP (0x82)",
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                ],
+            ),
+            (
+                "reserved ENCRYPT_EXT value (0x20)",
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x01,
                 ],
             ),
         ];
@@ -3935,7 +3954,10 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
 
-        for (case, body) in invalid_bodies {
+        for (case, body) in invalid_bodies
+            .iter()
+            .chain(pre_tls_invalid_encryption_bodies)
+        {
             let mut client = TcpStream::connect(addr).await.unwrap();
             client
                 .write_all(&packet(PacketType::PreLogin, 0x01, body))
@@ -4280,6 +4302,51 @@ mod tests {
                     .smp_details(0)
                     .is_some_and(|d| d.mars_negotiated),
                 "strict multi-packet PreLogin must negotiate MARS"
+            );
+        }
+        // Strict-TLS (TDS 8.0) ignores client ENCRYPTION option values (e.g. 0x20, 0x82)
+        // when the directory and option lengths are structurally valid (MS-TDS 2.2.6.5).
+        for &(case, body) in pre_tls_invalid_encryption_bodies {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            client
+                .write_all(&packet(PacketType::PreLogin, 0x01, body))
+                .await
+                .unwrap();
+            let mut hdr = [0u8; 8];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut hdr))
+                .await
+                .unwrap_or_else(|_| panic!("strict PreLogin stalled on {case}"))
+                .unwrap_or_else(|e| panic!("strict PreLogin must accept {case}: {e}"));
+            assert_eq!(hdr[0], PacketType::TabularResult as u8, "{case}");
+            let body_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]])) - 8;
+            let mut resp = vec![0u8; body_len];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut resp))
+                .await
+                .unwrap_or_else(|_| panic!("strict PreLogin body stalled on {case}"))
+                .unwrap();
+            drop(client);
+            handler.await.unwrap().unwrap();
+            assert!(
+                store
+                    .lock()
+                    .await
+                    .smp_details(0)
+                    .is_some_and(|d| d.mars_negotiated),
+                "strict PreLogin must ignore ENCRYPTION value and negotiate MARS on {case}"
             );
         }
 

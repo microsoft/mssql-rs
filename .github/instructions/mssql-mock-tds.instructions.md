@@ -55,7 +55,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
   within the body, exact contiguous non-overlapping partition of the data section with no gaps or
   trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
-  spec-defined option — `ENCRYPTION` rejecting `0x82`, `THREADID`, `MARS`, `TRACEID`,
+  spec-defined option — `ENCRYPTION` rejecting `0x82` and undefined values in TDS 7.x while
+  ignoring its 1-byte value in TDS 8.0 strict mode, 4-byte client `THREADID`, `MARS`, `TRACEID`,
   `FEDAUTHREQUIRED` requiring `0x01`, `NONCEOPT` — not only the option being extracted), or
   request-body/parameter parser rejects malformed peer input, every
   connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),

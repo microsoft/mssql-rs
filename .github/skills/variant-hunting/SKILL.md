@@ -60,8 +60,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
        mid-handshake packet-type switch, `IGNORE`/`RESETCONNECTION`/undefined status bits, valid
        multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
-       client enum/terminator values across every spec-defined option (not only the extracted
-       option), unknown option tokens, missing terminators, truncated entries, duplicate tokens of
+       client enum/terminator values across every spec-defined option (distinguishing client-only
+       vs server-only widths/values and pre-TLS vs post-TLS transport-mode rules — such as
+       4-byte client `THREADID` vs empty server reply, and TDS 8.0 strict mode ignoring the
+       1-byte `ENCRYPTION` value — not only the extracted option), unknown option tokens, missing terminators, truncated entries, duplicate tokens of
        any kind, zero-length or non-empty option offsets pointing into the directory, pairwise
        overlapping non-empty option payloads (including containment and partial tail overlap),
        unreferenced interior gaps or trailing bytes alongside valid adjacent out-of-order ranges,

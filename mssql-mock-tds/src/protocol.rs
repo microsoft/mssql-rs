@@ -512,7 +512,8 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
 /// Validates a client PRELOGIN option directory and returns whether `MARS` (`0x04`)
 /// was requested (`MS-TDS 2.2.6.5`).
 ///
-/// Enforces `[MS-TDS] 2.2.6.5` on a client `PRELOGIN` body:
+/// Enforces `[MS-TDS] 2.2.6.5` on a client `PRELOGIN` body under pre-TLS
+/// (TDS 7.x) rules:
 /// - `VERSION` (`0x00`, 6 bytes) is the required first option token,
 /// - `TERMINATOR` (`0xFF`) ends the option directory,
 /// - no option token repeats and no undefined token (`0x08..=0xFE`) appears,
@@ -520,9 +521,20 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
 /// - non-empty option payloads form a pairwise non-overlapping exact partition of
 ///   the data section after the directory (no overlaps, gaps, or trailing bytes),
 /// - every defined option matches its spec length and client value domain
-///   (`ENCRYPTION`, `INSTOPT`, `THREADID`, `MARS`, `TRACEID`, `FEDAUTHREQUIRED`,
-///   `NONCEOPT`).
+///   (`ENCRYPTION`, `INSTOPT`, 4-byte `THREADID`, `MARS`, `TRACEID`,
+///   `FEDAUTHREQUIRED`, `NONCEOPT`).
 pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, ProtocolError> {
+    parse_prelogin_mars_requested_for_mode(packet_body, false)
+}
+
+/// Same as [`parse_prelogin_mars_requested`], parameterized by `strict_tls`:
+/// in TDS 8.0 strict-TLS mode (`strict_tls = true`), `[MS-TDS] 2.2.6.5` states
+/// that the client's `ENCRYPTION` option value is ignored (while structural
+/// option-directory validation and 1-byte `ENCRYPTION` length still apply).
+pub(crate) fn parse_prelogin_mars_requested_for_mode(
+    packet_body: &[u8],
+    strict_tls: bool,
+) -> Result<bool, ProtocolError> {
     const PL_VERSION: u8 = 0x00;
     const PL_ENCRYPTION: u8 = 0x01;
     const PL_INSTOPT: u8 = 0x02;
@@ -605,14 +617,17 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
                         "PRELOGIN ENCRYPTION option length must be 1, got {length} (MS-TDS 2.2.6.5)"
                     )));
                 }
-                let val = packet_body[offset];
-                // MS-TDS 2.2.6.5: ENCRYPT_CLIENT_CERT (0x80) is valid only with OFF/ON/REQ,
-                // never with ENCRYPT_NOT_SUP (0x82 terminates the connection).
-                if !matches!(val, 0x00..=0x03 | 0x80 | 0x81 | 0x83) {
-                    return Err(ProtocolError::Protocol(format!(
-                        "PRELOGIN ENCRYPTION option value 0x{val:02x} is undefined or disallowed \
-                         (MS-TDS 2.2.6.5)"
-                    )));
+                if !strict_tls {
+                    let val = packet_body[offset];
+                    // MS-TDS 2.2.6.5: applies to TDS 7.x only (ignored in TDS 8.0 strict mode);
+                    // ENCRYPT_CLIENT_CERT (0x80) is valid only with OFF/ON/REQ, never with
+                    // ENCRYPT_NOT_SUP (0x82 terminates the connection).
+                    if !matches!(val, 0x00..=0x03 | 0x80 | 0x81 | 0x83) {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN ENCRYPTION option value 0x{val:02x} is undefined or disallowed \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
                 }
             }
             PL_INSTOPT => {
@@ -633,9 +648,10 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
                     ));
                 }
             }
-            PL_THREADID if length != 0 && length != 4 => {
+            PL_THREADID if length != 4 => {
                 return Err(ProtocolError::Protocol(format!(
-                    "PRELOGIN THREADID option length must be 0 or 4, got {length} (MS-TDS 2.2.6.5)"
+                    "PRELOGIN client THREADID option length must be 4, got {length} \
+                     (MS-TDS 2.2.6.5)"
                 )));
             }
             PL_THREADID => {}
@@ -2642,9 +2658,9 @@ mod tests {
         ];
         let version = [16, 0, 0, 0, 0, 0];
         let version_only = [0x00, 0x00, 0x06, 0x00, 0x06, 0xFF];
-        // VERSION + zero-length optional THREADID (offset 17, len 0) + terminator.
-        let with_empty_opt = [
-            0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x00, 0xFF,
+        // VERSION + 4-byte THREADID + terminator.
+        let with_thread_id = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x04, 0xFF,
         ];
         // VERSION + empty NUL-terminated INSTOPT ([0x00]) + ENCRYPT_CLIENT_CERT_REQ (0x83) + FEDAUTH (0x01).
         let with_valid_options = [
@@ -2667,8 +2683,8 @@ mod tests {
                 false,
             ),
             (
-                "VERSION + empty optional THREADID",
-                [&with_empty_opt[..], &version].concat(),
+                "VERSION + 4-byte client THREADID",
+                [&with_thread_id[..], &version, &[0, 0, 0, 1]].concat(),
                 false,
             ),
             (
@@ -2776,7 +2792,14 @@ mod tests {
                 ],
             ),
             (
-                "THREADID length 3 (must be 0 or 4)",
+                "THREADID length 0 (server-only; client UL_THREADID must be 4 bytes)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "THREADID length 3 (must be 4)",
                 vec![
                     0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x03, 0xFF, 16, 0, 0, 0,
                     0, 0, 1, 2, 3,
@@ -2954,6 +2977,45 @@ mod tests {
                 "{case} must return ProtocolError"
             );
         }
+        for (case, body) in [
+            (
+                "strict mode ignores ENCRYPTION 0x20",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x01,
+                ],
+            ),
+            (
+                "strict mode ignores ENCRYPTION 0x82",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                ],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "pre-TLS mode must reject {case}"
+            );
+            assert!(
+                parse_prelogin_mars_requested_for_mode(&body, true).expect(case),
+                "{case} must negotiate MARS"
+            );
+        }
+        // Strict mode still enforces ENCRYPTION option length == 1.
+        assert!(matches!(
+            parse_prelogin_mars_requested_for_mode(
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x00, 0x01,
+                ],
+                true
+            ),
+            Err(ProtocolError::Protocol(_))
+        ));
     }
 
     #[test]
