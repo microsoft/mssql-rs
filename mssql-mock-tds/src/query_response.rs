@@ -460,6 +460,8 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// Queries after whose response the server closes their `[MC-SMP]` session.
+    fin_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
     database_changes: HashMap<String, String>,
     /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
@@ -495,6 +497,7 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            fin_queries: HashSet::new(),
             database_changes: HashMap::new(),
             language_changes: HashMap::new(),
             update_counts: HashMap::new(),
@@ -531,6 +534,7 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.fin_queries.remove(&query);
         self.database_changes.remove(&query);
         self.language_changes.remove(&query);
         self.update_counts.remove(&query);
@@ -547,6 +551,24 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Under MARS, closes the session that ran `query` with a server `FIN`
+    /// (`MC-SMP 3.1.4.4`) once its response, and an ATTENTION's acknowledgment
+    /// the session still owes, are sent. A query an ATTENTION cancels gets no
+    /// `FIN`, and one also given
+    /// [`close_connection_after`](Self::close_connection_after) closes the
+    /// connection instead, with no `FIN` first. Applies to SQL batches.
+    // Promoted to `pub` once W0-4 wires `MockTdsServer` SMP connections (Part of #953).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn fin_session_after(&mut self, query: impl Into<String>) {
+        self.fin_queries.insert(query.into().to_uppercase());
+    }
+
+    /// Whether the session that ran `query` is closed after its response.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn fins_session_after(&self, query: &str) -> bool {
+        self.fin_queries.contains(&query.to_uppercase())
     }
 
     /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
@@ -997,12 +1019,14 @@ mod tests {
         let mut registry = QueryRegistry::new();
         registry.register(QUERY, QueryResponse::new(Vec::new(), Vec::new()));
         registry.close_connection_after(QUERY);
+        registry.fin_session_after("update t set a = 1");
         registry.set_database_change(QUERY, "tempdb");
         registry.set_language_change(QUERY, "Deutsch");
         registry.set_update_count(QUERY, 3);
         let settings = |registry: &QueryRegistry| {
             (
                 registry.closes_connection_after(QUERY),
+                registry.fins_session_after(QUERY),
                 registry.database_change(QUERY).map(str::to_owned),
                 registry.language_change(QUERY).map(str::to_owned),
                 registry.update_count(QUERY),
@@ -1012,6 +1036,7 @@ mod tests {
             settings(&registry),
             (
                 true,
+                true,
                 Some("tempdb".to_owned()),
                 Some("Deutsch".to_owned()),
                 Some(3)
@@ -1020,7 +1045,7 @@ mod tests {
 
         registry.register(QUERY, QueryResponse::select_one());
 
-        assert_eq!(settings(&registry), (false, None, None, None));
+        assert_eq!(settings(&registry), (false, false, None, None, None));
     }
 
     /// The same key re-registered with new trailing info must carry only the

@@ -19,11 +19,11 @@ Rust implementation of the TDS (Tabular Data Stream) protocol for SQL Server. Ca
 
 ```powershell
 cargo bfmt              # format check (workspace only)
-cargo bclippy            # lint — warnings are errors
+cargo bclippy            # lint — -D warnings fails the build on any warning (never skip)
 cargo btest              # test with coverage via nextest
 ```
 
-Or use the scripts that also cover `mssql-py-core` and `mssql-mock-tds-py`:
+`mssql-py-core` and `mssql-mock-tds-py` are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*` (`.ps1` on Windows, `.sh` on Unix) rather than workspace-only `cargo bfmt` / `cargo bclippy` whenever either crate, or a crate it depends on (`mssql-tds`, `mssql-mock-tds`), is touched:
 
 ```powershell
 .\scripts\bfmt.ps1      # fmt check: workspace + mssql-py-core + mssql-mock-tds-py
@@ -49,13 +49,14 @@ yarn format:check        # Prettier
 
 ### Test Infrastructure
 
-- **Test runner:** `cargo nextest` (not `cargo test`)
+- **Test runner:** `cargo nextest` / `cargo btest` (never bare `cargo test`)
 - **Coverage:** `cargo-llvm-cov`, 85% diff coverage target in CI
 - **CI profile:** `.config/nextest.toml` — 5 retries, JUnit XML output
 - **Mock server:** `mssql-mock-tds` crate for unit/integration tests without a live SQL Server
 - **Integration tests** require a `.env` file with connection details (uses `dotenv` crate)
-- **Rust tests:** Unit tests in `#[cfg(test)]` inline modules for pure logic; integration tests in `tests/` directory
-- **Python tests:** Shared fixtures and env helpers in `conftest.py` — always reuse existing patterns from sibling test files
+- **Rust tests:** Unit tests in `#[cfg(test)]` inline modules for pure logic; integration tests in `tests/` directory (do not add `#[cfg(test)]` modules for integration tests)
+- **Python tests:** Shared fixtures, helpers, and env-loading conventions live in `conftest.py`
+- **Test patterns:** Do not invent new test patterns; reuse existing fixtures, helpers, and env-loading conventions from sibling test files (`conftest.py` for Python)
 - **Kerberos tests:** Gated by `KERBEROS_TEST=1` env var; CI uses Docker-based Kerberos setup in `kerberos-test/`
 
 ## Code Conventions
@@ -130,12 +131,7 @@ The hook at `dev/hooks/pre-commit` auto-runs `cargo fmt` on workspace + `mssql-p
 
 ## What NOT to Do
 
-- Don't use `cargo test` directly — use `cargo btest` or `cargo nextest`
 - Don't add dependencies without `--frozen` working (update `Cargo.lock` explicitly)
-- Don't skip clippy — `-D warnings` means any warning is a build failure
-- Don't forget `mssql-py-core` and `mssql-mock-tds-py` when running fmt/clippy — both are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*`, which cover both, rather than the workspace-only `cargo bfmt` / `cargo bclippy`
-- Don't add `cfg(test)` modules for integration tests — use the `tests/` directory
-- Don't invent new test patterns — follow existing fixtures, helpers, and env-loading conventions from `conftest.py` and sibling test files
 - Don't add guards, rejections, or platform checks without grepping the codebase first — check CI configs, test infrastructure (`kerberos-test/`, `tests/`), and README for existing support. A spec saying "X is platform-specific" doesn't mean this codebase hasn't already solved it cross-platform.
 
 ## Performance and Data Movement

@@ -276,9 +276,11 @@ the clone script to follow main locally. Use the logged HEAD as the pin to
 reproduce a specific CI run.
 A source pin does not freeze container tags or package indexes.
 
-Python test failures in both cross-repo jobs block PR validation against the pin.
-In non-PR CI they report warnings and mark the test step `SucceededWithIssues`,
-without blocking the pipeline. Per-file crashes and timeouts reported as test
+SQL-backed Python test failures in the cross-repo ODBC job block PR validation
+against the pin. The hosted macOS job checks build, install, and runtime setup
+instead. In non-PR CI, SQL-backed test failures in either job report warnings and
+mark the test step `SucceededWithIssues` without blocking the pipeline.
+Per-file crashes and timeouts reported as test
 failures by the ODBC runner follow the same policy. Checkout, build, and
 test-harness failures remain blocking in both modes. JUnit results are still
 published, including failed tests.
@@ -312,21 +314,18 @@ New missing/incompatible requirements fail setup; extras or URL requirements
 require explicit setup support rather than a custom dependency resolver.
 
 Provider API/id/path drift fails PR/local runs but produces a warning and a
-skipped smoke test on non-PR runs. Pytest publishes the setup result in either
-case; driver tests run only after a successful smoke check. Colima and SQL
-Server start in the background before the native builds and are joined after
-the smoke check succeeds. Cleanup stops unfinished background work and removes
-the SQL container even if the build fails, the smoke check skips, or the job is
-canceled. The upstream checkout is always cleaned up. The macOS Docker template
-only downloads the toolchain; all macOS SQL setup uses background startup and
-must join it before accessing Docker or SQL Server. Native builds,
-packaging/install commands, dependency failures, import/loader errors, and
-unexpected exceptions remain blocking. Focused YAML assertions cover readiness
-gates and the shared default; actual PR jobs validate the build/install wiring.
+skipped smoke test on non-PR runs. The job publishes the setup result and
+always cleans up the upstream checkout. Hosted macOS PR jobs build, install,
+and verify the runtime without starting SQL Server. On ACES, the job connects
+to remote SQL Server over the P2S VPN after the smoke check succeeds, runs
+the driver tests, publishes their results, and tears down the VPN connection.
+Native build, packaging, dependency, and import failures remain blocking.
 
 To advance the pin, review the upstream commit comparison, replace the full SHA,
-and validate both cross-repo jobs in the pin-update PR. CI following main never
-updates the pin automatically.
+and validate both cross-repo jobs in the pin-update PR. On macOS, the PR checks
+build, install, and runtime verification against that SHA, not SQL-backed
+pytest. The ACES macOS suite runs in non-PR CI against upstream `main` and
+never updates the pin automatically.
 
 Keep the pin under `.pipeline/`: the public PR pipeline's configured path
 exclusions cover documentation and `.github/`, not `.pipeline/`. Both cross-repo
@@ -355,14 +354,23 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
 
+Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
+sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
+the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
+start on disks that report sectors larger than 4 KB. The image normally reports
+4 KB, so this report shows whether any agent deployment differs when SQL Server
+crashes at boot (#1133).
+
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a
 diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
 Control Manager events, the bound certificate and its key provider and key-file
-ACL, which are read even when the private key cannot be opened) and publishes the
+ACL, which are read even when the private key cannot be opened, and the disk
+sector sizes) and publishes the
 full set, including all ERRORLOG files, as the
 `sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
-collect nothing.
+collect nothing. Diagnostic probes reset `$LASTEXITCODE`, so a failed probe
+never fails the step. Covered by `test_generate_sql_certificates.py`.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
@@ -457,6 +465,9 @@ Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.ym
 wiring scanner).
 
 ### start-colima-macos.sh
+Retained for rollback of the hosted macOS SQL path; no current validation job
+selects it. The startup settings below describe the previous configuration.
+
 Boots a Colima VM on a hosted macOS agent from the packaged toolchain, retrying
 on transient lima hostagent boot failures and startup timeouts. VM size stays
 at the long-standing 4 GiB / 4 CPU.
@@ -481,22 +492,25 @@ step timeout. November 16–19 logs showed healthy boots reaching 565s and a
 530s PR p95, too close to the previous nominal 540s limit. Startup failures
 also increased from 5/121 attempts on macOS 15 to 17/53 on macOS 26 as
 `macOS-latest` changed images; the logs do not establish whether those timed-out
-boots would eventually finish. Keep `macOS-latest`, but allow 900s per attempt
+boots would eventually finish. The hosted path kept `macOS-latest` and allowed 900s per attempt
 and 1920s overall, enough for two full attempts plus cleanup. The old 480s
 retry budget prevented any retry after a timeout.
 
 **Environment overrides:** `TOOLCHAIN_DIR` (required), `COLIMA_CPU`,
 `COLIMA_MEMORY`, `COLIMA_DISK`, `COLIMA_START_ATTEMPTS` (3),
 `COLIMA_START_TIMEOUT_SECONDS` (900), `COLIMA_BUDGET_SECONDS` (1920).
-Background callers allow 3300s for Colima, SQL Server's existing 1200s budget,
+The previous caller allowed 3300s for Colima, SQL Server's 1200s budget,
 and cleanup, with a 60-minute wait-step backstop inside the 120-minute jobs.
 
 ### build-macos-docker-toolchain.py
+Retained for the hosted Colima rollback path; current validation jobs do not
+consume the package.
+
 Assembles the macOS docker toolchain payload for one architecture: the install
 prefixes of the `docker`, `colima` and `lima` Homebrew bottles, plus the Ubuntu
 guest disk image colima boots, plus a `manifest.json` recording versions, source
 URLs and digests. Published as a Universal Package by
-`.pipeline/macos-docker-toolchain-pipeline.yml`, so macOS jobs install the
+`.pipeline/macos-docker-toolchain-pipeline.yml`, so the hosted rollback path can install the
 toolchain from our own feed rather than reaching Homebrew, ghcr.io and
 github.com at job time.
 
@@ -588,12 +602,14 @@ cross-build both macOS payloads from Linux, and handy for testing.
 Covered by `test_install_brew_bottle.py`.
 
 ### start-sql-server-macos.sh
+Retained for rollback of the hosted macOS SQL path; the ACES jobs use remote SQL.
+
 Starts the SQL Server test container inside the Colima VM. Retries the image
 pull, recreates the container when SQL Server hits a SQLPAL startup crash
 (~13% of macOS runs), dumps container state plus logs on every failed attempt,
 and exits non-zero when the server never becomes reachable.
 
-The macOS jobs are capped at 120 minutes, so startup retries must leave time
+The previous hosted jobs were capped at 120 minutes, so startup retries had to leave time
 for tests. Every retry is bounded by wall clock as well as by attempt count:
 `SETUP_BUDGET_SECONDS` covers the whole setup,
 `PULL_BUDGET_SECONDS` carves out the pull phase so a slow registry cannot
@@ -654,10 +670,6 @@ The command must not depend on a later step's output.
 
 Pipeline jobs use it to overlap infrastructure startup with builds:
 
-- The hosted job in `test-mssql-python-macos-template.yml` uses
-  `sql-setup-template.yml` to start Colima and SQL Server while building the
-  native bindings. It joins before pytest and stops unfinished startup during
-  cleanup, including failed builds and advisory smoke-check skips.
 - `build-template-container.yml` (Linux x64 PRs) overlaps
   `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
   `Check Format`, joins before `Start SQL Server in Docker`, and stops any
