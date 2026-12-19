@@ -560,7 +560,7 @@ enum TdsTypeSpec {
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
     UnsupportedSsVariant(u32),
-    UnsupportedVector(u16),
+    UnsupportedVector { max_len: u16, scale: u8 },
     UnsupportedBcpLob { type_id: u8, max_len: u32 },
 }
 
@@ -568,7 +568,7 @@ impl TdsTypeSpec {
     fn unsupported_type_id(self) -> Option<u8> {
         match self {
             Self::UnsupportedSsVariant(_) => Some(SSVARIANT),
-            Self::UnsupportedVector(_) => Some(VECTOR),
+            Self::UnsupportedVector { .. } => Some(VECTOR),
             Self::UnsupportedBcpLob { type_id, .. } => Some(type_id),
             _ => None,
         }
@@ -576,8 +576,8 @@ impl TdsTypeSpec {
 }
 
 /// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2`): 4-byte total
-/// length (`0` = NULL; otherwise `2..=max_len` bytes starting with `base_type`
-/// + `prop_len` whose property bytes stay within `total_len`).
+/// length (`0` = NULL; otherwise `2..=max_len` bytes starting with `base_type`,
+/// `prop_len`, base-type properties, and exact permitted base-type value bytes).
 fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
     let &[b0, b1, b2, b3, ref rest @ ..] = data else {
         return Err(rpc_error("Truncated SQL_VARIANT length"));
@@ -596,26 +596,117 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
     let payload = rest
         .get(..len)
         .ok_or_else(|| rpc_error("Truncated SQL_VARIANT value"))?;
+    let base_type = payload[0];
     let prop_len = usize::from(payload[1]);
     if 2 + prop_len > len {
         return Err(rpc_error(format!(
             "SQL_VARIANT property length {prop_len} exceeds total length {len}"
         )));
     }
+    let props = &payload[2..2 + prop_len];
+    let data_len = len - 2 - prop_len;
+
+    let valid = match base_type {
+        INT1 | BIT => prop_len == 0 && data_len == 1,
+        INT2 => prop_len == 0 && data_len == 2,
+        INT4 | DATETIM4 | FLT4 | MONEY4 => prop_len == 0 && data_len == 4,
+        MONEY | DATETIME | FLT8 | INT8 => prop_len == 0 && data_len == 8,
+        GUID => prop_len == 0 && data_len == 16,
+        DATEN => prop_len == 0 && data_len == 3,
+        TIMEN | DATETIME2N | DATETIMEOFFSETN => {
+            if prop_len != 1 {
+                false
+            } else {
+                let time_len = match props[0] {
+                    0..=2 => Some(3usize),
+                    3..=4 => Some(4usize),
+                    5..=7 => Some(5usize),
+                    _ => None,
+                };
+                let base = match base_type {
+                    TIMEN => 0,
+                    DATETIME2N => 3,
+                    _ => 5,
+                };
+                time_len.is_some_and(|t| data_len == base + t)
+            }
+        }
+        DECIMALN | NUMERICN => {
+            prop_len == 2
+                && (1..=38).contains(&props[0])
+                && props[1] <= props[0]
+                && matches!(data_len, 5 | 9 | 13 | 17)
+        }
+        BIGVARBINARY | BIGBINARY => {
+            if prop_len != 2 {
+                false
+            } else {
+                let max_bytes = u16::from_le_bytes([props[0], props[1]]);
+                max_bytes <= MAX_BOUNDED_STRING_BYTES && data_len <= usize::from(max_bytes)
+            }
+        }
+        BIGVARCHAR | BIGCHAR | NVARCHAR | NCHAR => {
+            if prop_len != 7 {
+                false
+            } else {
+                let unicode = matches!(base_type, NVARCHAR | NCHAR);
+                let max_bytes = u16::from_le_bytes([props[5], props[6]]);
+                max_bytes <= MAX_BOUNDED_STRING_BYTES
+                    && (!unicode || (max_bytes.is_multiple_of(2) && data_len.is_multiple_of(2)))
+                    && data_len <= usize::from(max_bytes)
+            }
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(rpc_error(format!(
+            "Invalid SQL_VARIANT payload: base_type=0x{base_type:02x}, prop_len={prop_len}, \
+             data_len={data_len} (MS-TDS 2.2.5.4.2)"
+        )));
+    }
     Ok(&rest[len..])
 }
 
-/// Validates a `VECTORTYPE` value payload (`MS-TDS 2.2.5.4.2`): `USHORTLEN`
-/// (`0xFFFF` = NULL, else `8..=max_len` bytes including the 8-byte header).
-fn skip_vector_value(max_len: u16, data: &[u8]) -> Result<&[u8], ProtocolError> {
+/// Validates a `VECTORTYPE` value payload (`MS-TDS 2.2.5.5.7`): `USHORTLEN`
+/// (`0xFFFF` = NULL; otherwise `max_len` bytes starting with the 8-byte header
+/// `[0xA9, 0x01, dims_lo, dims_hi, base_type, 0, 0, 0]` matching metadata
+/// `scale` and exact element byte count `8 + dims * element_size`).
+fn skip_vector_value(max_len: u16, scale: u8, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    const VECTOR_LAYOUT_FORMAT_V1: u8 = 0xA9;
+    const VECTOR_LAYOUT_VERSION_V1: u8 = 0x01;
+    const VECTOR_HEADER_SIZE: usize = 8;
+
     let (bytes, rest) = read_ushort_bytes(max_len, data)?;
-    if let Some(bytes) = bytes
-        && bytes.len() < 8
-    {
-        return Err(rpc_error(format!(
-            "Invalid VECTOR value length {} (shorter than 8-byte header)",
-            bytes.len()
-        )));
+    if let Some(bytes) = bytes {
+        if bytes.len() < VECTOR_HEADER_SIZE {
+            return Err(rpc_error(format!(
+                "Invalid VECTOR value length {} (shorter than 8-byte header, MS-TDS 2.2.5.5.7)",
+                bytes.len()
+            )));
+        }
+        let layout_format = bytes[0];
+        let layout_version = bytes[1];
+        let dims = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        let base_type = bytes[4];
+        let reserved = &bytes[5..8];
+        let element_size = if scale == 0 { 4usize } else { 2usize };
+        let expected_len = VECTOR_HEADER_SIZE + dims * element_size;
+        if layout_format != VECTOR_LAYOUT_FORMAT_V1
+            || layout_version != VECTOR_LAYOUT_VERSION_V1
+            || dims == 0
+            || base_type != scale
+            || reserved != [0, 0, 0]
+            || bytes.len() != expected_len
+            || bytes.len() != usize::from(max_len)
+        {
+            return Err(rpc_error(format!(
+                "Invalid VECTOR header/payload: format=0x{layout_format:02x}, \
+                 version=0x{layout_version:02x}, dims={dims}, base_type=0x{base_type:02x} \
+                 (expected 0x{scale:02x}), len={} (expected {expected_len}, max_len={max_len}) \
+                 (MS-TDS 2.2.5.5.7)",
+                bytes.len()
+            )));
+        }
     }
     Ok(rest)
 }
@@ -658,22 +749,27 @@ fn skip_udt_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
     skip_plp_bytes(rest)
 }
 
-/// Validates a `TVPTYPE` (`0xF3`) RPC parameter's three-part name, column
-/// metadata (`TVP_NOMETADATA` `0xFFFF` for NULL TVPs or `1..=1024` columns),
-/// optional metadata tokens (`TVP_ORDER_UNIQUE` `0x10`, `TVP_COLUMN_DEFAULT`
-/// `0x12`, terminated by `0x00`), and `TVP_ROW` (`0x01`) rows terminated by
-/// `0x00` (`MS-TDS 2.2.5.5.3`).
+/// Validates a `TVPTYPE` (`0xF3`) RPC parameter's three-part name (all three
+/// parts may be empty when stored-procedure metadata supplies the table type),
+/// column metadata (`TVP_NOMETADATA` `0xFFFF` for NULL TVPs or `1..=1024`
+/// columns with `fDefault` `0x0200` column flags), optional metadata tokens
+/// (`TVP_ORDER_UNIQUE` `0x10`, `TVP_COLUMN_ORDERING` `0x11`, terminated by
+/// `0x00`), and `TVP_ROW` (`0x01`) rows terminated by `0x00`
+/// (`MS-TDS 2.2.5.5.3` / `2.2.5.5.3.2`).
 fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
     const TVP_END_TOKEN: u8 = 0x00;
     const TVP_ROW_TOKEN: u8 = 0x01;
     const TVP_ORDER_UNIQUE_TOKEN: u8 = 0x10;
-    const TVP_COLUMN_DEFAULT_TOKEN: u8 = 0x12;
+    const TVP_COLUMN_ORDERING_TOKEN: u8 = 0x11;
     const TVP_NOMETADATA_TOKEN: u16 = 0xFFFF;
+    const TVP_FLAG_DEFAULT: u16 = 0x0200;
     const MAX_TVP_COLUMNS: usize = 1024;
 
+    // MS-TDS 2.2.5.5.3: DbName, OwningSchema, and TypeName are B_VARCHAR and
+    // may all be empty when a stored procedure supplies the TVP metadata.
     let rest = read_b_varchar(rest)?;
     let rest = read_b_varchar(rest)?;
-    let rest = read_non_empty_b_varchar(rest, "TVP type_name")?;
+    let rest = read_b_varchar(rest)?;
     let &[c0, c1, ref after_count @ ..] = rest else {
         return Err(rpc_error("Truncated TVP column count"));
     };
@@ -694,12 +790,14 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         )));
     }
     let mut cols = Vec::with_capacity(col_count);
+    let mut defaulted = Vec::with_capacity(col_count);
     for _ in 0..col_count {
         let head = rest
             .get(..7)
             .ok_or_else(|| rpc_error("Truncated TVP column descriptor"))?;
+        let flags = u16::from_le_bytes([head[4], head[5]]);
         let col_type = head[6];
-        if matches!(col_type, IMAGE | TEXT | NTEXT | TVP | UDT) {
+        if matches!(col_type, NULLTYPE | IMAGE | TEXT | NTEXT | TVP | UDT) {
             return Err(rpc_error(format!(
                 "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3)"
             )));
@@ -707,9 +805,12 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         let (spec, after_type) = parse_type_spec(col_type, &rest[7..])?;
         rest = read_b_varchar(after_type)?;
         cols.push(spec);
+        defaulted.push(flags & TVP_FLAG_DEFAULT != 0);
     }
 
-    let mut defaulted = vec![false; col_count];
+    let mut seen_order_unique = false;
+    let mut seen_column_ordering = false;
+    let mut row_order: Vec<usize> = (0..col_count).collect();
     loop {
         let (&tok, after_tok) = rest
             .split_first()
@@ -718,6 +819,12 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         match tok {
             TVP_END_TOKEN => break,
             TVP_ORDER_UNIQUE_TOKEN => {
+                if seen_order_unique {
+                    return Err(rpc_error(
+                        "Duplicate TVP_ORDER_UNIQUE token (MS-TDS 2.2.5.5.3.2)",
+                    ));
+                }
+                seen_order_unique = true;
                 let &[n0, n1, ref after_cnt @ ..] = rest else {
                     return Err(rpc_error("Truncated TVP_ORDER_UNIQUE count"));
                 };
@@ -729,7 +836,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                 }
                 rest = after_cnt;
                 for _ in 0..count {
-                    let &[o0, o1, _flags, ref next @ ..] = rest else {
+                    let &[o0, o1, order_flags, ref next @ ..] = rest else {
                         return Err(rpc_error("Truncated TVP_ORDER_UNIQUE entry"));
                     };
                     let ord = usize::from(u16::from_le_bytes([o0, o1]));
@@ -738,31 +845,60 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                             "Invalid TVP_ORDER_UNIQUE column ordinal {ord}"
                         )));
                     }
+                    if defaulted[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "TVP_ORDER_UNIQUE ordinal {ord} references a defaulted column \
+                             (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    // MS-TDS 2.2.5.5.3.2: only bits 0..3 are defined; 0x00 and
+                    // (fOrderAsc | fOrderDesc) are invalid flag combinations.
+                    if order_flags == 0 || order_flags & !0x07 != 0 || order_flags & 0x03 == 0x03 {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_ORDER_UNIQUE flags 0x{order_flags:02x} (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
                     rest = next;
                 }
             }
-            TVP_COLUMN_DEFAULT_TOKEN => {
+            TVP_COLUMN_ORDERING_TOKEN => {
+                if seen_column_ordering {
+                    return Err(rpc_error(
+                        "Duplicate TVP_COLUMN_ORDERING token (MS-TDS 2.2.5.5.3.2)",
+                    ));
+                }
+                seen_column_ordering = true;
                 let &[n0, n1, ref after_cnt @ ..] = rest else {
-                    return Err(rpc_error("Truncated TVP_COLUMN_DEFAULT count"));
+                    return Err(rpc_error("Truncated TVP_COLUMN_ORDERING count"));
                 };
                 let count = usize::from(u16::from_le_bytes([n0, n1]));
-                if count == 0 || count > col_count {
+                if count != col_count {
                     return Err(rpc_error(format!(
-                        "Invalid TVP_COLUMN_DEFAULT count {count} for {col_count} columns"
+                        "TVP_COLUMN_ORDERING count {count} must match column count {col_count} \
+                         (MS-TDS 2.2.5.5.3.2)"
                     )));
                 }
                 rest = after_cnt;
+                let mut seen_ord = vec![false; col_count];
+                row_order.clear();
                 for _ in 0..count {
                     let &[o0, o1, ref next @ ..] = rest else {
-                        return Err(rpc_error("Truncated TVP_COLUMN_DEFAULT entry"));
+                        return Err(rpc_error("Truncated TVP_COLUMN_ORDERING entry"));
                     };
                     let ord = usize::from(u16::from_le_bytes([o0, o1]));
                     if ord == 0 || ord > col_count {
                         return Err(rpc_error(format!(
-                            "Invalid TVP_COLUMN_DEFAULT column ordinal {ord}"
+                            "Invalid TVP_COLUMN_ORDERING column ordinal {ord}"
                         )));
                     }
-                    defaulted[ord - 1] = true;
+                    if seen_ord[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "Duplicate TVP_COLUMN_ORDERING column ordinal {ord} \
+                             (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    seen_ord[ord - 1] = true;
+                    row_order.push(ord - 1);
                     rest = next;
                 }
             }
@@ -782,9 +918,9 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         match tok {
             TVP_END_TOKEN => break,
             TVP_ROW_TOKEN => {
-                for (idx, &spec) in cols.iter().enumerate() {
+                for &idx in &row_order {
                     if !defaulted[idx] {
-                        rest = read_typed_value(spec, rest, false)?.1;
+                        rest = read_typed_value(cols[idx], rest, false)?.1;
                     }
                 }
             }
@@ -907,9 +1043,9 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 return Err(rpc_error("Truncated SQL_VARIANT max length"));
             };
             let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
-            if max_len == 0 || max_len > 8009 {
+            if max_len == 0 || max_len > 8016 {
                 return Err(rpc_error(format!(
-                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8009)"
+                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8016)"
                 )));
             }
             Ok((TdsTypeSpec::UnsupportedSsVariant(max_len), next))
@@ -919,12 +1055,24 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 return Err(rpc_error("Truncated VECTOR type metadata"));
             };
             let max_len = u16::from_le_bytes([l0, l1]);
-            if max_len < 8 || !matches!(scale, 0 | 1) {
+            let element_size = match scale {
+                0 => 4u16,
+                1 => 2u16,
+                _ => {
+                    return Err(rpc_error(format!(
+                        "Invalid VECTOR base type scale {scale} (expected 0 or 1)"
+                    )));
+                }
+            };
+            if max_len > MAX_BOUNDED_STRING_BYTES
+                || max_len < 8 + element_size
+                || !(max_len - 8).is_multiple_of(element_size)
+            {
                 return Err(rpc_error(format!(
                     "Invalid VECTOR metadata: max_len={max_len}, scale={scale}"
                 )));
             }
-            Ok((TdsTypeSpec::UnsupportedVector(max_len), next))
+            Ok((TdsTypeSpec::UnsupportedVector { max_len, scale }, next))
         }
         IMAGE | TEXT | NTEXT => {
             let &[b0, b1, b2, b3, ref after_len @ ..] = rest else {
@@ -1043,9 +1191,10 @@ fn read_typed_value(
         TdsTypeSpec::UnsupportedSsVariant(max_len) => {
             Ok((RpcParamValue::Other, skip_ssvariant_value(max_len, data)?))
         }
-        TdsTypeSpec::UnsupportedVector(max_len) => {
-            Ok((RpcParamValue::Other, skip_vector_value(max_len, data)?))
-        }
+        TdsTypeSpec::UnsupportedVector { max_len, scale } => Ok((
+            RpcParamValue::Other,
+            skip_vector_value(max_len, scale, data)?,
+        )),
         TdsTypeSpec::UnsupportedBcpLob { max_len, .. } => {
             Ok((RpcParamValue::Other, skip_bcp_lob_value(max_len, data)?))
         }
@@ -2515,10 +2664,32 @@ mod tests {
             ),
             ("truncated SSVARIANT (00 00 62)", vec![0, 0, 0x62, 0x49]),
             (
+                "SSVARIANT INT4 missing 4-byte value (02 00 00 00 38 00)",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0x02, 0, 0, 0, 0x38, 0x00],
+            ),
+            (
                 "SSVARIANT value length exceeds max_len",
                 vec![0, 0, 0x62, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ),
             ("truncated VECTOR (00 00 F5)", vec![0, 0, 0xF5, 20]),
+            (
+                "VECTOR 8-byte all-zero payload (missing A9 01 header and elements)",
+                vec![0, 0, 0xF5, 20, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "VECTOR valid header but truncated element stream (dims=3 with 8 bytes)",
+                vec![
+                    0, 0, 0xF5, 20, 0, 0, 16, 0, 0xA9, 0x01, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0,
+                ],
+            ),
+            (
+                "TVP undefined optional metadata token 0x12",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x12, 1,
+                    0, 1, 0, 0x00, 0x00,
+                ],
+            ),
             (
                 "valid UDT followed by truncated parameter",
                 vec![
@@ -2543,9 +2714,16 @@ mod tests {
         // UnsupportedByMock rather than a client protocol violation.
         for (case, expected_hex, param) in [
             (
-                "SSVARIANTTYPE (0x62)",
+                "SSVARIANTTYPE (0x62) NULL",
                 "0x62",
                 vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid INT4",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 6, 0, 0, 0, 0x38, 0, 42, 0, 0, 0,
+                ],
             ),
             (
                 "UDTTYPE (0xF0)",
@@ -2555,14 +2733,55 @@ mod tests {
                 ],
             ),
             (
-                "TVPTYPE (0xF3)",
+                "TVPTYPE (0xF3) NULL named",
                 "0xf3",
                 vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
-                "VECTORTYPE (0xF5)",
+                "TVPTYPE (0xF3) NULL with three empty name parts",
+                "0xf3",
+                vec![0, 0, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVPTYPE (0xF3) single defaulted column (fDefault=0x0200) omits row cell",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x02, 0x38,
+                    0,    // UserType=0, Flags=NULLABLE|fDefault, INT4, ColName=""
+                    0x00, // end optional metadata
+                    0x01, // TVP_ROW (cell omitted because col 1 has fDefault)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) TVP_COLUMN_ORDERING (0x11) reorders (INT4, NVARCHAR) as [2, 1]",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    2, 0, // col_count = 2
+                    0, 0, 0, 0, 0x01, 0x00, 0x38, 0, // col 1: INT4 (4B)
+                    0, 0, 0, 0, 0x01, 0x00, 0xE7, 10, 0, 0x09, 0x04, 0xD0, 0x00, 0x34,
+                    0, // col 2: NVARCHAR(5)
+                    0x11, 2, 0, 2, 0, 1, 0,    // TVP_COLUMN_ORDERING: [2, 1]
+                    0x00, // end optional metadata
+                    0x01, 2, 0, b'a', 0, 42, 0, 0, 0,    // TVP_ROW: NVARCHAR("a") then INT4(42)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "VECTORTYPE (0xF5) NULL",
                 "0xf5",
                 vec![0, 0, 0xF5, 20, 0, 0, 0xFF, 0xFF],
+            ),
+            (
+                "VECTORTYPE (0xF5) valid 3-dim float32",
+                "0xf5",
+                vec![
+                    0, 0, 0xF5, 20, 0, 0, 20, 0, 0xA9, 0x01, 3, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3F, 0,
+                    0, 0x00, 0x40, 0, 0, 0x40, 0x40,
+                ],
             ),
         ] {
             let mut body_params = null_int_param("", 0x01);
@@ -2577,6 +2796,18 @@ mod tests {
                 "{case}: expected ProtocolError::UnsupportedByMock({expected_hex}), got {err:?}"
             );
         }
+
+        // Named stored procedure with a NULL TVP whose three name parts are all
+        // empty (MS-TDS 2.2.5.5.3) must return UnsupportedByMock, not Protocol.
+        let named_empty_tvp =
+            named_rpc_body("dbo.proc1", &[0, 0, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00]);
+        assert!(
+            matches!(
+                plans.answer(&named_empty_tvp, &registry),
+                Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains("0xf3")
+            ),
+            "named-procedure NULL TVP with three empty name parts must return UnsupportedByMock"
+        );
 
         // Malformed INTN widths/lengths in @handle reject with Err even when a
         // valid registered @stmt follows.

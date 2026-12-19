@@ -5266,7 +5266,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 25] = [
+    let malformed: [(&str, Vec<u8>); 27] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5375,6 +5375,20 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         (
             "truncated BulkLoad IMAGE TableName",
             vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 10, 0, 0, 0, 1],
+        ),
+        (
+            "BulkLoad SSVARIANT INT4 missing 4-byte value (02 00 00 00 38 00)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 2, 0, 0,
+                0, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad VECTOR 8-byte all-zero payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
         ),
     ];
 
