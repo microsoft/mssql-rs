@@ -35,24 +35,29 @@ echo "==================================="
 echo "Python Test Runner for mssql-py-core"
 echo "==================================="
 
+# Create virtual environment if it doesn't exist
+if [ ! -d "$VENV_DIR" ]; then
+    if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+        echo "Error: Python 3.11+ is required on PATH to create $VENV_DIR." >&2
+        exit 1
+    fi
+    echo "Creating Python virtual environment at $VENV_DIR..."
+    python3 -m venv "$VENV_DIR"
+    echo "Virtual environment created."
+fi
+
+if [ ! -f "$VENV_DIR/bin/activate" ] || ! "$VENV_DIR/bin/python" -I -c \
+    'import pip, sys; sys.exit(sys.version_info < (3, 11) or sys.prefix == sys.base_prefix)'; then
+    echo "Error: $VENV_DIR requires Python 3.11+ with pip in the virtual environment." >&2
+    echo "Move it aside or set PYCORE_TEST_VENV_DIR to a fresh path, then rerun with Python 3.11+ on PATH." >&2
+    exit 1
+fi
+
 # Generate mock TDS server certificates if they don't exist
 CERT_DIR="$PROJECT_ROOT/tests/test_certificates"
 if [ ! -f "$CERT_DIR/valid_cert.pem" ] || [ ! -f "$CERT_DIR/key.pem" ]; then
     echo "Generating mock TDS server certificates..."
     bash "$PROJECT_ROOT/scripts/generate_mock_tds_server_certs.sh"
-fi
-
-# Check if Python is available
-if ! command -v python3 &> /dev/null; then
-    echo "Error: Python 3 is not installed"
-    exit 1
-fi
-
-# Create virtual environment if it doesn't exist
-if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating Python virtual environment at $VENV_DIR..."
-    python3 -m venv "$VENV_DIR"
-    echo "Virtual environment created."
 fi
 
 # Activate virtual environment

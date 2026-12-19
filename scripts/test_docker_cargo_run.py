@@ -8,7 +8,9 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import uuid
+import venv
 from pathlib import Path
 
 import pytest
@@ -334,6 +336,43 @@ esac
         assert library_path.endswith(b"/managed python/lib:/existing/lib")
         assert argument == b"one argument"
         assert trailing == b""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The Python test runner uses a POSIX virtual environment")
+@pytest.mark.parametrize("with_pip", [False, True])
+def test_python_test_runner_checks_reused_venv(tmp_path, with_pip):
+    script = tmp_path / "dev" / "test-python.sh"
+    script.parent.mkdir()
+    script.write_bytes((_ROOT / "dev" / "test-python.sh").read_bytes())
+    certs = tmp_path / "tests" / "test_certificates"
+    certs.mkdir(parents=True)
+    for name in ("valid_cert.pem", "key.pem"):
+        (certs / name).touch()
+    env_dir = tmp_path / "existing venv"
+    venv.create(env_dir, with_pip=with_pip)
+    (env_dir / "keep").touch()
+    calls = tmp_path / "calls"
+    pip = env_dir / "bin" / "pip"
+    pip.write_text('#!/bin/bash\nprintf "%s\\0" "$@" > "$PYCORE_TEST_VENV_DIR/../calls"\nexit 73\n')
+    pip.chmod(0o755)
+    env = {**os.environ, "PYCORE_TEST_VENV_DIR": str(env_dir), "PYTHONNOUSERSITE": "1"}
+    supported = with_pip and sys.version_info >= (3, 11)
+
+    for _ in range(2):
+        result = subprocess.run(
+            [_BASH, str(script), "--skip-integration"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert (env_dir / "keep").is_file()
+        if supported:
+            assert result.returncode == 73, result.stdout + result.stderr
+            assert calls.read_bytes() == b"install\0--upgrade\0pip\0-q\0"
+            calls.unlink()
+        else:
+            assert result.returncode == 1, result.stdout + result.stderr
+            assert "requires Python 3.11+ with pip" in result.stderr
+            assert str(env_dir) in result.stderr
+            assert not calls.exists()
 
 
 def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(run_wrapper):

@@ -321,13 +321,16 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 
 ## Where Reviews Have Failed to Look
 
-- **Base image upgrades:** Does the new distro and architecture still provide every package from its configured feeds? Build the real prerequisite layers without private credentials and run the installed tools; a Dockerfile syntax check cannot catch a missing package.
-
-- **Language minimum changes:** Which interpreter does each CI consumer actually launch inside its published image? Trace native builds, lint, opt-in suites, and test virtual environments, not just wheel tags or dev images. Check whether nested shell setup can put an older Python back on `PATH`, and smoke-test the published image.
-
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Does a base image upgrade still provide every prerequisite on each architecture?**
+  Build the real prerequisite layers without private credentials and run the installed tools;
+  a Dockerfile syntax check cannot catch a missing package.
+- **Which interpreter does each consumer actually launch after a language minimum changes?**
+  Trace native builds, lint, opt-in suites, and nested `PATH` changes in the published image.
+  Exercise both fresh and reused local environments: reject an old interpreter or missing
+  runtime package before setup mutates the environment, and verify a healthy environment still works.
 - **A stricter shared fixture can invalidate existing success cases.** Which consumers still
   depend on the removed alias or capability? Check ignored end-to-end tests selected by CI
   as well as new isolated tests; require positive cases using the retained fixture and
