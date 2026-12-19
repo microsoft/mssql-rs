@@ -215,6 +215,7 @@ def wrapper_steps(value):
 @pytest.mark.parametrize(
     ("name", "command"),
     [
+        ("Run Clippy", "containerized-clippy.sh"),
         ("Run Rust unit tests (mssql-py-core)", "containerized-pycore-rust-test.sh"),
         ("Run SQL-auth pool-key contracts (mssql-py-core)", "containerized-pycore-rust-test.sh --pool-key-only"),
         ("Test Python bindings (mssql-py-core)", "containerized-python-test.sh --coverage"),
@@ -235,6 +236,57 @@ def test_linux_python_builds_select_the_managed_runtime(run_wrapper, name, comma
     else:
         expected[0] = "/workspace/.pipeline/scripts/" + expected[0]
     assert args[-len(expected) - 2:] == ["bash", launcher, *expected]
+
+
+def test_longhaul_uses_ci_python_for_both_suites(run_wrapper, tmp_path):
+    template = load_template("test-longhaul-template.yml")
+    step = next(step for step in template["steps"] if step.get("displayName") == "Run Long-Haul BCP Test")
+    gate = "${{ if eq(parameters.includeInfraStages, true) }}"
+    stages = load_template("validation-stages.yml")["stages"]
+    stage = next(item for group in stages for item in group.get(gate, []) if item.get("stage") == "LongHaul")
+    callers = [
+        entry["parameters"] for job in stage["jobs"] for entry in job["steps"]
+        if entry.get("template") == "test-longhaul-template.yml"
+    ]
+    assert sorted(params["testSelector"] for params in callers) == [
+        '-m "longhaul" -k "arrow"', '-m "longhaul" -k "not arrow"'
+    ]
+
+    for params in callers:
+        script = step["script"].replace("$(SQL_PASSWORD)", "")
+        for name, value in params.items():
+            script = script.replace("${{ parameters." + name + " }}", str(value))
+        result, args, _ = run_wrapper({}, script)
+        assert result.returncode == 0, result.stderr
+        assert args[-5:-1] == [
+            "bash", "/workspace/.pipeline/scripts/run-with-ci-python.sh", "bash", "-c"
+        ]
+        assert (
+            f'pytest tests/ -v {params["testSelector"]} --ignore=tests/mssql_python '
+            f'--junitxml={params["resultsFile"]}'
+        ) in args[-1]
+
+    for file, body in {
+        "bin/update-ca-certificates": "exit 0",
+        "bin/python3": 'printf "%s\\0" "$@" > "$HOME/venv-args"; exit 73',
+        "system/python3": "exit 74",
+        "home/.cargo/env": "",
+    }.items():
+        path = tmp_path / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+    (tmp_path / "mssql-py-core").mkdir()
+    (tmp_path / "longhaul.sh").write_text(
+        'chmod +x bin/* system/python3; export HOME="$PWD/home" PATH="$PWD/bin:$PWD/system:$PATH"\n'
+        + args[-1].replace("/usr/local/bin", "$PWD/system").replace("/workspace", "$PWD"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./longhaul.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 73, result.stdout + result.stderr
+    assert (tmp_path / "home" / "venv-args").read_bytes() == b"-m\0venv\0/tmp/longhaul-venv\0"
 
 
 @pytest.mark.parametrize("install_exit", [0, 7])
