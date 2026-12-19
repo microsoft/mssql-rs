@@ -327,6 +327,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **Non-PR tool setup can escape green PR validation.** Would reverting only the runner
+  image leave tool setup broken but PR checks green? Require a wiring test that derives the
+  expected tool architecture from the selected image, checks task passthrough and unchanged
+  defaults, and fails when the image or tool input changes alone.
 - **A stricter shared fixture can invalidate existing success cases.** Which consumers still
   depend on the removed alias or capability? Check ignored end-to-end tests selected by CI
   as well as new isolated tests; require positive cases using the retained fixture and
