@@ -426,16 +426,16 @@ pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an
 /// RPC request that matched no specific registration.
 ///
-/// RPC responses are matched by finding the longest registered (upper-cased)
-/// query text inside the request body via
-/// [`QueryRegistry::find_by_contained_utf16_text`], which works for
-/// `sp_prepexec`-style calls that carry caller-controlled uppercase SQL. It
-/// cannot address a call whose wire text the test does not choose — a catalog
-/// procedure, `sp_datatype_info` or `sp_describe_undeclared_parameters` —
-/// because the driver sends those proc names in lower case. This key delays
-/// those instead, so a test can prove `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC
-/// itself rather than only the steps around it. Like [`TM_BEGIN_DELAY_KEY`],
-/// only its [`QueryResponse::delay`] is consulted.
+/// Statement-carrying system RPCs (`sp_executesql`, `sp_prepare`,
+/// `sp_prepexec`) parse their `@stmt` parameter and match it case-insensitively
+/// and exact; other named RPCs fall back to
+/// [`QueryRegistry::find_by_contained_utf16_text`].
+/// Calls whose procedure name no registration matches — such as a catalog
+/// procedure, `sp_datatype_info`, `sp_describe_undeclared_parameters`, or
+/// `sp_unprepare` — are delayed by this key instead, so a test can prove
+/// `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the steps
+/// around it. Like [`TM_BEGIN_DELAY_KEY`], only its [`QueryResponse::delay`]
+/// is consulted.
 pub const RPC_DELAY_KEY: &str = "__MOCK_TDS_RPC_DELAY__";
 
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to a
@@ -523,6 +523,7 @@ impl QueryRegistry {
     /// tokens set by [`register_with_trailing_info`](Self::register_with_trailing_info):
     /// leaving those behind would pair a new response with the old warnings.
     /// It also clears what [`close_connection_after`](Self::close_connection_after),
+    /// [`fin_session_after`](Self::fin_session_after),
     /// [`set_database_change`](Self::set_database_change),
     /// [`set_language_change`](Self::set_language_change) and
     /// [`set_update_count`](Self::set_update_count) set for `query`, so call
@@ -559,15 +560,12 @@ impl QueryRegistry {
     /// `FIN`, and one also given
     /// [`close_connection_after`](Self::close_connection_after) closes the
     /// connection instead, with no `FIN` first. Applies to SQL batches.
-    // Promoted to `pub` once W0-4 wires `MockTdsServer` SMP connections (Part of #953).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn fin_session_after(&mut self, query: impl Into<String>) {
+    pub fn fin_session_after(&mut self, query: impl Into<String>) {
         self.fin_queries.insert(query.into().to_uppercase());
     }
 
     /// Whether the session that ran `query` is closed after its response.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn fins_session_after(&self, query: &str) -> bool {
+    pub fn fins_session_after(&self, query: &str) -> bool {
         self.fin_queries.contains(&query.to_uppercase())
     }
 
@@ -672,7 +670,8 @@ impl QueryRegistry {
     }
 
     /// Acknowledge RESETCONNECTION requests. On by default, matching MS-TDS
-    /// 2.2.3.1.2; set `false` to model a server that omits the acknowledgement.
+    /// 2.2.3.1.2; set `false` (or [`crate::smp::SmpMockConfig::omit_reset_connection_ack`])
+    /// to model a server that omits the acknowledgement.
     pub fn set_reset_connection_ack(&mut self, enabled: bool) {
         self.reset_connection_ack = enabled;
     }
@@ -811,10 +810,10 @@ impl QueryRegistry {
     /// UTF-16LE, matching the wire encoding of an RPC string parameter —
     /// anywhere inside `haystack`.
     ///
-    /// Used to match `sp_prepexec` / `sp_execute` RPC requests (whose `@stmt`
-    /// / declared SQL text carries the query verbatim) without needing a full
-    /// RPC parameter parser: the mock server only needs to recognize a
-    /// specific, test-registered statement, not decode arbitrary parameters.
+    /// Used as a fallback for named RPCs that do not carry a parsed `@stmt`
+    /// parameter (such as a substring-matched catalog call); implemented
+    /// statement-carrying system procedures (`sp_executesql`, `sp_prepare`,
+    /// `sp_prepexec`) parse `@stmt` and match it exact via [`get`](Self::get).
     ///
     /// The comparison is byte-exact against the *uppercased* registered
     /// query (matching `register`'s case-insensitive key), so callers using

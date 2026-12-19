@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 //! Prepared execution and statement lookup over RPC (MS-TDS 2.2.6.6):
-//! `sp_prepexec` prepares a registered query under a handle that `sp_execute`
-//! runs and `sp_unprepare` frees, and statement-carrying system procedures
-//! parse their `@stmt` parameter for an exact lookup.
+//! `sp_prepare` and `sp_prepexec` prepare a registered query under a handle
+//! that `sp_execute` runs and `sp_unprepare` frees, and `sp_executesql`
+//! parses its `@stmt` parameter for an exact lookup.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -13,8 +13,8 @@ use bytes::BytesMut;
 
 use crate::protocol::{
     INTN, MAX_BOUNDED_STRING_BYTES, PacketType, ProtocolError, build_done_response,
-    build_procedure_done_response, build_procedure_error_done_response, build_procedure_results,
-    check_request_body,
+    build_procedure_done_response, build_procedure_error_done_response,
+    build_procedure_prepare_response, build_procedure_results, check_request_body,
 };
 use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
 
@@ -36,10 +36,10 @@ const SP_CURSORFETCH: u16 = 7;
 const SP_CURSOROPTION: u16 = 8;
 /// `sp_cursorclose`'s `ProcID`.
 const SP_CURSORCLOSE: u16 = 9;
-/// `sp_executesql`'s `ProcID`.
-const SP_EXECUTESQL: u16 = 10;
-/// `sp_prepare`'s `ProcID`.
-const SP_PREPARE: u16 = 11;
+/// `sp_executesql`'s `ProcID` (MS-TDS 2.2.6.6).
+pub const SP_EXECUTESQL: u16 = 10;
+/// `sp_prepare`'s `ProcID` (MS-TDS 2.2.6.6).
+pub const SP_PREPARE: u16 = 11;
 /// `sp_execute`'s `ProcID` (MS-TDS 2.2.6.6).
 pub const SP_EXECUTE: u16 = 12;
 /// `sp_prepexec`'s `ProcID`.
@@ -184,6 +184,7 @@ struct ParsedParam<'a> {
     value: RpcParamValue,
     is_by_ref: bool,
     is_default: bool,
+    unsupported: Option<String>,
     raw: &'a [u8],
     rest: &'a [u8],
 }
@@ -261,21 +262,10 @@ fn system_proc_id(name: &str) -> Option<u16> {
     }
 }
 
-/// Parses and validates `ALL_HEADERS` (MS-TDS 2.2.5.3), `NameLenProcID`, and
-/// `OptionFlags` of an `RPCRequest` (MS-TDS 2.2.6.6). Recognized system stored
-/// procedure names normalize to `RpcTarget::ProcId` while preserving the
-/// remaining `ParameterData` bytes.
-fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
-    // Validate ALL_HEADERS TotalLength, enclosed header types/lengths/bounds,
-    // duplicate counts, and required TransactionDescriptor (MS-TDS 2.2.5.3).
-    let header_check = check_request_body(PacketType::RpcRequest, body, 0x7400_0004);
-    if let Some(breach) = header_check.breaches.into_iter().next() {
-        return Err(rpc_error(format!("Invalid RPC ALL_HEADERS: {breach}")));
-    }
-    let headers_len_bytes: [u8; 4] = body[..4].try_into().unwrap();
-    let headers_len = usize::try_from(u32::from_le_bytes(headers_len_bytes))
-        .map_err(|_| rpc_error("RPC ALL_HEADERS length overflows usize"))?;
-    let after_headers = &body[headers_len..];
+/// Parses `NameLenProcID` and `OptionFlags` of one `RPCReqBatch`
+/// (`MS-TDS 2.2.6.6`), normalizing recognized system stored procedure names to
+/// `RpcTarget::ProcId`.
+fn parse_rpc_call_after_headers(after_headers: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
     let name_len_bytes: [u8; 2] = after_headers
         .get(..2)
         .ok_or_else(|| rpc_error("Truncated RPC NameLenProcID"))?
@@ -320,14 +310,29 @@ fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
     }
 }
 
-/// Positional index of `@stmt` for each statement-carrying system `ProcID`
-/// (MS-TDS 2.2.6.6).
+/// Parses and validates `ALL_HEADERS` (MS-TDS 2.2.5.3), `NameLenProcID`, and
+/// `OptionFlags` of an `RPCRequest` (MS-TDS 2.2.6.6). Recognized system stored
+/// procedure names normalize to `RpcTarget::ProcId` while preserving the
+/// remaining `ParameterData` bytes.
+fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
+    // Validate ALL_HEADERS TotalLength, enclosed header types/lengths/bounds,
+    // duplicate counts, and required TransactionDescriptor (MS-TDS 2.2.5.3).
+    let header_check = check_request_body(PacketType::RpcRequest, body, 0x7400_0004);
+    if let Some(breach) = header_check.breaches.into_iter().next() {
+        return Err(rpc_error(format!("Invalid RPC ALL_HEADERS: {breach}")));
+    }
+    let headers_len_bytes: [u8; 4] = body[..4].try_into().unwrap();
+    let headers_len = usize::try_from(u32::from_le_bytes(headers_len_bytes))
+        .map_err(|_| rpc_error("RPC ALL_HEADERS length overflows usize"))?;
+    parse_rpc_call_after_headers(&body[headers_len..])
+}
+
+/// Positional index of `@stmt` for each implemented statement-carrying system
+/// `ProcID` (MS-TDS 2.2.6.6).
 fn statement_param_index(proc_id: u16) -> Option<usize> {
     match proc_id {
         SP_EXECUTESQL => Some(0),
-        SP_CURSOROPEN => Some(1),
-        SP_PREPARE | SP_PREPEXEC | SP_CURSORPREPARE => Some(2),
-        SP_CURSORPREPEXEC => Some(3),
+        SP_PREPARE | SP_PREPEXEC => Some(2),
         _ => None,
     }
 }
@@ -479,6 +484,44 @@ fn read_b_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .ok_or_else(|| rpc_error("Truncated B_VARCHAR payload"))
 }
 
+fn read_non_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, _) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len == 0 {
+        return Err(rpc_error(format!("{field} must not be empty")));
+    }
+    read_b_varchar(data)
+}
+
+fn read_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, rest) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len != 0 {
+        return Err(rpc_error(format!(
+            "{field} must be zero-length, got {char_len} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+        )));
+    }
+    Ok(rest)
+}
+
+fn read_bounded_b_varchar<'a>(
+    data: &'a [u8],
+    max_chars: u8,
+    field: &str,
+) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, _) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len > max_chars {
+        return Err(rpc_error(format!(
+            "{field} length {char_len} exceeds maximum {max_chars} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+        )));
+    }
+    read_b_varchar(data)
+}
+
 fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
     let len_bytes: [u8; 2] = data
         .get(..2)
@@ -491,10 +534,10 @@ fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .ok_or_else(|| rpc_error("Truncated US_VARCHAR payload"))
 }
 
-fn read_long_lob(
+fn parse_long_lob_meta(
     after_type: &[u8],
     collation_bytes: usize,
-) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+) -> Result<(u32, &[u8]), ProtocolError> {
     let max_len_bytes: [u8; 4] = after_type
         .get(..4)
         .ok_or_else(|| rpc_error("Truncated legacy LOB max length"))?
@@ -506,9 +549,13 @@ fn read_long_lob(
             "Invalid legacy LOB max length: {max_len}"
         )));
     }
-    let data = after_type
+    let rest = after_type
         .get(4 + collation_bytes..)
         .ok_or_else(|| rpc_error("Truncated legacy LOB header"))?;
+    Ok((max_len, rest))
+}
+
+fn read_long_lob_value(max_len: u32, data: &[u8]) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
     let len_bytes: [u8; 4] = data
         .get(..4)
         .ok_or_else(|| rpc_error("Truncated legacy LOB value length"))?
@@ -531,23 +578,491 @@ fn read_long_lob(
     Ok((Some(bytes), &rest[len..]))
 }
 
+fn read_long_lob(
+    after_type: &[u8],
+    collation_bytes: usize,
+) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+    let (max_len, data) = parse_long_lob_meta(after_type, collation_bytes)?;
+    read_long_lob_value(max_len, data)
+}
+
 /// Parsed `TYPE_INFO` (`MS-TDS 2.2.5.4`) shared between RPC parameters
-/// (`MS-TDS 2.2.6.6`) and `BulkLoadBCP` columns (`MS-TDS 2.2.6.8`).
+/// (`MS-TDS 2.2.6.6`), TVP columns (`MS-TDS 2.2.5.5.3.1`), and `BulkLoadBCP`
+/// columns (`MS-TDS 2.2.6.8`).
 #[derive(Clone, Copy)]
 enum TdsTypeSpec {
     Fixed(usize),
+    Bit,
+    BitN,
     Int4,
     IntN4,
     ByteLenExact(u8),
     DecimalN(u8),
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
+    LongLob { max_len: u32, unicode: bool },
+    UnsupportedSsVariant(u32),
+    UnsupportedVector { max_len: u16, scale: u8 },
+    UnsupportedBcpLob { type_id: u8, max_len: u32 },
+}
+
+impl TdsTypeSpec {
+    fn unsupported_type_id(self) -> Option<u8> {
+        match self {
+            Self::UnsupportedSsVariant(_) => Some(SSVARIANT),
+            Self::UnsupportedVector { .. } => Some(VECTOR),
+            Self::UnsupportedBcpLob { type_id, .. } => Some(type_id),
+            _ => None,
+        }
+    }
+}
+
+/// Minimum TDS `DECIMALN`/`NUMERICN` wire byte width (`1` sign byte +
+/// `4`/`8`/`12`/`16` magnitude bytes) required for `precision` (`1..=38`,
+/// `MS-TDS 2.2.5.4.2`).
+fn min_decimal_byte_len(precision: u8) -> Option<u8> {
+    match precision {
+        1..=9 => Some(5),
+        10..=19 => Some(9),
+        20..=28 => Some(13),
+        29..=38 => Some(17),
+        _ => None,
+    }
+}
+
+/// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2` / `2.2.5.5.4`):
+/// 4-byte total length (`0` = NULL; otherwise `2..=max_len` bytes starting with
+/// `base_type`, `prop_len`, base-type properties, and exact permitted base-type
+/// value bytes).
+fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let &[b0, b1, b2, b3, ref rest @ ..] = data else {
+        return Err(rpc_error("Truncated SQL_VARIANT length"));
+    };
+    let total_len = u32::from_le_bytes([b0, b1, b2, b3]);
+    if total_len == 0 {
+        return Ok(rest);
+    }
+    if total_len < 2 || total_len > max_len {
+        return Err(rpc_error(format!(
+            "Invalid SQL_VARIANT total length {total_len} for max length {max_len}"
+        )));
+    }
+    let len =
+        usize::try_from(total_len).map_err(|_| rpc_error("SQL_VARIANT length overflows usize"))?;
+    let payload = rest
+        .get(..len)
+        .ok_or_else(|| rpc_error("Truncated SQL_VARIANT value"))?;
+    let base_type = payload[0];
+    let prop_len = usize::from(payload[1]);
+    if 2 + prop_len > len {
+        return Err(rpc_error(format!(
+            "SQL_VARIANT property length {prop_len} exceeds total length {len}"
+        )));
+    }
+    let props = &payload[2..2 + prop_len];
+    let val_bytes = &payload[2 + prop_len..];
+    let data_len = val_bytes.len();
+
+    let valid = match base_type {
+        INT1 => prop_len == 0 && data_len == 1,
+        BIT => prop_len == 0 && data_len == 1 && matches!(val_bytes[0], 0x00 | 0x01),
+        INT2 => prop_len == 0 && data_len == 2,
+        INT4 | DATETIM4 | FLT4 | MONEY4 => prop_len == 0 && data_len == 4,
+        MONEY | DATETIME | FLT8 | INT8 => prop_len == 0 && data_len == 8,
+        GUID => prop_len == 0 && data_len == 16,
+        DATEN => prop_len == 0 && data_len == 3,
+        TIMEN | DATETIME2N | DATETIMEOFFSETN => {
+            if prop_len != 1 {
+                false
+            } else {
+                let time_len = match props[0] {
+                    0..=2 => Some(3usize),
+                    3..=4 => Some(4usize),
+                    5..=7 => Some(5usize),
+                    _ => None,
+                };
+                let base = match base_type {
+                    TIMEN => 0,
+                    DATETIME2N => 3,
+                    _ => 5,
+                };
+                time_len.is_some_and(|t| data_len == base + t)
+            }
+        }
+        DECIMALN | NUMERICN => {
+            prop_len == 2
+                && min_decimal_byte_len(props[0]).is_some_and(|min_len| {
+                    props[1] <= props[0]
+                        && (data_len == usize::from(min_len) || data_len == 17)
+                        && matches!(val_bytes[0], 0x00 | 0x01)
+                })
+        }
+        BIGVARBINARY | BIGBINARY => {
+            if prop_len != 2 {
+                false
+            } else {
+                let max_bytes = u16::from_le_bytes([props[0], props[1]]);
+                let fixed = base_type == BIGBINARY;
+                max_bytes <= MAX_BOUNDED_STRING_BYTES
+                    && if fixed {
+                        max_bytes > 0 && data_len == usize::from(max_bytes)
+                    } else {
+                        data_len <= usize::from(max_bytes)
+                    }
+            }
+        }
+        BIGVARCHAR | BIGCHAR | NVARCHAR | NCHAR => {
+            if prop_len != 7 {
+                false
+            } else {
+                let unicode = matches!(base_type, NVARCHAR | NCHAR);
+                let fixed = matches!(base_type, BIGCHAR | NCHAR);
+                let max_bytes = u16::from_le_bytes([props[5], props[6]]);
+                max_bytes <= MAX_BOUNDED_STRING_BYTES
+                    && (!unicode || (max_bytes.is_multiple_of(2) && data_len.is_multiple_of(2)))
+                    && if fixed {
+                        max_bytes > 0 && data_len == usize::from(max_bytes)
+                    } else {
+                        data_len <= usize::from(max_bytes)
+                    }
+            }
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(rpc_error(format!(
+            "Invalid SQL_VARIANT payload: base_type=0x{base_type:02x}, prop_len={prop_len}, \
+             data_len={data_len} (MS-TDS 2.2.5.4.2)"
+        )));
+    }
+    Ok(&rest[len..])
+}
+
+/// Validates a `VECTORTYPE` value payload (`MS-TDS 2.2.5.5.7`): `USHORTLEN`
+/// (`0xFFFF` = NULL; otherwise `max_len` bytes starting with the 8-byte header
+/// `[0xA9, 0x01, dims_lo, dims_hi, base_type, 0, 0, 0]` matching metadata
+/// `scale` and exact element byte count `8 + dims * element_size`).
+fn skip_vector_value(max_len: u16, scale: u8, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    const VECTOR_LAYOUT_FORMAT_V1: u8 = 0xA9;
+    const VECTOR_LAYOUT_VERSION_V1: u8 = 0x01;
+    const VECTOR_HEADER_SIZE: usize = 8;
+
+    let (bytes, rest) = read_ushort_bytes(max_len, data)?;
+    if let Some(bytes) = bytes {
+        if bytes.len() < VECTOR_HEADER_SIZE {
+            return Err(rpc_error(format!(
+                "Invalid VECTOR value length {} (shorter than 8-byte header, MS-TDS 2.2.5.5.7)",
+                bytes.len()
+            )));
+        }
+        let layout_format = bytes[0];
+        let layout_version = bytes[1];
+        let dims = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        let base_type = bytes[4];
+        let reserved = &bytes[5..8];
+        let element_size = if scale == 0 { 4usize } else { 2usize };
+        let expected_len = VECTOR_HEADER_SIZE + dims * element_size;
+        if layout_format != VECTOR_LAYOUT_FORMAT_V1
+            || layout_version != VECTOR_LAYOUT_VERSION_V1
+            || dims == 0
+            || base_type != scale
+            || reserved != [0, 0, 0]
+            || bytes.len() != expected_len
+            || bytes.len() != usize::from(max_len)
+        {
+            return Err(rpc_error(format!(
+                "Invalid VECTOR header/payload: format=0x{layout_format:02x}, \
+                 version=0x{layout_version:02x}, dims={dims}, base_type=0x{base_type:02x} \
+                 (expected 0x{scale:02x}), len={} (expected {expected_len}, max_len={max_len}) \
+                 (MS-TDS 2.2.5.5.7)",
+                bytes.len()
+            )));
+        }
+    }
+    Ok(rest)
+}
+
+/// Validates an `IMAGE`/`TEXT`/`NTEXT` row value in `BulkLoadBCP`
+/// (`MS-TDS 2.2.5.4.2` / `2.2.6.8`): 1-byte `TEXTPTR` length (`0` = NULL;
+/// otherwise `textptr` + 8-byte timestamp + `u32` data length + payload).
+fn skip_bcp_lob_value(type_id: u8, max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let (&textptr_len, rest) = data
+        .split_first()
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB textptr length"))?;
+    if textptr_len == 0 {
+        return Ok(rest);
+    }
+    let after_ptr = rest
+        .get(usize::from(textptr_len) + 8..)
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB textptr or timestamp"))?;
+    let &[b0, b1, b2, b3, ref val @ ..] = after_ptr else {
+        return Err(rpc_error("Truncated BulkLoad LOB data length"));
+    };
+    let data_len = u32::from_le_bytes([b0, b1, b2, b3]);
+    if data_len > max_len {
+        return Err(rpc_error(format!(
+            "BulkLoad LOB length {data_len} exceeds max length {max_len}"
+        )));
+    }
+    if type_id == NTEXT && !data_len.is_multiple_of(2) {
+        return Err(rpc_error(format!(
+            "BulkLoad NTEXT byte length {data_len} must be even (UTF-16LE)"
+        )));
+    }
+    let len =
+        usize::try_from(data_len).map_err(|_| rpc_error("BulkLoad LOB length overflows usize"))?;
+    val.get(len..)
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB payload"))
+}
+
+/// Validates a CLR `UDTTYPE` (`0xF0`) RPC parameter's `UDT_INFO` (three
+/// `B_VARCHAR` name parts with a non-empty type name) and `PLP` value
+/// (`MS-TDS 2.2.5.5.2`).
+fn skip_udt_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
+    let rest = read_b_varchar(rest)?;
+    let rest = read_b_varchar(rest)?;
+    let rest = read_non_empty_b_varchar(rest, "UDT type_name")?;
+    skip_plp_bytes(rest)
+}
+
+/// Validates a `TVPTYPE` (`0xF3`) RPC parameter's three-part name (all three
+/// parts may be empty when stored-procedure metadata supplies the table type),
+/// column metadata (`TVP_NOMETADATA` `0xFFFF` for NULL TVPs or `1..=1024`
+/// columns with `fDefault` `0x0200` column flags), optional metadata tokens
+/// (`TVP_ORDER_UNIQUE` `0x10`, `TVP_COLUMN_ORDERING` `0x11`, terminated by
+/// `0x00`), and `TVP_ROW` (`0x01`) rows terminated by `0x00`
+/// (`MS-TDS 2.2.5.5.3` / `2.2.5.5.3.2`).
+fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
+    const TVP_END_TOKEN: u8 = 0x00;
+    const TVP_ROW_TOKEN: u8 = 0x01;
+    const TVP_ORDER_UNIQUE_TOKEN: u8 = 0x10;
+    const TVP_COLUMN_ORDERING_TOKEN: u8 = 0x11;
+    const TVP_NOMETADATA_TOKEN: u16 = 0xFFFF;
+    const TVP_FLAG_DEFAULT: u16 = 0x0200;
+    const MAX_TVP_COLUMNS: usize = 1024;
+
+    // MS-TDS 2.2.5.5.3.1: DbName MUST be zero-length; OwningSchema and TypeName
+    // are limited to 128 Unicode characters and may be empty when stored-procedure
+    // metadata supplies the TVP type.
+    let rest = read_empty_b_varchar(rest, "TVP DbName")?;
+    let rest = read_bounded_b_varchar(rest, 128, "TVP OwningSchema")?;
+    let rest = read_bounded_b_varchar(rest, 128, "TVP TypeName")?;
+    let &[c0, c1, ref after_count @ ..] = rest else {
+        return Err(rpc_error("Truncated TVP column count"));
+    };
+    let mut rest = after_count;
+    let col_count = u16::from_le_bytes([c0, c1]);
+    if col_count == TVP_NOMETADATA_TOKEN {
+        let &[TVP_END_TOKEN, TVP_END_TOKEN, ref tail @ ..] = rest else {
+            return Err(rpc_error(
+                "NULL TVP must end with optional-metadata and row-set TVP_END tokens (0x00 0x00)",
+            ));
+        };
+        return Ok(tail);
+    }
+    let col_count = usize::from(col_count);
+    if col_count == 0 || col_count > MAX_TVP_COLUMNS {
+        return Err(rpc_error(format!(
+            "Invalid TVP column count {col_count} (expected 1..={MAX_TVP_COLUMNS} or 0xFFFF)"
+        )));
+    }
+    let mut cols = Vec::with_capacity(col_count);
+    let mut defaulted = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let head = rest
+            .get(..7)
+            .ok_or_else(|| rpc_error("Truncated TVP column descriptor"))?;
+        let flags = u16::from_le_bytes([head[4], head[5]]);
+        if flags & 0x0800 != 0 {
+            return Err(rpc_error(
+                "Encrypted TVP columns require negotiated column encryption (MS-TDS 2.2.7.4)",
+            ));
+        }
+        let col_type = head[6];
+        let (spec, after_type) = match col_type {
+            UDT => {
+                // MS-TDS 2.2.5.5.2 / 2.2.5.5.3.1: CLR UDT columns in RPC TVPs carry
+                // UDT_INFO_IN_RPC (DB_NAME, SCHEMA_NAME, TYPE_NAME as B_VARCHAR; parts
+                // may be empty when server TVP metadata supplies the column type) and
+                // PLP row cells. Kept out of `parse_type_spec` so BulkLoad still rejects
+                // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.8).
+                let after_db = read_b_varchar(&rest[7..])?;
+                let after_schema = read_b_varchar(after_db)?;
+                let after_name = read_b_varchar(after_schema)?;
+                (TdsTypeSpec::Plp { unicode: false }, after_name)
+            }
+            IMAGE | TEXT | NTEXT => {
+                // MS-TDS 2.2.5.5.3.3 does not prohibit IMAGE/TEXT/NTEXT in TVPs;
+                // TVP_COLMETADATA uses TYPE_INFO (4-byte max_len <= 2 GB + 5-byte
+                // collation for TEXT/NTEXT, no TableName per 2.2.5.5.3.1) and
+                // TVP_ROW uses TYPE_VARBYTE (4-byte LONGLEN / 0xFFFFFFFF NULL per
+                // 2.2.5.6), distinct from BulkLoadBCP's TableName + TEXTPTR form.
+                let collation = if col_type == IMAGE { 0 } else { 5 };
+                let (max_len, after_meta) = parse_long_lob_meta(&rest[7..], collation)?;
+                (
+                    TdsTypeSpec::LongLob {
+                        max_len,
+                        unicode: col_type == NTEXT,
+                    },
+                    after_meta,
+                )
+            }
+            // MS-TDS 2.2.5.5.3.3: TVP columns prohibit only the 17 legacy fixed /
+            // non-nullable TDS types (requiring their *N / Big* replacements),
+            // NULLTYPE (0x1F), and nested TVPTYPE (0xF3).
+            INTN | BITN | FLTN | MONEYN | DATETIMN | GUID | DATEN | TIMEN | DATETIME2N
+            | DATETIMEOFFSETN | DECIMALN | NUMERICN | BIGVARBINARY | BIGBINARY | BIGVARCHAR
+            | BIGCHAR | NVARCHAR | NCHAR | XML | JSON | SSVARIANT | VECTOR => {
+                parse_type_spec(col_type, &rest[7..])?
+            }
+            other => {
+                return Err(rpc_error(format!(
+                    "TDS type 0x{other:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
+                )));
+            }
+        };
+        // MS-TDS 2.2.5.5.3.1: ColName MUST be a zero-length string in the TVP.
+        rest = read_empty_b_varchar(after_type, "TVP ColName")?;
+        cols.push(spec);
+        defaulted.push(flags & TVP_FLAG_DEFAULT != 0);
+    }
+
+    let mut seen_order_unique = false;
+    let mut seen_column_ordering = false;
+    let mut row_order: Vec<usize> = (0..col_count).collect();
+    loop {
+        let (&tok, after_tok) = rest
+            .split_first()
+            .ok_or_else(|| rpc_error("Truncated TVP optional metadata"))?;
+        rest = after_tok;
+        match tok {
+            TVP_END_TOKEN => break,
+            TVP_ORDER_UNIQUE_TOKEN => {
+                if seen_order_unique {
+                    return Err(rpc_error(
+                        "Duplicate TVP_ORDER_UNIQUE token (MS-TDS 2.2.5.5.3.2)",
+                    ));
+                }
+                seen_order_unique = true;
+                let &[n0, n1, ref after_cnt @ ..] = rest else {
+                    return Err(rpc_error("Truncated TVP_ORDER_UNIQUE count"));
+                };
+                let count = usize::from(u16::from_le_bytes([n0, n1]));
+                if count == 0 || count > col_count {
+                    return Err(rpc_error(format!(
+                        "Invalid TVP_ORDER_UNIQUE count {count} for {col_count} columns"
+                    )));
+                }
+                rest = after_cnt;
+                let mut seen_ou = vec![false; col_count];
+                for _ in 0..count {
+                    let &[o0, o1, order_flags, ref next @ ..] = rest else {
+                        return Err(rpc_error("Truncated TVP_ORDER_UNIQUE entry"));
+                    };
+                    let ord = usize::from(u16::from_le_bytes([o0, o1]));
+                    if ord == 0 || ord > col_count {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_ORDER_UNIQUE column ordinal {ord}"
+                        )));
+                    }
+                    if seen_ou[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "Duplicate TVP_ORDER_UNIQUE column ordinal {ord} (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    seen_ou[ord - 1] = true;
+                    if defaulted[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "TVP_ORDER_UNIQUE ordinal {ord} references a defaulted column \
+                             (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    // MS-TDS 2.2.5.5.3.2: only bits 0..3 are defined; 0x00 and
+                    // (fOrderAsc | fOrderDesc) are invalid flag combinations.
+                    if order_flags == 0 || order_flags & !0x07 != 0 || order_flags & 0x03 == 0x03 {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_ORDER_UNIQUE flags 0x{order_flags:02x} (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    rest = next;
+                }
+            }
+            TVP_COLUMN_ORDERING_TOKEN => {
+                if seen_column_ordering {
+                    return Err(rpc_error(
+                        "Duplicate TVP_COLUMN_ORDERING token (MS-TDS 2.2.5.5.3.2)",
+                    ));
+                }
+                seen_column_ordering = true;
+                let &[n0, n1, ref after_cnt @ ..] = rest else {
+                    return Err(rpc_error("Truncated TVP_COLUMN_ORDERING count"));
+                };
+                let count = usize::from(u16::from_le_bytes([n0, n1]));
+                if count != col_count {
+                    return Err(rpc_error(format!(
+                        "TVP_COLUMN_ORDERING count {count} must match column count {col_count} \
+                         (MS-TDS 2.2.5.5.3.2)"
+                    )));
+                }
+                rest = after_cnt;
+                let mut seen_ord = vec![false; col_count];
+                row_order.clear();
+                for _ in 0..count {
+                    let &[o0, o1, ref next @ ..] = rest else {
+                        return Err(rpc_error("Truncated TVP_COLUMN_ORDERING entry"));
+                    };
+                    let ord = usize::from(u16::from_le_bytes([o0, o1]));
+                    if ord == 0 || ord > col_count {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_COLUMN_ORDERING column ordinal {ord}"
+                        )));
+                    }
+                    if seen_ord[ord - 1] {
+                        return Err(rpc_error(format!(
+                            "Duplicate TVP_COLUMN_ORDERING column ordinal {ord} \
+                             (MS-TDS 2.2.5.5.3.2)"
+                        )));
+                    }
+                    seen_ord[ord - 1] = true;
+                    row_order.push(ord - 1);
+                    rest = next;
+                }
+            }
+            other => {
+                return Err(rpc_error(format!(
+                    "Unknown TVP optional metadata token 0x{other:02x}"
+                )));
+            }
+        }
+    }
+
+    loop {
+        let (&tok, after_tok) = rest
+            .split_first()
+            .ok_or_else(|| rpc_error("Truncated TVP row stream"))?;
+        rest = after_tok;
+        match tok {
+            TVP_END_TOKEN => break,
+            TVP_ROW_TOKEN => {
+                for &idx in &row_order {
+                    if !defaulted[idx] {
+                        rest = read_typed_value(cols[idx], rest, false)?.1;
+                    }
+                }
+            }
+            other => {
+                return Err(rpc_error(format!("Unexpected TVP row token 0x{other:02x}")));
+            }
+        }
+    }
+    Ok(rest)
 }
 
 fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
     match type_id {
         NULLTYPE => Ok((TdsTypeSpec::Fixed(0), rest)),
-        INT1 | BIT => Ok((TdsTypeSpec::Fixed(1), rest)),
+        INT1 => Ok((TdsTypeSpec::Fixed(1), rest)),
+        BIT => Ok((TdsTypeSpec::Bit, rest)),
         INT2 => Ok((TdsTypeSpec::Fixed(2), rest)),
         INT4 => Ok((TdsTypeSpec::Int4, rest)),
         DATETIM4 | FLT4 | MONEY4 => Ok((TdsTypeSpec::Fixed(4), rest)),
@@ -569,6 +1084,8 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             }
             let spec = if type_id == INTN && max_len == 4 {
                 TdsTypeSpec::IntN4
+            } else if type_id == BITN {
+                TdsTypeSpec::BitN
             } else {
                 TdsTypeSpec::ByteLenExact(max_len)
             };
@@ -596,10 +1113,12 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             let &[max_len, precision, scale, ref next @ ..] = rest else {
                 return Err(rpc_error("Truncated DECIMALN/NUMERICN metadata"));
             };
-            if !matches!(max_len, 5 | 9 | 13 | 17)
-                || !(1..=38).contains(&precision)
-                || scale > precision
-            {
+            let Some(min_len) = min_decimal_byte_len(precision) else {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
+                )));
+            };
+            if !matches!(max_len, 5 | 9 | 13 | 17) || max_len < min_len || scale > precision {
                 return Err(rpc_error(format!(
                     "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
                 )));
@@ -648,10 +1167,74 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
         }
         // MS-TDS 2.2.5.4.2: JSONTYPE (0xF4) has no schema-present byte.
         JSON => Ok((TdsTypeSpec::Plp { unicode: false }, rest)),
-        // Spec-valid in MS-TDS 2.2.6.8 / 2.2.5.4, not yet implemented by this mock.
-        IMAGE | TEXT | NTEXT | SSVARIANT | VECTOR => Err(ProtocolError::UnsupportedByMock(
-            format!("TDS type 0x{type_id:02x} is not supported by the mock"),
-        )),
+        // Spec-valid MS-TDS 2.2.5.4 / 2.2.6.8 types whose wire framing is
+        // validated completely before classifying the request as UnsupportedByMock.
+        SSVARIANT => {
+            let &[b0, b1, b2, b3, ref next @ ..] = rest else {
+                return Err(rpc_error("Truncated SQL_VARIANT max length"));
+            };
+            let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
+            if max_len == 0 || max_len > 8009 {
+                return Err(rpc_error(format!(
+                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8009, MS-TDS 2.2.5.4.2)"
+                )));
+            }
+            Ok((TdsTypeSpec::UnsupportedSsVariant(max_len), next))
+        }
+        VECTOR => {
+            let &[l0, l1, scale, ref next @ ..] = rest else {
+                return Err(rpc_error("Truncated VECTOR type metadata"));
+            };
+            let max_len = u16::from_le_bytes([l0, l1]);
+            let element_size = match scale {
+                0 => 4u16,
+                1 => 2u16,
+                _ => {
+                    return Err(rpc_error(format!(
+                        "Invalid VECTOR base type scale {scale} (expected 0 or 1)"
+                    )));
+                }
+            };
+            if max_len > MAX_BOUNDED_STRING_BYTES
+                || max_len < 8 + element_size
+                || !(max_len - 8).is_multiple_of(element_size)
+            {
+                return Err(rpc_error(format!(
+                    "Invalid VECTOR metadata: max_len={max_len}, scale={scale}"
+                )));
+            }
+            Ok((TdsTypeSpec::UnsupportedVector { max_len, scale }, next))
+        }
+        IMAGE | TEXT | NTEXT => {
+            let &[b0, b1, b2, b3, ref after_len @ ..] = rest else {
+                return Err(rpc_error("Truncated BulkLoad LOB max length"));
+            };
+            let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
+            if max_len > MAX_LONG_LOB_BYTES {
+                return Err(rpc_error(format!(
+                    "Invalid BulkLoad LOB max length: {max_len} (MS-TDS 2.2.5.4.2)"
+                )));
+            }
+            let after_collation = if matches!(type_id, TEXT | NTEXT) {
+                after_len
+                    .get(5..)
+                    .ok_or_else(|| rpc_error("Truncated BulkLoad LOB collation"))?
+            } else {
+                after_len
+            };
+            let (&num_parts, mut next) = after_collation
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BulkLoad LOB TableName part count"))?;
+            if !(1..=4).contains(&num_parts) {
+                return Err(rpc_error(format!(
+                    "Invalid BulkLoad LOB TableName part count {num_parts}"
+                )));
+            }
+            for _ in 0..num_parts {
+                next = read_us_varchar(next)?;
+            }
+            Ok((TdsTypeSpec::UnsupportedBcpLob { type_id, max_len }, next))
+        }
         other => Err(rpc_error(format!(
             "Unsupported or invalid TDS type: 0x{other:02x}"
         ))),
@@ -669,6 +1252,40 @@ fn read_typed_value(
             data.get(n..)
                 .ok_or_else(|| rpc_error("Truncated fixed-width value"))?,
         )),
+        TdsTypeSpec::Bit => {
+            let (&val, rest) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BIT value"))?;
+            if !matches!(val, 0x00 | 0x01) {
+                return Err(rpc_error(format!(
+                    "Invalid BIT value 0x{val:02x} (expected 0x00 or 0x01, MS-TDS 2.2.5.4.1)"
+                )));
+            }
+            Ok((RpcParamValue::Other, rest))
+        }
+        TdsTypeSpec::BitN => {
+            let (&len, val) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BITN value length"))?;
+            match len {
+                0 => Ok((RpcParamValue::Other, val)),
+                1 => {
+                    let (&byte, rest) = val
+                        .split_first()
+                        .ok_or_else(|| rpc_error("Truncated BITN value"))?;
+                    if !matches!(byte, 0x00 | 0x01) {
+                        return Err(rpc_error(format!(
+                            "Invalid BITN value 0x{byte:02x} (expected 0x00 or 0x01, \
+                             MS-TDS 2.2.5.4.2)"
+                        )));
+                    }
+                    Ok((RpcParamValue::Other, rest))
+                }
+                _ => Err(rpc_error(format!(
+                    "Invalid BITN value length {len} for declared width 1"
+                ))),
+            }
+        }
         TdsTypeSpec::Int4 => {
             let bytes: [u8; 4] = data
                 .get(..4)
@@ -720,11 +1337,18 @@ fn read_typed_value(
                     "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
                 )));
             }
-            Ok((
-                RpcParamValue::Other,
-                val.get(usize::from(len)..)
-                    .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?,
-            ))
+            let bytes = val
+                .get(..usize::from(len))
+                .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?;
+            if let Some(&sign) = bytes.first()
+                && !matches!(sign, 0x00 | 0x01)
+            {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN sign byte 0x{sign:02x} (expected 0x00 or 0x01, \
+                     MS-TDS 2.2.5.4.2)"
+                )));
+            }
+            Ok((RpcParamValue::Other, &val[usize::from(len)..]))
         }
         TdsTypeSpec::UShort { max_len, unicode } => {
             if unicode {
@@ -741,6 +1365,24 @@ fn read_typed_value(
                 Ok((RpcParamValue::Other, skip_plp_bytes(data)?))
             }
         }
+        TdsTypeSpec::LongLob { max_len, unicode } => {
+            let (bytes, rest) = read_long_lob_value(max_len, data)?;
+            if unicode && let Some(bytes) = bytes {
+                validate_utf16le_alignment(bytes.len())?;
+            }
+            Ok((RpcParamValue::Other, rest))
+        }
+        TdsTypeSpec::UnsupportedSsVariant(max_len) => {
+            Ok((RpcParamValue::Other, skip_ssvariant_value(max_len, data)?))
+        }
+        TdsTypeSpec::UnsupportedVector { max_len, scale } => Ok((
+            RpcParamValue::Other,
+            skip_vector_value(max_len, scale, data)?,
+        )),
+        TdsTypeSpec::UnsupportedBcpLob { type_id, max_len } => Ok((
+            RpcParamValue::Other,
+            skip_bcp_lob_value(type_id, max_len, data)?,
+        )),
     }
 }
 
@@ -752,7 +1394,10 @@ fn read_typed_value(
 /// Server are not falsely rejected. When `StatusFlags.fDefaultValue` (`0x02`)
 /// is set, the wire parameter is still validated and skipped, but its encoded
 /// payload is discarded (`RpcParamValue::Other`) so dispatch honors the default
-/// rather than acting on the payload.
+/// rather than acting on the payload. Spec-valid unimplemented parameter types
+/// (`UDT`, `TVP`, `SSVARIANT`, `VECTOR`) have their full metadata and value
+/// framing validated first and carry `unsupported = Some(...)` so callers can
+/// validate the rest of the RPC/batch before returning `UnsupportedByMock`.
 fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, ProtocolError> {
     let after_name = read_b_varchar(params)?;
     let &[status, type_id, ref after_type @ ..] = after_name else {
@@ -766,6 +1411,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
     let is_by_ref = status & BY_REF_VALUE_FLAG != 0;
     let is_default = status & DEFAULT_VALUE_FLAG != 0;
     let need_text = decode_text && !is_default;
+    let mut unsupported = None;
     let (value, next) = match type_id {
         NTEXT => {
             // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
@@ -787,13 +1433,29 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
         // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this mock.
         // Kept out of `parse_type_spec` so BulkLoad still rejects both as violations (MS-TDS 2.2.6.8).
-        TVP | UDT => {
-            return Err(ProtocolError::UnsupportedByMock(format!(
-                "RPC parameter TDS type 0x{type_id:02x} is not supported by the mock"
-            )));
+        UDT => {
+            let rest = skip_udt_rpc_param(after_type)?;
+            unsupported = Some("RPC parameter TDS type 0xf0 is not supported by the mock".into());
+            (RpcParamValue::Other, rest)
+        }
+        TVP => {
+            // MS-TDS 2.2.6.6 / 2.2.5.5.3.1: fByRefValue and fDefaultValue MUST be 0
+            // for TVP_TYPE_INFO (and fEncrypted / reserved bits are also disallowed).
+            if status != 0 {
+                return Err(rpc_error(format!(
+                    "TVP parameter StatusFlags must be 0x00, got 0x{status:02x} \
+                     (MS-TDS 2.2.6.6 / 2.2.5.5.3.1)"
+                )));
+            }
+            let rest = skip_tvp_rpc_param(after_type)?;
+            unsupported = Some("RPC parameter TDS type 0xf3 is not supported by the mock".into());
+            (RpcParamValue::Other, rest)
         }
         _ => {
             let (spec, val_data) = parse_type_spec(type_id, after_type)?;
+            if let Some(id) = spec.unsupported_type_id() {
+                unsupported = Some(format!("TDS type 0x{id:02x} is not supported by the mock"));
+            }
             read_typed_value(spec, val_data, need_text)?
         }
     };
@@ -805,6 +1467,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         },
         is_by_ref,
         is_default,
+        unsupported,
         raw: &params[..params.len() - next.len()],
         rest: next,
     })
@@ -821,6 +1484,32 @@ fn find_in_fallback_slices<'a>(
         .map(str::to_string)
 }
 
+/// Validates every subsequent `RPCReqBatch` following `BatchFlag` (`0xFF`) or
+/// `NoExecFlag` (`0xFE`) against `MS-TDS 2.2.6.6` so malformed trailing bytes
+/// (including truncated UDT/TVP/SQL_VARIANT/VECTOR parameters) still surface as
+/// `ProtocolError::Protocol` while spec-valid multi-RPC batches surface as
+/// `ProtocolError::UnsupportedByMock`.
+fn validate_trailing_rpc_batch(mut rest: &[u8]) -> Result<(), ProtocolError> {
+    while !rest.is_empty() {
+        let target = parse_rpc_call_after_headers(rest)?;
+        let mut params = target.params();
+        rest = &[];
+        while !params.is_empty() {
+            match params[0] {
+                RPC_BATCH_FLAG | RPC_NO_EXEC_FLAG => {
+                    rest = &params[1..];
+                    break;
+                }
+                _ => {
+                    let param = read_rpc_param(params, false)?;
+                    params = param.rest;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates the complete `ParameterData` stream and optional trailing
 /// `BatchFlag` (`0xFF`) / `NoExecFlag` (`0xFE`) terminator (`MS-TDS 2.2.6.6`)
 /// before dispatch or state mutation.
@@ -832,6 +1521,7 @@ fn parse_rpc_parameters<'a>(
     let mut first_by_ref = false;
     let mut statement = None;
     let mut non_default_params = Vec::new();
+    let mut first_unsupported: Option<String> = None;
     let mut terminator = RpcTerminator::End;
     let mut index = 0usize;
 
@@ -844,8 +1534,11 @@ fn parse_rpc_parameters<'a>(
                     terminator = RpcTerminator::BatchFlag;
                     break;
                 }
-                return Err(rpc_error(
-                    "Multi-RPC batches after BatchFlag are not supported",
+                validate_trailing_rpc_batch(&rest[1..])?;
+                return Err(ProtocolError::UnsupportedByMock(
+                    first_unsupported.unwrap_or_else(|| {
+                        "Multi-RPC batches after BatchFlag are not supported by the mock".into()
+                    }),
                 ));
             }
             RPC_NO_EXEC_FLAG => {
@@ -853,12 +1546,18 @@ fn parse_rpc_parameters<'a>(
                     terminator = RpcTerminator::NoExecFlag;
                     break;
                 }
-                return Err(rpc_error(
-                    "Multi-RPC batches after NoExecFlag are not supported",
+                validate_trailing_rpc_batch(&rest[1..])?;
+                return Err(ProtocolError::UnsupportedByMock(
+                    first_unsupported.unwrap_or_else(|| {
+                        "Multi-RPC batches after NoExecFlag are not supported by the mock".into()
+                    }),
                 ));
             }
             _ => {
                 let param = read_rpc_param(rest, statement_index == Some(index))?;
+                if first_unsupported.is_none() {
+                    first_unsupported = param.unsupported;
+                }
                 if !param.is_default {
                     non_default_params.push(param.raw);
                 }
@@ -879,6 +1578,10 @@ fn parse_rpc_parameters<'a>(
         }
     }
 
+    if let Some(msg) = first_unsupported {
+        return Err(ProtocolError::UnsupportedByMock(msg));
+    }
+
     Ok(ParsedRpcParams {
         first_int,
         first_by_ref,
@@ -893,8 +1596,9 @@ fn parse_rpc_parameters<'a>(
 /// bytes, with recognized system procedure names normalized to `ProcID`),
 /// `OptionFlags`, and the complete `ParameterData` stream + optional trailing
 /// `BatchFlag`/`NoExecFlag`. Returns `Ok(None)` for any other valid procedure
-/// called by name and `Err` for malformed headers, parameters, or unsupported
-/// multi-RPC batches.
+/// called by name, `Err(ProtocolError::UnsupportedByMock)` for spec-valid
+/// multi-RPC batches or unimplemented parameter types, and
+/// `Err(ProtocolError::Protocol)` for malformed headers, parameters, or tails.
 pub fn parse_rpc_proc_call(body: &[u8]) -> Result<Option<RpcProcCall>, ProtocolError> {
     let target = parse_rpc_target(body)?;
     let parsed = parse_rpc_parameters(target.params(), None)?;
@@ -918,9 +1622,9 @@ pub struct RpcAnswer {
     pub response: BytesMut,
 }
 
-/// The queries `sp_prepexec` prepared on one connection, by handle. SQL
-/// Server's handles belong to the connection, so every MARS session can run
-/// and free them.
+/// The queries `sp_prepare` and `sp_prepexec` prepared on one connection, by
+/// handle. SQL Server's handles belong to the connection, so every MARS session
+/// can run and free them.
 #[derive(Debug, Default)]
 pub struct PreparedPlans {
     last_handle: i32,
@@ -940,26 +1644,31 @@ impl PreparedPlans {
     /// complete `ParameterData` stream, and trailing `BatchFlag`/`NoExecFlag`
     /// terminator before dispatching or mutating handle state. Returns `Err`
     /// for malformed wire framing, undefined `ProcID`, overlong `ProcName`
-    /// (`> 1,046` bytes), invalid parameter metadata/values, unnegotiated
-    /// `fEncrypted` parameters, or unsupported multi-RPC batches, keeping
-    /// protocol errors distinct from valid lookup misses (which return `Ok`
-    /// with a lone DONE after [`RPC_DELAY_KEY`]'s delay). A trailing
-    /// `NoExecFlag` (`0xFE`) suppresses execution without mutating handles and
-    /// returns `ERROR` followed by `DONEPROC (DONE_ERROR)` (`MS-TDS 2.2.6.6`).
+    /// (`> 1,046` bytes), invalid parameter metadata/values, or unnegotiated
+    /// `fEncrypted` parameters (`ProtocolError::Protocol`), and
+    /// `ProtocolError::UnsupportedByMock` for spec-valid unimplemented system
+    /// procedures (`sp_cursor*`, `sp_prepexecrpc`), multi-RPC batches, or
+    /// unimplemented parameter types, keeping errors distinct from valid lookup
+    /// misses (which return `Ok` with a lone DONE after [`RPC_DELAY_KEY`]'s
+    /// delay). A trailing `NoExecFlag` (`0xFE`) suppresses execution without
+    /// mutating handles and returns `ERROR` followed by `DONEPROC (DONE_ERROR)`
+    /// (`MS-TDS 2.2.6.6`).
     ///
-    /// Recognized MS-TDS 2.2.6.6 system procedures work identically whether
-    /// encoded by `ProcID` or by `ProcName` (optionally `sys.`/`dbo.`-qualified
-    /// and bracket-delimited). `sp_prepexec` parses its `@stmt` parameter and,
-    /// when it matches a registered query (case-insensitively and exact),
-    /// prepares it under a new handle returned as `@handle` (withholding the
-    /// handle while still emitting procedure completion tokens when the first
-    /// result set has a terminal error); `sp_execute` runs a handle's query and
-    /// `sp_unprepare` frees it. Other statement-carrying system procedures
-    /// (`sp_executesql`, `sp_prepare`, `sp_cursoropen`, `sp_cursorprepare`,
-    /// `sp_cursorprepexec`) also parse `@stmt` and look it up exactly. Other
-    /// named procedures try an exact procedure-name match first and otherwise
-    /// fall back, like non-statement system procedures (such as
-    /// `sp_cursorexecute`), to [`QueryRegistry::find_by_contained_utf16_text`].
+    /// Implemented MS-TDS 2.2.6.6 system procedures (`sp_executesql`,
+    /// `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_unprepare`) work
+    /// identically whether encoded by `ProcID` or by `ProcName` (optionally
+    /// `sys.`/`dbo.`-qualified and bracket-delimited). `sp_prepare` parses
+    /// `@stmt`, allocates a handle on match (without executing or returning
+    /// rows), and emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (when
+    /// `fByRefValue` is set) + `DONEPROC`, or procedure error tokens without a
+    /// handle when the registration carries a `terminal_error`. `sp_prepexec`
+    /// allocates a handle and returns rows alongside `@handle`; `sp_execute`
+    /// runs a handle's query and `sp_unprepare` frees it; `sp_executesql`
+    /// matches `@stmt` exactly and runs it. Server-cursor procedures
+    /// (`sp_cursor*`, `ProcID 1..=9`) and `sp_prepexecrpc` (`ProcID 14`) are
+    /// validated for wire framing and return `ProtocolError::UnsupportedByMock`.
+    /// Other named procedures try an exact procedure-name match first and
+    /// otherwise fall back to [`QueryRegistry::find_by_contained_utf16_text`].
     pub fn answer(
         &mut self,
         body: &[u8],
@@ -989,8 +1698,13 @@ impl PreparedPlans {
                 ),
             });
         }
-        let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
         let proc_id = call.map(|call| call.proc_id);
+        if let Some(id @ (SP_CURSOR..=SP_CURSORCLOSE | SP_PREPEXECRPC)) = proc_id {
+            return Err(ProtocolError::UnsupportedByMock(format!(
+                "System RPC ProcID {id} is not supported by the mock"
+            )));
+        }
+        let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
         let held = call
             .and_then(|call| call.first_int)
             .filter(|handle| self.queries.contains_key(handle));
@@ -1035,9 +1749,7 @@ impl PreparedPlans {
                     )
                 }
             }
-            RpcTarget::ProcId { .. } => {
-                find_in_fallback_slices(registry, parsed.non_default_params)
-            }
+            RpcTarget::ProcId { .. } => None,
         };
         let Some((query, registered)) =
             query.and_then(|query| registry.get(&query).map(|registered| (query, registered)))
@@ -1051,10 +1763,24 @@ impl PreparedPlans {
         let data_classification = registry.data_classification(&query);
         let following = registry.following_result_sets(&query);
         let trailing_info = registry.trailing_info(&query);
-        // MS-TDS 2.2.6.6, 2.2.7.8, 2.2.7.19: every matched RPC response closes
-        // with procedure completion tokens (DONEINPROC + RETURNSTATUS +
-        // DONEPROC), and sp_prepexec emits RETURNVALUE @handle only when its
-        // leading @handle parameter carries fByRefValue (OUTPUT).
+        // MS-TDS 2.2.6.6, 2.2.7.8, 2.2.7.19: sp_prepare compiles without
+        // executing (returning RETURNSTATUS + optional RETURNVALUE @handle +
+        // DONEPROC with no rows, or procedure error tokens without a handle on
+        // terminal_error); executing RPCs close with procedure completion tokens.
+        if proc_id == Some(SP_PREPARE) {
+            let response = if registered.terminal_error.is_none() {
+                self.last_handle += 1;
+                self.queries.insert(self.last_handle, query);
+                build_procedure_prepare_response(parsed.first_by_ref.then_some(self.last_handle))
+            } else {
+                build_procedure_results(registered, data_classification, &[], trailing_info, None)
+            };
+            return Ok(RpcAnswer {
+                call,
+                delay: registered.delay,
+                response,
+            });
+        }
         let return_handle = if proc_id == Some(SP_PREPEXEC) && registered.terminal_error.is_none() {
             self.last_handle += 1;
             self.queries.insert(self.last_handle, query);
@@ -1104,6 +1830,7 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
     }
     let mut rest = rest;
     let mut cols = Vec::with_capacity(usize::from(col_count));
+    let mut first_unsupported: Option<String> = None;
     for _ in 0..col_count {
         let head = rest
             .get(..7)
@@ -1120,6 +1847,11 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
             ));
         }
         let (spec, after_type) = parse_type_spec(head[6], &rest[7..])?;
+        if first_unsupported.is_none()
+            && let Some(id) = spec.unsupported_type_id()
+        {
+            first_unsupported = Some(format!("TDS type 0x{id:02x} is not supported by the mock"));
+        }
         rest = read_b_varchar(after_type)?;
         cols.push(spec);
     }
@@ -1151,6 +1883,9 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
         return Err(rpc_error(format!(
             "Invalid BulkLoad terminal DONE status: 0x{status:04x} (MS-TDS 2.2.7.6)"
         )));
+    }
+    if let Some(msg) = first_unsupported {
+        return Err(ProtocolError::UnsupportedByMock(msg));
     }
     Ok(rows)
 }
@@ -1695,12 +2430,200 @@ mod tests {
         }
     }
 
-    /// Every statement-carrying system RPC parses its `@stmt` parameter for an
-    /// exact lookup, so default `SELECT 1` never shadows unregistered
-    /// `SELECT 10` and overlapping registrations always resolve deterministically.
+    /// `sp_prepare` compiles without executing: it allocates a handle on the
+    /// connection, emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (only when
+    /// `fByRefValue` is set) + `DONEPROC` with NO rows, and round-trips through
+    /// `sp_execute` and `sp_unprepare` across both `ProcID` and name encodings.
+    #[test]
+    fn sp_prepare_allocates_handle_without_rows_and_round_trips_with_execute_and_unprepare() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 10", rows("b", 10));
+        let failing = QueryResponse::error_only(TerminalError::new(208, 16, "Invalid object name"));
+        registry.register("SELECT BAD", failing);
+        let one = registry.get("SELECT 1").unwrap();
+        let ten = registry.get("SELECT 10").unwrap();
+        let bad = registry.get("SELECT BAD").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        // 1. Named "sp_prepare" (as mssql-rs::PreparedStatement calls it) with
+        //    fByRefValue allocates handle 1 and returns NO rows (only
+        //    RETURNSTATUS 0 + RETURNVALUE @handle=1 + DONEPROC).
+        let prep1 = plans
+            .answer(
+                &named_rpc_body("sp_prepare", &stmt_params(SP_PREPARE, "SELECT 10")),
+                &registry,
+            )
+            .unwrap();
+        assert_eq!(
+            prep1.call,
+            Some(RpcProcCall {
+                proc_id: SP_PREPARE,
+                first_int: None,
+            })
+        );
+        let p1 = payload(&prep1.response);
+        assert_ne!(p1[0], 0x81, "sp_prepare must not emit COLMETADATA/rows");
+        assert_eq!(p1[0], 0x79, "sp_prepare starts with RETURNSTATUS");
+        assert!(
+            p1.windows(2).any(|w| w == [0xAC, 0x00]),
+            "sp_prepare must emit RETURNVALUE @handle when fByRefValue is set"
+        );
+
+        // Executing handle 1 returns the registered rows.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(ten, &[], &[], &[], None)
+        );
+
+        // 2. ProcID SP_PREPARE passing a live handle (1) does NOT drop handle 1
+        //    (sp_prepare's @handle is output-only, unlike sp_prepexec's in/out).
+        let mut in_handle_params = vec![0, 0x01, INTN, 4, 4, 1, 0, 0, 0];
+        in_handle_params.extend_from_slice(&nvarchar_max_param("", Some("")));
+        in_handle_params.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
+        let prep2 = plans
+            .answer(&rpc_body(SP_PREPARE, &in_handle_params), &registry)
+            .unwrap();
+        assert_eq!(payload(&prep2.response)[0], 0x79);
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(ten, &[], &[], &[], None),
+            "sp_prepare must not free an existing live handle passed in @handle"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
+
+        // 3. sp_prepare without fByRefValue omits RETURNVALUE while still allocating handle 3.
+        let mut no_byref = null_int_param("", 0x00);
+        no_byref.extend_from_slice(&nvarchar_max_param("", Some("")));
+        no_byref.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
+        let prep3 = plans
+            .answer(&rpc_body(SP_PREPARE, &no_byref), &registry)
+            .unwrap();
+        assert_eq!(prep3.response, build_procedure_done_response());
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
+
+        // 4. Failing sp_prepare (terminal_error) emits procedure error tokens with no handle.
+        let prep_err = plans
+            .answer(&stmt_rpc_body(SP_PREPARE, "SELECT BAD"), &registry)
+            .unwrap();
+        assert_eq!(
+            prep_err.response,
+            build_procedure_results(bad, &[], &[], &[], None)
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "failing sp_prepare must not allocate handle 4"
+        );
+
+        // 5. sp_unprepare frees handles 1, 2, 3.
+        for h in [1, 2, 3] {
+            assert_eq!(
+                plans
+                    .answer(&rpc_body(SP_UNPREPARE, &int_param(h)), &registry)
+                    .unwrap()
+                    .response,
+                build_procedure_done_response()
+            );
+            assert_eq!(
+                plans
+                    .answer(&rpc_body(SP_EXECUTE, &int_param(h)), &registry)
+                    .unwrap()
+                    .response,
+                build_done_response()
+            );
+        }
+    }
+
+    /// Server-cursor system procedures (`sp_cursor*`, `ProcID 1..=9`) and
+    /// `sp_prepexecrpc` (`ProcID 14`) are not implemented by the mock: valid
+    /// calls (by `ProcID` or name) return `ProtocolError::UnsupportedByMock`
+    /// rather than fabricating rows, while malformed wire framing still fails
+    /// as `ProtocolError::Protocol`.
+    #[test]
+    fn unimplemented_cursor_and_prepexecrpc_procs_return_unsupported_by_mock() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let mut plans = PreparedPlans::default();
+
+        let unsupported: [(u16, &str, Vec<u8>); 10] = [
+            (SP_CURSOR, "sp_cursor", int_param(1)),
+            (SP_CURSOROPEN, "sp_cursoropen", stmt_params(2, "SELECT 1")),
+            (
+                SP_CURSORPREPARE,
+                "sys.sp_cursorprepare",
+                stmt_params(3, "SELECT 1"),
+            ),
+            (
+                SP_CURSOREXECUTE,
+                "sp_cursorexecute",
+                [int_param(1), nvarchar_param("@v", Some("SELECT 1"))].concat(),
+            ),
+            (
+                SP_CURSORPREPEXEC,
+                "dbo.sp_cursorprepexec",
+                stmt_params(5, "SELECT 1"),
+            ),
+            (SP_CURSORUNPREPARE, "sp_cursorunprepare", int_param(1)),
+            (SP_CURSORFETCH, "sp_cursorfetch", int_param(1)),
+            (SP_CURSOROPTION, "sp_cursoroption", int_param(1)),
+            (SP_CURSORCLOSE, "sp_cursorclose", int_param(1)),
+            (SP_PREPEXECRPC, "dbo.sp_prepexecrpc", int_param(1)),
+        ];
+        for (proc_id, name, params) in unsupported {
+            assert!(
+                matches!(
+                    plans.answer(&rpc_body(proc_id, &params), &registry),
+                    Err(ProtocolError::UnsupportedByMock(_))
+                ),
+                "ProcID {proc_id} must return UnsupportedByMock"
+            );
+            assert!(
+                matches!(
+                    plans.answer(&named_rpc_body(name, &params), &registry),
+                    Err(ProtocolError::UnsupportedByMock(_))
+                ),
+                "named {name} must return UnsupportedByMock"
+            );
+            // Truncated parameter on the same unsupported proc still returns ProtocolError::Protocol.
+            assert!(
+                matches!(
+                    plans.answer(&rpc_body(proc_id, &[0]), &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "malformed ProcID {proc_id} must return Protocol"
+            );
+        }
+    }
+
+    /// Every implemented statement-carrying system RPC (`sp_executesql`,
+    /// `sp_prepare`, `sp_prepexec`) parses its `@stmt` parameter for an exact
+    /// lookup, so default `SELECT 1` never shadows unregistered `SELECT 10` and
+    /// overlapping registrations always resolve deterministically.
     #[test]
     fn every_statement_carrying_system_rpc_matches_stmt_exactly() {
-        for proc_id in [2u16, 3, 5, 10, 11, 13] {
+        for proc_id in [SP_EXECUTESQL, SP_PREPARE, SP_PREPEXEC] {
             let default_registry = QueryRegistry::new();
             let mut plans = PreparedPlans::default();
             let unmatched = plans
@@ -1719,12 +2642,10 @@ mod tests {
                 let one = registry.get("SELECT 1").unwrap();
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
-                let expected = |r, handle| {
-                    if proc_id == SP_PREPEXEC {
-                        build_procedure_results(r, &[], &[], &[], Some(handle))
-                    } else {
-                        build_procedure_results(r, &[], &[], &[], None)
-                    }
+                let expected = |r, handle| match proc_id {
+                    SP_PREPARE => build_procedure_prepare_response(Some(handle)),
+                    SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
+                    _ => build_procedure_results(r, &[], &[], &[], None),
                 };
                 assert_eq!(
                     plans
@@ -2120,13 +3041,353 @@ mod tests {
             );
         }
 
+        // Truncated/malformed metadata or values on unimplemented RPC types
+        // (and valid unimplemented types followed by malformed trailing bytes)
+        // must fail as ProtocolError::Protocol, never UnsupportedByMock.
+        for (case, bad_param) in [
+            ("truncated unnamed UDT (00 00 F0)", vec![0, 0, 0xF0]),
+            (
+                "UDT with empty type_name",
+                vec![
+                    0, 0, 0xF0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                ],
+            ),
+            (
+                "UDT with truncated PLP body",
+                vec![0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF],
+            ),
+            ("truncated unnamed TVP (00 00 F3)", vec![0, 0, 0xF3]),
+            (
+                "TVP NULL missing row terminator",
+                vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00],
+            ),
+            ("truncated SSVARIANT (00 00 62)", vec![0, 0, 0x62, 0x49]),
+            (
+                "SSVARIANT INT4 missing 4-byte value (02 00 00 00 38 00)",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0x02, 0, 0, 0, 0x38, 0x00],
+            ),
+            (
+                "SSVARIANT DECIMALN invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT NUMERICN invalid sign byte 0xFF (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0xFF, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT DECIMALN precision=10 with 5-byte payload (too narrow for precision)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT NUMERICN precision=5 with 9-byte payload (invalid width for precision)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, 0x6C, 2, 5, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT BIGBINARY(4) unpadded 2-byte payload (fixed width requires data_len == max_bytes)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 6, 0, 0, 0, BIGBINARY, 2, 4, 0, 0xAA, 0xBB,
+                ],
+            ),
+            (
+                "SSVARIANT BIGBINARY(0) zero max_bytes",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 4, 0, 0, 0, BIGBINARY, 2, 0, 0],
+            ),
+            (
+                "SSVARIANT BIGCHAR(4) unpadded 2-byte payload",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, BIGCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', b'b',
+                ],
+            ),
+            (
+                "SSVARIANT NCHAR(4) unpadded 2-byte payload",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, NCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 8, 0, b'a', 0,
+                ],
+            ),
+            (
+                "DECIMALN non-variant max_len=5 too narrow for precision=38",
+                vec![0, 0, 0x6A, 5, 38, 0, 5, 0x01, 1, 0, 0, 0],
+            ),
+            (
+                "DECIMALN non-variant invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![0, 0, 0x6A, 5, 9, 2, 5, 0x02, 1, 0, 0, 0],
+            ),
+            (
+                "SSVARIANT value length exceeds max_len",
+                vec![0, 0, 0x62, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            ("truncated VECTOR (00 00 F5)", vec![0, 0, 0xF5, 20]),
+            (
+                "VECTOR 8-byte all-zero payload (missing A9 01 header and elements)",
+                vec![0, 0, 0xF5, 20, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "VECTOR valid header but truncated element stream (dims=3 with 8 bytes)",
+                vec![
+                    0, 0, 0xF5, 20, 0, 0, 16, 0, 0xA9, 0x01, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0,
+                ],
+            ),
+            (
+                "TVP non-empty DbName (01 78 00 00 00 FF FF 00 00)",
+                vec![0, 0, 0xF3, 1, b'x', 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP non-empty column ColName (01 78 00)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4, 1, b'x',
+                    0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP truncated column ColName",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4,
+                ],
+            ),
+            (
+                "TVP OwningSchema exceeding 128 UTF-16 units",
+                [
+                    &[0, 0, 0xF3, 0, 129][..],
+                    &[b'a', 0].repeat(129),
+                    &[0, 0xFF, 0xFF, 0x00, 0x00],
+                ]
+                .concat(),
+            ),
+            (
+                "TVP output parameter (fByRefValue = 0x01)",
+                vec![0, 0x01, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP default parameter (fDefaultValue = 0x02, MS-TDS 2.2.6.6)",
+                vec![0, 0x02, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP reserved StatusFlags bit (0x04)",
+                vec![0, 0x04, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP BITN column invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, BITN, 1, 0,    // col 1: BITN(1), ColName=""
+                    0x00, // end optional metadata
+                    0x01, 1, 0x02, // TVP_ROW: len=1, value=0x02 (invalid BIT)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "RPC BIT invalid boolean value 0x02 (MS-TDS 2.2.5.4.1)",
+                vec![0, 0, BIT, 0x02],
+            ),
+            (
+                "RPC BITN invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![0, 0, BITN, 1, 1, 0x02],
+            ),
+            (
+                "TVP UDT (0xF0) truncated UDT_INFO_IN_RPC (missing TYPE_NAME)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0,
+                    0, // UserType, Flags, UDT, DB="", Schema="", EOF
+                ],
+            ),
+            (
+                "TVP UDT (0xF0) truncated PLP row cell",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0, 0, 1, b'p', 0,    // UDT_INFO_IN_RPC ("p")
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 0xFF, 0xFF, // TVP_ROW with truncated PLP length
+                ],
+            ),
+            (
+                "TVP UDT (0xF0) non-empty ColName",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0, 0, 1, b'p', 0, // UDT_INFO_IN_RPC ("p")
+                    1, b'c', 0, // non-empty ColName (forbidden by MS-TDS 2.2.5.5.3.1)
+                    0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP IMAGE (0x22) max_len exceeding 2GB limit (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 0x00, 0x00, 0x00,
+                    0x80, // max_len = 0x80000000
+                    0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP TEXT (0x23) truncated collation (MS-TDS 2.2.5.6)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, TEXT, 16, 0, 0, 0, 0x09,
+                    0x04, // truncated collation
+                ],
+            ),
+            (
+                "TVP NTEXT (0x63) odd byte length in row cell (UTF-16LE)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, NTEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34,
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 3, 0, 0, 0, b'a', 0, b'b', // odd 3-byte NTEXT value
+                    0x00,
+                ],
+            ),
+            (
+                "TVP IMAGE (0x22) row payload exceeding max_len",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 2, 0, 0, 0,    // max_len = 2
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 3, 0, 0, 0, 1, 2, 3, // len = 3 > max_len = 2
+                    0x00,
+                ],
+            ),
+            (
+                "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP forbidden legacy BIT (0x32) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x32, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP forbidden legacy DATETIME (0x3D) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x3D, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP encrypted column flag (fEncrypted = 0x0800)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x08, INTN, 4, 0, 0x00,
+                    0x00,
+                ],
+            ),
+            (
+                "TVP undefined optional metadata token 0x12",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4, 0, 0x12,
+                    1, 0, 1, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "valid UDT followed by truncated parameter",
+                vec![
+                    0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0,
+                ],
+            ),
+        ] {
+            let mut body_params = null_int_param("", 0x01);
+            body_params.extend_from_slice(&nvarchar_max_param("", Some("")));
+            body_params.extend_from_slice(&nvarchar_param("", Some("SELECT 1")));
+            body_params.extend_from_slice(&bad_param);
+            let err = plans
+                .answer(&rpc_body(SP_PREPEXEC, &body_params), &registry)
+                .unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::Protocol(_)),
+                "{case}: expected ProtocolError::Protocol, got {err:?}"
+            );
+        }
+
         // Spec-valid RPC parameter types not yet implemented by the mock return
         // UnsupportedByMock rather than a client protocol violation.
         for (case, expected_hex, param) in [
             (
-                "SSVARIANTTYPE (0x62)",
+                "SSVARIANTTYPE (0x62) NULL",
                 "0x62",
                 vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid INT4",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 6, 0, 0, 0, 0x38, 0, 42, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid DECIMALN negative sign 0x00",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 9, 2, 0x00, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid NUMERICN positive sign 0x01",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0x01, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid DECIMALN precision=28 with 17-byte SqlClient layout",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 21, 0, 0, 0, 0x6A, 2, 28, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid BIGBINARY(4) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 8, 0, 0, 0, BIGBINARY, 2, 4, 0, 1, 2, 3, 4,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid BIGCHAR(4) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, BIGCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', b' ', b' ', b' ',
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid NCHAR(2) exact 4-byte payload",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, NCHAR, 7, 0x09, 0x04, 0xD0, 0x00,
+                    0x34, 4, 0, b'a', 0, b' ', 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid empty BIGVARCHAR (max_bytes=0, data_len=0)",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, BIGVARCHAR, 7, 0x09, 0x04, 0xD0,
+                    0x00, 0x34, 0, 0,
+                ],
             ),
             (
                 "UDTTYPE (0xF0)",
@@ -2136,14 +3397,121 @@ mod tests {
                 ],
             ),
             (
-                "TVPTYPE (0xF3)",
+                "TVPTYPE (0xF3) NULL named",
                 "0xf3",
                 vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
-                "VECTORTYPE (0xF5)",
+                "TVPTYPE (0xF3) NULL with three empty name parts",
+                "0xf3",
+                vec![0, 0, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVPTYPE (0xF3) single defaulted column (fDefault=0x0200) omits row cell",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x02, INTN, 4,
+                    0,    // UserType=0, Flags=NULLABLE|fDefault, INTN(4), ColName=""
+                    0x00, // end optional metadata
+                    0x01, // TVP_ROW (cell omitted because col 1 has fDefault)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) TVP_COLUMN_ORDERING (0x11) reorders (INTN(4), NVARCHAR) as [2, 1]",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    2, 0, // col_count = 2
+                    0, 0, 0, 0, 0x01, 0x00, INTN, 4, 0, // col 1: INTN(4)
+                    0, 0, 0, 0, 0x01, 0x00, 0xE7, 10, 0, 0x09, 0x04, 0xD0, 0x00, 0x34,
+                    0, // col 2: NVARCHAR(5)
+                    0x11, 2, 0, 2, 0, 1, 0,    // TVP_COLUMN_ORDERING: [2, 1]
+                    0x00, // end optional metadata
+                    0x01, 2, 0, b'a', 0, 4, 42, 0, 0,
+                    0,    // TVP_ROW: NVARCHAR("a") then INTN(42)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) BITN column with valid 0x00, 0x01, and NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, BITN, 1, 0,    // col 1: BITN(1)
+                    0x00, // end optional metadata
+                    0x01, 1, 0x00, // row 1: false
+                    0x01, 1, 0x01, // row 2: true
+                    0x01, 0,    // row 3: NULL
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) CLR UDT (0xF0) column with fFixedLenCLRType and PLP/NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01,
+                    UDT, // UserType=0, Flags=fNullable|fFixedLenCLRType, UDT
+                    0, 3, b'd', 0, b'b', 0, b'o', 0, 1, b'p',
+                    0,    // UDT_INFO_IN_RPC: "", "dbo", "p"
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    // row 1: PLP 4-byte payload [1,2,3,4] + 0-chunk terminator
+                    0x01, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0,
+                    // row 2: PLP_NULL
+                    0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) CLR UDT (0xF0) column with empty type name and fDefault",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 0, // TVP header (all empty names)
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x02, UDT, 0, 0, 0,    // UDT_INFO_IN_RPC empty, fDefault
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, // TVP_ROW (cell omitted because fDefault is set)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) IMAGE (0x22), TEXT (0x23), and NTEXT (0x63) columns with value and NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    3, 0, // col_count = 3
+                    // col 1: IMAGE max_len=16
+                    0, 0, 0, 0, 0x01, 0x00, IMAGE, 16, 0, 0, 0, 0,
+                    // col 2: TEXT max_len=16 + collation
+                    0, 0, 0, 0, 0x01, 0x00, TEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34, 0,
+                    // col 3: NTEXT max_len=16 + collation
+                    0, 0, 0, 0, 0x01, 0x00, NTEXT, 16, 0, 0, 0, 0x09, 0x04, 0xD0, 0x00, 0x34, 0,
+                    0x00, // end optional metadata
+                    // row 1: IMAGE [0xAA, 0xBB], TEXT "hi", NTEXT "a" (UTF-16LE)
+                    0x01, 2, 0, 0, 0, 0xAA, 0xBB, 2, 0, 0, 0, b'h', b'i', 2, 0, 0, 0, b'a', 0,
+                    // row 2: CHARBIN_NULL (0xFFFFFFFF) for all three
+                    0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "VECTORTYPE (0xF5) NULL",
                 "0xf5",
                 vec![0, 0, 0xF5, 20, 0, 0, 0xFF, 0xFF],
+            ),
+            (
+                "VECTORTYPE (0xF5) valid 3-dim float32",
+                "0xf5",
+                vec![
+                    0, 0, 0xF5, 20, 0, 0, 20, 0, 0xA9, 0x01, 3, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3F, 0,
+                    0, 0x00, 0x40, 0, 0, 0x40, 0x40,
+                ],
             ),
         ] {
             let mut body_params = null_int_param("", 0x01);
@@ -2158,6 +3526,18 @@ mod tests {
                 "{case}: expected ProtocolError::UnsupportedByMock({expected_hex}), got {err:?}"
             );
         }
+
+        // Named stored procedure with a NULL TVP whose three name parts are all
+        // empty (MS-TDS 2.2.5.5.3) must return UnsupportedByMock, not Protocol.
+        let named_empty_tvp =
+            named_rpc_body("dbo.proc1", &[0, 0, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00]);
+        assert!(
+            matches!(
+                plans.answer(&named_empty_tvp, &registry),
+                Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains("0xf3")
+            ),
+            "named-procedure NULL TVP with three empty name parts must return UnsupportedByMock"
+        );
 
         // Malformed INTN widths/lengths in @handle reject with Err even when a
         // valid registered @stmt follows.
@@ -2302,18 +3682,6 @@ mod tests {
                 .unwrap()
                 .response,
             build_procedure_results(registry.get("ZZQUALIFIEDZZ").unwrap(), &[], &[], &[], None)
-        );
-
-        // sp_cursorexecute (ProcID 4) has no @stmt and still matches a query
-        // passed in a parameter value.
-        let mut cursor_exec_params = int_param(1);
-        cursor_exec_params.extend_from_slice(&nvarchar_param("@v", Some("SELECT 2")));
-        assert_eq!(
-            plans
-                .answer(&rpc_body(4, &cursor_exec_params), &registry)
-                .unwrap()
-                .response,
-            build_procedure_results(registry.get("SELECT 2").unwrap(), &[], &[], &[], None)
         );
 
         // Corrupted RPC header (headers_len < 4, truncated OptionFlags, or
@@ -2527,18 +3895,17 @@ mod tests {
         );
     }
 
-    /// Name-encoded statement-carrying system procedures parse `@stmt` exactly
-    /// like their `ProcID` equivalents, while non-system procedures with
-    /// similar names keep normal named-procedure dispatch.
+    /// Name-encoded statement-carrying system procedures (`sp_executesql`,
+    /// `sp_prepare`, `sp_prepexec`) parse `@stmt` and respond identically to
+    /// their `ProcID` equivalents, unimplemented cursor procedures return
+    /// `UnsupportedByMock`, and non-system procedures with similar names keep
+    /// normal named-procedure dispatch.
     #[test]
     fn name_encoded_statement_system_procs_parse_stmt_exactly() {
-        let cases: [(&str, u16); 6] = [
-            ("sp_cursoropen", 2),
-            ("sys.sp_cursorprepare", 3),
-            ("dbo.sp_cursorprepexec", 5),
-            ("sp_executesql", 10),
-            ("[sp_prepare]", 11),
-            ("[sys].[sp_prepexec]", 13),
+        let cases: [(&str, u16); 3] = [
+            ("sp_executesql", SP_EXECUTESQL),
+            ("[sp_prepare]", SP_PREPARE),
+            ("[sys].[sp_prepexec]", SP_PREPEXEC),
         ];
         for (name, proc_id) in cases {
             let default_registry = QueryRegistry::new();
@@ -2574,12 +3941,10 @@ mod tests {
                 let one = registry.get("SELECT 1").unwrap();
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
-                let expected = |r, handle| {
-                    if proc_id == SP_PREPEXEC {
-                        build_procedure_results(r, &[], &[], &[], Some(handle))
-                    } else {
-                        build_procedure_results(r, &[], &[], &[], None)
-                    }
+                let expected = |r, handle| match proc_id {
+                    SP_PREPARE => build_procedure_prepare_response(Some(handle)),
+                    SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
+                    _ => build_procedure_results(r, &[], &[], &[], None),
                 };
                 assert_eq!(
                     plans
@@ -2625,26 +3990,23 @@ mod tests {
             )
         );
 
-        // Non-statement system proc by name falls back to contained UTF-16LE like its ProcID.
-        let mut cursor_exec_params = int_param(1);
-        cursor_exec_params.extend_from_slice(&nvarchar_param("@v", Some("SELECT 2")));
-        let named_ce = plans
-            .answer(
-                &named_rpc_body("sp_cursorexecute", &cursor_exec_params),
-                &registry,
-            )
-            .unwrap();
-        assert_eq!(
-            named_ce.call,
-            Some(RpcProcCall {
-                proc_id: 4,
-                first_int: Some(1),
-            })
-        );
-        assert_eq!(
-            named_ce.response,
-            build_procedure_results(registry.get("SELECT 2").unwrap(), &[], &[], &[], None)
-        );
+        // Unimplemented cursor system procedures by name return UnsupportedByMock.
+        for (name, proc_id) in [
+            ("sp_cursoropen", SP_CURSOROPEN),
+            ("sys.sp_cursorprepare", SP_CURSORPREPARE),
+            ("dbo.sp_cursorprepexec", SP_CURSORPREPEXEC),
+        ] {
+            assert!(
+                matches!(
+                    plans.answer(
+                        &named_rpc_body(name, &stmt_params(proc_id, "SELECT 2")),
+                        &registry
+                    ),
+                    Err(ProtocolError::UnsupportedByMock(_))
+                ),
+                "{name} must return UnsupportedByMock"
+            );
+        }
     }
 
     /// `MS-TDS 2.2.6.6`: `ProcID` defines only `1..=15` and `ProcName` is
@@ -2664,7 +4026,8 @@ mod tests {
         registry.register(&over_supplementary_name, rows("s", 524));
         let mut plans = PreparedPlans::default();
 
-        // Valid boundary ProcIDs (1 and 15) succeed.
+        // Valid boundary ProcIDs (1 and 15) parse cleanly; SP_CURSOR returns
+        // UnsupportedByMock on dispatch, while unknown-handle SP_UNPREPARE returns DONE.
         for valid_id in [SP_CURSOR, SP_UNPREPARE] {
             let body = rpc_body(valid_id, &int_param(7));
             assert_eq!(
@@ -2675,11 +4038,21 @@ mod tests {
                 }),
                 "ProcID {valid_id}"
             );
-            assert_eq!(
-                plans.answer(&body, &registry).unwrap().response,
-                build_done_response(),
-                "ProcID {valid_id}"
-            );
+            if valid_id == SP_CURSOR {
+                assert!(
+                    matches!(
+                        plans.answer(&body, &registry),
+                        Err(ProtocolError::UnsupportedByMock(_))
+                    ),
+                    "ProcID {valid_id} must return UnsupportedByMock"
+                );
+            } else {
+                assert_eq!(
+                    plans.answer(&body, &registry).unwrap().response,
+                    build_done_response(),
+                    "ProcID {valid_id}"
+                );
+            }
         }
 
         // Undefined ProcIDs (0, 16, 0xFFFF) are rejected even with a parameter
@@ -2864,8 +4237,9 @@ mod tests {
             build_procedure_results(proc1, &[], &[], &[], None)
         );
 
-        // 7. Multi-RPC batches (bytes after BatchFlag or NoExecFlag) are
-        // explicitly rejected without mutating handles.
+        // 7. Valid multi-RPC batches (spec-valid RPC(s) after BatchFlag or NoExecFlag)
+        // are classified as UnsupportedByMock (not a client protocol violation) without
+        // mutating handles, while malformed trailing RPCs remain ProtocolError::Protocol.
         for flag in [RPC_BATCH_FLAG, RPC_NO_EXEC_FLAG] {
             let mut multi = rpc_body(SP_UNPREPARE, &int_param(1));
             multi.push(flag);
@@ -2873,10 +4247,86 @@ mod tests {
             assert!(
                 matches!(
                     plans.answer(&multi, &registry),
-                    Err(ProtocolError::Protocol(_))
+                    Err(ProtocolError::UnsupportedByMock(_))
                 ),
-                "multi-RPC with flag 0x{flag:02X}"
+                "valid multi-RPC with flag 0x{flag:02X} must return UnsupportedByMock"
             );
+
+            // Chained 3-RPC batch with trailing BatchFlag is also spec-valid.
+            multi.push(RPC_BATCH_FLAG);
+            multi.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0, RPC_BATCH_FLAG]);
+            assert!(
+                matches!(
+                    plans.answer(&multi, &registry),
+                    Err(ProtocolError::UnsupportedByMock(_))
+                ),
+                "valid 3-RPC batch with flag 0x{flag:02X} must return UnsupportedByMock"
+            );
+
+            for (tail_case, bad_tail) in [
+                ("truncated NameLenProcID", &[0x01][..]),
+                ("undefined ProcID", &[0xFF, 0xFF, 99, 0, 0, 0][..]),
+                ("truncated OptionFlags", &[0xFF, 0xFF, 10, 0][..]),
+                (
+                    "truncated trailing parameter",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0][..],
+                ),
+                (
+                    "truncated UDT in second RPC (00 00 F0)",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0][..],
+                ),
+                (
+                    "truncated TVP in second RPC (00 00 F3)",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0][..],
+                ),
+                (
+                    "valid UDT in second RPC followed by truncated parameter",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0,
+                    ][..],
+                ),
+            ] {
+                let mut malformed = rpc_body(SP_UNPREPARE, &int_param(1));
+                malformed.push(flag);
+                malformed.extend_from_slice(bad_tail);
+                assert!(
+                    matches!(
+                        plans.answer(&malformed, &registry),
+                        Err(ProtocolError::Protocol(_))
+                    ),
+                    "malformed multi-RPC tail ({tail_case}) with flag 0x{flag:02X} must return Protocol"
+                );
+            }
+
+            // Valid UDT and TVP parameters inside a trailing RPC remain UnsupportedByMock.
+            for (ok_case, ok_tail) in [
+                (
+                    "valid UDT in second RPC",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                    ][..],
+                ),
+                (
+                    "valid NULL TVP in second RPC",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00,
+                        0x00,
+                    ][..],
+                ),
+            ] {
+                let mut valid_multi = rpc_body(SP_UNPREPARE, &int_param(1));
+                valid_multi.push(flag);
+                valid_multi.extend_from_slice(ok_tail);
+                assert!(
+                    matches!(
+                        plans.answer(&valid_multi, &registry),
+                        Err(ProtocolError::UnsupportedByMock(_))
+                    ),
+                    "{ok_case} with flag 0x{flag:02X} must return UnsupportedByMock"
+                );
+            }
         }
         // Handle 1 remained untouched through every rejection and suppression.
         assert_eq!(
@@ -3459,8 +4909,7 @@ mod tests {
         );
     }
 
-    /// Fallback UTF-16 matching on unregistered named procedures and
-    /// non-statement system procedures (`sp_cursorexecute`) excludes
+    /// Fallback UTF-16 matching on unregistered named procedures excludes
     /// `fDefaultValue` parameter payloads while preserving qualified procedure
     /// names and non-default parameter matches.
     #[test]
@@ -3490,22 +4939,6 @@ mod tests {
             "named fallback must ignore default-valued parameter payload"
         );
 
-        // Non-statement system proc (sp_cursorexecute, ProcID 4) with a
-        // default-valued parameter carrying "SELECT 1" must also return DONE.
-        let mut cursor_default_params = int_param(1);
-        cursor_default_params.extend_from_slice(&default_select_1);
-        assert_eq!(
-            plans
-                .answer(
-                    &rpc_body(SP_CURSOREXECUTE, &cursor_default_params),
-                    &registry
-                )
-                .unwrap()
-                .response,
-            build_done_response(),
-            "non-statement system proc fallback must ignore default-valued parameter payload"
-        );
-
         // Qualified catalog procedure name still matches even alongside a
         // default-valued parameter carrying a longer/other registered query.
         assert_eq!(
@@ -3519,8 +4952,8 @@ mod tests {
             build_procedure_results(qual, &[], &[], &[], None)
         );
 
-        // Non-default parameter still matches on both named and non-statement
-        // system procedures when paired with a default-valued parameter.
+        // Non-default parameter still matches on named procedures when paired
+        // with a default-valued parameter.
         let mut mixed_params = default_select_1.clone();
         mixed_params.extend_from_slice(&nvarchar_param("@q", Some("SELECT 2")));
         assert_eq!(
@@ -3529,16 +4962,6 @@ mod tests {
                     &named_rpc_body("dbo.unregistered", &mixed_params),
                     &registry
                 )
-                .unwrap()
-                .response,
-            build_procedure_results(two, &[], &[], &[], None)
-        );
-        let mut cursor_mixed = int_param(1);
-        cursor_mixed.extend_from_slice(&default_select_1);
-        cursor_mixed.extend_from_slice(&nvarchar_param("@q", Some("SELECT 2")));
-        assert_eq!(
-            plans
-                .answer(&rpc_body(SP_CURSOREXECUTE, &cursor_mixed), &registry)
                 .unwrap()
                 .response,
             build_procedure_results(two, &[], &[], &[], None)

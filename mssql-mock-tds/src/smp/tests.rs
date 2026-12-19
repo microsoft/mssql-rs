@@ -4371,7 +4371,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 8] = [
+    let cases: [(&str, Vec<u8>); 13] = [
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4395,12 +4395,45 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0x08, 0x1F]].concat(),
         ),
         (
-            "unsupported multi-RPC BatchFlag",
+            "malformed second RPC after BatchFlag (truncated ProcID)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10]].concat(),
+        ),
+        (
+            "malformed second RPC parameter after BatchFlag",
             [
                 &hdrs[..],
-                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0],
             ]
             .concat(),
+        ),
+        (
+            "truncated UDT parameter (00 00 F0)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0]].concat(),
+        ),
+        (
+            "truncated UDT in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            "truncated TVP in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1,
+                    b't', 0,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            "malformed parameter on unsupported sp_cursorprepare (ProcID 3)",
+            [&hdrs[..], &[0xFF, 0xFF, 3, 0, 0, 0, 0]].concat(),
         ),
     ];
 
@@ -4437,10 +4470,10 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         );
     }
 
-    // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this
-    // mock (UDT 0xF0, TVP 0xF3) close with UnsupportedByMock and zero client
-    // protocol violations.
-    for (case, expected_hex, param) in [
+    // Spec-valid MS-TDS 2.2.6.6 RPC constructs not yet implemented by this mock
+    // (UDT 0xF0, TVP 0xF3, and valid multi-RPC batches after BatchFlag/NoExecFlag)
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, expected_substr, suffix) in [
         (
             "UDTTYPE (0xF0) RPC parameter",
             "0xf0",
@@ -4453,8 +4486,50 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "0xf3",
             vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
         ),
+        (
+            "TVPTYPE (0xF3) with CLR UDT (0xF0) column and PLP row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x01, 0xF0, 0, 3, b'd', 0,
+                b'b', 0, b'o', 0, 1, b'p', 0, 0, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0x00,
+            ],
+        ),
+        (
+            "TVPTYPE (0xF3) with IMAGE (0x22) column and LONGLEN row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x22, 16, 0, 0, 0, 0,
+                0x00, 0x01, 2, 0, 0, 0, 0xAA, 0xBB, 0x00,
+            ],
+        ),
+        (
+            "valid two-RPC batch after BatchFlag (0xFF)",
+            "BatchFlag",
+            vec![0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch after NoExecFlag (0xFE)",
+            "NoExecFlag",
+            vec![0xFE, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch with valid UDT in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ],
+        ),
+        (
+            "valid two-RPC batch with valid NULL TVP in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00,
+            ],
+        ),
     ] {
-        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &param].concat();
+        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &suffix].concat();
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
         let pkt = tds_packet(0x03, 0x01, &body);
@@ -4463,7 +4538,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
                 .await
-                .expect("unsupported RPC parameter type must close promptly"),
+                .expect("unsupported RPC construct must close promptly"),
             None,
             "{case}: expected immediate EOF"
         );
@@ -4472,12 +4547,50 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             .expect("server exits on UnsupportedByMock")
             .unwrap();
         assert!(
-            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_hex)),
-            "{case}: expected UnsupportedByMock({expected_hex}), got {result:?}"
+            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_substr)),
+            "{case}: expected UnsupportedByMock({expected_substr}), got {result:?}"
         );
         assert!(
             details.protocol_violations.is_empty(),
-            "{case}: spec-valid unimplemented RPC type must not record client violation: {:?}",
+            "{case}: spec-valid unimplemented RPC construct must not record client violation: {:?}",
+            details.protocol_violations
+        );
+        assert!(details.rpc_calls.is_empty(), "{case}");
+    }
+
+    // Spec-valid unimplemented system RPCs (sp_cursorprepare ProcID 3, sp_prepexecrpc ProcID 14)
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, proc_id) in [
+        ("sp_cursorprepare (ProcID 3)", 3u16),
+        ("sp_prepexecrpc (ProcID 14)", 14u16),
+    ] {
+        let mut body = hdrs.clone();
+        body.extend_from_slice(&[0xFF, 0xFF]);
+        body.extend_from_slice(&proc_id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("unsupported system RPC must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on UnsupportedByMock")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::UnsupportedByMock(_))),
+            "{case}: expected UnsupportedByMock, got {result:?}"
+        );
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: must not record client violation: {:?}",
             details.protocol_violations
         );
         assert!(details.rpc_calls.is_empty(), "{case}");
@@ -5212,7 +5325,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 22] = [
+    let malformed: [(&str, Vec<u8>); 34] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5309,6 +5422,81 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         (
             "zero-row 13-byte DONE undefined Status bit 0x0080",
             zero_row_done_with_status(0x0080, true),
+        ),
+        (
+            "truncated BulkLoad SSVARIANT column metadata",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49],
+        ),
+        (
+            "BulkLoad VECTOR column missing terminal DONE",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0],
+        ),
+        (
+            "truncated BulkLoad IMAGE TableName",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 10, 0, 0, 0, 1],
+        ),
+        (
+            "BulkLoad SSVARIANT INT4 missing 4-byte value (02 00 00 00 38 00)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 2, 0, 0,
+                0, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN invalid sign byte 0x02",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
+                0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN precision=10 with 5-byte payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
+                0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT BIGBINARY(4) unpadded 2-byte payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 6, 0, 0,
+                0, 0xAD, 2, 4, 0, 0xAA, 0xBB, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad BITN invalid boolean value 0x02",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x68, 1, 1, b'b', 0, 0xD1, 1, 0x02, 0xFD, 0, 0, 0,
+                0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad VECTOR 8-byte all-zero payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad IMAGE max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 0x00, 0x00, 0x00, 0x80, 1, 1, 0, b't', 0, 1,
+                b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad TEXT max_len = 0xFFFFFFFF exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x23, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad NTEXT max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x63, 0x00, 0x00, 0x00, 0x80, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
         ),
     ];
 

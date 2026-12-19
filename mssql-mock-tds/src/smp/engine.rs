@@ -424,7 +424,7 @@ pub(super) enum AfterResponse {
 /// Updates `details`, `tx_headers`, and `tm_requests` and notifies `on_update`
 /// after each client frame it accepts.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_smp_connection<S, F, Fut>(
+pub async fn run_smp_connection<S, F, Fut>(
     socket: S,
     query_registry: Arc<Mutex<QueryRegistry>>,
     config: SmpMockConfig,

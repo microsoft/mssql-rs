@@ -288,8 +288,6 @@ pub(crate) struct SessionRecoveryRequest {
     pub(crate) carries_session_state: bool,
     /// `RecoveryDatabase` of `SessionRecoveryDataToBe`, absent when it keeps
     /// the initial database.
-    // Consumed by the follow-up mock server wave (Part of #953).
-    #[allow(dead_code)]
     pub(crate) database: Option<String>,
 }
 
@@ -511,26 +509,233 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
     (auth_info, recovery)
 }
 
-/// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
-pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
+/// Validates a client PRELOGIN option directory and returns whether `MARS` (`0x04`)
+/// was requested (`MS-TDS 2.2.6.5`).
+///
+/// Enforces `[MS-TDS] 2.2.6.5` on a client `PRELOGIN` body under pre-TLS
+/// (TDS 7.x) rules:
+/// - `VERSION` (`0x00`, 6 bytes) is the required first option token,
+/// - `TERMINATOR` (`0xFF`) ends the option directory,
+/// - no option token repeats and no undefined token (`0x08..=0xFE`) appears,
+/// - every option offset lies at or after the directory and within `packet_body`,
+/// - non-empty option payloads form a pairwise non-overlapping exact partition of
+///   the data section after the directory (no overlaps, gaps, or trailing bytes),
+/// - every defined option matches its spec length and client value domain
+///   (`ENCRYPTION`, `INSTOPT`, 4-byte `THREADID`, `MARS`, `TRACEID`,
+///   `FEDAUTHREQUIRED`, `NONCEOPT`).
+pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, ProtocolError> {
+    parse_prelogin_mars_requested_for_mode(packet_body, false)
+}
+
+/// Same as [`parse_prelogin_mars_requested`], parameterized by `strict_tls`:
+/// in TDS 8.0 strict-TLS mode (`strict_tls = true`), `[MS-TDS] 2.2.6.5` states
+/// that the client's `ENCRYPTION` option value is ignored (while structural
+/// option-directory validation and 1-byte `ENCRYPTION` length still apply).
+pub(crate) fn parse_prelogin_mars_requested_for_mode(
+    packet_body: &[u8],
+    strict_tls: bool,
+) -> Result<bool, ProtocolError> {
+    const PL_VERSION: u8 = 0x00;
+    const PL_ENCRYPTION: u8 = 0x01;
+    const PL_INSTOPT: u8 = 0x02;
+    const PL_THREADID: u8 = 0x03;
+    const PL_MARS: u8 = 0x04;
+    const PL_TRACEID: u8 = 0x05;
+    const PL_FEDAUTHREQUIRED: u8 = 0x06;
+    const PL_NONCEOPT: u8 = 0x07;
+    const PL_TERMINATOR: u8 = 0xFF;
+
     let mut pos = 0usize;
-    while pos < packet_body.len() {
-        let token = packet_body[pos];
-        if token == 0xFF {
-            break;
+    let mut entries = Vec::new();
+    let data_start = loop {
+        let Some(&token) = packet_body.get(pos) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory missing TERMINATOR (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        if token == PL_TERMINATOR {
+            break pos + 1;
         }
-        if pos + 5 > packet_body.len() {
-            break;
-        }
-        let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
-        let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
+        let Some(entry) = packet_body.get(pos..pos + 5) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory entry is truncated (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        let offset = u16::from_be_bytes([entry[1], entry[2]]) as usize;
+        let length = u16::from_be_bytes([entry[3], entry[4]]) as usize;
+        entries.push((token, offset, length));
         pos += 5;
-        // MS-TDS 2.2.6.5: MARS option data is a single BYTE.
-        if token == 0x04 {
-            return length == 1 && packet_body.get(offset) == Some(&0x01);
+    };
+
+    // MS-TDS 2.2.6.5: VERSION MUST be the first token, and its payload is 6 bytes
+    // (UL_VERSION 4 bytes + US_SUBBUILD 2 bytes); otherwise the server MUST close.
+    let Some(&(first_token, _, first_len)) = entries.first() else {
+        return Err(ProtocolError::Protocol(
+            "PRELOGIN option directory missing required first VERSION token (MS-TDS 2.2.6.5)"
+                .into(),
+        ));
+    };
+    if first_token != PL_VERSION {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN first token must be VERSION (0x00), got 0x{first_token:02x} (MS-TDS 2.2.6.5)"
+        )));
+    }
+    if first_len != 6 {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN VERSION option length must be 6, got {first_len} (MS-TDS 2.2.6.5)"
+        )));
+    }
+
+    let mut seen = [false; 256];
+    let mut mars_requested = false;
+    let mut non_empty_ranges: Vec<(usize, usize, u8)> = Vec::with_capacity(entries.len());
+    for &(token, offset, length) in &entries {
+        if seen[usize::from(token)] {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN contains duplicate option token 0x{token:02x} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        seen[usize::from(token)] = true;
+        let end = offset.checked_add(length).ok_or_else(|| {
+            ProtocolError::Protocol("PRELOGIN option offset + length overflow".into())
+        })?;
+        if offset < data_start || end > packet_body.len() {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{token:02x} data range {offset}..{end} is out of bounds \
+                 for directory end {data_start} and body length {} (MS-TDS 2.2.6.5)",
+                packet_body.len()
+            )));
+        }
+        if length > 0 {
+            non_empty_ranges.push((offset, end, token));
+        }
+        match token {
+            PL_VERSION => {}
+            PL_ENCRYPTION => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN ENCRYPTION option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                if !strict_tls {
+                    let val = packet_body[offset];
+                    // MS-TDS 2.2.6.5: applies to TDS 7.x only (ignored in TDS 8.0 strict mode);
+                    // ENCRYPT_CLIENT_CERT (0x80) is valid only with OFF/ON/REQ, never with
+                    // ENCRYPT_NOT_SUP (0x82 terminates the connection).
+                    if !matches!(val, 0x00..=0x03 | 0x80 | 0x81 | 0x83) {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN ENCRYPTION option value 0x{val:02x} is undefined or disallowed \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                }
+            }
+            PL_INSTOPT => {
+                // MS-TDS 2.2.6.5: B_INSTVALIDITY = *BYTE %x00 (NUL-terminated MBCS string,
+                // or just %x00 when empty).
+                if length == 0 {
+                    return Err(ProtocolError::Protocol(
+                        "PRELOGIN INSTOPT payload must be at least 1 byte ending in 0x00 \
+                         (MS-TDS 2.2.6.5)"
+                            .into(),
+                    ));
+                }
+                let inst = &packet_body[offset..end];
+                if inst.last() != Some(&0x00) || inst[..inst.len() - 1].contains(&0x00) {
+                    return Err(ProtocolError::Protocol(
+                        "PRELOGIN INSTOPT payload must be a NUL-terminated string (MS-TDS 2.2.6.5)"
+                            .into(),
+                    ));
+                }
+            }
+            PL_THREADID if length != 4 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN client THREADID option length must be 4, got {length} \
+                     (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_THREADID => {}
+            PL_MARS => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN MARS option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                mars_requested = match packet_body[offset] {
+                    0x00 => false,
+                    0x01 => true,
+                    other => {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN MARS option value must be 0x00 or 0x01, got 0x{other:02x} \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                };
+            }
+            PL_TRACEID if length != 36 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN TRACEID option length must be 36, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_TRACEID => {}
+            PL_FEDAUTHREQUIRED => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN FEDAUTHREQUIRED option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                // MS-TDS 2.2.6.5: if a client PRELOGIN contains FEDAUTHREQUIRED, it MUST
+                // specify 0x01 (0x00 is only valid in a server PRELOGIN response).
+                let val = packet_body[offset];
+                if val != 0x01 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN client FEDAUTHREQUIRED option value must be 0x01, got \
+                         0x{val:02x} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+            }
+            PL_NONCEOPT if length != 32 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN NONCEOPT option length must be 32, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_NONCEOPT => {}
+            other => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN contains unknown option token 0x{other:02x} (MS-TDS 2.2.6.5)"
+                )));
+            }
         }
     }
-    false
+
+    // Require non-empty option payloads to partition `data_start..packet_body.len()`
+    // with no overlaps, interior gaps, or unreferenced trailing bytes, while still
+    // permitting valid adjacent out-of-order payload ranges.
+    non_empty_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut cursor = data_start;
+    for &(start, end, token) in &non_empty_ranges {
+        if start < cursor {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{token:02x} ({start}..{end}) overlaps earlier option ending \
+                 at {cursor} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        if start > cursor {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN contains unreferenced gap bytes {cursor}..{start} before option \
+                 0x{token:02x} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        cursor = end;
+    }
+    if cursor != packet_body.len() {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN contains unreferenced trailing bytes {cursor}..{} (MS-TDS 2.2.6.5)",
+            packet_body.len()
+        )));
+    }
+
+    Ok(mars_requested)
 }
 
 /// Build a PreLogin response packet
@@ -1413,8 +1618,15 @@ pub fn build_procedure_results(
 
 /// The answer to a procedure that returns no rows, such as `sp_unprepare`.
 pub fn build_procedure_done_response() -> BytesMut {
+    build_procedure_prepare_response(None)
+}
+
+/// The answer to `sp_prepare` (MS-TDS 2.2.6.6, 2.2.7.18–2.2.7.19):
+/// `RETURNSTATUS 0`, `@handle` `RETURNVALUE` when `handle` is given, and
+/// `DONEPROC` with no result rows.
+pub fn build_procedure_prepare_response(handle: Option<i32>) -> BytesMut {
     let mut result = BytesMut::new();
-    append_procedure_end(&mut result, None, false);
+    append_procedure_end(&mut result, handle, false);
     frame_message(PacketType::TabularResult, result)
 }
 
@@ -1578,7 +1790,8 @@ fn append_result_set(
         // for nullable columns, and Microsoft.Data.SqlClient 8.0.0 (TdsParser.cs:
         // `col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`)
         // reads a non-nullable INTN column as fixed-length INT4, misreading its
-        // length byte as data. Every column here accepts NULL, so all carry fNullable.
+        // length byte as data (`docs/protocols/spec-ambiguities.md`). Every column
+        // here accepts NULL, so all carry fNullable.
         result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
@@ -1916,11 +2129,8 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
 
 /// Header types within ALL_HEADERS: Query Notifications (MS-TDS 2.2.5.3.1),
 /// Transaction Descriptor (2.2.5.3.2) and Trace Activity (2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const HEADER_TYPE_QUERY_NOTIFICATIONS: u16 = 0x0001;
 const HEADER_TYPE_TRANSACTION_DESCRIPTOR: u16 = 0x0002;
-#[allow(dead_code)]
 const HEADER_TYPE_TRACE_ACTIVITY: u16 = 0x0003;
 
 /// Parses the ALL_HEADERS block that leads a `SqlBatch`/`RpcRequest` packet
@@ -1986,24 +2196,19 @@ const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
 
 /// A Trace Activity header's HeaderLength: its own 6 bytes, then a 16-byte
 /// activity GUID and a 4-byte ActivitySequence (MS-TDS 2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
 
 /// The error answering a request `MS-TDS 2.2.5.3.3` requires the server to
 /// reject "with a TDS protocol error". Neither `2.2.5.3.3` nor `3.3.5.9` names
 /// a specific error number or message and SQL Server's is unverified, so this
-/// is the mock's own stand-in.
-#[allow(dead_code)]
+/// is the mock's own stand-in (`docs/protocols/spec-ambiguities.md`).
 pub(crate) const TRACE_ACTIVITY_REJECTION: &str =
     "TDS protocol error: a Trace Activity header below TDS 7.4 (MS-TDS 2.2.5.3.3)";
 
 /// The RequestTypes MS-TDS 2.2.6.9 defines for a transaction manager request.
-#[allow(dead_code)]
 const TM_REQUEST_TYPES: [u16; 7] = [0, 1, 5, 6, 7, 8, 9];
 
 /// What [`check_request_body`] found in the body of a request.
-#[allow(dead_code)]
 pub(crate) struct RequestBodyCheck {
     /// Every rule the body breaks, each naming its section.
     pub(crate) breaches: Vec<String>,
@@ -2025,12 +2230,11 @@ pub(crate) struct RequestBodyCheck {
 /// Header values are not checked: under MARS, `Microsoft.Data.SqlClient` 8.0.0
 /// (`TdsParser.cs` `WriteMarsHeaderData`, writing `IncrementAndObtainOpenResultCount`)
 /// sends an `OutstandingRequestCount` above 1 for concurrent autocommit readers
-/// (`MS-TDS 2.2.5.3.2`). SQLText is not decoded, as a lone
+/// (`MS-TDS 2.2.5.3.2` in `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
 /// surrogate is text rather than wire structure, and it follows ALL_HEADERS
 /// directly because the mock negotiates no enclave (2.2.6.7). The body starts
 /// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
 /// 7.1, which have none (2.2.5.3), are not modeled.
-#[allow(dead_code)]
 pub(crate) fn check_request_body(
     packet_type: PacketType,
     body: &[u8],
@@ -2442,11 +2646,10 @@ mod tests {
         }
     }
 
-    /// The client's MARS option is read wherever a well-formed directory puts
-    /// it (MS-TDS 2.2.6.5). The parser checks bounds, not the directory's
-    /// shape: an entry that ends the body is still read, even with its data
-    /// inside the directory, and one that would read past the end reads as no
-    /// request.
+    /// Validates client PRELOGIN option directories (MS-TDS 2.2.6.5): VERSION
+    /// (6 bytes) must come first, TERMINATOR (0xFF) must end the directory, all
+    /// option data ranges must stay after the directory and within the body, and
+    /// MARS (when present) must be 1 byte of 0x00 or 0x01.
     #[test]
     fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
         // VERSION at 11 and MARS at 17, after two entries and the terminator.
@@ -2454,39 +2657,365 @@ mod tests {
             0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF,
         ];
         let version = [16, 0, 0, 0, 0, 0];
-        for (case, body, requested) in [
+        let version_only = [0x00, 0x00, 0x06, 0x00, 0x06, 0xFF];
+        // VERSION + 4-byte THREADID + terminator.
+        let with_thread_id = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x04, 0xFF,
+        ];
+        // VERSION + empty NUL-terminated INSTOPT ([0x00]) + ENCRYPT_CLIENT_CERT_REQ (0x83) + FEDAUTH (0x01).
+        let with_valid_options = [
+            &[
+                0x00, 0x00, 0x15, 0x00, 0x06, 0x01, 0x00, 0x1B, 0x00, 0x01, 0x02, 0x00, 0x1C, 0x00,
+                0x01, 0x06, 0x00, 0x1D, 0x00, 0x01, 0xFF,
+            ][..],
+            &version,
+            &[0x83, 0x00, 0x01],
+        ]
+        .concat();
+        // Valid adjacent out-of-order payloads: MARS at 11..12, VERSION at 12..18.
+        let reversed_adjacent = [
+            0x00, 0x00, 0x0C, 0x00, 0x06, 0x04, 0x00, 0x0B, 0x00, 0x01, 0xFF,
+        ];
+        for (case, body, expected) in [
+            (
+                "VERSION only (no MARS)",
+                [&version_only[..], &version].concat(),
+                false,
+            ),
+            (
+                "VERSION + 4-byte client THREADID",
+                [&with_thread_id[..], &version, &[0, 0, 0, 1]].concat(),
+                false,
+            ),
+            (
+                "VERSION + valid ENCRYPTION/INSTOPT/FEDAUTH",
+                with_valid_options,
+                false,
+            ),
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
             (
+                "adjacent reversed payloads (MARS before VERSION)",
+                [&reversed_adjacent[..], &[1], &version].concat(),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                parse_prelogin_mars_requested(&body).expect(case),
+                expected,
+                "{case}"
+            );
+        }
+
+        for (case, body) in [
+            ("empty body", vec![]),
+            ("terminator only (missing VERSION)", vec![0xFF]),
+            (
+                "MARS without VERSION",
+                vec![0x04, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x01],
+            ),
+            (
+                "MARS aliasing VERSION minor-version byte",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x0C, 0x00, 0x01, 0xFF, 0x10, 0x01,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
+            (
+                "partial tail overlap between VERSION and ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x10, 0x00, 0x02, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x02,
+                ],
+            ),
+            (
+                "identical non-empty ranges for VERSION and INSTOPT",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x0B, 0x00, 0x06, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
+            (
+                "oversized ENCRYPTION (length 2) alongside MARS on",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x00, 0x01,
+                ],
+            ),
+            (
+                "zero-length ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "invalid ENCRYPTION byte value 0x05",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x05,
+                ],
+            ),
+            (
+                "ENCRYPT_CLIENT_CERT with ENCRYPT_NOT_SUP (0x82)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x82,
+                ],
+            ),
+            (
+                "duplicate ENCRYPTION token",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x01, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x02,
+                ],
+            ),
+            (
+                "INSTOPT length 0 (MS-TDS 2.2.6.5 requires *BYTE %x00)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "INSTOPT missing NUL terminator",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x05, 0xFF, 16, 0, 0, 0,
+                    0, 0, b'M', b'S', b'S', b'Q', b'L',
+                ],
+            ),
+            (
+                "INSTOPT with embedded NUL before terminator",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x04, 0xFF, 16, 0, 0, 0,
+                    0, 0, b'A', 0x00, b'B', 0x00,
+                ],
+            ),
+            (
+                "THREADID length 0 (server-only; client UL_THREADID must be 4 bytes)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "THREADID length 3 (must be 4)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x03, 0xFF, 16, 0, 0, 0,
+                    0, 0, 1, 2, 3,
+                ],
+            ),
+            (
+                "zero-length THREADID with offset pointing into directory",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "TRACEID length 0 (must be 36)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x05, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "TRACEID length 16 (must be 36)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x05, 0x00, 0x11, 0x00, 0x10, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 16],
+                ]
+                .concat(),
+            ),
+            (
+                "FEDAUTHREQUIRED length 2 (must be 1)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x02, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x01, 0x00,
+                ],
+            ),
+            (
+                "FEDAUTHREQUIRED client value 0x00 (MS-TDS 2.2.6.5 requires 0x01)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x00,
+                ],
+            ),
+            (
+                "FEDAUTHREQUIRED invalid value 2",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x02,
+                ],
+            ),
+            (
+                "NONCEOPT length 31 (must be 32)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x07, 0x00, 0x11, 0x00, 0x1F, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 31],
+                ]
+                .concat(),
+            ),
+            (
+                "unknown PRELOGIN option token 0x08",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x08, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x00,
+                ],
+            ),
+            (
+                "unreferenced trailing bytes after VERSION payload",
+                vec![
+                    0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, 16, 0, 0, 0, 0, 0, 0xDE, 0xAD,
+                ],
+            ),
+            (
+                "unreferenced gap between VERSION and MARS payloads",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x13, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0xAA, 0xBB, 0x01,
+                ],
+            ),
+            (
+                "VERSION not first",
+                vec![
+                    0x04, 0x00, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x0C, 0x00, 0x06, 0xFF, 0x01, 16, 0,
+                    0, 0, 0, 0,
+                ],
+            ),
+            (
+                "duplicate VERSION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x00, 0x00, 0x0B, 0x00, 0x06, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "VERSION length 5",
+                vec![0x00, 0x00, 0x06, 0x00, 0x05, 0xFF, 16, 0, 0, 0, 0],
+            ),
+            (
+                "VERSION length 7",
+                vec![0x00, 0x00, 0x06, 0x00, 0x07, 0xFF, 16, 0, 0, 0, 0, 0, 0],
+            ),
+            (
                 "MARS length 2 running past body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 2 inside body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01, 0x00],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01, 0x00],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 0",
-                vec![0x04, 0x00, 0x06, 0x00, 0x00, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x00, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
-                "an entry ending the body, its data inside it",
-                vec![0x04, 0x00, 0x04, 0x00, 0x01],
-                true,
+                "MARS invalid value 2",
+                [&directory[..], &version, &[2]].concat(),
+            ),
+            (
+                "duplicate MARS",
+                [
+                    &[
+                        0x00, 0x00, 0x10, 0x00, 0x06, 0x04, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00,
+                        0x16, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                    &[1],
+                ]
+                .concat(),
+            ),
+            (
+                "data overlapping directory",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x04, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
                 "data offset at the end",
-                vec![0x04, 0x00, 0x05, 0x00, 0x01],
-                false,
+                [&directory[..], &version].concat(),
             ),
-            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x00], false),
-            ("an entry cut short", vec![0x04, 0x00], false),
+            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x06]),
+            ("an entry cut short", vec![0x00, 0x00]),
         ] {
-            assert_eq!(parse_prelogin_mars_requested(&body), requested, "{case}");
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{case} must return ProtocolError"
+            );
         }
+        for (case, body) in [
+            (
+                "strict mode ignores ENCRYPTION 0x20",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x01,
+                ],
+            ),
+            (
+                "strict mode ignores ENCRYPTION 0x82",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                ],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "pre-TLS mode must reject {case}"
+            );
+            assert!(
+                parse_prelogin_mars_requested_for_mode(&body, true).expect(case),
+                "{case} must negotiate MARS"
+            );
+        }
+        // Strict mode still enforces ENCRYPTION option length == 1.
+        assert!(matches!(
+            parse_prelogin_mars_requested_for_mode(
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x00, 0x01,
+                ],
+                true
+            ),
+            Err(ProtocolError::Protocol(_))
+        ));
     }
 
     #[test]

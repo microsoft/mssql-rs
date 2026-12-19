@@ -1,5 +1,5 @@
 ---
-description: "Use when modifying the mssql-mock-tds test server: its TDS handling, its configuration knobs, or the tests that pin them."
+description: "Use when modifying the mssql-mock-tds test server: its TDS and SMP handling, its configuration knobs, or the tests that pin them."
 applyTo: "mssql-mock-tds/**"
 ---
 
@@ -16,21 +16,82 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 ## A strict oracle
 
-- **Validate peer input against the spec.** When adding or changing request parsers or protocol
-  checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
-  names (closing the connection or rejecting the request as required) rather than silently falling
-  back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
+- **Validate peer input against the spec, match SQL Server's response shape per procedure, and
+  separate unsupported spec-valid features from client violations.** When adding or changing
+  request parsers or protocol checks, verify the rules `[MS-TDS]` puts on the client and follow the
+  server reaction the spec names (closing the connection or rejecting the request as required)
+  rather than silently falling back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on
+  malformed packets. Never dispatch prepare-only or unimplemented system procedures (such as
+  `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a row-returning execution path that emits
+  results SQL Server never sends: either model their real response contract (e.g., `sp_prepare`
+  allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC`
+  without rows) or classify unimplemented spec-valid procedures as `UnsupportedByMock`. Whenever
+  the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
+  types, unimplemented system procedures, or multi-command request batching), verify every token ID,
+  parameter/column flag bit (including `StatusFlags` zero requirements on TVP and unnegotiated
+  `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.3.3` forbidding legacy
+  fixed/non-nullable types in TVP columns), header format/version, required-zero field (such as
+  TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
+  `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
+  per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
+  `0x00`/`0x01` and `BIT`/`BITN` `0x00`/`0x01` consistently across RPC, TVP, BulkLoad, and
+  `sql_variant`) against the exact `[MS-TDS]` section
+  (and sibling `mssql-tds` encoder/decoder) rather than checking only outer byte bounds, validate
+  its full metadata/value framing and the entire remaining message (all parameters, trailing
+  commands, rows, and terminal tokens) before classifying valid unimplemented input as
+  `ProtocolError::UnsupportedByMock` (closing with zero recorded client protocol violations),
+  reserving `ProtocolError::Protocol` strictly for malformed wire syntax; document the limitation
+  in `mssql-mock-tds/README.md` and test spec-valid unimplemented inputs (including non-NULL
+  payloads, optional metadata tokens, omitted defaulted cells, and empty optional names) separately
+  from truncated or malformed metadata, values, and tails.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
-  path, and never silently ignore accepted packet types.** Whenever a packet-header, frame, or
-  request-body/parameter parser rejects malformed peer input, every connection loop, pre-handshake
-  reader, mid-delay attention reader, and request dispatcher must return `Result` and propagate
-  the error rather than collapsing malformed requests into `Ok(None)`, a lookup-miss `DONE`, or
-  unconsumed bytes pinned at the head of the buffer. Similarly, never accept a request packet type
-  in the header parser without a live response or disconnect path, and reject unexpected packet
-  types in the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls
-  clients. Pin each path and unexpected packet type with a socket-level test asserting immediate
-  EOF, and test malformed request headers/parameters separately from valid lookup misses so both
-  outcomes stay distinct.
+  path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
+  packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
+  status `0x00` multi-packet continuation up to `u16::MAX + u16::MAX` = 131,070 bytes — matching the
+  farthest reachable `u16 PL_OFFSET + u16 PL_OPTION_LENGTH` — or `0x01` `EOM` only, rejecting
+  `IGNORE`, `RESETCONNECTION`, undefined status bits, any EOF or non-`PreLogin` packet before
+  PRELOGIN completes — guarded on the phase-completion boolean rather than accumulator emptiness so
+  0-byte EOF, truncated headers, truncated payloads, empty continuation packets followed by EOF or
+  `LOGIN7`, and direct `LOGIN7` without `PreLogin` all fail — and mid-PRELOGIN packet-type changes)
+  and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
+  `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
+  within the body, exact contiguous non-overlapping partition of the data section with no gaps or
+  trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
+  spec-defined option — `ENCRYPTION` rejecting `0x82` and undefined values in TDS 7.x while
+  ignoring its 1-byte value in TDS 8.0 strict mode, 4-byte client `THREADID`, `MARS`, `TRACEID`,
+  `FEDAUTHREQUIRED` requiring `0x01`, `NONCEOPT` — not only the option being extracted), or
+  request-body/parameter parser rejects malformed peer input, every
+  connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
+  mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
+  rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
+  unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
+  protocol phases (such as `PRELOGIN` → `LOGIN7` or
+  `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), never discard bytes already read into the previous
+  phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
+  MARS-negotiated connection), do not parse buffered next-phase framing (such as `[MC-SMP]`
+  `0x53` headers) as previous-phase TDS packets while still honoring valid `Attention` packets:
+  read exact phase lengths or replay buffered trailing bytes ahead of the underlying stream so
+  coalesced valid, partial, and malformed follow-up frames are handled identically to separate
+  writes. Whenever a protocol check depends on negotiated configuration (such as `MS-TDS
+  2.2.5.3.3` Trace Activity rejection below TDS 7.4), thread the configured version into both
+  multiplexed and non-multiplexed dispatchers rather than relying on a hard-coded default inside a
+  helper. When publishing per-frame telemetry from a multiplexing loop to a shared store, append
+  `O(1)` incremental deltas rather than cloning full accumulated histories on every frame.
+  Similarly, never silently discard an unfinished multi-packet request when a different packet
+  type arrives mid-message (`MS-TDS 2.2.1.7` requires `EOM | IGNORE` before ending an incomplete
+  request): reject packet-type changes mid-message with a `ProtocolError` on both SMP and non-SMP
+  paths, never accept a request packet type in the header parser without a live response or
+  disconnect path, and reject unexpected packet types in the dispatcher rather than falling into a
+  wildcard returning `Ok(None)` that stalls clients. Pin each path, malformed PRELOGIN directory
+  (missing/non-first `VERSION`, missing `TERMINATOR`, directory-overlapping, pairwise-overlapping,
+  and out-of-bounds option payloads alongside valid adjacent ranges, invalid `MARS`), coalesced
+  phase-handoff reads (valid, partial, and malformed trailing frames, including under
+  `LOGIN_DELAY_KEY`, on plain and strict-TLS listeners), configured-version Trace Activity
+  rejection across SQL batch, RPC, and transaction manager requests on both SMP and non-SMP
+  paths, incremental delta telemetry publication, mid-message packet-type change, and unexpected
+  packet type with a socket-level test asserting immediate EOF or expected response, and test
+  malformed request headers/parameters separately from valid lookup misses so both outcomes stay
+  distinct.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
@@ -115,14 +176,20 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   lengths, and zero trailing bytes — rather than only checking the 2-byte `RequestType` header);
   permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
   when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
-  LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP`, or
-  `VECTOR` parameters — keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
-  `BulkLoad` as client violations), reject it with a dedicated mock-limitation error that
-  closes cleanly without recording a client protocol violation and document the gap in
-  `mssql-mock-tds/README.md` under `Current limitations`. Ask whether a validator rejects a
-  spec-valid unimplemented type or an optional bracketed grammar clause as a client violation, and
-  test valid payloads for every request variant (including omitted optional clauses), spec-valid
-  unimplemented types asserting zero client violations, truncated/partial optional clauses,
+  LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP` — including
+  every type not explicitly prohibited by `MS-TDS 2.2.5.5.3.3`, such as CLR `UDT` with
+  `UDT_INFO_IN_RPC` + `PLP` cells and `IMAGE`/`TEXT`/`NTEXT` with `TYPE_INFO` + `TYPE_VARBYTE` —
+  or `VECTOR` parameters, keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
+  `BulkLoad` as client violations), audit every type ID in the spec table 1:1 against the spec's
+  explicit prohibition list (never excluding a type family merely because one client rewrites it),
+  validate full metadata/value framing first, reject valid unimplemented constructs with a
+  dedicated mock-limitation error that closes cleanly without recording a client protocol
+  violation, and document the gap in `mssql-mock-tds/README.md` under `Current limitations`. Ask
+  whether a validator rejects any type absent from the spec's explicit prohibition list (such as
+  CLR `UDT` or `IMAGE`/`TEXT`/`NTEXT` inside a TVP) or an optional bracketed grammar clause as a
+  client violation, and test valid payloads for every request variant (including omitted optional
+  clauses), spec-valid unimplemented types (including CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` TVP
+  columns) asserting zero client violations, truncated/partial optional clauses,
   invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
   and trailing bytes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
@@ -134,12 +201,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   maxima.** Every serialized string, column count, row-value length, and token-body length
   (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`, `USHORTCHARBINLEN`) must convert via `try_from` /
   checked arithmetic and enforce the spec's or declared `COLMETADATA`'s maximum width (such as
-  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding) rather
-  than only the integer field's max (`u16::MAX`). Public setters whose values flow into narrow
-  wire fields must validate those limits before mutating state. Ask whether a value between the
-  declared metadata limit and the integer type's max, or a supplementary-character string whose
-  `chars().count()` fits, can still overflow its UTF-16 code-unit or byte bound, and test `max`
-  BMP, `max + 1` BMP, and supplementary characters crossing `max`.
+  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding, and
+  `< 0xFFFF` column counts per `MS-TDS 2.2.7.4`) rather than only the integer field's max
+  (`u16::MAX`). Public setters — including FFI/binding registry wrappers such as
+  `mssql-mock-tds-py` — whose values flow into narrow wire fields must validate those limits
+  (returning an explicit error without mutating existing registrations) before mutating state. Ask
+  whether a value between the declared metadata limit and the integer type's max, a reserved count
+  sentinel (`0xFFFF`), or a supplementary-character string whose `chars().count()` fits, can still
+  overflow its UTF-16 code-unit or byte bound when registered through a wrapper, and test `max`
+  BMP, `max + 1` BMP, supplementary characters crossing `max`, and reserved count rejection
+  verifying non-mutation.
 - **Bound every sequential or nested length-prefixed sub-block by its own declared length.**
   Never skip a sub-block's length field with a fixed offset addition and decode from the enclosing
   slice; read the length field and slice the sub-block to `[header..header + declared_len]` with
@@ -192,16 +263,32 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   next request still succeeds after each exit.
 - **Emit conformant server output by default, in every state.** Unless a test explicitly enables a
   server-side fault-injection knob to exercise client handling of broken or malicious servers,
-  every site that writes a packet — responses, acknowledgments, server-initiated close, timers,
-  and background tasks included — stays conformant in every connection state and under every hold,
-  stall, and delay option (for example, respecting the negotiated packet size in MS-TDS 2.2.3.1.3).
+  every site that writes a packet or frame — responses, acknowledgments, server-initiated close,
+  timers, and background tasks included — stays conformant in every session and connection state
+  (open, after its own `FIN`, after an error) and under every hold, stall, and delay option: no
+  packet longer than the negotiated size (MS-TDS 2.2.3.1.3), nothing after its own `FIN`, and one
+  `FIN` per session (MC-SMP 3.1.5.1.1–3.1.5.1.3).
 - After prepending or appending response tokens, does the actual buffer's header-inclusive length
   fit the advertised limit, not merely its decoded integer field? Test immediately below, at and
   above that transformed boundary, including an oversized buffer with a wrapped length field;
-  rejection must leave the unsent packet unchanged.
+  rejection must leave the unsent packet unchanged (or re-frame into conformant packets when
+  multi-packet framing applies).
+- **Tests that expect success prove the client conformed — after detached handlers close.** They
+  assert that no violation was recorded (`protocol_violations.is_empty()`), not only that the
+  client got its answer, and each binding that exposes mock connection telemetry (such as
+  `mssql-mock-tds-py`) exposes the violation list too. Because `run_with_shutdown` joins only the
+  accept loop while connection handlers run detached, every test asserting final connection
+  telemetry must wait (with a timeout) until every expected connection reports
+  `is_transport_closed` (`transport_closed` in bindings) before reading `protocol_violations` or
+  final packet/header logs, so late `FIN`/EOF violations cannot escape unread.
+- Known gap: the non-MARS path records no violations yet (#989).
 
 ## Combinations, not single knobs
 
+- A new or changed SMP receive rule joins the receive-rule matrix (`tests/raw_peer.rs`): packet
+  type × session state × rule, each row asserting the exact frames sent back and the violations
+  recorded ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md)). A new frame-emitting site
+  joins the send-order table across hold, stall, and delay options.
 - When adding or changing a configuration knob (delays, close-after, errors, info tokens, TLS,
   redirection, session recovery, or explicit fault injection), test its combinations with other
   knobs acting on the same response path — including the unregistered fallback path. Each row
@@ -219,16 +306,33 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   this commit, and whether it works on both registered and unregistered requests, and test the
   observable wire response through the server processor alongside sibling knobs (delays,
   close-after, reset ack) rather than only on the registry or token builders in isolation.
-- Keep package-facing inventory tables and limitations in
-  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
-  supported behavior, using absolute links.
+- Keep package-facing API descriptions, inventory tables, and limitations in
+  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) and
+  [`mssql-mock-tds-py/README.md`](../../mssql-mock-tds-py/README.md) in step with public modules,
+  methods, getters, and supported behavior, using absolute links.
+- **Keep independent reference-client suites aligned with every supported mock dispatch surface.**
+  When adding or rewiring a mock wire-protocol request or response surface (such as parameterized
+  and prepared RPC execution, handle allocation/reuse/release, or transaction managers) that an
+  independent reference driver (`tests/sqlclient_reference.rs`) can drive, ask whether the
+  reference client still holds request kind constant at plain `SQL_BATCH` queries instead of
+  exercising the new dispatch surface, and add end-to-end reference scenarios across both non-MARS
+  and MARS (plaintext and TLS) asserting both client-visible results and server-recorded wire
+  telemetry (`rpc_calls`, headers, and empty `protocol_violations`), then grep and update every
+  pipeline comment, README, and design doc summarizing that reference suite's scope in the same
+  change.
 
 ## Validation
 
-- `cargo nextest run --frozen -p mssql-mock-tds`, plus
-  `cargo nextest run --frozen -p mssql-tds --test test_mock_server` (and any ignored
-  reference-driver tests documented in [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md)
-  when the .NET SDK is installed; TLS runs need the test certificates).
+- `cargo nextest run --frozen -p mssql-mock-tds --all-targets`,
+  `cargo nextest run --frozen -p mssql-tds --test test_mock_server --test test_mock_server_tls`,
+  and consumer mock-backed unit suites (`cargo nextest run --frozen -p mssqlodbc --lib`,
+  `cargo nextest run --frozen -p mssql-rs --lib`, and `mock_tds_server`-backed pytest suites under
+  `mssql-py-core/tests/`), plus
+  `cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only`
+  when the .NET SDK is installed. It runs SqlClient against the mock unencrypted and over TLS; the
+  TLS run needs the test certificates (`scripts/generate_mock_tds_server_certs.ps1` or `.sh`).
+- Known gap: CI runs the SqlClient check only in the Linux x64 container, where SqlClient and the
+  mock both use OpenSSL. Their SChannel pairing on Windows runs only locally (#997).
 - `cargo bfmt` and `cargo bclippy` cover only the workspace. Run `.\scripts\bfmt.ps1` and
   `.\scripts\bclippy.ps1` (or the `.sh` scripts) when modifying `mssql-mock-tds-py/`; they also
   check that excluded crate.

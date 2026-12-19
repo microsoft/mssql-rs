@@ -19,18 +19,15 @@
 //! }
 //! ```
 
-// Wired into server RPC dispatch in W0-3/W0-4 (Part of #953).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod prepared;
+pub mod prepared;
 pub mod protocol;
 pub mod query_response;
 pub mod server;
-// Wired into the server-side MC-SMP engine in W0-3/W0-4 (Part of #953).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod smp;
+pub mod smp;
 pub mod tds_tls_wrapper;
 pub mod tls_helper;
 
+pub use prepared::{RpcProcCall, SP_EXECUTE, SP_EXECUTESQL, SP_PREPARE, SP_PREPEXEC, SP_UNPREPARE};
 pub use query_response::{
     ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, DataClassificationAck, InfoMessage,
     LOGIN_DELAY_KEY, LeadingError, QueryRegistry, QueryResponse, RPC_DELAY_KEY, ResultSetResponse,
@@ -38,5 +35,6 @@ pub use query_response::{
     TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 pub use server::{ConnectionInfo, ConnectionStore, LoginDetails, MockTdsServer, RedirectionConfig};
+pub use smp::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord};
 pub use tds_tls_wrapper::TdsTlsWrapper;
 pub use tls_helper::{create_test_identity, load_identity_from_file};

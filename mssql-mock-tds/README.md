@@ -21,10 +21,34 @@ not as a database or authentication service.
 - **Authentication testing:** username/password and FedAuth login flows,
   including received-token inspection; credentials are not validated.
 - **Custom results:** register query responses with column metadata and rows.
+- **Prepared execution:** `sp_prepexec` of a registered query returns an
+  `@handle` that `sp_execute` runs and `sp_unprepare` frees, on any session of
+  the connection.
 - **Data types:** `tinyint`, `smallint`, `int`, `bigint`, `nvarchar`, and chunked
   `nvarchar(max)`, `varchar(max)`, and `varbinary(max)` values, including NULLs.
 - **Fault injection:** response delays, informational messages, errors, and
   raw data-classification tokens through the library API.
+- **MARS:** concurrent SMP sessions, flow control, cancellation, and
+  configurable frame splitting or stalls. Each connection records its SMP
+  `SYN` windows, client `ACK`s, per-session TDS packet log (type, status
+  bits, ALL_HEADERS transaction descriptor), and RPC calls by `ProcID` and
+  handle. A client that breaks an MC-SMP receive rule the spec makes
+  mandatory (such as an unknown SID, a regressed WNDW, or a SEQNUM out of
+  sequence or beyond the advertised window, on any packet type), sends an
+  ATTENTION in the middle of a request message instead of ending it with
+  EOM | IGNORE (MS-TDS 2.2.1.7), or sends an unknown or malformed packet is
+  disconnected, and the violation is recorded. An ATTENTION after a complete
+  request cancels it and is acknowledged, and the connection stays open.
+  Deviations a server may tolerate, such as a SYN SEQNUM other than 0, a FIN
+  SEQNUM other than the last DATA's, a TDS Status that breaks MS-TDS 2.2.3.1.2
+  (IGNORE without EOM, both reset bits, a reset bit outside the first packet of
+  a batch, RPC or transaction manager request), an ATTENTION that carries data
+  (MS-TDS 2.2.3.1.1), or a request body that breaks MS-TDS 2.2.5.3, 2.2.6.7 or
+  2.2.6.9 (a malformed ALL_HEADERS or header, a missing, repeated or undefined
+  header, a SQLText of an odd byte count, or a missing or undefined
+  RequestType), are recorded without disconnecting. A request with a Trace
+  Activity header below TDS 7.4 is also rejected with an error, as MS-TDS
+  2.2.5.3.3 requires.
 - **Redirection:** plain and enhanced login routing through the library API.
 - **Test lifecycle:** concurrent connections, connection inspection, and
   shutdown signalling.
@@ -242,25 +266,43 @@ async fn configure(server: &MockTdsServer) {
 Use `with_info_tokens` for messages before rows, `with_leading_error` for an
 error followed by a result set, and `register_with_trailing_info` for messages
 after rows. `LOGIN_DELAY_KEY`, `RPC_DELAY_KEY`, and `TM_BEGIN_DELAY_KEY` delay
-login, unmatched RPCs, and transaction-begin replies respectively.
+login, RPCs no registration answers (including `sp_unprepare`), and
+transaction-begin replies respectively.
 
 `register_with_data_classification` and `register_result_sets` (with
 `ResultSetResponse`) send raw DATACLASSIFICATION token bytes after a result
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery. A request carrying `RESETCONNECTION` on SQL batch, RPC, or
-transaction-manager requests is acknowledged with its `ENVCHANGE` (type 18)
-before its response tokens (including delayed transaction-begin replies) by
-default; call `set_reset_connection_ack(false)` to model a server that omits
-the acknowledgement. `set_database_change` and `set_language_change` prefix a
+recovery. Under MARS, `fin_session_after` closes the session that answered a
+SQL batch with a server `FIN` once its response, and an ATTENTION's
+acknowledgment the session still owes, are sent; a batch an ATTENTION cancels
+gets no `FIN`, and one also given `close_connection_after` closes the
+connection instead, with no `FIN` first. A request sent before the response to
+the previous one ended waits for that response, as MS-TDS 3.3.5.9 asks of a
+server; under MARS it is also recorded in
+`SmpConnectionDetails::protocol_violations`. A caller that expects success
+checks that this list is empty: the mock keeps answering after a deviation it
+tolerates. Under MARS from TDS 7.3 on, a request packet that does not end its
+message but is shorter than the packet size (MS-TDS 2.2.3.1.3) is recorded
+there too; the mock still answers the request. A request carrying
+`RESETCONNECTION` on SQL batch, RPC, or transaction-manager requests is
+acknowledged with its `ENVCHANGE` (type 18) before its response tokens
+(including delayed transaction-begin replies) by default, with or without MARS;
+call `set_reset_connection_ack(false)` or set
+`SmpMockConfig::omit_reset_connection_ack` to model a server that omits the
+acknowledgement. `set_database_change` and `set_language_change` prefix a
 SQL batch's answer with a Database or Language `ENVCHANGE` whether or not the
 batch is registered; `set_update_count` answers a SQL batch with a final
 `DONE_COUNT` reporting updated rows while still honoring any delay on an empty
 registered response, env changes, and `close_connection_after` (rejecting
 registered responses that carry columns, rows, info tokens, errors, or metadata).
-Registering a query clears its per-query settings,
-so call these setters after `register`.
+Registering a query, with `register` or any `register_*` method, clears its
+`close_connection_after`, `fin_session_after`, `set_database_change`,
+`set_language_change` and `set_update_count` settings, so call these setters
+after `register`. `ConnectionStore::login_details` reports whether a Login7 was
+a session-recovery reconnect and, if so, which database its recovery data asked
+to return to.
 
 ## Current limitations
 
@@ -268,12 +310,12 @@ so call these setters after `register`.
 |---|---|
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
-| RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. Over SMP, `COMMIT`/`ROLLBACK` (error `3981`) and outer `BEGIN` (error `3988`) are refused while another session has a pending request, matching SQL Server 2025. |
-| Session reset | `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` clears connection-wide SMP prepared plans before request dispatch (keeping handle IDs monotonic); other session, database, and transaction state remains unmodeled and only the `ENVCHANGE` acknowledgment is emitted. |
+| RPC | Implemented MS-TDS 2.2.6.6 system procedures (`sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare`) work identically by `ProcID` or by `ProcName` (optionally `sys.`/`dbo.`-qualified and bracket-delimited). `sp_executesql`, `sp_prepare`, and `sp_prepexec` parse their `@stmt` parameter (`NVARCHAR`, `NVARCHAR(MAX)` PLP, `NCHAR`, or `NTEXT`) and match it case-insensitively and exact, like SQL batches. `sp_prepare` compiles without executing (allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC` with no rows, or procedure error tokens without a handle on `terminal_error`); `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare` share the connection's handles across both encodings, and an unknown or freed handle returns an empty DONE after `RPC_DELAY_KEY`'s delay. Server-cursor system procedures (`sp_cursor*`, `ProcID 1..=9`) and `sp_prepexecrpc` (`ProcID 14`) are not implemented; their wire framing is validated against `MS-TDS 2.2.6.6` and valid calls close with `ProtocolError::UnsupportedByMock` without recording a client protocol violation. Other named procedures match their exact procedure name first and otherwise fall back to the longest matching registered uppercase UTF-16LE key in the raw request. Spec-valid multi-RPC batches (a second RPC following `BatchFlag` `0xFF` or `NoExecFlag` `0xFE`) are not executed; every trailing RPC is validated against `MS-TDS 2.2.6.6` and valid batches close the connection with `ProtocolError::UnsupportedByMock` without recording a client protocol violation, while malformed tails record `ProtocolError::Protocol`. No general parameter decoder, stored-procedure execution, or cursor engine. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. Over SMP, `COMMIT`/`ROLLBACK` (error `3981`) and outer `BEGIN` (error `3988`) are refused while another session has a pending request or unsent output, matching SQL Server 2025; `SmpMockConfig::empty_eom_after_response` with `empty_eom_delay` holds back the packet ending each response to keep a finished request pending meanwhile, and `SmpConnectionDetails::tm_requests_beside_pending` records transaction requests received beside a pending request. |
+| Session reset | `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` clears connection-wide prepared plans before request dispatch (keeping handle IDs monotonic); other session, database, and transaction state remains unmodeled and only the `ENVCHANGE` acknowledgment is emitted. |
 | Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
-| Bulk load & extended types | Over SMP, `BulkLoad` (`0x07`) stream validation does not yet implement `IMAGE` (`0x22`), `TEXT` (`0x23`), `SQL_VARIANT` (`0x62`), `NTEXT` (`0x63`), or `VECTOR` (`0xF5`) columns, and RPC parameter validation does not yet implement `SQL_VARIANT` (`0x62`), `UDT` (`0xF0`), `TVP` (`0xF3`), or `VECTOR` (`0xF5`); those spec-valid types close the connection with `ProtocolError::UnsupportedByMock` rather than recording a client protocol violation (while `UDT` and `TVP` remain client violations in `BulkLoad` per `MS-TDS 2.2.6.8`). Non-SMP connections close on any `BulkLoad` request and do not validate RPC parameter types. |
-| Packet sizes | Responses are fragmented across the advertised 4096-byte TDS packets, including when prepending `RESETCONNECTION` or `ENVCHANGE` tokens. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Bulk load & extended types | Over SMP, `BulkLoad` (`0x07`) stream validation does not yet implement `IMAGE` (`0x22`), `TEXT` (`0x23`), `SQL_VARIANT` (`0x62`), `NTEXT` (`0x63`), or `VECTOR` (`0xF5`) columns, and RPC parameter validation does not yet implement `SQL_VARIANT` (`0x62`), `UDT` (`0xF0`), `TVP` (`0xF3`), or `VECTOR` (`0xF5`); those spec-valid types close the connection with `ProtocolError::UnsupportedByMock` rather than recording a client protocol violation (while `UDT` and `TVP` remain client violations in `BulkLoad` per `MS-TDS 2.2.6.8`). Non-SMP connections close on any `BulkLoad` request. |
+| Packet sizes | Responses are fragmented across the advertised 4096-byte TDS packets, including when prepending `RESETCONNECTION` or `ENVCHANGE` tokens. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. SQL batch, RPC, and transaction-manager requests spanning several packets are reassembled before dispatch. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 
@@ -282,19 +324,37 @@ so call these setters after `register`.
 From the repository root:
 
 ```sh
-cargo nextest run --frozen -p mssql-mock-tds --lib
+cargo nextest run --frozen -p mssql-mock-tds
 cargo nextest run --frozen -p mssql-tds --test test_mock_server
 ```
 
+The mock crate includes fixed-byte TDS cases and a raw SMP peer independent of
+the mock's SMP encoder/decoder; no platform-specific database driver is needed.
 TLS tests in this integration target and `test_mock_server_tls` require
 [test certificates](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/tests/test_certificates/README.md).
 No live SQL Server is needed for the mock-server tests.
 
+`tests/sqlclient_reference.rs` also runs an independent client,
+[Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
+through plain, typed, error, parameterized/prepared RPC (`sp_executesql`,
+`sp_prepexec`, `sp_prepare`, `sp_execute`, `sp_unprepare`), and MARS scenarios,
+once unencrypted and once over TLS. It forces SqlClient's managed networking, so
+every OS runs the same client code. The tests need the
+[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
+access, and the TLS run also needs the test certificates, so they are ignored
+by default; CI runs them on Linux x64 pull requests:
+
+```sh
+cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only
+```
+
 | Module | Responsibility |
 |---|---|
 | `server` | Connections, login flows, routing, and lifecycle |
+| `smp` | The server-side MC-SMP (MARS) engine, `SmpMockConfig` fault injection, and per-connection SMP telemetry |
 | `protocol` | TDS packets and token encoding/decoding |
 | `query_response` | Typed fixtures, query registry, and injection controls |
+| `prepared` | Prepared statements and system RPC dispatch: `sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare` |
 | `tls_helper`, `tds_tls_wrapper` | Certificate loading and TDS-wrapped TLS |
 
 ## Future enhancements

@@ -585,18 +585,30 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A test server must be a strict oracle by default in both directions, and every
   caller and exit must enforce it.** For each rule the spec puts on the peer (including
   message grammar), check that the mock validates it without silent fallbacks
-  (`unwrap_or(default)`) or answer-only error arms, records violations in one place, and
-  applies the spec-named reaction (close or reject); a rule whose reaction is unverified
-  is recorded and answered as before. Check
-  that every normal emitting site — timers and background tasks
-  included — stays conformant (e.g., negotiated packet size, response ordering) in every
-  state and under holds, stalls, and delays unless an explicit per-test or
+  (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
+  pairwise payload non-overlap, unreferenced gaps/trailing bytes, unknown tokens, option-header
+  status bits, or per-option lengths and client value domains, or multi-packet reassemblers that
+  silently clear an unfinished request on a packet-type change) or answer-only error arms,
+  preserves unread buffered bytes across protocol-phase handoffs (including during delayed
+  handshakes so mid-delay readers do not misparse next-phase framing), enforces configured
+  protocol versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths,
+  publishes per-frame telemetry via `O(1)` incremental deltas rather than cloning full histories,
+  records violations in one place, separates spec-valid unimplemented features (`UnsupportedByMock`,
+  validating trailing wire structure and recording zero client violations) from actual malformed
+  tails (`Protocol`), and applies the spec-named reaction (close or reject); a rule whose reaction
+  is unverified is recorded and answered as before. Check that every normal emitting site — timers
+  and background tasks included — stays conformant (e.g., negotiated packet size, response ordering)
+  in every state and under holds, stalls, and delays unless an explicit per-test or
   fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,
   smoke runs, and benchmarks reading mock telemetry) must assert zero recorded
-  violations, and bindings exposing telemetry must expose the violation list. When
-  `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or
-  exposes a carved knob, audit every connection loop, delayed exit, packet-type arm, and
-  handler against
+  violations after waiting (with a timeout) for every detached connection handler to
+  report transport closure, and bindings exposing telemetry must expose the violation
+  list. When a binding or FFI wrapper registers mock fixtures, check that it validates
+  wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs,
+  reserved column-count sentinels like `0xFFFF`) before mutating state so execution
+  cannot panic later. When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits
+  responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
+  and handler against
   [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides

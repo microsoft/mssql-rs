@@ -42,9 +42,53 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
-     - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
-       supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
-       code-unit count exceeds `max`.
+     - *UTF-16 wire strings, column-count sentinels, and token bodies (including FFI wrappers):*
+       cross `max` BMP units, `max + 1` BMP units, supplementary surrogate-pair strings whose
+       scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
+       count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
+     - *Mock wire-protocol validators:* whenever a parser rejects an unimplemented spec-valid
+       feature (such as extended TDS types or multi-command batching), verify every spec token ID,
+       flag bit, inner header format, optional-name rule, container column-type allowlist (auditing
+       every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
+       permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
+       `BulkLoad`), and per-base-type payload width (including `DECIMAL`/`NUMERIC` precision vs
+       storage width and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
+       `sql_variant`), validate full metadata, value framing, and remaining message bytes before
+       returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
+       CLR-UDT and legacy-LOB TVP columns, column reordering, omitted defaulted cells, empty
+       optional names → `UnsupportedByMock`, zero client violations) against truncated/bad-header
+       metadata/values, width mismatches, and malformed tails (`Protocol`, client violation
+       recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
+     - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
+       directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
+       0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
+       mid-handshake packet-type switch, `IGNORE`/`RESETCONNECTION`/undefined status bits, valid
+       multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
+       client enum/terminator values across every spec-defined option (distinguishing client-only
+       vs server-only widths/values and pre-TLS vs post-TLS transport-mode rules — such as
+       4-byte client `THREADID` vs empty server reply, and TDS 8.0 strict mode ignoring the
+       1-byte `ENCRYPTION` value — not only the extracted option), unknown option tokens, missing
+       terminators, truncated entries, duplicate tokens of
+       any kind, zero-length or non-empty option offsets pointing into the directory, pairwise
+       overlapping non-empty option payloads (including containment and partial tail overlap),
+       unreferenced interior gaps or trailing bytes alongside valid adjacent out-of-order ranges,
+       and ranges running past the body across every transport listener
+       (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
+       `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
+       into the same read as the preceding phase — including when the preceding phase is delayed
+       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers; for
+       version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
+       7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
+       multiplexed and non-multiplexed paths with both older and newer negotiated versions; for
+       multi-packet request reassemblers, cross
+       every unfinished request type interrupted by every other packet type (including `ATTENTION`
+       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
+     - *Independent reference-client suites:* when adding or rewiring a mock wire-protocol
+       dispatch path (such as parameterized/prepared RPCs, handle allocation/reuse/release, or
+       transaction managers), do not hold the reference driver's requests constant at plain
+       `SQL_BATCH` queries; cross every supported request family and lifecycle transition across
+       both non-MARS and MARS over plaintext and TLS, asserting client-visible results alongside
+       server-recorded wire telemetry (`rpc_calls`, headers, and zero `protocol_violations`).
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against
