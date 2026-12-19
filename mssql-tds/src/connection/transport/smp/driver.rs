@@ -271,11 +271,14 @@ impl SmpDriver {
         let mut need_self_wake = false;
 
         // 1. Progress outbound writes (up to MAX_FRAMES_PER_POLL).
-        match self.poll_writes(cx, io) {
+        let write_stalled = match self.poll_writes(cx, io) {
             LoopStep::Done => return false,
-            LoopStep::Pending => {}
-            LoopStep::BudgetReached => need_self_wake = true,
-        }
+            LoopStep::Pending => true,
+            LoopStep::BudgetReached => {
+                need_self_wake = true;
+                false
+            }
+        };
 
         let in_graceful_teardown = matches!(io.write, WriteState::ShuttingDown { .. })
             || self.pending_shutdown_done.is_some()
@@ -327,8 +330,10 @@ impl SmpDriver {
             }
         }
 
-        // 3. Enforce write-stall watchdog when a write or flush is pending with a deadline.
-        if let Some(deadline) = active_write_deadline(&io.write) {
+        // 3. Enforce write-stall watchdog only when a write or flush actually
+        // stalled (`Poll::Pending`) with a deadline — never when fairness
+        // (`BudgetReached`) forced a yield on an immediately-ready stream.
+        if write_stalled && let Some(deadline) = active_write_deadline(&io.write) {
             if self.armed_deadline != Some(deadline) {
                 self.stall_sleep.as_mut().reset(deadline);
                 self.armed_deadline = Some(deadline);
@@ -4362,12 +4367,13 @@ mod tests {
         assert!(drv_w.poll_loop(&mut cx).is_pending());
         assert_eq!(counter.count(), 0);
         done_w.try_recv().unwrap().unwrap();
-        let g = l_write.lock().unwrap();
-        assert!(!g.flushed_during_pending_write);
-        assert_eq!(g.writes.len(), 20);
-        assert_eq!(g.flush_calls, 1);
-        assert_eq!(decode_all_frames(&g.written)[0].1, b"drip");
-        drop(g);
+        {
+            let g = l_write.lock().unwrap();
+            assert!(!g.flushed_during_pending_write);
+            assert_eq!(g.writes.len(), 20);
+            assert_eq!(g.flush_calls, 1);
+            assert_eq!(decode_all_frames(&g.written)[0].1, b"drip");
+        }
 
         // 3. Multiple consecutive frames share ONE per-poll `write_ops` budget
         // (4 x 20-byte DATA frames accepting 4 bytes per write = 5 writes/frame;
@@ -4454,6 +4460,63 @@ mod tests {
         assert!(drv_e.poll_loop(&mut cx).is_pending());
         erxs[2].try_recv().unwrap().unwrap();
         assert_eq!(e_e.core.lock().unwrap().reserved_sends(), 0);
+
+        // 5. Expired-deadline immediately-ready partial writes hitting
+        // `BudgetReached` must NOT trip the write-stall watchdog; a subsequent
+        // actual `Poll::Pending` with an expired deadline DOES trip it.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let (mut s_exp, l_exp) = ScriptedStream::new(true);
+        s_exp.writes.push_back(WriteAction::AcceptAll); // SYN
+        for _ in 0..20 {
+            s_exp.writes.push_back(WriteAction::Accept(1));
+        }
+        let sh_exp = Arc::new(SmpShared::new());
+        let (tx_exp, rx_exp) = mpsc::unbounded_channel();
+        let mut drv_exp = SmpDriver::new(Box::new(s_exp), Arc::clone(&sh_exp), rx_exp);
+        let e_exp = open_session(&sh_exp, &tx_exp, INITIAL_SMP_WINDOW);
+        assert!(drv_exp.poll_loop(&mut cx).is_pending());
+        l_exp.lock().unwrap().writes.clear();
+
+        let mut done_exp =
+            enqueue_data(&sh_exp, &tx_exp, &e_exp, b"fast", Some(expired), true).unwrap();
+        // Polls 1 & 2 yield on `BudgetReached` with zero aborts despite expired deadline.
+        assert!(drv_exp.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_exp.lock().unwrap().abort_calls, 0);
+        assert!(!sh_exp.is_dead());
+        assert!(drv_exp.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_exp.lock().unwrap().abort_calls, 0);
+        assert!(!sh_exp.is_dead());
+        // Poll 3 finishes the frame cleanly.
+        assert!(drv_exp.poll_loop(&mut cx).is_pending());
+        done_exp.try_recv().unwrap().unwrap();
+        assert_eq!(l_exp.lock().unwrap().abort_calls, 0);
+
+        // Control: 8 immediately-ready 1-byte writes (BudgetReached, no abort)
+        // followed by a real Pending on Poll 2 -> watchdog aborts on Poll 2.
+        let (mut s_stall, l_stall) = ScriptedStream::new(true);
+        s_stall.writes.push_back(WriteAction::AcceptAll); // SYN
+        for _ in 0..MAX_FRAMES_PER_POLL {
+            s_stall.writes.push_back(WriteAction::Accept(1));
+        }
+        s_stall.writes.push_back(WriteAction::Pending);
+        let sh_stall = Arc::new(SmpShared::new());
+        let (tx_stall, rx_stall) = mpsc::unbounded_channel();
+        let mut drv_stall = SmpDriver::new(Box::new(s_stall), Arc::clone(&sh_stall), rx_stall);
+        let e_stall = open_session(&sh_stall, &tx_stall, INITIAL_SMP_WINDOW);
+        assert!(drv_stall.poll_loop(&mut cx).is_pending());
+
+        let done_stall =
+            enqueue_data(&sh_stall, &tx_stall, &e_stall, b"hang", Some(expired), true).unwrap();
+        assert!(drv_stall.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_stall.lock().unwrap().abort_calls, 0);
+        assert!(drv_stall.poll_loop(&mut cx).is_ready());
+        assert_eq!(l_stall.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            done_stall.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m.contains("stalled past its deadline")
+        ));
     }
 
     /// Reusing a numeric SID never lets a stale unstamped `FIN` evict the new

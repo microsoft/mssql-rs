@@ -126,8 +126,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Bound poll-driver teardown, partial I/O, half-close reads, and command-channel observation.
   Inside a full-duplex poll driver, keep per-poll frame/operation caps enforced across graceful
   teardown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted outside the
-  outer loop), and repeated `Interrupted` retries; keep any staged-queue predicate queried under
-  the stream lock strictly `O(1)` via an incremental push/pop counter; drain physical reads during
+  outer loop), and repeated `Interrupted` retries — and arm/fire the write-stall watchdog only when
+  write/flush I/O actually returns `Poll::Pending`, never when a per-poll fairness yield
+  (`BudgetReached`) pauses immediately-ready partial writes; keep any staged-queue predicate
+  queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain physical reads during
   pending outbound teardown (including when graceful shutdown is *staged* behind a pending write
   or flush, treating peer EOF as half-close); defer peer EOF across command-budget boundaries only
   for the channel-length snapshot at EOF while immediately stopping inline I/O so an intervening

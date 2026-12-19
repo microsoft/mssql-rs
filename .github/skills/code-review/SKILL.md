@@ -484,8 +484,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
   whether graceful shutdown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted
   outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
-  check and charge that same per-poll budget while holding the stream lock, and whether peer EOF
-  observed when `cmd_rx` still holds uninspected commands past the poll budget can abort a queued
+  check and charge that same per-poll budget while holding the stream lock, whether the
+  write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
+  `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when `cmd_rx` still holds uninspected commands past the poll budget can abort a queued
   graceful shutdown before it is reached — whether recording deferred EOF also stops inline I/O so
   an intervening inline read cannot turn persistent peer EOF into a fatal error before shutdown
   runs, whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
