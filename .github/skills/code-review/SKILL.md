@@ -328,6 +328,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
   output and warning text, and require no command prefix in either payload.
+- **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
+  which wrappers survive TLS removal? Check real entry points and verify that transparent
+  wrappers preserve both kinds of write-boundary behavior.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
