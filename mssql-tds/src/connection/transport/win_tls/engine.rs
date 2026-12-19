@@ -164,6 +164,10 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
     fn delimits_writes(&self) -> bool {
         true
     }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.get_mut().enter_blocking_io()
+    }
 }
 
 #[cfg(test)]
