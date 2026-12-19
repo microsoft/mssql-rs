@@ -261,21 +261,10 @@ fn system_proc_id(name: &str) -> Option<u16> {
     }
 }
 
-/// Parses and validates `ALL_HEADERS` (MS-TDS 2.2.5.3), `NameLenProcID`, and
-/// `OptionFlags` of an `RPCRequest` (MS-TDS 2.2.6.6). Recognized system stored
-/// procedure names normalize to `RpcTarget::ProcId` while preserving the
-/// remaining `ParameterData` bytes.
-fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
-    // Validate ALL_HEADERS TotalLength, enclosed header types/lengths/bounds,
-    // duplicate counts, and required TransactionDescriptor (MS-TDS 2.2.5.3).
-    let header_check = check_request_body(PacketType::RpcRequest, body, 0x7400_0004);
-    if let Some(breach) = header_check.breaches.into_iter().next() {
-        return Err(rpc_error(format!("Invalid RPC ALL_HEADERS: {breach}")));
-    }
-    let headers_len_bytes: [u8; 4] = body[..4].try_into().unwrap();
-    let headers_len = usize::try_from(u32::from_le_bytes(headers_len_bytes))
-        .map_err(|_| rpc_error("RPC ALL_HEADERS length overflows usize"))?;
-    let after_headers = &body[headers_len..];
+/// Parses `NameLenProcID` and `OptionFlags` of one `RPCReqBatch`
+/// (`MS-TDS 2.2.6.6`), normalizing recognized system stored procedure names to
+/// `RpcTarget::ProcId`.
+fn parse_rpc_call_after_headers(after_headers: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
     let name_len_bytes: [u8; 2] = after_headers
         .get(..2)
         .ok_or_else(|| rpc_error("Truncated RPC NameLenProcID"))?
@@ -318,6 +307,23 @@ fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
             })
         }
     }
+}
+
+/// Parses and validates `ALL_HEADERS` (MS-TDS 2.2.5.3), `NameLenProcID`, and
+/// `OptionFlags` of an `RPCRequest` (MS-TDS 2.2.6.6). Recognized system stored
+/// procedure names normalize to `RpcTarget::ProcId` while preserving the
+/// remaining `ParameterData` bytes.
+fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
+    // Validate ALL_HEADERS TotalLength, enclosed header types/lengths/bounds,
+    // duplicate counts, and required TransactionDescriptor (MS-TDS 2.2.5.3).
+    let header_check = check_request_body(PacketType::RpcRequest, body, 0x7400_0004);
+    if let Some(breach) = header_check.breaches.into_iter().next() {
+        return Err(rpc_error(format!("Invalid RPC ALL_HEADERS: {breach}")));
+    }
+    let headers_len_bytes: [u8; 4] = body[..4].try_into().unwrap();
+    let headers_len = usize::try_from(u32::from_le_bytes(headers_len_bytes))
+        .map_err(|_| rpc_error("RPC ALL_HEADERS length overflows usize"))?;
+    parse_rpc_call_after_headers(&body[headers_len..])
 }
 
 /// Positional index of `@stmt` for each statement-carrying system `ProcID`
@@ -821,6 +827,31 @@ fn find_in_fallback_slices<'a>(
         .map(str::to_string)
 }
 
+/// Validates every subsequent `RPCReqBatch` following `BatchFlag` (`0xFF`) or
+/// `NoExecFlag` (`0xFE`) against `MS-TDS 2.2.6.6` so malformed trailing bytes
+/// still surface as `ProtocolError::Protocol` while spec-valid multi-RPC
+/// batches surface as `ProtocolError::UnsupportedByMock`.
+fn validate_trailing_rpc_batch(mut rest: &[u8]) -> Result<(), ProtocolError> {
+    while !rest.is_empty() {
+        let target = parse_rpc_call_after_headers(rest)?;
+        let mut params = target.params();
+        rest = &[];
+        while !params.is_empty() {
+            match params[0] {
+                RPC_BATCH_FLAG | RPC_NO_EXEC_FLAG => {
+                    rest = &params[1..];
+                    break;
+                }
+                _ => {
+                    let param = read_rpc_param(params, false)?;
+                    params = param.rest;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates the complete `ParameterData` stream and optional trailing
 /// `BatchFlag` (`0xFF`) / `NoExecFlag` (`0xFE`) terminator (`MS-TDS 2.2.6.6`)
 /// before dispatch or state mutation.
@@ -844,8 +875,9 @@ fn parse_rpc_parameters<'a>(
                     terminator = RpcTerminator::BatchFlag;
                     break;
                 }
-                return Err(rpc_error(
-                    "Multi-RPC batches after BatchFlag are not supported",
+                validate_trailing_rpc_batch(&rest[1..])?;
+                return Err(ProtocolError::UnsupportedByMock(
+                    "Multi-RPC batches after BatchFlag are not supported by the mock".into(),
                 ));
             }
             RPC_NO_EXEC_FLAG => {
@@ -853,8 +885,9 @@ fn parse_rpc_parameters<'a>(
                     terminator = RpcTerminator::NoExecFlag;
                     break;
                 }
-                return Err(rpc_error(
-                    "Multi-RPC batches after NoExecFlag are not supported",
+                validate_trailing_rpc_batch(&rest[1..])?;
+                return Err(ProtocolError::UnsupportedByMock(
+                    "Multi-RPC batches after NoExecFlag are not supported by the mock".into(),
                 ));
             }
             _ => {
@@ -893,8 +926,9 @@ fn parse_rpc_parameters<'a>(
 /// bytes, with recognized system procedure names normalized to `ProcID`),
 /// `OptionFlags`, and the complete `ParameterData` stream + optional trailing
 /// `BatchFlag`/`NoExecFlag`. Returns `Ok(None)` for any other valid procedure
-/// called by name and `Err` for malformed headers, parameters, or unsupported
-/// multi-RPC batches.
+/// called by name, `Err(ProtocolError::UnsupportedByMock)` for spec-valid
+/// multi-RPC batches or unimplemented parameter types, and
+/// `Err(ProtocolError::Protocol)` for malformed headers, parameters, or tails.
 pub fn parse_rpc_proc_call(body: &[u8]) -> Result<Option<RpcProcCall>, ProtocolError> {
     let target = parse_rpc_target(body)?;
     let parsed = parse_rpc_parameters(target.params(), None)?;
@@ -940,10 +974,12 @@ impl PreparedPlans {
     /// complete `ParameterData` stream, and trailing `BatchFlag`/`NoExecFlag`
     /// terminator before dispatching or mutating handle state. Returns `Err`
     /// for malformed wire framing, undefined `ProcID`, overlong `ProcName`
-    /// (`> 1,046` bytes), invalid parameter metadata/values, unnegotiated
-    /// `fEncrypted` parameters, or unsupported multi-RPC batches, keeping
-    /// protocol errors distinct from valid lookup misses (which return `Ok`
-    /// with a lone DONE after [`RPC_DELAY_KEY`]'s delay). A trailing
+    /// (`> 1,046` bytes), invalid parameter metadata/values, or unnegotiated
+    /// `fEncrypted` parameters (`ProtocolError::Protocol`), and
+    /// `ProtocolError::UnsupportedByMock` for spec-valid multi-RPC batches or
+    /// unimplemented parameter types, keeping errors distinct from valid lookup
+    /// misses (which return `Ok` with a lone DONE after [`RPC_DELAY_KEY`]'s
+    /// delay). A trailing
     /// `NoExecFlag` (`0xFE`) suppresses execution without mutating handles and
     /// returns `ERROR` followed by `DONEPROC (DONE_ERROR)` (`MS-TDS 2.2.6.6`).
     ///
@@ -2864,8 +2900,9 @@ mod tests {
             build_procedure_results(proc1, &[], &[], &[], None)
         );
 
-        // 7. Multi-RPC batches (bytes after BatchFlag or NoExecFlag) are
-        // explicitly rejected without mutating handles.
+        // 7. Valid multi-RPC batches (spec-valid RPC(s) after BatchFlag or NoExecFlag)
+        // are classified as UnsupportedByMock (not a client protocol violation) without
+        // mutating handles, while malformed trailing RPCs remain ProtocolError::Protocol.
         for flag in [RPC_BATCH_FLAG, RPC_NO_EXEC_FLAG] {
             let mut multi = rpc_body(SP_UNPREPARE, &int_param(1));
             multi.push(flag);
@@ -2873,10 +2910,42 @@ mod tests {
             assert!(
                 matches!(
                     plans.answer(&multi, &registry),
-                    Err(ProtocolError::Protocol(_))
+                    Err(ProtocolError::UnsupportedByMock(_))
                 ),
-                "multi-RPC with flag 0x{flag:02X}"
+                "valid multi-RPC with flag 0x{flag:02X} must return UnsupportedByMock"
             );
+
+            // Chained 3-RPC batch with trailing BatchFlag is also spec-valid.
+            multi.push(RPC_BATCH_FLAG);
+            multi.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0, RPC_BATCH_FLAG]);
+            assert!(
+                matches!(
+                    plans.answer(&multi, &registry),
+                    Err(ProtocolError::UnsupportedByMock(_))
+                ),
+                "valid 3-RPC batch with flag 0x{flag:02X} must return UnsupportedByMock"
+            );
+
+            for (tail_case, bad_tail) in [
+                ("truncated NameLenProcID", &[0x01][..]),
+                ("undefined ProcID", &[0xFF, 0xFF, 99, 0, 0, 0][..]),
+                ("truncated OptionFlags", &[0xFF, 0xFF, 10, 0][..]),
+                (
+                    "truncated trailing parameter",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0][..],
+                ),
+            ] {
+                let mut malformed = rpc_body(SP_UNPREPARE, &int_param(1));
+                malformed.push(flag);
+                malformed.extend_from_slice(bad_tail);
+                assert!(
+                    matches!(
+                        plans.answer(&malformed, &registry),
+                        Err(ProtocolError::Protocol(_))
+                    ),
+                    "malformed multi-RPC tail ({tail_case}) with flag 0x{flag:02X} must return Protocol"
+                );
+            }
         }
         // Handle 1 remained untouched through every rejection and suppression.
         assert_eq!(

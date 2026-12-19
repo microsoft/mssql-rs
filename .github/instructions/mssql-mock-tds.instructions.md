@@ -16,10 +16,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 ## A strict oracle
 
-- **Validate peer input against the spec.** When adding or changing request parsers or protocol
-  checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
-  names (closing the connection or rejecting the request as required) rather than silently falling
-  back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
+- **Validate peer input against the spec, and separate unsupported spec-valid features from client
+  violations.** When adding or changing request parsers or protocol checks, verify the rules
+  `[MS-TDS]` puts on the client and follow the server reaction the spec names (closing the
+  connection or rejecting the request as required) rather than silently falling back to defaults
+  (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets. Whenever the mock rejects
+  a spec-valid wire feature it does not execute (such as unimplemented TDS data types or
+  multi-command request batching), validate the remaining wire structure against the spec grammar
+  and classify valid unimplemented input as `ProtocolError::UnsupportedByMock` (closing with zero
+  recorded client protocol violations), reserving `ProtocolError::Protocol` strictly for malformed
+  wire syntax; document the limitation in `mssql-mock-tds/README.md` and test spec-valid
+  unimplemented inputs separately from malformed tails.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:

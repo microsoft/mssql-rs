@@ -4371,7 +4371,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 8] = [
+    let cases: [(&str, Vec<u8>); 9] = [
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4395,10 +4395,14 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0x08, 0x1F]].concat(),
         ),
         (
-            "unsupported multi-RPC BatchFlag",
+            "malformed second RPC after BatchFlag (truncated ProcID)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10]].concat(),
+        ),
+        (
+            "malformed second RPC parameter after BatchFlag",
             [
                 &hdrs[..],
-                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0],
             ]
             .concat(),
         ),
@@ -4437,10 +4441,10 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         );
     }
 
-    // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this
-    // mock (UDT 0xF0, TVP 0xF3) close with UnsupportedByMock and zero client
-    // protocol violations.
-    for (case, expected_hex, param) in [
+    // Spec-valid MS-TDS 2.2.6.6 RPC constructs not yet implemented by this mock
+    // (UDT 0xF0, TVP 0xF3, and valid multi-RPC batches after BatchFlag/NoExecFlag)
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, expected_substr, suffix) in [
         (
             "UDTTYPE (0xF0) RPC parameter",
             "0xf0",
@@ -4453,8 +4457,18 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "0xf3",
             vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
         ),
+        (
+            "valid two-RPC batch after BatchFlag (0xFF)",
+            "BatchFlag",
+            vec![0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch after NoExecFlag (0xFE)",
+            "NoExecFlag",
+            vec![0xFE, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
     ] {
-        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &param].concat();
+        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &suffix].concat();
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
         let pkt = tds_packet(0x03, 0x01, &body);
@@ -4463,7 +4477,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
                 .await
-                .expect("unsupported RPC parameter type must close promptly"),
+                .expect("unsupported RPC construct must close promptly"),
             None,
             "{case}: expected immediate EOF"
         );
@@ -4472,12 +4486,12 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             .expect("server exits on UnsupportedByMock")
             .unwrap();
         assert!(
-            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_hex)),
-            "{case}: expected UnsupportedByMock({expected_hex}), got {result:?}"
+            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_substr)),
+            "{case}: expected UnsupportedByMock({expected_substr}), got {result:?}"
         );
         assert!(
             details.protocol_violations.is_empty(),
-            "{case}: spec-valid unimplemented RPC type must not record client violation: {:?}",
+            "{case}: spec-valid unimplemented RPC construct must not record client violation: {:?}",
             details.protocol_violations
         );
         assert!(details.rpc_calls.is_empty(), "{case}");

@@ -4653,6 +4653,55 @@ mod tests {
         }
     }
 
+    /// Non-SMP `RpcRequest` dispatch must propagate `UnsupportedByMock` for a
+    /// spec-valid multi-RPC batch (`BatchFlag` / `NoExecFlag` followed by a
+    /// valid RPC) separately from `ProtocolError::Protocol` for a malformed tail.
+    #[tokio::test]
+    async fn non_smp_rpc_separates_valid_multi_rpc_unsupported_from_malformed_tail() {
+        let mut all_headers = Vec::new();
+        all_headers.extend_from_slice(&22u32.to_le_bytes());
+        all_headers.extend_from_slice(&18u32.to_le_bytes());
+        all_headers.extend_from_slice(&2u16.to_le_bytes());
+        all_headers.extend_from_slice(&0u64.to_le_bytes());
+        all_headers.extend_from_slice(&1u32.to_le_bytes());
+
+        let valid_two_rpc = [
+            &all_headers[..],
+            &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+        ]
+        .concat();
+        let malformed_tail = [
+            &all_headers[..],
+            &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10],
+        ]
+        .concat();
+
+        for (case, body, expect_unsupported) in [
+            ("valid two-RPC batch", &valid_two_rpc, true),
+            ("malformed tail after BatchFlag", &malformed_tail, false),
+        ] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(PacketType::RpcRequest, 0x01, body));
+            let res = processor.process_packet(&mut tokio::io::empty()).await;
+            if expect_unsupported {
+                assert!(
+                    matches!(res, Err(ProtocolError::UnsupportedByMock(_))),
+                    "{case}: expected UnsupportedByMock, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(ProtocolError::Protocol(_))),
+                    "{case}: expected ProtocolError::Protocol, got {res:?}"
+                );
+            }
+        }
+    }
+
     /// Per-frame SMP telemetry publication must emit only incremental `O(1)`
     /// deltas rather than cloning the full history on every frame, while
     /// producing the exact cumulative snapshot in `ConnectionStore`.
