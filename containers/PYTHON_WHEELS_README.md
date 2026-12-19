@@ -86,9 +86,22 @@ login and the remaining release steps.
 
 ## Stable ABI floor
 
-To change the CPython 3.11 stable ABI floor, update PyO3's `abi3-py311` feature
-and all `cp311-abi3` wheel selection and validation logic together. `abi3` does
-not support free-threaded CPython.
+To change the CPython 3.11 stable ABI floor, update these together:
+
+- The PyO3 `abi3-py311` feature in `Cargo.toml` and `requires-python` in
+  `pyproject.toml` for both `mssql-py-core` and `mssql-mock-tds-py`.
+- The `cp311-abi3` wheel selection, repack, and clean-install checks, including
+  the [`Requires-Python` metadata check](../.pipeline/scripts/verify-python-wheels.ps1).
+- The `pythonVersions` defaults in the [wheel build](../.pipeline/templates/build-python-wheels-template.yml)
+  and [install-test](../.pipeline/templates/test-python-wheel-installs-template.yml)
+  templates, plus any caller overrides.
+- The [CI Python launcher](../.pipeline/scripts/run-with-ci-python.sh) and each
+  Linux job that uses it. Verify the interpreter inside the published build
+  image, not just the wheel tag.
+- Both version checks in the [local test runner](../dev/test-python.sh), for
+  fresh and reused virtual environments.
+
+`abi3` does not support free-threaded CPython.
 
 ## References
 
