@@ -87,7 +87,7 @@ function Get-ExpectedWheelNames {
     )
 
     foreach ($platform in $platforms) {
-        "$Prefix-$Version-cp310-abi3-$platform.whl"
+        "$Prefix-$Version-cp311-abi3-$platform.whl"
     }
 }
 
@@ -152,8 +152,8 @@ foreach ($wheel in $wheels) {
         if ($versionMatch.Groups[1].Value -ne $ExpectedVersion) {
             throw "$($wheel.Name): metadata Version is '$($versionMatch.Groups[1].Value)', expected '$ExpectedVersion'"
         }
-        if ($requiresPythonMatch.Groups[1].Value -ne '>=3.10') {
-            throw "$($wheel.Name): metadata Requires-Python is '$($requiresPythonMatch.Groups[1].Value)', expected '>=3.10'"
+        if ($requiresPythonMatch.Groups[1].Value -ne '>=3.11') {
+            throw "$($wheel.Name): metadata Requires-Python is '$($requiresPythonMatch.Groups[1].Value)', expected '>=3.11'"
         }
 
         $wheelMetadataEntries = @(
@@ -170,7 +170,7 @@ foreach ($wheel in $wheels) {
             $reader.Dispose()
         }
         $platformTag = [System.IO.Path]::GetFileNameWithoutExtension($wheel.Name).Split('-')[-1]
-        $expectedTag = "cp310-abi3-$platformTag"
+        $expectedTag = "cp311-abi3-$platformTag"
         $wheelTags = @(
             [regex]::Matches($wheelMetadata, '(?m)^Tag:\s*(\S+)\r?$') |
                 ForEach-Object { $_.Groups[1].Value }

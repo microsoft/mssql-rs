@@ -432,6 +432,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Removed
 
+- `mssql-py-core`: CPython 3.10 support. New `mssql-python-rs` wheels are tagged
+  `cp311-abi3` and require CPython 3.11 or later.
+
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
   `connection::odbc_authentication_validator`, and
   `connection::odbc_supported_auth_keywords` modules. The ODBC `Authentication=`
