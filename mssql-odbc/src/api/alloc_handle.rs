@@ -135,6 +135,10 @@ unsafe fn alloc_dbc_with_encoding(
         "SQLAllocHandle(DBC): input_handle is not an ENV handle"
     );
 
+    // Built before the ENV lock is taken: runtime setup is several syscalls,
+    // and concurrent DBC allocations on one ENV would serialize behind it.
+    let runtime = crate::handles::new_connection_runtime(Arc::downgrade(&env.reaper));
+
     let Ok(mut env_state) = env.inner.lock() else {
         error!("SQLAllocHandle(DBC): env mutex poisoned");
         return SQL_ERROR;
@@ -174,9 +178,21 @@ unsafe fn alloc_dbc_with_encoding(
             return SQL_ERROR;
         }
     };
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            post_sql_error(
+                &mut env_state,
+                SQLSTATE_HY000,
+                0,
+                format!("failed to create connection runtime: {e}"),
+            );
+            return SQL_ERROR;
+        }
+    };
     let dbc = Box::new(DbcHandle::new(
         input_handle,
-        Arc::clone(&env.runtime),
+        runtime,
         client_encoding,
         env_state.odbc_version,
     ));
