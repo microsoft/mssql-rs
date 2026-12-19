@@ -78,9 +78,10 @@ struct OutFrame {
     bytes: FrameBytes,
     done_tx: Option<oneshot::Sender<TdsResult<()>>>,
     deadline: Option<Instant>,
-    /// `Some(sid)` when this frame is a `FIN` stamped for `sid`, so any duplicate
-    /// `FIN` coalesced into the same batch waits on this batch's flush result.
-    fin_sid: Option<u16>,
+    /// `Some(Arc::as_ptr(&entry) as usize)` when this frame is a `FIN` stamped
+    /// for that session instance, so any duplicate `FIN` coalesced into the same
+    /// batch matches by session identity rather than recycled numeric SID.
+    fin_entry: Option<usize>,
 }
 
 impl OutFrame {
@@ -91,13 +92,17 @@ impl OutFrame {
             bytes: FrameBytes::Header(raw),
             done_tx,
             deadline: None,
-            fin_sid: None,
+            fin_entry: None,
         }
     }
 
-    fn fin(hdr: SmpHeader, done_tx: oneshot::Sender<TdsResult<()>>) -> Self {
+    fn fin(
+        hdr: SmpHeader,
+        entry: &Arc<SmpSessionEntry>,
+        done_tx: oneshot::Sender<TdsResult<()>>,
+    ) -> Self {
         let mut frame = Self::header(hdr, Some(done_tx));
-        frame.fin_sid = Some(hdr.sid);
+        frame.fin_entry = Some(Arc::as_ptr(entry) as usize);
         frame
     }
 }
@@ -120,11 +125,12 @@ impl FrameBytes {
 
 enum CmdOutcome {
     Frame(OutFrame),
-    /// Duplicate `FIN` for `sid` (already `FinSent`/`Closed`): attached to
-    /// `io.batch_done` if `sid`'s `FIN` is still unflushed in the current
-    /// coalesced batch, or completed with `Ok(())` immediately otherwise.
+    /// Duplicate `FIN` for `entry_ptr` (already `FinSent`/`Closed`): attached to
+    /// `io.batch_done` if that exact session instance's `FIN` is still unflushed
+    /// in the current coalesced batch, or completed with `Ok(())` immediately
+    /// otherwise.
     DuplicateFin {
-        sid: u16,
+        entry_ptr: usize,
         done_tx: oneshot::Sender<TdsResult<()>>,
     },
     /// Handled without a frame: an elided `ACK`, a failed stamp, or graceful shutdown.
@@ -159,10 +165,12 @@ pub(crate) struct SmpDriver {
     shutdown_sessions: VecDeque<Arc<SmpSessionEntry>>,
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
     /// Peer sent read EOF (`Ok(0)`): treated as half-close during graceful
-    /// shutdown, and deferred across command-budget boundaries until `cmd_rx`
-    /// has been inspected so a queued graceful `Shutdown` past the per-poll
-    /// command cap can still finish outbound teardown.
+    /// shutdown, and deferred across command-budget boundaries for at most
+    /// [`Self::eof_grace_cmds`] commands already queued in `cmd_rx` at EOF so a
+    /// queued graceful `Shutdown` past the per-poll cap still finishes teardown
+    /// while continuous non-shutdown traffic cannot defer EOF indefinitely.
     peer_read_eof: bool,
+    eof_grace_cmds: usize,
     stall_sleep: Pin<Box<Sleep>>,
     armed_deadline: Option<Instant>,
     terminal: Option<Terminal>,
@@ -187,6 +195,7 @@ impl SmpDriver {
             shutdown_sessions: VecDeque::new(),
             pending_shutdown_done: None,
             peer_read_eof: false,
+            eof_grace_cmds: 0,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
             armed_deadline: None,
             terminal: None,
@@ -495,10 +504,10 @@ impl SmpDriver {
     /// `true` if the driver must exit.
     fn start_batch(&mut self, io: &mut SmpIo, first: OutFrame, dequeued: &mut usize) -> bool {
         let mut deadline = first.deadline;
-        let mut batch_fin_sids = [0u16; MAX_FRAMES_PER_POLL];
+        let mut batch_fin_entries = [0usize; MAX_FRAMES_PER_POLL];
         let mut batch_fin_count = 0usize;
-        if let Some(sid) = first.fin_sid {
-            batch_fin_sids[batch_fin_count] = sid;
+        if let Some(entry_ptr) = first.fin_entry {
+            batch_fin_entries[batch_fin_count] = entry_ptr;
             batch_fin_count += 1;
         }
         io.batch_done.extend(first.done_tx);
@@ -523,8 +532,8 @@ impl SmpDriver {
             let ends_batch = matches!(cmd, SmpDriverCmd::Shutdown { .. });
             match self.stamp_cmd(cmd) {
                 CmdOutcome::Frame(next) => {
-                    if let Some(sid) = next.fin_sid {
-                        batch_fin_sids[batch_fin_count] = sid;
+                    if let Some(entry_ptr) = next.fin_entry {
+                        batch_fin_entries[batch_fin_count] = entry_ptr;
                         batch_fin_count += 1;
                     }
                     if !reusable {
@@ -541,11 +550,12 @@ impl SmpDriver {
                     io.batch_done.extend(next.done_tx);
                     deadline = earliest(deadline, next.deadline);
                 }
-                CmdOutcome::DuplicateFin { sid, done_tx } => {
-                    // If this session's first FIN is still unflushed in this batch,
-                    // tie the duplicate waiter to the batch flush outcome instead of
-                    // reporting success prematurely.
-                    if batch_fin_sids[..batch_fin_count].contains(&sid) {
+                CmdOutcome::DuplicateFin { entry_ptr, done_tx } => {
+                    // If this exact session instance's first FIN is still unflushed
+                    // in this batch, tie the duplicate waiter to the batch flush
+                    // outcome instead of reporting success prematurely or colliding
+                    // across recycled numeric SIDs.
+                    if batch_fin_entries[..batch_fin_count].contains(&entry_ptr) {
                         io.batch_done.push(done_tx);
                     } else {
                         let _ = done_tx.send(Ok(()));
@@ -571,13 +581,20 @@ impl SmpDriver {
         if let Some(cmd) = self.staged_cmds.pop_front() {
             return Poll::Ready(Some(cmd));
         }
-        self.cmd_rx.poll_recv(cx)
+        let polled = self.cmd_rx.poll_recv(cx);
+        if matches!(polled, Poll::Ready(Some(_))) {
+            self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
+        }
+        polled
     }
 
     fn try_next_cmd(&mut self) -> Option<SmpDriverCmd> {
-        self.staged_cmds
-            .pop_front()
-            .or_else(|| self.cmd_rx.try_recv().ok())
+        if let Some(cmd) = self.staged_cmds.pop_front() {
+            return Some(cmd);
+        }
+        let cmd = self.cmd_rx.try_recv().ok()?;
+        self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
+        Some(cmd)
     }
 
     fn has_staged_graceful_shutdown(&self) -> bool {
@@ -598,6 +615,7 @@ impl SmpDriver {
                     graceful: false,
                     done_tx,
                 })) => {
+                    self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
                     self.shared.cmd_taken();
                     self.fail_and_abort_with_tx(
                         FatalSmpError::Closed("SMP connection shut down".to_string()),
@@ -606,6 +624,7 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
                 Poll::Ready(Some(cmd)) => {
+                    self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
                     self.staged_cmds.push_back(cmd);
                     staged += 1;
                 }
@@ -704,7 +723,7 @@ impl SmpDriver {
                             bytes: FrameBytes::Data(frame),
                             done_tx,
                             deadline,
-                            fin_sid: None,
+                            fin_entry: None,
                         })
                     }
                     Err(err) => {
@@ -749,7 +768,12 @@ impl SmpDriver {
                         (None, true)
                     }
                 };
-                if drop_unstamped_sid {
+                if drop_unstamped_sid
+                    && self
+                        .shared
+                        .get_session(entry.sid)
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &entry))
+                {
                     self.shared.remove_sid(entry.sid);
                 }
                 match stamped {
@@ -764,14 +788,14 @@ impl SmpDriver {
                         if recycle_sid {
                             self.shared.remove_sid(hdr.sid);
                         }
-                        CmdOutcome::Frame(OutFrame::fin(hdr, done_tx))
+                        CmdOutcome::Frame(OutFrame::fin(hdr, &entry, done_tx))
                     }
                     None if drop_unstamped_sid => {
                         let _ = done_tx.send(Ok(()));
                         CmdOutcome::Handled
                     }
                     None => CmdOutcome::DuplicateFin {
-                        sid: entry.sid,
+                        entry_ptr: Arc::as_ptr(&entry) as usize,
                         done_tx,
                     },
                 }
@@ -849,10 +873,11 @@ impl SmpDriver {
                 }
             };
             if self.peer_read_eof {
-                // Defer EOF across command-budget boundaries while uninspected
-                // commands remain in `cmd_rx` so a queued graceful `Shutdown`
-                // past `MAX_FRAMES_PER_POLL` still treats peer EOF as half-close.
-                if !self.cmd_rx.is_empty() {
+                // Defer EOF across command-budget boundaries only for commands
+                // already queued in `cmd_rx` when EOF arrived, so a queued
+                // graceful `Shutdown` past `MAX_FRAMES_PER_POLL` still treats
+                // peer EOF as half-close without letting new traffic starve EOF.
+                if self.eof_grace_cmds > 0 && !self.cmd_rx.is_empty() {
                     return LoopStep::BudgetReached;
                 }
                 self.fail_and_abort(closed_while_reading(io.rx()));
@@ -872,7 +897,8 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
-                    if !self.cmd_rx.is_empty() {
+                    self.eof_grace_cmds = self.cmd_rx.len();
+                    if self.eof_grace_cmds > 0 {
                         return LoopStep::BudgetReached;
                     }
                     self.fail_and_abort(closed_while_reading(io.rx()));
@@ -4351,5 +4377,181 @@ mod tests {
         assert!(drv_e.poll_loop(&mut cx).is_pending());
         erxs[2].try_recv().unwrap().unwrap();
         assert_eq!(e_e.core.lock().unwrap().reserved_sends(), 0);
+    }
+
+    /// Reusing a numeric SID never lets a stale unstamped `FIN` evict the new
+    /// session or lets a stale session's duplicate `FIN` inherit the new
+    /// session's batch write/flush error; and continuous non-shutdown traffic
+    /// queued after peer EOF cannot defer EOF past the initial `cmd_rx` snapshot.
+    #[tokio::test]
+    async fn sid_reuse_preserves_session_identity_and_eof_grace_is_bounded() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Duplicate unstamped FIN for stale Session A (SID 0) must NOT evict
+        // Session B that now owns recycled SID 0.
+        let (s1, _) = ScriptedStream::new(true);
+        let sh1 = Arc::new(SmpShared::new());
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        let mut drv1 = SmpDriver::new(Box::new(s1), Arc::clone(&sh1), rx1);
+
+        let stale_a = sh1
+            .open_session_entry(
+                SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(stale_a.sid, 0);
+        let (fa1_tx, fa1_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh1,
+            &tx1,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&stale_a),
+                done_tx: fa1_tx,
+            }
+        ));
+        assert!(drv1.poll_loop(&mut cx).is_pending());
+        fa1_rx.await.unwrap().unwrap();
+        assert!(sh1.get_session(0).is_none());
+
+        // A new driver/table now assigns SID 0 to live Session B; delivering a
+        // duplicate unstamped FIN for `stale_a` (same numeric sid == 0, different
+        // Arc instance) must NOT evict `live_b`.
+        let (mut s1b, _) = ScriptedStream::new(true);
+        s1b.reads.extend([
+            ReadAction::Pending, // after Session B SYN
+            ReadAction::Bytes(raw_frame(
+                SmpFlags::Data as u8,
+                0,
+                1,
+                INITIAL_SMP_WINDOW,
+                b"for-session-b",
+            )),
+            ReadAction::Pending,
+        ]);
+        let sh1b = Arc::new(SmpShared::new());
+        let (tx1b, rx1b) = mpsc::unbounded_channel();
+        let mut drv1b = SmpDriver::new(Box::new(s1b), Arc::clone(&sh1b), rx1b);
+        let live_b = open_session(&sh1b, &tx1b, INITIAL_SMP_WINDOW);
+        assert_eq!(live_b.sid, 0);
+        assert!(drv1b.poll_loop(&mut cx).is_pending());
+
+        // Now deliver a duplicate unstamped FIN for `stale_a` (same numeric sid == 0,
+        // different Arc instance): must NOT evict `live_b`!
+        let (fa2_tx, fa2_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh1b,
+            &tx1b,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&stale_a),
+                done_tx: fa2_tx,
+            }
+        ));
+        assert!(drv1b.poll_loop(&mut cx).is_pending());
+        fa2_rx.await.unwrap().unwrap();
+        assert!(
+            !sh1b.is_dead(),
+            "stale unstamped FIN must not evict live SID 0"
+        );
+        assert!(Arc::ptr_eq(
+            &sh1b.get_session(0).expect("live_b still registered"),
+            &live_b
+        ));
+        let (got, _) = live_b
+            .core
+            .lock()
+            .unwrap()
+            .consume_recv_packet(Instant::now)
+            .expect("live_b received DATA");
+        assert_eq!(got.as_ref(), b"for-session-b");
+
+        // 2. Coalesced plaintext batch with `live_b` (SID 0) stamping its FIN
+        // followed by a duplicate FIN for an already-Closed `stale_closed` (ALSO
+        // SID 0, different Arc instance) on a failing write: `stale_closed`'s
+        // duplicate FIN resolves `Ok(())` immediately and does NOT inherit
+        // `live_b`'s BrokenPipe write error!
+        let (mut s2, _) = ScriptedStream::new(false);
+        s2.writes.extend([
+            WriteAction::AcceptAll, // live_b SYN
+            WriteAction::Err(ErrorKind::BrokenPipe),
+        ]);
+        let sh2 = Arc::new(SmpShared::new());
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let mut drv2 = SmpDriver::new(Box::new(s2), Arc::clone(&sh2), rx2);
+        let live2 = open_session(&sh2, &tx2, INITIAL_SMP_WINDOW);
+        assert_eq!(live2.sid, 0);
+        assert!(drv2.poll_loop(&mut cx).is_pending());
+
+        // Construct `stale_closed` with same numeric SID 0, already SYN-stamped & FinSent.
+        let stale_closed = Arc::new(SmpSessionEntry::new(
+            0,
+            SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ));
+        {
+            let mut core = stale_closed.core.lock().unwrap();
+            let _ = core.stamp_syn();
+            let _ = core.stamp_fin();
+            assert_eq!(core.state(), SmpSessionState::FinSent);
+        }
+
+        let (live_fin_tx, live_fin_rx) = oneshot::channel();
+        let (stale_fin_tx, stale_fin_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&live2),
+                done_tx: live_fin_tx,
+            }
+        ));
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&stale_closed),
+                done_tx: stale_fin_tx,
+            }
+        ));
+        assert!(drv2.poll_loop(&mut cx).is_ready());
+        assert!(matches!(
+            live_fin_rx.await.unwrap(),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe
+        ));
+        stale_fin_rx
+            .await
+            .unwrap()
+            .expect("stale SID 0 duplicate FIN must not inherit live SID 0 batch error");
+
+        // 3. Bounded `eof_grace_cmds`: continuous non-shutdown traffic queued
+        // after peer EOF cannot defer EOF indefinitely past the initial snapshot.
+        let (mut s3, l3) = ScriptedStream::new(true);
+        s3.reads.push_back(ReadAction::Eof);
+        let sh3 = Arc::new(SmpShared::new());
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let mut drv3 = SmpDriver::new(Box::new(s3), Arc::clone(&sh3), rx3);
+        let _initial: Vec<_> = (0..10)
+            .map(|_| open_session(&sh3, &tx3, INITIAL_SMP_WINDOW))
+            .collect();
+        // Poll 1: writes 8 SYNs, observes EOF with `eof_grace_cmds = 2` (SYNs 8..10).
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+        assert_eq!(l3.lock().unwrap().abort_calls, 0);
+
+        // Producer keeps queuing 10 MORE SYNs after EOF arrived!
+        let _after_eof: Vec<_> = (0..10)
+            .map(|_| open_session(&sh3, &tx3, INITIAL_SMP_WINDOW))
+            .collect();
+
+        // Poll 2 drains 8 commands (>= eof_grace_cmds = 2), leaving `cmd_rx` STILL
+        // non-empty (4 commands left) -> must abort on EOF immediately anyway!
+        assert!(drv3.poll_loop(&mut cx).is_ready());
+        assert_eq!(l3.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            sh3.dead_error(),
+            Error::ConnectionClosed(m) if m == "Connection closed by server while reading SMP header"
+        ));
     }
 }

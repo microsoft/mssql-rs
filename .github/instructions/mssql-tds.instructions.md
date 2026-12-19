@@ -58,16 +58,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   entity (placing its open command behind shutdown) and drive direct data/control/close commands on
   an unstamped entry, asserting zero wire frames for the unstamped ID and clean table/credit
   cleanup, and falsify by removing the open-committed guard at each site.
-- Attach coalesced duplicate control-frame waiters to the active batch flush: when a batching
-  driver dequeues a duplicate idempotent close/control command in the same unflushed batch as the
-  first command for that entity, completing the duplicate immediately with `Ok(())` reports success
-  before the wire write/flush finishes (even if the batch later fails). *Audit question:* can a
-  coalesced duplicate close waiter resolve `Ok(())` while its entity's first close frame is still
-  pending or later fails on write/flush? *Required test shape:* coalesce two close commands for the
-  same session across pending write/flush and write/flush error streams (both as first and
-  subsequent frames in a batch), asserting the duplicate waiter stays pending until flush succeeds
-  and receives the exact error on failure while a post-flush duplicate still succeeds immediately,
-  and falsify by resolving the duplicate waiter before flush.
+- Attach coalesced duplicate control-frame waiters to the active batch flush by session instance
+  identity: when a batching driver dequeues a duplicate idempotent close/control command in the
+  same unflushed batch as the first command for that entity — or removes an unstamped entry from a
+  shared ID table — match by entity instance identity (`Arc::ptr_eq` / pointer address), never bare
+  numeric IDs that can wrap and recycle across sessions, so a stale duplicate neither evicts a new
+  session reusing the ID nor inherits the new session's batch failure. *Audit question:* can a
+  coalesced duplicate close waiter resolve `Ok(())` while its own entity's first close frame is
+  still pending/failing, or collide on a recycled numeric ID to evict another session or inherit
+  its batch error? *Required test shape:* coalesce two close commands for the same session across
+  pending write/flush and write/flush error streams (both as first and subsequent frames in a
+  batch), add recycled-ID controls with a stale entry sharing the same numeric ID (asserting zero
+  eviction and immediate `Ok(())` unaffected by the live session's batch error), and falsify each
+  identity check independently.
 - Preserve relational constructor invariants across asymmetric clamping: when a configuration type
   holds coupled bounds with different upper limits (such as a fixed `base == max` range where
   `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
@@ -118,7 +121,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   single-frame partial writes, and multi-frame partial writes (including an exact-boundary frame
   finish checking that the next queued frame is not prematurely stamped) asserting per-poll
   operation caps and self-wake, and queue graceful shutdown past the command budget with peer EOF
-  on poll 1 (plus a non-shutdown control that still fails on EOF once the channel drains),
+  on poll 1 (plus a non-shutdown control and a continuous-enqueue post-EOF control proving EOF
+  deferral is bounded to the channel-length snapshot at EOF and cannot be starved by new traffic),
   falsifying each guard independently. Keep full-duplex
   teardown draining physical reads while any outbound write, flush, or shutdown remains pending —
   including once a graceful teardown command is already *staged* behind an active write/flush —

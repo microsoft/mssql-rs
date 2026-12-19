@@ -486,9 +486,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
   check and charge that same per-poll budget while holding the stream lock, and whether peer EOF
   observed when `cmd_rx` still holds uninspected commands past the poll budget can abort a queued
-  graceful shutdown before it is reached; require multi-poll teardown tests (> 2× cap), single-
-  and multi-frame partial-read/write + `Interrupted` budget tests, and a graceful-shutdown
-  past-budget + peer-EOF test (paired with a non-shutdown EOF control).
+  graceful shutdown before it is reached — and whether peer-EOF deferral is bounded to the
+  command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
+  multi-poll teardown tests (> 2× cap), single- and multi-frame partial-read/write + `Interrupted`
+  budget tests, and a graceful-shutdown past-budget + peer-EOF test paired with both a drained
+  non-shutdown control and a continuous-enqueue post-EOF control.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
@@ -505,11 +507,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   task forever; require a small-duplex backpressured-peer shutdown test, peer half-close tests for
   staged shutdown behind both pending `Writing` and `Flushing` (checking FIFO order), and
   last-sender-drop tests during wedged `Writing` and `Flushing`.
-- **Coalesced duplicate close commands can report success before the batch flushes.** When a
-  batching driver treats a second close command for the same entity as a no-op returning `Ok(())`,
-  ask whether that duplicate can be coalesced in the same unflushed batch as the first close frame
-  and resolve before the write/flush completes or fails; require coalesced duplicate-close tests
-  across pending write/flush and write/flush errors plus a post-flush immediate-success control.
+- **Coalesced duplicate close commands and unstamped-entry cleanups must match by session
+  instance identity, not recycled numeric ID.** When a batching driver attaches a duplicate close
+  waiter to the active batch flush or removes an unstamped entry from a shared ID table, ask
+  whether a recycled numeric ID can let a stale entry evict a live session or inherit its batch
+  error, or let a duplicate resolve before its own batch flushes; require coalesced duplicate-close
+  tests across pending/failing writes, a post-flush immediate-success control, and recycled-ID
+  stale-entry controls falsifying `Arc::ptr_eq` / instance-identity matching.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
