@@ -47,9 +47,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
      - *Mock wire-protocol validators:* whenever a parser rejects an unimplemented spec-valid
-       feature (such as extended TDS types or multi-command batching), cross valid unimplemented
-       forms (`UnsupportedByMock`, zero client violations) against malformed tails (`Protocol`,
-       client violation recorded) across both SMP and non-SMP paths.
+       feature (such as extended TDS types or multi-command batching), validate full metadata,
+       value framing, and remaining message bytes before returning `UnsupportedByMock`, and cross
+       valid unimplemented forms (`UnsupportedByMock`, zero client violations) against truncated
+       metadata/values and malformed tails (`Protocol`, client violation recorded) across primary
+       requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
        0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,

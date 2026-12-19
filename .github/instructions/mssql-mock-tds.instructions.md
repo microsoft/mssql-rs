@@ -22,11 +22,12 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   connection or rejecting the request as required) rather than silently falling back to defaults
   (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets. Whenever the mock rejects
   a spec-valid wire feature it does not execute (such as unimplemented TDS data types or
-  multi-command request batching), validate the remaining wire structure against the spec grammar
-  and classify valid unimplemented input as `ProtocolError::UnsupportedByMock` (closing with zero
-  recorded client protocol violations), reserving `ProtocolError::Protocol` strictly for malformed
-  wire syntax; document the limitation in `mssql-mock-tds/README.md` and test spec-valid
-  unimplemented inputs separately from malformed tails.
+  multi-command request batching), validate its full metadata/value framing and the entire
+  remaining message (all parameters, trailing commands, rows, and terminal tokens) against the spec
+  grammar before classifying valid unimplemented input as `ProtocolError::UnsupportedByMock`
+  (closing with zero recorded client protocol violations), reserving `ProtocolError::Protocol`
+  strictly for malformed wire syntax; document the limitation in `mssql-mock-tds/README.md` and test
+  spec-valid unimplemented inputs separately from truncated or malformed metadata, values, and tails.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:

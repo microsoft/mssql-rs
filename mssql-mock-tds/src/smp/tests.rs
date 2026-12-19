@@ -4371,7 +4371,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 9] = [
+    let cases: [(&str, Vec<u8>); 12] = [
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4403,6 +4403,31 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             [
                 &hdrs[..],
                 &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0],
+            ]
+            .concat(),
+        ),
+        (
+            "truncated UDT parameter (00 00 F0)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0]].concat(),
+        ),
+        (
+            "truncated UDT in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            "truncated TVP in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1,
+                    b't', 0,
+                ],
             ]
             .concat(),
         ),
@@ -4466,6 +4491,21 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "valid two-RPC batch after NoExecFlag (0xFE)",
             "NoExecFlag",
             vec![0xFE, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch with valid UDT in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ],
+        ),
+        (
+            "valid two-RPC batch with valid NULL TVP in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00,
+            ],
         ),
     ] {
         let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &suffix].concat();
@@ -5226,7 +5266,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 22] = [
+    let malformed: [(&str, Vec<u8>); 25] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5323,6 +5363,18 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         (
             "zero-row 13-byte DONE undefined Status bit 0x0080",
             zero_row_done_with_status(0x0080, true),
+        ),
+        (
+            "truncated BulkLoad SSVARIANT column metadata",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49],
+        ),
+        (
+            "BulkLoad VECTOR column missing terminal DONE",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0],
+        ),
+        (
+            "truncated BulkLoad IMAGE TableName",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 10, 0, 0, 0, 1],
         ),
     ];
 

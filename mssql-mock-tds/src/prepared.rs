@@ -184,6 +184,7 @@ struct ParsedParam<'a> {
     value: RpcParamValue,
     is_by_ref: bool,
     is_default: bool,
+    unsupported: Option<String>,
     raw: &'a [u8],
     rest: &'a [u8],
 }
@@ -485,6 +486,16 @@ fn read_b_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .ok_or_else(|| rpc_error("Truncated B_VARCHAR payload"))
 }
 
+fn read_non_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8], ProtocolError> {
+    let (&char_len, _) = data
+        .split_first()
+        .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
+    if char_len == 0 {
+        return Err(rpc_error(format!("{field} must not be empty")));
+    }
+    read_b_varchar(data)
+}
+
 fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
     let len_bytes: [u8; 2] = data
         .get(..2)
@@ -548,6 +559,241 @@ enum TdsTypeSpec {
     DecimalN(u8),
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
+    UnsupportedSsVariant(u32),
+    UnsupportedVector(u16),
+    UnsupportedBcpLob { type_id: u8, max_len: u32 },
+}
+
+impl TdsTypeSpec {
+    fn unsupported_type_id(self) -> Option<u8> {
+        match self {
+            Self::UnsupportedSsVariant(_) => Some(SSVARIANT),
+            Self::UnsupportedVector(_) => Some(VECTOR),
+            Self::UnsupportedBcpLob { type_id, .. } => Some(type_id),
+            _ => None,
+        }
+    }
+}
+
+/// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2`): 4-byte total
+/// length (`0` = NULL; otherwise `2..=max_len` bytes starting with `base_type`
+/// + `prop_len` whose property bytes stay within `total_len`).
+fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let &[b0, b1, b2, b3, ref rest @ ..] = data else {
+        return Err(rpc_error("Truncated SQL_VARIANT length"));
+    };
+    let total_len = u32::from_le_bytes([b0, b1, b2, b3]);
+    if total_len == 0 {
+        return Ok(rest);
+    }
+    if total_len < 2 || total_len > max_len {
+        return Err(rpc_error(format!(
+            "Invalid SQL_VARIANT total length {total_len} for max length {max_len}"
+        )));
+    }
+    let len =
+        usize::try_from(total_len).map_err(|_| rpc_error("SQL_VARIANT length overflows usize"))?;
+    let payload = rest
+        .get(..len)
+        .ok_or_else(|| rpc_error("Truncated SQL_VARIANT value"))?;
+    let prop_len = usize::from(payload[1]);
+    if 2 + prop_len > len {
+        return Err(rpc_error(format!(
+            "SQL_VARIANT property length {prop_len} exceeds total length {len}"
+        )));
+    }
+    Ok(&rest[len..])
+}
+
+/// Validates a `VECTORTYPE` value payload (`MS-TDS 2.2.5.4.2`): `USHORTLEN`
+/// (`0xFFFF` = NULL, else `8..=max_len` bytes including the 8-byte header).
+fn skip_vector_value(max_len: u16, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let (bytes, rest) = read_ushort_bytes(max_len, data)?;
+    if let Some(bytes) = bytes
+        && bytes.len() < 8
+    {
+        return Err(rpc_error(format!(
+            "Invalid VECTOR value length {} (shorter than 8-byte header)",
+            bytes.len()
+        )));
+    }
+    Ok(rest)
+}
+
+/// Validates an `IMAGE`/`TEXT`/`NTEXT` row value in `BulkLoadBCP`
+/// (`MS-TDS 2.2.5.4.2` / `2.2.6.8`): 1-byte `TEXTPTR` length (`0` = NULL;
+/// otherwise `textptr` + 8-byte timestamp + `u32` data length + payload).
+fn skip_bcp_lob_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let (&textptr_len, rest) = data
+        .split_first()
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB textptr length"))?;
+    if textptr_len == 0 {
+        return Ok(rest);
+    }
+    let after_ptr = rest
+        .get(usize::from(textptr_len) + 8..)
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB textptr or timestamp"))?;
+    let &[b0, b1, b2, b3, ref val @ ..] = after_ptr else {
+        return Err(rpc_error("Truncated BulkLoad LOB data length"));
+    };
+    let data_len = u32::from_le_bytes([b0, b1, b2, b3]);
+    if data_len > max_len {
+        return Err(rpc_error(format!(
+            "BulkLoad LOB length {data_len} exceeds max length {max_len}"
+        )));
+    }
+    let len =
+        usize::try_from(data_len).map_err(|_| rpc_error("BulkLoad LOB length overflows usize"))?;
+    val.get(len..)
+        .ok_or_else(|| rpc_error("Truncated BulkLoad LOB payload"))
+}
+
+/// Validates a CLR `UDTTYPE` (`0xF0`) RPC parameter's `UDT_INFO` (three
+/// `B_VARCHAR` name parts with a non-empty type name) and `PLP` value
+/// (`MS-TDS 2.2.5.5.2`).
+fn skip_udt_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
+    let rest = read_b_varchar(rest)?;
+    let rest = read_b_varchar(rest)?;
+    let rest = read_non_empty_b_varchar(rest, "UDT type_name")?;
+    skip_plp_bytes(rest)
+}
+
+/// Validates a `TVPTYPE` (`0xF3`) RPC parameter's three-part name, column
+/// metadata (`TVP_NOMETADATA` `0xFFFF` for NULL TVPs or `1..=1024` columns),
+/// optional metadata tokens (`TVP_ORDER_UNIQUE` `0x10`, `TVP_COLUMN_DEFAULT`
+/// `0x12`, terminated by `0x00`), and `TVP_ROW` (`0x01`) rows terminated by
+/// `0x00` (`MS-TDS 2.2.5.5.3`).
+fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
+    const TVP_END_TOKEN: u8 = 0x00;
+    const TVP_ROW_TOKEN: u8 = 0x01;
+    const TVP_ORDER_UNIQUE_TOKEN: u8 = 0x10;
+    const TVP_COLUMN_DEFAULT_TOKEN: u8 = 0x12;
+    const TVP_NOMETADATA_TOKEN: u16 = 0xFFFF;
+    const MAX_TVP_COLUMNS: usize = 1024;
+
+    let rest = read_b_varchar(rest)?;
+    let rest = read_b_varchar(rest)?;
+    let rest = read_non_empty_b_varchar(rest, "TVP type_name")?;
+    let &[c0, c1, ref after_count @ ..] = rest else {
+        return Err(rpc_error("Truncated TVP column count"));
+    };
+    let mut rest = after_count;
+    let col_count = u16::from_le_bytes([c0, c1]);
+    if col_count == TVP_NOMETADATA_TOKEN {
+        let &[TVP_END_TOKEN, TVP_END_TOKEN, ref tail @ ..] = rest else {
+            return Err(rpc_error(
+                "NULL TVP must end with optional-metadata and row-set TVP_END tokens (0x00 0x00)",
+            ));
+        };
+        return Ok(tail);
+    }
+    let col_count = usize::from(col_count);
+    if col_count == 0 || col_count > MAX_TVP_COLUMNS {
+        return Err(rpc_error(format!(
+            "Invalid TVP column count {col_count} (expected 1..={MAX_TVP_COLUMNS} or 0xFFFF)"
+        )));
+    }
+    let mut cols = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let head = rest
+            .get(..7)
+            .ok_or_else(|| rpc_error("Truncated TVP column descriptor"))?;
+        let col_type = head[6];
+        if matches!(col_type, IMAGE | TEXT | NTEXT | TVP | UDT) {
+            return Err(rpc_error(format!(
+                "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3)"
+            )));
+        }
+        let (spec, after_type) = parse_type_spec(col_type, &rest[7..])?;
+        rest = read_b_varchar(after_type)?;
+        cols.push(spec);
+    }
+
+    let mut defaulted = vec![false; col_count];
+    loop {
+        let (&tok, after_tok) = rest
+            .split_first()
+            .ok_or_else(|| rpc_error("Truncated TVP optional metadata"))?;
+        rest = after_tok;
+        match tok {
+            TVP_END_TOKEN => break,
+            TVP_ORDER_UNIQUE_TOKEN => {
+                let &[n0, n1, ref after_cnt @ ..] = rest else {
+                    return Err(rpc_error("Truncated TVP_ORDER_UNIQUE count"));
+                };
+                let count = usize::from(u16::from_le_bytes([n0, n1]));
+                if count == 0 || count > col_count {
+                    return Err(rpc_error(format!(
+                        "Invalid TVP_ORDER_UNIQUE count {count} for {col_count} columns"
+                    )));
+                }
+                rest = after_cnt;
+                for _ in 0..count {
+                    let &[o0, o1, _flags, ref next @ ..] = rest else {
+                        return Err(rpc_error("Truncated TVP_ORDER_UNIQUE entry"));
+                    };
+                    let ord = usize::from(u16::from_le_bytes([o0, o1]));
+                    if ord == 0 || ord > col_count {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_ORDER_UNIQUE column ordinal {ord}"
+                        )));
+                    }
+                    rest = next;
+                }
+            }
+            TVP_COLUMN_DEFAULT_TOKEN => {
+                let &[n0, n1, ref after_cnt @ ..] = rest else {
+                    return Err(rpc_error("Truncated TVP_COLUMN_DEFAULT count"));
+                };
+                let count = usize::from(u16::from_le_bytes([n0, n1]));
+                if count == 0 || count > col_count {
+                    return Err(rpc_error(format!(
+                        "Invalid TVP_COLUMN_DEFAULT count {count} for {col_count} columns"
+                    )));
+                }
+                rest = after_cnt;
+                for _ in 0..count {
+                    let &[o0, o1, ref next @ ..] = rest else {
+                        return Err(rpc_error("Truncated TVP_COLUMN_DEFAULT entry"));
+                    };
+                    let ord = usize::from(u16::from_le_bytes([o0, o1]));
+                    if ord == 0 || ord > col_count {
+                        return Err(rpc_error(format!(
+                            "Invalid TVP_COLUMN_DEFAULT column ordinal {ord}"
+                        )));
+                    }
+                    defaulted[ord - 1] = true;
+                    rest = next;
+                }
+            }
+            other => {
+                return Err(rpc_error(format!(
+                    "Unknown TVP optional metadata token 0x{other:02x}"
+                )));
+            }
+        }
+    }
+
+    loop {
+        let (&tok, after_tok) = rest
+            .split_first()
+            .ok_or_else(|| rpc_error("Truncated TVP row stream"))?;
+        rest = after_tok;
+        match tok {
+            TVP_END_TOKEN => break,
+            TVP_ROW_TOKEN => {
+                for (idx, &spec) in cols.iter().enumerate() {
+                    if !defaulted[idx] {
+                        rest = read_typed_value(spec, rest, false)?.1;
+                    }
+                }
+            }
+            other => {
+                return Err(rpc_error(format!("Unexpected TVP row token 0x{other:02x}")));
+            }
+        }
+    }
+    Ok(rest)
 }
 
 fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
@@ -654,10 +900,57 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
         }
         // MS-TDS 2.2.5.4.2: JSONTYPE (0xF4) has no schema-present byte.
         JSON => Ok((TdsTypeSpec::Plp { unicode: false }, rest)),
-        // Spec-valid in MS-TDS 2.2.6.8 / 2.2.5.4, not yet implemented by this mock.
-        IMAGE | TEXT | NTEXT | SSVARIANT | VECTOR => Err(ProtocolError::UnsupportedByMock(
-            format!("TDS type 0x{type_id:02x} is not supported by the mock"),
-        )),
+        // Spec-valid MS-TDS 2.2.5.4 / 2.2.6.8 types whose wire framing is
+        // validated completely before classifying the request as UnsupportedByMock.
+        SSVARIANT => {
+            let &[b0, b1, b2, b3, ref next @ ..] = rest else {
+                return Err(rpc_error("Truncated SQL_VARIANT max length"));
+            };
+            let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
+            if max_len == 0 || max_len > 8009 {
+                return Err(rpc_error(format!(
+                    "Invalid SQL_VARIANT max length {max_len} (expected 1..=8009)"
+                )));
+            }
+            Ok((TdsTypeSpec::UnsupportedSsVariant(max_len), next))
+        }
+        VECTOR => {
+            let &[l0, l1, scale, ref next @ ..] = rest else {
+                return Err(rpc_error("Truncated VECTOR type metadata"));
+            };
+            let max_len = u16::from_le_bytes([l0, l1]);
+            if max_len < 8 || !matches!(scale, 0 | 1) {
+                return Err(rpc_error(format!(
+                    "Invalid VECTOR metadata: max_len={max_len}, scale={scale}"
+                )));
+            }
+            Ok((TdsTypeSpec::UnsupportedVector(max_len), next))
+        }
+        IMAGE | TEXT | NTEXT => {
+            let &[b0, b1, b2, b3, ref after_len @ ..] = rest else {
+                return Err(rpc_error("Truncated BulkLoad LOB max length"));
+            };
+            let max_len = u32::from_le_bytes([b0, b1, b2, b3]);
+            let after_collation = if matches!(type_id, TEXT | NTEXT) {
+                after_len
+                    .get(5..)
+                    .ok_or_else(|| rpc_error("Truncated BulkLoad LOB collation"))?
+            } else {
+                after_len
+            };
+            let (&num_parts, mut next) = after_collation
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BulkLoad LOB TableName part count"))?;
+            if !(1..=4).contains(&num_parts) {
+                return Err(rpc_error(format!(
+                    "Invalid BulkLoad LOB TableName part count {num_parts}"
+                )));
+            }
+            for _ in 0..num_parts {
+                next = read_us_varchar(next)?;
+            }
+            Ok((TdsTypeSpec::UnsupportedBcpLob { type_id, max_len }, next))
+        }
         other => Err(rpc_error(format!(
             "Unsupported or invalid TDS type: 0x{other:02x}"
         ))),
@@ -747,6 +1040,15 @@ fn read_typed_value(
                 Ok((RpcParamValue::Other, skip_plp_bytes(data)?))
             }
         }
+        TdsTypeSpec::UnsupportedSsVariant(max_len) => {
+            Ok((RpcParamValue::Other, skip_ssvariant_value(max_len, data)?))
+        }
+        TdsTypeSpec::UnsupportedVector(max_len) => {
+            Ok((RpcParamValue::Other, skip_vector_value(max_len, data)?))
+        }
+        TdsTypeSpec::UnsupportedBcpLob { max_len, .. } => {
+            Ok((RpcParamValue::Other, skip_bcp_lob_value(max_len, data)?))
+        }
     }
 }
 
@@ -758,7 +1060,10 @@ fn read_typed_value(
 /// Server are not falsely rejected. When `StatusFlags.fDefaultValue` (`0x02`)
 /// is set, the wire parameter is still validated and skipped, but its encoded
 /// payload is discarded (`RpcParamValue::Other`) so dispatch honors the default
-/// rather than acting on the payload.
+/// rather than acting on the payload. Spec-valid unimplemented parameter types
+/// (`UDT`, `TVP`, `SSVARIANT`, `VECTOR`) have their full metadata and value
+/// framing validated first and carry `unsupported = Some(...)` so callers can
+/// validate the rest of the RPC/batch before returning `UnsupportedByMock`.
 fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, ProtocolError> {
     let after_name = read_b_varchar(params)?;
     let &[status, type_id, ref after_type @ ..] = after_name else {
@@ -772,6 +1077,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
     let is_by_ref = status & BY_REF_VALUE_FLAG != 0;
     let is_default = status & DEFAULT_VALUE_FLAG != 0;
     let need_text = decode_text && !is_default;
+    let mut unsupported = None;
     let (value, next) = match type_id {
         NTEXT => {
             // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
@@ -793,13 +1099,21 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
         // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this mock.
         // Kept out of `parse_type_spec` so BulkLoad still rejects both as violations (MS-TDS 2.2.6.8).
-        TVP | UDT => {
-            return Err(ProtocolError::UnsupportedByMock(format!(
-                "RPC parameter TDS type 0x{type_id:02x} is not supported by the mock"
-            )));
+        UDT => {
+            let rest = skip_udt_rpc_param(after_type)?;
+            unsupported = Some("RPC parameter TDS type 0xf0 is not supported by the mock".into());
+            (RpcParamValue::Other, rest)
+        }
+        TVP => {
+            let rest = skip_tvp_rpc_param(after_type)?;
+            unsupported = Some("RPC parameter TDS type 0xf3 is not supported by the mock".into());
+            (RpcParamValue::Other, rest)
         }
         _ => {
             let (spec, val_data) = parse_type_spec(type_id, after_type)?;
+            if let Some(id) = spec.unsupported_type_id() {
+                unsupported = Some(format!("TDS type 0x{id:02x} is not supported by the mock"));
+            }
             read_typed_value(spec, val_data, need_text)?
         }
     };
@@ -811,6 +1125,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         },
         is_by_ref,
         is_default,
+        unsupported,
         raw: &params[..params.len() - next.len()],
         rest: next,
     })
@@ -829,8 +1144,9 @@ fn find_in_fallback_slices<'a>(
 
 /// Validates every subsequent `RPCReqBatch` following `BatchFlag` (`0xFF`) or
 /// `NoExecFlag` (`0xFE`) against `MS-TDS 2.2.6.6` so malformed trailing bytes
-/// still surface as `ProtocolError::Protocol` while spec-valid multi-RPC
-/// batches surface as `ProtocolError::UnsupportedByMock`.
+/// (including truncated UDT/TVP/SQL_VARIANT/VECTOR parameters) still surface as
+/// `ProtocolError::Protocol` while spec-valid multi-RPC batches surface as
+/// `ProtocolError::UnsupportedByMock`.
 fn validate_trailing_rpc_batch(mut rest: &[u8]) -> Result<(), ProtocolError> {
     while !rest.is_empty() {
         let target = parse_rpc_call_after_headers(rest)?;
@@ -863,6 +1179,7 @@ fn parse_rpc_parameters<'a>(
     let mut first_by_ref = false;
     let mut statement = None;
     let mut non_default_params = Vec::new();
+    let mut first_unsupported: Option<String> = None;
     let mut terminator = RpcTerminator::End;
     let mut index = 0usize;
 
@@ -877,7 +1194,9 @@ fn parse_rpc_parameters<'a>(
                 }
                 validate_trailing_rpc_batch(&rest[1..])?;
                 return Err(ProtocolError::UnsupportedByMock(
-                    "Multi-RPC batches after BatchFlag are not supported by the mock".into(),
+                    first_unsupported.unwrap_or_else(|| {
+                        "Multi-RPC batches after BatchFlag are not supported by the mock".into()
+                    }),
                 ));
             }
             RPC_NO_EXEC_FLAG => {
@@ -887,11 +1206,16 @@ fn parse_rpc_parameters<'a>(
                 }
                 validate_trailing_rpc_batch(&rest[1..])?;
                 return Err(ProtocolError::UnsupportedByMock(
-                    "Multi-RPC batches after NoExecFlag are not supported by the mock".into(),
+                    first_unsupported.unwrap_or_else(|| {
+                        "Multi-RPC batches after NoExecFlag are not supported by the mock".into()
+                    }),
                 ));
             }
             _ => {
                 let param = read_rpc_param(rest, statement_index == Some(index))?;
+                if first_unsupported.is_none() {
+                    first_unsupported = param.unsupported;
+                }
                 if !param.is_default {
                     non_default_params.push(param.raw);
                 }
@@ -910,6 +1234,10 @@ fn parse_rpc_parameters<'a>(
                 index += 1;
             }
         }
+    }
+
+    if let Some(msg) = first_unsupported {
+        return Err(ProtocolError::UnsupportedByMock(msg));
     }
 
     Ok(ParsedRpcParams {
@@ -1140,6 +1468,7 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
     }
     let mut rest = rest;
     let mut cols = Vec::with_capacity(usize::from(col_count));
+    let mut first_unsupported: Option<String> = None;
     for _ in 0..col_count {
         let head = rest
             .get(..7)
@@ -1156,6 +1485,11 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
             ));
         }
         let (spec, after_type) = parse_type_spec(head[6], &rest[7..])?;
+        if first_unsupported.is_none()
+            && let Some(id) = spec.unsupported_type_id()
+        {
+            first_unsupported = Some(format!("TDS type 0x{id:02x} is not supported by the mock"));
+        }
         rest = read_b_varchar(after_type)?;
         cols.push(spec);
     }
@@ -1187,6 +1521,9 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
         return Err(rpc_error(format!(
             "Invalid BulkLoad terminal DONE status: 0x{status:04x} (MS-TDS 2.2.7.6)"
         )));
+    }
+    if let Some(msg) = first_unsupported {
+        return Err(ProtocolError::UnsupportedByMock(msg));
     }
     Ok(rows)
 }
@@ -2156,6 +2493,52 @@ mod tests {
             );
         }
 
+        // Truncated/malformed metadata or values on unimplemented RPC types
+        // (and valid unimplemented types followed by malformed trailing bytes)
+        // must fail as ProtocolError::Protocol, never UnsupportedByMock.
+        for (case, bad_param) in [
+            ("truncated unnamed UDT (00 00 F0)", vec![0, 0, 0xF0]),
+            (
+                "UDT with empty type_name",
+                vec![
+                    0, 0, 0xF0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                ],
+            ),
+            (
+                "UDT with truncated PLP body",
+                vec![0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF],
+            ),
+            ("truncated unnamed TVP (00 00 F3)", vec![0, 0, 0xF3]),
+            (
+                "TVP NULL missing row terminator",
+                vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00],
+            ),
+            ("truncated SSVARIANT (00 00 62)", vec![0, 0, 0x62, 0x49]),
+            (
+                "SSVARIANT value length exceeds max_len",
+                vec![0, 0, 0x62, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            ("truncated VECTOR (00 00 F5)", vec![0, 0, 0xF5, 20]),
+            (
+                "valid UDT followed by truncated parameter",
+                vec![
+                    0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0,
+                ],
+            ),
+        ] {
+            let mut body_params = null_int_param("", 0x01);
+            body_params.extend_from_slice(&nvarchar_max_param("", Some("")));
+            body_params.extend_from_slice(&nvarchar_param("", Some("SELECT 1")));
+            body_params.extend_from_slice(&bad_param);
+            let err = plans
+                .answer(&rpc_body(SP_PREPEXEC, &body_params), &registry)
+                .unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::Protocol(_)),
+                "{case}: expected ProtocolError::Protocol, got {err:?}"
+            );
+        }
+
         // Spec-valid RPC parameter types not yet implemented by the mock return
         // UnsupportedByMock rather than a client protocol violation.
         for (case, expected_hex, param) in [
@@ -2934,6 +3317,21 @@ mod tests {
                     "truncated trailing parameter",
                     &[0xFF, 0xFF, 10, 0, 0, 0, 0][..],
                 ),
+                (
+                    "truncated UDT in second RPC (00 00 F0)",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0][..],
+                ),
+                (
+                    "truncated TVP in second RPC (00 00 F3)",
+                    &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0][..],
+                ),
+                (
+                    "valid UDT in second RPC followed by truncated parameter",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0,
+                    ][..],
+                ),
             ] {
                 let mut malformed = rpc_body(SP_UNPREPARE, &int_param(1));
                 malformed.push(flag);
@@ -2944,6 +3342,35 @@ mod tests {
                         Err(ProtocolError::Protocol(_))
                     ),
                     "malformed multi-RPC tail ({tail_case}) with flag 0x{flag:02X} must return Protocol"
+                );
+            }
+
+            // Valid UDT and TVP parameters inside a trailing RPC remain UnsupportedByMock.
+            for (ok_case, ok_tail) in [
+                (
+                    "valid UDT in second RPC",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                        0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                    ][..],
+                ),
+                (
+                    "valid NULL TVP in second RPC",
+                    &[
+                        0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00,
+                        0x00,
+                    ][..],
+                ),
+            ] {
+                let mut valid_multi = rpc_body(SP_UNPREPARE, &int_param(1));
+                valid_multi.push(flag);
+                valid_multi.extend_from_slice(ok_tail);
+                assert!(
+                    matches!(
+                        plans.answer(&valid_multi, &registry),
+                        Err(ProtocolError::UnsupportedByMock(_))
+                    ),
+                    "{ok_case} with flag 0x{flag:02X} must return UnsupportedByMock"
                 );
             }
         }
