@@ -4568,14 +4568,30 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     // Exercise `try_enqueue_data` directly (as when `write_inline` returns `NotNow`
     // after time crosses `deadline` right before enqueue).
     let mut direct_called = false;
-    let direct_err = session.try_enqueue_data(b"late-direct", Some(expired), true, &mut || {
-        direct_called = true;
-    });
+    let direct_err =
+        session.try_enqueue_data(b"late-direct", Some(expired), None, true, &mut || {
+            direct_called = true;
+        });
     assert!(
         matches!(direct_err, Err(Error::TimeoutError(_))),
         "direct try_enqueue_data must reject expired deadline"
     );
     assert!(!direct_called);
+
+    // Exercise `try_enqueue_data` cancellation under `entry.core.lock()` (as when
+    // cancellation fires while blocked on `entry.core.lock()` with `await_write = false`).
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let mut cancel_called = false;
+    let cancel_err =
+        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, &mut || {
+            cancel_called = true;
+        });
+    assert!(
+        matches!(cancel_err, Err(Error::OperationCancelledError(_))),
+        "try_enqueue_data must reject cancellation under core lock"
+    );
+    assert!(!cancel_called);
     assert_eq!(mux.data_frame_paths(), (0, 0));
     assert_eq!(mux.shared.queued_cmds_count(), 0);
     assert_eq!(

@@ -555,9 +555,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
   deadline` — including when contention on a blocking session/state lock crosses the deadline or
-  an abort/retire/death arrives after an entry check; require checking expiration and liveness both
-  at entry and under the lock before mutating accounting or writing, plus regressions pinning zero
-  bytes written and unskipped sequence.
+  cancel/abort/retire/death arrives after an entry check; require checking expiration, cancellation,
+  and liveness both at entry and under the lock before mutating accounting or writing, plus
+  regressions pinning zero bytes written and unskipped sequence.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields

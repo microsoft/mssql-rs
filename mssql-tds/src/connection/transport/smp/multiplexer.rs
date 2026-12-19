@@ -107,6 +107,7 @@ impl SmpMultiplexer {
         entry: &SmpSessionEntry,
         payload: &[u8],
         deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
     ) -> InlineWrite {
         write_inline(
             &self.io,
@@ -115,6 +116,7 @@ impl SmpMultiplexer {
             entry,
             payload,
             deadline,
+            cancel,
         )
     }
 
@@ -499,7 +501,10 @@ impl SmpSession {
 
             // Written on this thread when nothing else writes ([`write_inline`]).
             if inline || promote {
-                match self.mux.write_inline(&self.entry, payload, deadline) {
+                match self
+                    .mux
+                    .write_inline(&self.entry, payload, deadline, cancel)
+                {
                     InlineWrite::Written => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
@@ -527,7 +532,7 @@ impl SmpSession {
 
             // Credit is usually available, so try before registering for a wakeup.
             if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
+                self.try_enqueue_data(payload, deadline, cancel, await_write, &mut on_enqueued)?
             {
                 break done_rx;
             }
@@ -535,11 +540,16 @@ impl SmpSession {
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            let peer =
-                match self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)? {
-                    Enqueued::Committed(done_rx) => break done_rx,
-                    Enqueued::NoCredit { peer } => peer,
-                };
+            let peer = match self.try_enqueue_data(
+                payload,
+                deadline,
+                cancel,
+                await_write,
+                &mut on_enqueued,
+            )? {
+                Enqueued::Committed(done_rx) => break done_rx,
+                Enqueued::NoCredit { peer } => peer,
+            };
             // Credit comes in an ACK or DATA frame someone must read: counted as a
             // reader while waiting, so the driver task reads for it even while a
             // response streams. That frame may already be buffered, so read it here.
@@ -635,6 +645,7 @@ impl SmpSession {
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
         await_write: bool,
         on_enqueued: &mut impl FnMut(),
     ) -> TdsResult<Enqueued> {
@@ -643,6 +654,11 @@ impl SmpSession {
             .core
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+            return Err(Error::OperationCancelledError(
+                "SMP send cancelled before window credit acquired".to_string(),
+            ));
+        }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return Err(Error::TimeoutError(TimeoutErrorType::String(
                 "Timed out waiting for SMP send window".to_string(),

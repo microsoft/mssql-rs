@@ -2141,7 +2141,15 @@ mod tests {
         assert!(driver.poll_loop(&mut cx).is_pending());
 
         let driver_waker = Waker::from(Arc::clone(&shared));
-        let handed = write_inline(&cell, &shared, &driver_waker, &entry, b"inline-msg", None);
+        let handed = write_inline(
+            &cell,
+            &shared,
+            &driver_waker,
+            &entry,
+            b"inline-msg",
+            None,
+            None,
+        );
         let mut rx = match handed {
             InlineWrite::HandedOver(rx) => rx,
             _ => panic!("expected HandedOver"),
@@ -2168,7 +2176,15 @@ mod tests {
         assert!(driver2.poll_loop(&mut cx).is_pending());
 
         let driver_waker2 = Waker::from(Arc::clone(&shared2));
-        let handed2 = write_inline(&cell2, &shared2, &driver_waker2, &entry2, b"fail", None);
+        let handed2 = write_inline(
+            &cell2,
+            &shared2,
+            &driver_waker2,
+            &entry2,
+            b"fail",
+            None,
+            None,
+        );
         let rx2 = match handed2 {
             InlineWrite::HandedOver(rx) => rx,
             _ => panic!("expected HandedOver on inline failure"),
