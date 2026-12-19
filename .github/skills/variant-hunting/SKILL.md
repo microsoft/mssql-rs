@@ -47,12 +47,15 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
-       directories (such as `PRELOGIN`), cross missing or non-first required tokens, wrong fixed
-       token lengths across every spec-defined fixed-width option (not only the extracted option),
-       missing terminators, truncated entries, duplicate tokens of any kind, option ranges
-       overlapping the directory, pairwise overlapping non-empty option payloads (including
-       containment and partial tail overlap) alongside valid adjacent out-of-order ranges, ranges
-       running past the body, and invalid option enum values across every transport listener
+       directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
+       mid-handshake packet-type switch, `IGNORE`/`RESETCONNECTION`/undefined status bits, valid
+       multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
+       client enum/terminator values across every spec-defined option (not only the extracted
+       option), unknown option tokens, missing terminators, truncated entries, duplicate tokens of
+       any kind, zero-length or non-empty option offsets pointing into the directory, pairwise
+       overlapping non-empty option payloads (including containment and partial tail overlap),
+       unreferenced interior gaps or trailing bytes alongside valid adjacent out-of-order ranges,
+       and ranges running past the body across every transport listener
        (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
        `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
        into the same read as the preceding phase — including when the preceding phase is delayed

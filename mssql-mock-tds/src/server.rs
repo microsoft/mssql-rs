@@ -1557,6 +1557,30 @@ async fn handle_connection_with_tls(
     }
 }
 
+/// Upper bound for a reassembled client `PRELOGIN` body: `PL_OFFSET` and
+/// `PL_OPTION_LENGTH` are big-endian `u16` (`MS-TDS 2.2.6.5`), so a valid
+/// non-overlapping contiguous `PRELOGIN` body cannot exceed `u16::MAX` bytes.
+const MAX_PRELOGIN_BODY_SIZE: usize = u16::MAX as usize;
+
+/// Validates a `PRELOGIN` packet header (`MS-TDS 2.2.3.1.2` / `2.2.6.5`),
+/// returning `Ok(true)` on `EOM` (`0x01`), `Ok(false)` on a multi-packet
+/// continuation (`0x00`), and `Err` for any other packet type or status bit.
+fn validate_prelogin_header(header: &PacketHeader) -> Result<bool, ProtocolError> {
+    if header.packet_type != PacketType::PreLogin {
+        return Err(ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Expected PreLogin, got {:?}", header.packet_type),
+        )));
+    }
+    match header.status.bits() {
+        0x00 => Ok(false),
+        0x01 => Ok(true),
+        bits => Err(ProtocolError::Protocol(format!(
+            "PRELOGIN packet status must be 0x00 or 0x01, got 0x{bits:02x} (MS-TDS 2.2.3.1.2)"
+        ))),
+    }
+}
+
 /// Handle PreLogin packet to negotiate encryption and MARS.
 /// Always advertises FedAuth support.
 async fn handle_prelogin_negotiation(
@@ -1565,39 +1589,50 @@ async fn handle_prelogin_negotiation(
     supports_tls: bool,
     smp_config: &SmpMockConfig,
 ) -> Result<(TcpStream, bool, bool), ProtocolError> {
-    // Read exact header + body bytes so any coalesced follow-up packet
-    // (LOGIN7 or TDS-wrapped TLS ClientHello) stays intact in `socket`.
-    let mut header_bytes = [0u8; PACKET_HEADER_SIZE];
-    socket.read_exact(&mut header_bytes).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            ProtocolError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Connection closed during PreLogin",
-            ))
-        } else {
-            ProtocolError::Io(err)
+    // Read exact header + body bytes per packet (reassembling multi-packet
+    // PRELOGIN up to EOM) so any coalesced follow-up packet (LOGIN7 or
+    // TDS-wrapped TLS ClientHello) stays intact in `socket`.
+    let mut prelogin_body = Vec::new();
+    loop {
+        let mut header_bytes = [0u8; PACKET_HEADER_SIZE];
+        socket.read_exact(&mut header_bytes).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Connection closed during PreLogin",
+                ))
+            } else {
+                ProtocolError::Io(err)
+            }
+        })?;
+        let header = PacketHeader::parse(&mut &header_bytes[..])?;
+        let is_eom = validate_prelogin_header(&header)?;
+        let body_len = usize::from(header.length) - PACKET_HEADER_SIZE;
+        if prelogin_body.len().saturating_add(body_len) > MAX_PRELOGIN_BODY_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN message exceeds {MAX_PRELOGIN_BODY_SIZE}-byte limit (MS-TDS 2.2.6.5)"
+            )));
         }
-    })?;
-    let header = PacketHeader::parse(&mut &header_bytes[..])?;
-    if header.packet_type != PacketType::PreLogin {
-        return Err(ProtocolError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Expected PreLogin, got {:?}", header.packet_type),
-        )));
+        let start = prelogin_body.len();
+        prelogin_body.resize(start + body_len, 0);
+        socket
+            .read_exact(&mut prelogin_body[start..])
+            .await
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    ProtocolError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Connection closed during PreLogin",
+                    ))
+                } else {
+                    ProtocolError::Io(err)
+                }
+            })?;
+        debug!("Received {} bytes from {} (PreLogin)", header.length, addr);
+        if is_eom {
+            break;
+        }
     }
-    let body_len = usize::from(header.length) - PACKET_HEADER_SIZE;
-    let mut prelogin_body = vec![0u8; body_len];
-    socket.read_exact(&mut prelogin_body).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            ProtocolError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Connection closed during PreLogin",
-            ))
-        } else {
-            ProtocolError::Io(err)
-        }
-    })?;
-    debug!("Received {} bytes from {} (PreLogin)", header.length, addr);
 
     let client_mars = parse_prelogin_mars_requested(&prelogin_body)?;
     let mars_negotiated = client_mars && smp_config.mars_supported;
@@ -1833,24 +1868,33 @@ async fn handle_strict_encrypted_connection(
     .await
 }
 
-/// Splits a complete PreLogin packet off `buffer`, propagating malformed headers
-/// or unexpected initial packet types so the connection closes instead of stalling.
-fn take_prelogin_packet(buffer: &mut BytesMut) -> Result<Option<BytesMut>, ProtocolError> {
-    if buffer.len() < PACKET_HEADER_SIZE {
-        return Ok(None);
+/// Drains complete `PRELOGIN` packets from `buffer` into `prelogin_body`,
+/// propagating malformed headers, unexpected packet types, or invalid status
+/// bits, and returning `Ok(true)` once `EOM` completes the message.
+fn take_prelogin_message(
+    buffer: &mut BytesMut,
+    prelogin_body: &mut Vec<u8>,
+) -> Result<bool, ProtocolError> {
+    while buffer.len() >= PACKET_HEADER_SIZE {
+        let header = PacketHeader::parse(&mut &buffer[..])?;
+        let is_eom = validate_prelogin_header(&header)?;
+        let length = usize::from(header.length);
+        if buffer.len() < length {
+            return Ok(false);
+        }
+        let body_len = length - PACKET_HEADER_SIZE;
+        if prelogin_body.len().saturating_add(body_len) > MAX_PRELOGIN_BODY_SIZE {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN message exceeds {MAX_PRELOGIN_BODY_SIZE}-byte limit (MS-TDS 2.2.6.5)"
+            )));
+        }
+        let pkt = buffer.split_to(length);
+        prelogin_body.extend_from_slice(&pkt[PACKET_HEADER_SIZE..]);
+        if is_eom {
+            return Ok(true);
+        }
     }
-    let header = PacketHeader::parse(&mut &buffer[..])?;
-    if header.packet_type != PacketType::PreLogin {
-        return Err(ProtocolError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Expected PreLogin, got {:?}", header.packet_type),
-        )));
-    }
-    let length = usize::from(header.length);
-    if buffer.len() < length {
-        return Ok(None);
-    }
-    Ok(Some(buffer.split_to(length)))
+    Ok(false)
 }
 
 async fn handle_strict_stream<S>(
@@ -1876,12 +1920,19 @@ where
         false,
     );
     let mut prelogin_handled = false;
+    let mut prelogin_body = Vec::new();
 
     loop {
         // Read data from TLS socket
         let n = socket.read_buf(processor.buffer_mut()).await?;
 
         if n == 0 {
+            if !prelogin_handled && !prelogin_body.is_empty() {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Connection closed during PreLogin",
+                )));
+            }
             debug!("TLS connection closed by client {} (strict mode)", addr);
             break;
         }
@@ -1891,11 +1942,12 @@ where
         // In strict mode, we need to handle PreLogin first, then other packets.
         // Fall through once PreLogin finishes so coalesced LOGIN7 bytes drain immediately.
         if !prelogin_handled {
-            let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? else {
+            if !take_prelogin_message(processor.buffer_mut(), &mut prelogin_body)? {
                 continue;
-            };
+            }
             debug!("Handling PreLogin in strict mode");
-            let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..])?;
+            let client_mars = parse_prelogin_mars_requested(&prelogin_body)?;
+            prelogin_body.clear();
             let mars_negotiated = client_mars && smp_config.mars_supported;
             processor.smp_details.mars_negotiated = mars_negotiated;
 
@@ -2124,6 +2176,8 @@ async fn handle_connection(
     query_registry: Arc<Mutex<QueryRegistry>>,
 ) -> Result<(), ProtocolError> {
     let mut buffer = BytesMut::with_capacity(4096);
+    let mut prelogin_handled = false;
+    let mut prelogin_body = Vec::new();
     let mut is_authenticated = false;
 
     loop {
@@ -2155,12 +2209,39 @@ async fn handle_connection(
             // Extract the complete packet
             let packet_data = buffer.split_to(header.length as usize);
 
+            if !prelogin_body.is_empty() && header.packet_type != PacketType::PreLogin {
+                return Err(ProtocolError::Protocol(format!(
+                    "Expected PreLogin continuation, got {:?} (MS-TDS 2.2.1.7)",
+                    header.packet_type
+                )));
+            }
+
             // Process the packet
             let response = match header.packet_type {
                 PacketType::PreLogin => {
-                    debug!("Handling PreLogin");
-                    let _ = parse_prelogin_mars_requested(&packet_data[PACKET_HEADER_SIZE..])?;
-                    Some(build_prelogin_response())
+                    if prelogin_handled {
+                        return Err(ProtocolError::Protocol(
+                            "Unexpected PreLogin packet after handshake".into(),
+                        ));
+                    }
+                    let is_eom = validate_prelogin_header(&header)?;
+                    let body = &packet_data[PACKET_HEADER_SIZE..];
+                    if prelogin_body.len().saturating_add(body.len()) > MAX_PRELOGIN_BODY_SIZE {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN message exceeds {MAX_PRELOGIN_BODY_SIZE}-byte limit \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                    prelogin_body.extend_from_slice(body);
+                    if !is_eom {
+                        None
+                    } else {
+                        debug!("Handling PreLogin");
+                        let _ = parse_prelogin_mars_requested(&prelogin_body)?;
+                        prelogin_body.clear();
+                        prelogin_handled = true;
+                        Some(build_prelogin_response())
+                    }
                 }
 
                 PacketType::Login7 => {
@@ -3814,6 +3895,31 @@ mod tests {
                     0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x00, 0x01,
                 ],
             ),
+            (
+                "ENCRYPT_CLIENT_CERT with ENCRYPT_NOT_SUP (0x82)",
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                ],
+            ),
+            (
+                "unknown PRELOGIN option token 0x08 alongside MARS on",
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x08, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x00, 0x01,
+                ],
+            ),
+        ];
+        let valid_mars_body: &[u8] = &[
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0,
+            0x01,
+        ];
+        let invalid_status_packets: &[(&str, u8)] = &[
+            ("PRELOGIN with IGNORE (0x02)", 0x02),
+            ("PRELOGIN with EOM|IGNORE (0x03)", 0x03),
+            ("PRELOGIN with EOM|RESETCONNECTION (0x09)", 0x09),
+            ("PRELOGIN with EOM|RESETCONNECTIONSKIPTRAN (0x11)", 0x11),
+            ("PRELOGIN with undefined status bit (0x81)", 0x81),
         ];
 
         // 1. Plain MockTdsServer
@@ -3836,6 +3942,52 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 0, "plain PreLogin must close socket on {case}");
         }
+        for &(case, status) in invalid_status_packets {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(&packet(PacketType::PreLogin, status, valid_mars_body))
+                .await
+                .unwrap();
+            let mut reply = [0u8; 64];
+            let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("plain PreLogin stalled on {case}"));
+            assert!(
+                matches!(res, Ok(0))
+                    || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+                "plain PreLogin must close socket without reply on {case}, got {res:?}"
+            );
+        }
+        // Non-EOM PRELOGIN followed by EOF or mid-PRELOGIN packet-type change must close.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(&packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]))
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+            let mut reply = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .expect("plain non-EOM PreLogin EOF stalled")
+                .unwrap();
+            assert_eq!(n, 0, "plain non-EOM PreLogin EOF must close without reply");
+        }
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut wire = packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]);
+            wire.extend_from_slice(&packet(PacketType::Login7, 0x01, &[0u8; 94]));
+            client.write_all(&wire).await.unwrap();
+            let mut reply = [0u8; 64];
+            let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .expect("plain mid-PreLogin type switch stalled");
+            assert!(
+                matches!(res, Ok(0))
+                    || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+                "plain mid-PreLogin packet-type switch must close without reply, got {res:?}"
+            );
+        }
         {
             let locked = store.lock().await;
             assert!(
@@ -3844,6 +3996,23 @@ mod tests {
                     .keys()
                     .all(|id| !locked.smp_details(*id).is_some_and(|d| d.mars_negotiated)),
                 "no rejected PreLogin may negotiate MARS"
+            );
+        }
+        // Valid two-packet PRELOGIN (0x00 continuation + 0x01 EOM) must succeed.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut wire = packet(PacketType::PreLogin, 0x00, &valid_mars_body[..11]);
+            wire.extend_from_slice(&packet(PacketType::PreLogin, 0x01, &valid_mars_body[11..]));
+            client.write_all(&wire).await.unwrap();
+            let mut hdr = [0u8; 8];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut hdr))
+                .await
+                .expect("plain multi-packet PreLogin stalled")
+                .unwrap();
+            assert_eq!(
+                hdr[0],
+                PacketType::TabularResult as u8,
+                "multi-packet PreLogin must receive TabularResult reply"
             );
         }
         shutdown_tx.send(()).unwrap();
@@ -3887,6 +4056,133 @@ mod tests {
                     .smp_details(0)
                     .is_some_and(|d| d.mars_negotiated),
                 "strict PreLogin must not set mars_negotiated on {case}"
+            );
+        }
+        for &(case, status) in invalid_status_packets {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            client
+                .write_all(&packet(PacketType::PreLogin, status, valid_mars_body))
+                .await
+                .unwrap();
+            let mut reply = [0u8; 64];
+            let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("strict PreLogin stalled on {case}"));
+            assert!(
+                matches!(res, Ok(0))
+                    || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+                "strict PreLogin must close socket without reply on {case}, got {res:?}"
+            );
+            assert!(
+                handler.await.unwrap().is_err(),
+                "strict PreLogin must return Err on {case}"
+            );
+        }
+        // Strict-TLS non-EOM PRELOGIN followed by EOF or mid-PRELOGIN type switch must fail.
+        for (case, wire, half_close) in [
+            (
+                "strict non-EOM PreLogin EOF",
+                packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]),
+                true,
+            ),
+            (
+                "strict mid-PreLogin type switch",
+                [
+                    packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]),
+                    packet(PacketType::Login7, 0x01, &[0u8; 94]),
+                ]
+                .concat(),
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            client.write_all(&wire).await.unwrap();
+            if half_close {
+                client.shutdown().await.unwrap();
+            }
+            let mut reply = [0u8; 64];
+            let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("{case} stalled"));
+            assert!(
+                matches!(res, Ok(0))
+                    || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+                "{case} must close without reply, got {res:?}"
+            );
+            assert!(
+                handler.await.unwrap().is_err(),
+                "{case} must return Err from handler"
+            );
+        }
+        // Strict-TLS valid two-packet PRELOGIN (0x00 + 0x01 EOM) must succeed.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            let mut wire = packet(PacketType::PreLogin, 0x00, &valid_mars_body[..11]);
+            wire.extend_from_slice(&packet(PacketType::PreLogin, 0x01, &valid_mars_body[11..]));
+            client.write_all(&wire).await.unwrap();
+            let mut hdr = [0u8; 8];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut hdr))
+                .await
+                .expect("strict multi-packet PreLogin stalled")
+                .unwrap();
+            assert_eq!(hdr[0], PacketType::TabularResult as u8);
+            let body_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]])) - 8;
+            let mut body = vec![0u8; body_len];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut body))
+                .await
+                .expect("strict multi-packet PreLogin body stalled")
+                .unwrap();
+            drop(client);
+            handler.await.unwrap().unwrap();
+            assert!(
+                store
+                    .lock()
+                    .await
+                    .smp_details(0)
+                    .is_some_and(|d| d.mars_negotiated),
+                "strict multi-packet PreLogin must negotiate MARS"
             );
         }
     }

@@ -22,11 +22,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
-  packet types.** Whenever a packet-header, frame, PRELOGIN option-directory (`MS-TDS 2.2.6.5`:
-  required first 6-byte `VERSION` token, `0xFF` `TERMINATOR`, no duplicate option tokens, pairwise
-  non-overlapping in-bounds non-empty option data ranges after the directory, and exact lengths
-  and value domains for every spec-defined fixed-width option — `ENCRYPTION`, `THREADID`, `MARS`,
-  `TRACEID`, `FEDAUTHREQUIRED`, `NONCEOPT` — not only the option being extracted), or
+  packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
+  status `0x00` multi-packet continuation up to `u16::MAX` or `0x01` `EOM` only, rejecting
+  `IGNORE`, `RESETCONNECTION`, undefined status bits, non-EOM EOF, and mid-PRELOGIN packet-type
+  changes) and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
+  `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
+  within the body, exact contiguous non-overlapping partition of the data section with no gaps or
+  trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
+  spec-defined option — `ENCRYPTION` rejecting `0x82`, `THREADID`, `MARS`, `TRACEID`,
+  `FEDAUTHREQUIRED` requiring `0x01`, `NONCEOPT` — not only the option being extracted), or
   request-body/parameter parser rejects malformed peer input, every
   connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
   mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
