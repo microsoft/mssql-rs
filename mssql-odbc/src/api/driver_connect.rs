@@ -313,6 +313,8 @@ fn initial_database(database_keyword: &str, current_catalog: Option<&str>) -> St
 
 const ODBC_LIBRARY_NAME: &str = "ODBC";
 const ODBC_USER_AGENT_LIBRARY_NAME: &str = "MS-ODBCRS";
+// Driver-owned, like USERAGENT_DRIVER_PROPERTY_BIT_FIELD in msodbcsql's TdsSend.cpp.
+const ODBC_USER_AGENT_DRIVER_PROPERTIES: u64 = 0;
 const ODBC_DRIVER_VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
 static ODBC_DRIVER_VERSION: OnceLock<DriverVersion> = OnceLock::new();
 
@@ -346,7 +348,7 @@ fn parse_odbc_driver_version() -> DriverVersion {
     )
 }
 
-fn configure_driver_identity(context: &mut ClientContext) {
+fn configure_driver_identity(context: &mut ClientContext, registered_application: u16) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
     // Counted from the last response, as SqlClient's `CheckConnectionWindow`
@@ -355,6 +357,8 @@ fn configure_driver_identity(context: &mut ClientContext) {
     // recovers on the next request after one fails on a connection closed in
     // the window (parity registry entry 55).
     context.liveness_check_interval = std::time::Duration::from_secs(1);
+    context.user_agent.application_id = registered_application;
+    context.user_agent.driver_properties = ODBC_USER_AGENT_DRIVER_PROPERTIES;
     context
         .user_agent
         .set_library_name(ODBC_USER_AGENT_LIBRARY_NAME.to_string());
@@ -445,7 +449,8 @@ fn do_connect(
     // interactive request resolves to AD integrated, as it does in msodbcsql.
     let mut context = ClientContext::default();
     context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
-    configure_driver_identity(&mut context);
+    configure_driver_identity(&mut context, state.registered_application);
+
     // The connection string wins over a pre-connect
     // `SQLSetConnectAttr(SQL_ATTR_CURRENT_CATALOG)`: msodbcsql overwrites the
     // attribute's `conninfo.DataBase` while parsing the keywords, so a caller
@@ -716,9 +721,13 @@ fn seed_and_apply_connection_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::exports::{
+        SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
+    };
     use crate::api::get_diag::sql_get_diag_rec_w;
     use crate::api::odbc_types::{
-        SQL_DRIVER_COMPLETE, SQL_HANDLE_DBC, SQL_INVALID_HANDLE, SQL_NTS, SQL_NULL_HANDLE,
+        SQL_COPT_SS_REGISTERED_APPLICATION, SQL_DRIVER_COMPLETE, SQL_HANDLE_DBC,
+        SQL_INVALID_HANDLE, SQL_IS_UINTEGER, SQL_IS_USMALLINT, SQL_NTS, SQL_NULL_HANDLE,
     };
     use crate::test_support::{TestHandles, cs};
 
@@ -749,7 +758,9 @@ mod tests {
     #[test]
     fn odbc_driver_identity_is_seeded_into_client_context() {
         let mut context = ClientContext::default();
-        configure_driver_identity(&mut context);
+        context.user_agent.driver_properties = u64::MAX;
+        configure_driver_identity(&mut context, 0x1234);
+
         let expected_driver_version = DriverVersion::new(
             env!("CARGO_PKG_VERSION_MAJOR")
                 .parse()
@@ -763,6 +774,8 @@ mod tests {
         );
 
         assert_eq!(context.library_name, ODBC_LIBRARY_NAME);
+        assert_eq!(context.user_agent.application_id, 0x1234);
+        assert_eq!(context.user_agent.driver_properties, 0);
         assert_eq!(
             context.user_agent.library_name,
             ODBC_USER_AGENT_LIBRARY_NAME
@@ -778,8 +791,85 @@ mod tests {
         );
     }
 
+    fn assert_registered_application(h: &TestHandles, expected: u16) {
+        for buffer_length in [2, SQL_IS_USMALLINT] {
+            let mut output = [!expected, 0xcafe];
+            let mut length = -1;
+            assert_eq!(
+                unsafe {
+                    SQLGetConnectAttrW(
+                        h.dbc,
+                        1406,
+                        output.as_mut_ptr().cast(),
+                        buffer_length,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(output, [expected, 0xcafe]);
+            assert_eq!(length, 2);
+        }
+    }
+
     #[test]
-    fn driver_connect_emits_odbc_user_agent_metadata() {
+    fn registered_application_validates_the_full_integer_and_is_per_dbc() {
+        use crate::api::odbc_types::*;
+
+        let h = TestHandles::with_env_dbc();
+        let other = TestHandles::with_env_dbc();
+        let set = |value: usize| unsafe {
+            SQLSetConnectAttrW(
+                h.dbc,
+                SQL_COPT_SS_REGISTERED_APPLICATION,
+                value as SqlPointer,
+                0,
+            )
+        };
+        assert_registered_application(&h, 0);
+        for (id, expected) in [
+            (SQL_REGISTERED_APPLICATION_PYTHON, 1),
+            (SQL_REGISTERED_APPLICATION_PHP, 2),
+            (SQL_REGISTERED_APPLICATION_PYTHON_DJANGO, 3),
+            (SQL_REGISTERED_APPLICATION_SQLCMD, 4),
+            (SQL_REGISTERED_APPLICATION_BCP, 5),
+            (SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY, 6),
+            (SQL_REGISTERED_APPLICATION_SSCM, 7),
+            (SQL_REGISTERED_APPLICATION_DYNAMICS, 8),
+            (SQL_REGISTERED_APPLICATION_SQLSRV32, 9),
+            (SQL_REGISTERED_APPLICATION_UNKNOWN, 0),
+            (0xffff, 0xffff),
+        ] {
+            assert_eq!(set(usize::from(id)), SQL_SUCCESS);
+            assert_registered_application(&h, expected);
+        }
+        assert_registered_application(&other, 0);
+
+        for invalid in [65536, 0x10001, usize::MAX, 1usize << (usize::BITS - 1)] {
+            assert_eq!(set(invalid), SQL_ERROR);
+            assert_eq!(unsafe { diag_sqlstate(h.dbc, 1) }, "HY024");
+            assert_registered_application(&h, 0xffff);
+        }
+
+        let mut output = [0u16, 0xcafe];
+        assert_eq!(
+            unsafe {
+                SQLGetConnectAttrW(
+                    h.dbc,
+                    1406,
+                    output.as_mut_ptr().cast(),
+                    2,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(output, [0xffff, 0xcafe]);
+    }
+
+    #[test]
+    fn registered_application_driver_connect_emits_odbc_user_agent_metadata() {
+        use crate::api::odbc_types::SQL_REGISTERED_APPLICATION_PYTHON_DJANGO;
         use mssql_mock_tds::MockTdsServer;
         use std::time::Duration;
 
@@ -811,41 +901,69 @@ mod tests {
         .chain(std::iter::once(0))
         .collect();
 
-        let ret = unsafe {
-            sql_driver_connect_w(
+        let set = |value: usize| unsafe {
+            SQLSetConnectAttrW(
                 h.dbc,
-                std::ptr::null_mut(),
-                conn_str.as_ptr(),
-                SQL_NTS,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                SQL_DRIVER_NOPROMPT,
+                SQL_COPT_SS_REGISTERED_APPLICATION,
+                value as _,
+                SQL_IS_UINTEGER,
             )
         };
-        assert!(
-            matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
-            "connect failed: {ret}"
-        );
+        for (index, (id, expected, hex)) in [
+            (None, 0, "0"),
+            (Some(SQL_REGISTERED_APPLICATION_PYTHON_DJANGO), 3, "3"),
+            (None, 3, "3"),
+            (Some(0xffff), 0xffff, "FFFF"),
+            (Some(0), 0, "0"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(id) = id {
+                assert_eq!(set(usize::from(id)), SQL_SUCCESS);
+            }
+            let ret = unsafe {
+                SQLDriverConnectW(
+                    h.dbc,
+                    std::ptr::null_mut(),
+                    conn_str.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(
+                matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+                "connect failed: {ret}"
+            );
 
-        let user_agent = server_runtime.block_on(async {
-            connection_store
-                .lock()
-                .await
-                .all()
-                .values()
-                .last()
-                .and_then(|connection| connection.received_user_agent())
-        });
-        let user_agent = user_agent.expect("mock server should capture the Login7 user agent");
-        let parts: Vec<&str> = user_agent.split('|').collect();
+            let user_agent = server_runtime.block_on(async {
+                let store = connection_store.lock().await;
+                assert_eq!(store.count(), index + 1);
+                store
+                    .all()
+                    .values()
+                    .next_back()
+                    .and_then(|connection| connection.received_user_agent())
+            });
+            let user_agent = user_agent.expect("mock server should capture the Login7 user agent");
+            let parts: Vec<&str> = user_agent.split('|').collect();
+            assert_eq!(parts.len(), 9);
+            assert_eq!(parts[0], "2");
+            assert_eq!(parts.get(1), Some(&ODBC_USER_AGENT_LIBRARY_NAME));
+            assert_eq!(parts.get(2), Some(&ODBC_DRIVER_VERSION_STRING));
+            assert_eq!(parts[7], hex);
+            assert_eq!(parts[8], "0");
 
-        assert_eq!(parts.len(), 9);
-        assert_eq!(parts[0], "2");
-        assert_eq!(parts.get(1), Some(&ODBC_USER_AGENT_LIBRARY_NAME));
-        assert_eq!(parts.get(2), Some(&ODBC_DRIVER_VERSION_STRING));
-        assert_eq!(parts[7], "0");
-        assert_eq!(parts[8], "0");
+            for value in [4, 65536] {
+                assert_eq!(set(value), SQL_ERROR);
+                assert_eq!(unsafe { diag_sqlstate(h.dbc, 1) }, "HY011");
+                assert_registered_application(&h, expected);
+            }
+            assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        }
 
         let _ = shutdown_tx.send(());
         let _ = server_runtime

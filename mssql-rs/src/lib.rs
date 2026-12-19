@@ -120,6 +120,7 @@ pub use query::{DebugParams, ExecuteResult, QueryResult, ToSql};
 pub use row::{ColumnIndex, FromSql, Row};
 
 // Re-export mssql-tds types that consumers might need for advanced use.
+pub use mssql_tds::connection::registered_application::*;
 /// The underlying mssql-tds client type, exposed for advanced operations
 /// via [`Client::inner_mut()`].
 pub use mssql_tds::connection::tds_client::TdsClient;

@@ -22,11 +22,11 @@ use crate::api::odbc_types::{
     SQL_ATTR_PACKET_SIZE, SQL_ATTR_TXN_ISOLATION, SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON,
     SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CLIENT_CONNECTION_ID,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
-    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR,
-    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_USER_DATA,
-    SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR,
-    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer,
-    SqlReturn,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_REGISTERED_APPLICATION,
+    SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
+    SQL_COPT_SS_USER_DATA, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR,
+    SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
+    SqlInteger, SqlPointer, SqlReturn,
 };
 use crate::api::util::write_if_some;
 use crate::error::{free_errors, post_sql_error};
@@ -37,8 +37,7 @@ use crate::handles::{DbcHandle, HandleType, handle_from_raw};
 /// `SQL_ATTR_LOGIN_TIMEOUT`, which is what the connect path falls back to.
 const DEFAULT_LOGIN_TIMEOUT_SECS: u32 = DEFAULT_CONNECT_TIMEOUT_SECS;
 
-/// Writes an integer attribute and its four-byte width, as msodbcsql does for
-/// every integer connection attribute (`GetParamValue` and the shared tail of
+/// Writes a four-byte integer attribute and its width (`GetParamValue` and the shared tail of
 /// `SQLGetConnectAttrW`, `sqlcmisc.cpp`).
 ///
 /// # Safety
@@ -145,6 +144,15 @@ fn sql_get_connect_attr_w_safe(
     free_errors(&mut state);
 
     match attribute {
+        SQL_COPT_SS_REGISTERED_APPLICATION => {
+            // msodbcsql sqlcmisc.cpp uses GetParamValue<SQLUSMALLINT> here.
+            // SAFETY: the caller supplies optional outputs for one u16 and one SQLINTEGER.
+            unsafe {
+                write_if_some(value_ptr.cast(), state.registered_application);
+                write_if_some(string_length_ptr, size_of::<u16>() as SqlInteger);
+            }
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_VECTOR_TYPE_SUPPORT => {
             use mssql_tds::connection::client_context::VectorVersion;
             let version = (state.connection_state == ConnectionState::Connected)

@@ -52,6 +52,8 @@ const INTEGER_OPTIONS: &[&str] = &[
     "keep_alive_interval",
     "connect_timeout",
 ];
+// dict_to_client_context checks these at their native widths instead of u32.
+const USER_AGENT_OPTIONS: &[&str] = &["application_id", "driver_properties"];
 
 static PROCESS_KEY: OnceLock<Result<[u8; 32], &'static str>> = OnceLock::new();
 
@@ -203,7 +205,7 @@ fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, Py
             if value.is_instance_of::<PyBool>() || value.extract::<u32>().is_err() {
                 return Err(invalid_options());
             }
-        } else {
+        } else if !USER_AGENT_OPTIONS.contains(&key.as_str()) {
             return Err(invalid_options());
         }
     }
@@ -377,6 +379,8 @@ fn fingerprint(
             &context.user_agent.library_name,
             &context.user_agent.driver_version,
             &context.user_agent.runtime,
+            context.user_agent.application_id,
+            context.user_agent.driver_properties,
         ),
     ))
     .map_err(|_| invalid_options())?;

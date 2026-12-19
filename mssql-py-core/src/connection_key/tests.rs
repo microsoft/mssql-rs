@@ -104,6 +104,8 @@ fn every_accepted_option_has_a_partition_or_equivalence_case() {
             ("ip_address_preference", "IPv6First", true),
         ];
         let integer_cases = [
+            ("application_id", 0x8000_u64),
+            ("driver_properties", 0x8000_0000_0000_0000),
             ("packet_size", 16000),
             ("connect_retry_count", 2),
             ("connect_retry_interval", 11),
@@ -114,6 +116,7 @@ fn every_accepted_option_has_a_partition_or_equivalence_case() {
         let expected = STRING_OPTIONS
             .iter()
             .chain(INTEGER_OPTIONS)
+            .chain(USER_AGENT_OPTIONS)
             .copied()
             .collect::<BTreeSet<_>>();
         let covered = cases
@@ -133,7 +136,9 @@ fn every_accepted_option_has_a_partition_or_equivalence_case() {
         for (field, value) in integer_cases {
             let input = options(py);
             input.set_item(field, value).unwrap();
-            assert_ne!(prepared(&input).key, baseline.key, "{field}");
+            let changed = prepared(&input);
+            assert_ne!(changed.key, baseline.key, "{field}");
+            assert_eq!(changed.spec.expected_auth(), baseline.spec.expected_auth());
         }
     });
 }
@@ -157,6 +162,8 @@ fn equivalent_spellings_orderings_and_defaults_have_equal_keys() {
             assert_eq!(prepared(&input).key, baseline.key, "{field}");
         }
         for (field, value) in [
+            ("application_id", 0),
+            ("driver_properties", 0),
             ("packet_size", 8000),
             ("connect_retry_count", 1),
             ("connect_retry_interval", 10),
