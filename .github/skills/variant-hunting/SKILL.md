@@ -48,6 +48,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
+       0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
        mid-handshake packet-type switch, `IGNORE`/`RESETCONNECTION`/undefined status bits, valid
        multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
        client enum/terminator values across every spec-defined option (not only the extracted

@@ -1927,7 +1927,7 @@ where
         let n = socket.read_buf(processor.buffer_mut()).await?;
 
         if n == 0 {
-            if !prelogin_handled && !prelogin_body.is_empty() {
+            if !prelogin_handled {
                 return Err(ProtocolError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "Connection closed during PreLogin",
@@ -2185,6 +2185,12 @@ async fn handle_connection(
         let n = socket.read_buf(&mut buffer).await?;
 
         if n == 0 {
+            if !prelogin_handled {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Connection closed during PreLogin",
+                )));
+            }
             debug!("Connection closed by client {}", addr);
             break;
         }
@@ -3958,34 +3964,55 @@ mod tests {
                 "plain PreLogin must close socket without reply on {case}, got {res:?}"
             );
         }
-        // Non-EOM PRELOGIN followed by EOF or mid-PRELOGIN packet-type change must close.
-        {
+        // Plain EOF before PRELOGIN completes (0-byte, truncated header, truncated payload,
+        // empty non-EOM continuation, non-empty non-EOM) and mid-PRELOGIN type switch must close.
+        for (case, wire, half_close) in [
+            ("plain 0-byte EOF before PreLogin", Vec::new(), true),
+            (
+                "plain truncated PreLogin header (4 bytes)",
+                vec![0x12, 0x01, 0x00, 0x14],
+                true,
+            ),
+            (
+                "plain truncated PreLogin payload",
+                vec![0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, 0x00, 0x00, 0x06, 0x00],
+                true,
+            ),
+            (
+                "plain empty non-EOM PreLogin continuation EOF",
+                packet(PacketType::PreLogin, 0x00, &[]),
+                true,
+            ),
+            (
+                "plain non-EOM PreLogin EOF",
+                packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]),
+                true,
+            ),
+            (
+                "plain mid-PreLogin type switch",
+                [
+                    packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]),
+                    packet(PacketType::Login7, 0x01, &[0u8; 94]),
+                ]
+                .concat(),
+                false,
+            ),
+        ] {
             let mut client = TcpStream::connect(addr).await.unwrap();
-            client
-                .write_all(&packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]))
-                .await
-                .unwrap();
-            client.shutdown().await.unwrap();
-            let mut reply = [0u8; 64];
-            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
-                .await
-                .expect("plain non-EOM PreLogin EOF stalled")
-                .unwrap();
-            assert_eq!(n, 0, "plain non-EOM PreLogin EOF must close without reply");
-        }
-        {
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            let mut wire = packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]);
-            wire.extend_from_slice(&packet(PacketType::Login7, 0x01, &[0u8; 94]));
-            client.write_all(&wire).await.unwrap();
+            if !wire.is_empty() {
+                client.write_all(&wire).await.unwrap();
+            }
+            if half_close {
+                client.shutdown().await.unwrap();
+            }
             let mut reply = [0u8; 64];
             let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
                 .await
-                .expect("plain mid-PreLogin type switch stalled");
+                .unwrap_or_else(|_| panic!("{case} stalled"));
             assert!(
                 matches!(res, Ok(0))
                     || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
-                "plain mid-PreLogin packet-type switch must close without reply, got {res:?}"
+                "{case} must close without reply, got {res:?}"
             );
         }
         {
@@ -4092,8 +4119,26 @@ mod tests {
                 "strict PreLogin must return Err on {case}"
             );
         }
-        // Strict-TLS non-EOM PRELOGIN followed by EOF or mid-PRELOGIN type switch must fail.
+        // Strict-TLS EOF before PRELOGIN completes (0-byte EOF, truncated header,
+        // truncated payload, empty non-EOM continuation, non-empty non-EOM EOF) and
+        // mid-PRELOGIN type switch must all fail.
         for (case, wire, half_close) in [
+            ("strict 0-byte EOF before PreLogin", Vec::new(), true),
+            (
+                "strict truncated PreLogin header (4 bytes)",
+                vec![0x12, 0x01, 0x00, 0x14],
+                true,
+            ),
+            (
+                "strict truncated PreLogin payload",
+                vec![0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, 0x00, 0x00, 0x06, 0x00],
+                true,
+            ),
+            (
+                "strict empty non-EOM PreLogin continuation EOF",
+                packet(PacketType::PreLogin, 0x00, &[]),
+                true,
+            ),
             (
                 "strict non-EOM PreLogin EOF",
                 packet(PacketType::PreLogin, 0x00, &valid_mars_body[..6]),
@@ -4183,6 +4228,47 @@ mod tests {
                     .smp_details(0)
                     .is_some_and(|d| d.mars_negotiated),
                 "strict multi-packet PreLogin must negotiate MARS"
+            );
+        }
+
+        // 3. Legacy handle_connection: EOF before PRELOGIN completes must return Err.
+        for (case, wire) in [
+            ("legacy 0-byte EOF before PreLogin", Vec::new()),
+            (
+                "legacy truncated PreLogin header (4 bytes)",
+                vec![0x12, 0x01, 0x00, 0x14],
+            ),
+            (
+                "legacy truncated PreLogin payload",
+                vec![0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, 0x00, 0x00, 0x06, 0x00],
+            ),
+            (
+                "legacy empty non-EOM PreLogin continuation EOF",
+                packet(PacketType::PreLogin, 0x00, &[]),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let handler = tokio::spawn(handle_connection(server_sock, peer, registry));
+            if !wire.is_empty() {
+                client.write_all(&wire).await.unwrap();
+            }
+            client.shutdown().await.unwrap();
+            let mut reply = [0u8; 64];
+            let res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("{case} stalled"));
+            assert!(
+                matches!(res, Ok(0))
+                    || matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+                "{case} must close without reply, got {res:?}"
+            );
+            assert!(
+                handler.await.unwrap().is_err(),
+                "{case} must return Err from legacy handler"
             );
         }
     }

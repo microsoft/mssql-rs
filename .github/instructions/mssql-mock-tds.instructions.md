@@ -24,8 +24,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
   status `0x00` multi-packet continuation up to `u16::MAX` or `0x01` `EOM` only, rejecting
-  `IGNORE`, `RESETCONNECTION`, undefined status bits, non-EOM EOF, and mid-PRELOGIN packet-type
-  changes) and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
+  `IGNORE`, `RESETCONNECTION`, undefined status bits, any EOF before PRELOGIN completes — guarded
+  on the phase-completion boolean rather than accumulator emptiness so 0-byte EOF, truncated
+  headers, truncated payloads, and empty continuation packets all fail — and mid-PRELOGIN
+  packet-type changes) and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
   `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
   within the body, exact contiguous non-overlapping partition of the data section with no gaps or
   trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
