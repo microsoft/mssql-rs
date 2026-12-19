@@ -356,12 +356,6 @@ stages:
           parameters:
             osType: Windows
             architecture: arm64
-            # Python 3.10 excluded - limited ARM64 support
-            pythonVersions:
-            - '3.11'
-            - '3.12'
-            - '3.13'
-            - '3.14'
 
       # ODBC C++ e2e against the cross-pool x64 SQL host booted above. This image
       # has no local SQL Server, so it joins the same artifact-sentinel rendezvous

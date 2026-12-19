@@ -2587,10 +2587,6 @@ mod tests {
     fn week_date_separators_match_python_datetime() {
         Python::attach(|py| {
             let datetime = py.import("datetime").unwrap().getattr("datetime").unwrap();
-            // Python 3.10 has no week-date support; fixed-value regressions still run there.
-            let supports_week_dates = datetime
-                .call_method1("fromisoformat", ("2024-W27",))
-                .is_ok();
             let mut checked = 0;
             for date in [
                 "2024-07-01",
@@ -2602,9 +2598,6 @@ mod tests {
                 "2020-W53-7",
                 "2020W537",
             ] {
-                if date.contains('W') && !supports_week_dates {
-                    continue;
-                }
                 for separator in ["T", " ", "-", "+", ":", "Z", "x", "\u{20ac}"] {
                     for hour in 0..24 {
                         for (clock, has_fraction) in [
@@ -2629,16 +2622,13 @@ mod tests {
                                     let expected =
                                         datetime.call_method1("fromisoformat", (&input,));
                                     let Ok(expected) = &expected else {
-                                        // Older Python also rejects valid compact clocks and Z.
-                                        if supports_week_dates {
-                                            for sql_type in
-                                                [SqlDbType::DateTime2, SqlDbType::DateTimeOffset]
-                                            {
-                                                assert!(
-                                                    convert(&input, sql_type, 7).is_err(),
-                                                    "{input}"
-                                                );
-                                            }
+                                        for sql_type in
+                                            [SqlDbType::DateTime2, SqlDbType::DateTimeOffset]
+                                        {
+                                            assert!(
+                                                convert(&input, sql_type, 7).is_err(),
+                                                "{input}"
+                                            );
                                         }
                                         continue;
                                     };
@@ -2824,11 +2814,8 @@ mod tests {
                             let input = format!(
                                 "2024-07-01T12:00:00.1234567{sign}{hour:02}:{minute:02}:{second:02}"
                             );
-                            // Python 3.10 rejects seven digits; this oracle only supplies the offset.
-                            let reference = format!(
-                                "2024-07-01T12:00:00.123456{sign}{hour:02}:{minute:02}:{second:02}"
-                            );
-                            let expected = datetime.call_method1("fromisoformat", (&reference,));
+                            // Python truncates the seventh digit; this oracle only supplies the offset.
+                            let expected = datetime.call_method1("fromisoformat", (&input,));
                             let Ok(expected) = &expected else {
                                 for sql_type in [SqlDbType::DateTime2, SqlDbType::DateTimeOffset] {
                                     assert!(convert(&input, sql_type, 7).is_err(), "{input}");

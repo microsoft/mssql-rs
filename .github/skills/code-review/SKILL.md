@@ -324,6 +324,14 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Does a base image upgrade still provide every prerequisite on each architecture?**
+  Build the real prerequisite layers without private credentials and run the installed tools;
+  a Dockerfile syntax check cannot catch a missing package.
+- **Which interpreter does each consumer actually launch after a language minimum changes?**
+  Trace native builds, lint, opt-in suites, and nested `PATH` changes in the published image.
+  Exercise both fresh and reused local environments: reject an old interpreter before creating
+  the environment and reject a reused environment missing a required module. Verify that installs
+  use the environment's Python even if a tool launcher is missing and another copy is on `PATH`.
 - **Non-PR tool setup can escape green PR validation.** Would reverting only the runner
   image leave tool setup broken but PR checks green? Require a wiring test that derives the
   expected tool architecture from the selected image, checks task passthrough and unchanged
