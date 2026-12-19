@@ -26,6 +26,7 @@ extern "C" {
 #define MSSQL_SQLCMD_INVALID_ARGUMENT 4
 #define MSSQL_SQLCMD_UNSUPPORTED 5 /* not in this build: diagnostics when 32-bit */
 #define MSSQL_SQLCMD_TELEMETRY_TIMEOUT 6
+#define MSSQL_SQLCMD_TOKEN_FAILED 7 /* the credential gave no access token */
 
 /* How the run ended: the end argument of mssql_sqlcmd_json_render. With the
    exit code it decides executionStatus and operationOutcome. */
@@ -519,6 +520,51 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_diagnostics_run(
    when no diagnosis is running, and never cancels a later one. 32-bit builds
    return MSSQL_SQLCMD_UNSUPPORTED. */
 int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_diagnostics_cancel(void);
+
+/* Microsoft Entra access tokens for --authentication-method. Native sqlcmd
+   connects through its ODBC driver; for the methods the driver has no keyword
+   for, the token comes from here and is handed to the driver
+   (SQL_COPT_SS_ACCESS_TOKEN) as the one -G -P <file> reads is. 32-bit builds
+   have none. */
+
+/* 1 when method, an --authentication-method value in any case, is one
+   mssql_sqlcmd_entra_acquire_token acquires a token for (ActiveDirectoryDefault,
+   ServicePrincipal (or Application), AzCli, AzureDeveloperCli, WorkloadIdentity,
+   ClientAssertion, AzurePipelines, Environment), else 0. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_entra_method_supported(MssqlSqlcmdText method);
+
+/* Acquires an access token for the Azure SQL server that server names, with the
+   credential method stands for, and returns its characters as UTF-16 in *token
+   and *token_len (code units), the form SQL_COPT_SS_ACCESS_TOKEN takes. Release
+   it with mssql_sqlcmd_entra_free_token, which clears it first.
+
+   user and password are sqlcmd's -U and -P values: for the methods that take a
+   client id, a secret or an assertion, user is "client id" or "client id@tenant
+   id" and password the client secret (the assertion, for ClientAssertion). Either
+   may be empty. The other inputs come from the environment, as go-sqlcmd's do.
+   timeout_seconds bounds the request, 0 for no limit.
+
+   Returns MSSQL_SQLCMD_OK with the token. Otherwise *token is NULL and, when
+   message is not NULL, *message and *message_len are the reason as UTF-16, to be
+   released with mssql_sqlcmd_free_text. MSSQL_SQLCMD_NULL_ARGUMENT: a NULL
+   pointer. MSSQL_SQLCMD_INVALID_ARGUMENT: a method that is not supported, or an
+   input it needs that was not given. MSSQL_SQLCMD_TOKEN_FAILED: the credential
+   gave no token. MSSQL_SQLCMD_INTERNAL_ERROR: a panic. MSSQL_SQLCMD_UNSUPPORTED:
+   a 32-bit build. Blocks until the token is acquired or the time is up. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_entra_acquire_token(
+    MssqlSqlcmdText method,
+    MssqlSqlcmdText user,
+    MssqlSqlcmdText password,
+    MssqlSqlcmdText server,
+    uint32_t timeout_seconds,
+    const uint16_t** token,
+    size_t* token_len,
+    const uint16_t** message,
+    size_t* message_len);
+
+/* Clears and releases a token mssql_sqlcmd_entra_acquire_token returned. NULL is
+   ignored. */
+void MSSQL_SQLCMD_CALL mssql_sqlcmd_entra_free_token(const uint16_t* token, size_t len);
 #ifdef __cplusplus
 }
 #endif

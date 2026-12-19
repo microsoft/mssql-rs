@@ -73,6 +73,35 @@ tickets without discarding port or instance suffixes.
 See the [diagnose reference](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/diagnose.md)
 for the depths, the report, the exit codes and what is shown or labelled.
 
+## Microsoft Entra access tokens
+
+`sqlcmd --authentication-method <name>` logs in with a Microsoft Entra access
+token that this library acquires and native sqlcmd gives to its ODBC driver
+(`SQL_COPT_SS_ACCESS_TOKEN`), as it does for the token `-G -P <file>` reads.
+The methods are go-sqlcmd's, with its names and inputs: `-U` is `client id` or
+`client id@tenant id` and `-P` the client secret (the assertion, for
+`ActiveDirectoryClientAssertion`); the rest comes from the `AZURE_*` variables
+the Azure SDK's credentials read.
+
+| Method | Credential |
+|---|---|
+| `ActiveDirectoryDefault` | environment, workload identity, managed identity, Azure CLI, Azure Developer CLI, in turn |
+| `ActiveDirectoryServicePrincipal` (or `ActiveDirectoryApplication`) | client secret |
+| `ActiveDirectoryAzCli`, `ActiveDirectoryAzureDeveloperCli` | the signed-in `az` or `azd` |
+| `ActiveDirectoryWorkloadIdentity` | the federated token file |
+| `ActiveDirectoryClientAssertion` | a signed client assertion |
+| `ActiveDirectoryAzurePipelines` | an Azure Pipelines service connection |
+| `ActiveDirectoryEnvironment` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` |
+
+Where it differs from go-sqlcmd: the token is acquired before sqlcmd connects,
+so a tenant `-U` does not give comes from `AZURE_TENANT_ID`, and the audience
+(Azure SQL's, per cloud) comes from the server's name; a service principal's
+client certificate is not supported; and `ActiveDirectoryDefault` leaves out
+Visual Studio, Visual Studio Code and Azure PowerShell. The methods the ODBC
+driver provides itself (`ActiveDirectoryInteractive`, `ActiveDirectoryPassword`,
+...) stay with `-G`. `mssql-tds` is 64-bit only, so `win-x86` builds leave this
+out: `mssql_sqlcmd_entra_acquire_token` returns `MSSQL_SQLCMD_UNSUPPORTED`.
+
 ## Localization
 
 The diagnose reports, text and JSON, follow the locale native sqlcmd resolved

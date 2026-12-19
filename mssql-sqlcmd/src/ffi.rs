@@ -54,6 +54,9 @@ pub const MSSQL_SQLCMD_INVALID_ARGUMENT: i32 = 4;
 pub const MSSQL_SQLCMD_UNSUPPORTED: i32 = 5;
 /// Telemetry flush did not complete before its bounded timeout.
 pub const MSSQL_SQLCMD_TELEMETRY_TIMEOUT: i32 = 6;
+/// A token could not be acquired: the credential refused, was not available, or
+/// took too long. The message says why.
+pub const MSSQL_SQLCMD_TOKEN_FAILED: i32 = 7;
 
 /// [`mssql_sqlcmd_json_render`]'s `end`: sqlcmd ran to its end, and the exit
 /// code says whether the work succeeded.
@@ -1820,6 +1823,185 @@ pub extern "C" fn mssql_sqlcmd_diagnostics_cancel() -> i32 {
         MSSQL_SQLCMD_UNSUPPORTED
     }
 }
+
+/// Whether `method`, an `--authentication-method` value, is one
+/// [`mssql_sqlcmd_entra_acquire_token`] acquires a token for. Returns 1 when it
+/// is and 0 when it is not; 32-bit builds have none and return 0.
+///
+/// # Safety
+/// `method` must satisfy [`read_text`]'s pointer and length requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_entra_method_supported(method: MssqlSqlcmdText) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: forwarded from the caller's guarantees.
+        let Some(method) = (unsafe { read_text(method) }) else {
+            return 0;
+        };
+        #[cfg(target_pointer_width = "64")]
+        {
+            i32::from(crate::entra::Method::parse(&method).is_some())
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = method;
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Hands `text` to the caller as UTF-16 it frees with
+/// [`mssql_sqlcmd_free_text`].
+///
+/// # Safety
+/// `out` and `out_len` must be writable.
+unsafe fn give_text(text: &str, out: *mut *const u16, out_len: *mut usize) {
+    let units: Box<[u16]> = text.encode_utf16().collect();
+    // SAFETY: the caller guarantees both pointers are writable.
+    unsafe {
+        *out_len = units.len();
+        *out = Box::into_raw(units).cast::<u16>().cast_const();
+    }
+}
+
+/// The status for an error from acquiring a token: a failed request is
+/// [`MSSQL_SQLCMD_TOKEN_FAILED`]; an input the method needs and was not given,
+/// or one it does not support, is [`MSSQL_SQLCMD_INVALID_ARGUMENT`].
+#[cfg(target_pointer_width = "64")]
+fn token_failure_status(error: &crate::entra::EntraError) -> i32 {
+    use crate::entra::EntraError;
+    match error {
+        EntraError::Credential(_) | EntraError::TimedOut(_) | EntraError::Runtime(_) => {
+            MSSQL_SQLCMD_TOKEN_FAILED
+        }
+        _ => MSSQL_SQLCMD_INVALID_ARGUMENT,
+    }
+}
+
+/// Acquires a Microsoft Entra access token for the Azure SQL server `server`
+/// names, with the credential `method` stands for, and returns its characters
+/// as UTF-16 in `*token` and `*token_len` (code units), the form the ODBC
+/// driver's `SQL_COPT_SS_ACCESS_TOKEN` takes. Release it with
+/// [`mssql_sqlcmd_entra_free_token`], which clears it first.
+///
+/// `user` and `password` are sqlcmd's `-U` and `-P` values, which the methods
+/// that take a client id, a secret or an assertion use; either may be null or
+/// empty. `timeout_seconds` bounds the request, with 0 for no limit.
+///
+/// Returns [`MSSQL_SQLCMD_OK`] with the token. Otherwise `*token` is null and,
+/// when `message` is not null, `*message` and `*message_len` hold the reason as
+/// UTF-16 to release with [`mssql_sqlcmd_free_text`]:
+/// [`MSSQL_SQLCMD_NULL_ARGUMENT`] for a null pointer,
+/// [`MSSQL_SQLCMD_INVALID_ARGUMENT`] for a method that is not supported or an
+/// input the method needs and was not given, [`MSSQL_SQLCMD_TOKEN_FAILED`] when
+/// the credential gave no token, [`MSSQL_SQLCMD_INTERNAL_ERROR`] for a panic,
+/// and [`MSSQL_SQLCMD_UNSUPPORTED`] in a 32-bit build.
+///
+/// # Safety
+/// Each text must satisfy [`read_text`]'s requirements; `token` and
+/// `token_len` must be writable, and so must `message` and `message_len` when
+/// `message` is not null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_entra_acquire_token(
+    method: MssqlSqlcmdText,
+    user: MssqlSqlcmdText,
+    password: MssqlSqlcmdText,
+    server: MssqlSqlcmdText,
+    timeout_seconds: u32,
+    token: *mut *const u16,
+    token_len: *mut usize,
+    message: *mut *const u16,
+    message_len: *mut usize,
+) -> i32 {
+    if token.is_null() || token_len.is_null() || (!message.is_null() && message_len.is_null()) {
+        return MSSQL_SQLCMD_NULL_ARGUMENT;
+    }
+    // SAFETY: the caller guarantees the outputs are writable.
+    unsafe {
+        *token = std::ptr::null();
+        *token_len = 0;
+        if !message.is_null() {
+            *message = std::ptr::null();
+            *message_len = 0;
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        use crate::entra::{self, Inputs, Method};
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: forwarded from the caller's guarantees.
+            let (name, inputs) = unsafe {
+                (
+                    read_text(method).unwrap_or_default(),
+                    Inputs {
+                        user: read_text(user).unwrap_or_default(),
+                        password: read_text(password).unwrap_or_default(),
+                        server: read_text(server).unwrap_or_default(),
+                    },
+                )
+            };
+            let Some(method) = Method::parse(&name) else {
+                return Err((
+                    MSSQL_SQLCMD_INVALID_ARGUMENT,
+                    format!("'{name}' is not an authentication method sqlcmd acquires a token for"),
+                ));
+            };
+            let limit = (timeout_seconds > 0)
+                .then(|| std::time::Duration::from_secs(u64::from(timeout_seconds)));
+            entra::acquire_token(method, &inputs, limit)
+                .map_err(|error| (token_failure_status(&error), error.to_string()))
+        }));
+        let (status, text) = match outcome {
+            Ok(Ok(found)) => {
+                let units = found.into_units().into_boxed_slice();
+                // SAFETY: the caller guarantees the outputs are writable.
+                unsafe {
+                    *token_len = units.len();
+                    *token = Box::into_raw(units).cast::<u16>().cast_const();
+                }
+                return MSSQL_SQLCMD_OK;
+            }
+            Ok(Err((status, text))) => (status, text),
+            Err(_) => (
+                MSSQL_SQLCMD_INTERNAL_ERROR,
+                "Unable to acquire the access token".to_string(),
+            ),
+        };
+        if !message.is_null() {
+            // SAFETY: the caller guarantees the outputs are writable.
+            unsafe { give_text(&text, message, message_len) };
+        }
+        status
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let _ = (method, user, password, server, timeout_seconds);
+        MSSQL_SQLCMD_UNSUPPORTED
+    }
+}
+
+/// Clears and releases a token [`mssql_sqlcmd_entra_acquire_token`] returned. A
+/// null pointer is ignored.
+///
+/// # Safety
+/// `token` and `len` must be exactly what the acquire call returned (`len` in
+/// UTF-16 code units), released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_entra_free_token(token: *const u16, len: usize) {
+    if token.is_null() {
+        return;
+    }
+    // SAFETY: rebuilds the boxed slice the acquire call leaked; it was allocated
+    // mutable, so casting back is sound.
+    let mut units =
+        unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(token.cast_mut(), len)) };
+    #[cfg(target_pointer_width = "64")]
+    crate::entra::clear(&mut units);
+    #[cfg(not(target_pointer_width = "64"))]
+    units.fill(0);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(units)));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,6 +2022,150 @@ mod tests {
             data: units.as_ptr(),
             len: units.len(),
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_entra_methods_this_library_acquires_are_recognized() {
+        for (method, expected) in [
+            ("ActiveDirectoryDefault", 1),
+            ("activedirectoryazcli", 1),
+            ("ActiveDirectoryApplication", 1),
+            ("ActiveDirectoryInteractive", 0),
+            ("SqlPassword", 0),
+            ("", 0),
+        ] {
+            let units = utf16(method);
+            // SAFETY: `units` outlives the call.
+            assert_eq!(
+                unsafe { mssql_sqlcmd_entra_method_supported(text(&units)) },
+                expected,
+                "{method}"
+            );
+        }
+        // SAFETY: a null text is allowed.
+        assert_eq!(
+            unsafe {
+                mssql_sqlcmd_entra_method_supported(MssqlSqlcmdText {
+                    data: std::ptr::null(),
+                    len: 0,
+                })
+            },
+            0
+        );
+    }
+
+    /// What `mssql_sqlcmd_entra_acquire_token` returned: the status, whether it
+    /// gave a token, and its message.
+    #[cfg(target_pointer_width = "64")]
+    fn acquire(method: &str, user: &str, password: &str) -> (i32, bool, String) {
+        let (method, user, password, server) = (
+            utf16(method),
+            utf16(user),
+            utf16(password),
+            utf16("s.database.windows.net"),
+        );
+        let mut token: *const u16 = std::ptr::null();
+        let mut token_len = 0usize;
+        let mut message: *const u16 = std::ptr::null();
+        let mut message_len = 0usize;
+        // SAFETY: every text outlives the call, and the outputs are writable.
+        let status = unsafe {
+            mssql_sqlcmd_entra_acquire_token(
+                text(&method),
+                text(&user),
+                text(&password),
+                text(&server),
+                5,
+                &mut token,
+                &mut token_len,
+                &mut message,
+                &mut message_len,
+            )
+        };
+        let text = if message.is_null() {
+            String::new()
+        } else {
+            // SAFETY: the library returned `message_len` units at `message`.
+            let units = unsafe { std::slice::from_raw_parts(message, message_len) };
+            let text = String::from_utf16_lossy(units);
+            // SAFETY: exactly what the call returned, released once.
+            unsafe { mssql_sqlcmd_free_text(message, message_len) };
+            text
+        };
+        let had_token = !token.is_null();
+        // SAFETY: exactly what the call returned, released once.
+        unsafe { mssql_sqlcmd_entra_free_token(token, token_len) };
+        (status, had_token, text)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_method_that_is_not_supported_is_an_invalid_argument_with_a_message() {
+        let (status, had_token, message) = acquire("ActiveDirectoryInteractive", "", "");
+        assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT);
+        assert!(!had_token);
+        assert!(message.contains("ActiveDirectoryInteractive"), "{message}");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_method_that_lacks_an_input_says_which() {
+        let (status, had_token, message) =
+            acquire("ActiveDirectoryServicePrincipal", "", "hunter2-secret");
+        assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT);
+        assert!(!had_token);
+        assert!(
+            message.contains("ActiveDirectoryServicePrincipal") && message.contains("client id"),
+            "{message}"
+        );
+        assert!(!message.contains("hunter2-secret"), "{message}");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_failed_request_is_a_token_failure_and_a_missing_input_is_an_invalid_argument() {
+        use crate::entra::{EntraError, Method};
+        for error in [
+            EntraError::Credential("refused".into()),
+            EntraError::TimedOut(5),
+            EntraError::Runtime("no runtime".into()),
+        ] {
+            assert_eq!(token_failure_status(&error), MSSQL_SQLCMD_TOKEN_FAILED);
+        }
+        for error in [
+            EntraError::MissingClientId(Method::AzurePipelines),
+            EntraError::MissingSecret {
+                method: Method::ClientAssertion,
+                what: "the assertion",
+            },
+            EntraError::Unsupported { what: "x" },
+        ] {
+            assert_eq!(token_failure_status(&error), MSSQL_SQLCMD_INVALID_ARGUMENT);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_token_outputs_are_required_and_freeing_nothing_is_fine() {
+        let units = utf16("ActiveDirectoryDefault");
+        // SAFETY: the texts outlive the call; the null outputs are what is tested.
+        let status = unsafe {
+            mssql_sqlcmd_entra_acquire_token(
+                text(&units),
+                NULL_TEXT,
+                NULL_TEXT,
+                NULL_TEXT,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, MSSQL_SQLCMD_NULL_ARGUMENT);
+        // SAFETY: a null token is ignored.
+        unsafe { mssql_sqlcmd_entra_free_token(std::ptr::null(), 0) };
     }
 
     const NULL_TEXT: MssqlSqlcmdText = MssqlSqlcmdText {
@@ -3741,6 +4067,7 @@ mod tests {
                 "MSSQL_SQLCMD_TELEMETRY_TIMEOUT",
                 MSSQL_SQLCMD_TELEMETRY_TIMEOUT,
             ),
+            ("MSSQL_SQLCMD_TOKEN_FAILED", MSSQL_SQLCMD_TOKEN_FAILED),
             ("MSSQL_SQLCMD_RUN_FINISHED", MSSQL_SQLCMD_RUN_FINISHED),
             ("MSSQL_SQLCMD_RUN_CANCELED", MSSQL_SQLCMD_RUN_CANCELED),
             (
