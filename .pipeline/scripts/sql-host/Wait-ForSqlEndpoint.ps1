@@ -80,9 +80,11 @@ function Get-ArtifactDownloadUrl([string]$Name) {
 function Save-Artifact([string]$Name, [string]$DownloadUrl) {
     $directory = Join-Path $env:AGENT_TEMPDIRECTORY $Name
     $extractDir = Join-Path $directory 'extracted'
+    Write-Host 'SQL endpoint artifact: preparing staging directory.'
     Remove-Item -Recurse -Force $directory -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     $zipPath = Join-Path $directory 'artifact.zip'
+    Write-Host 'SQL endpoint artifact: downloading archive.'
     $downloaded = $false
     foreach ($attempt in 1..5) {
         try {
@@ -97,7 +99,9 @@ function Save-Artifact([string]$Name, [string]$DownloadUrl) {
     if (-not $downloaded) {
         throw "failed to download $Name after 5 attempts."
     }
+    Write-Host 'SQL endpoint artifact: extracting archive.'
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    Write-Host 'SQL endpoint artifact: extraction complete.'
     $extractDir
 }
 

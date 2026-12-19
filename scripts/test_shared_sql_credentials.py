@@ -964,6 +964,15 @@ def test_endpoint_generation_and_deadline_guard(agent, shell, case):
     assert agent.errors == []
     assert ("variable=DB_HOST" in consumer.output) == (case == "current")
     assert ("variable=SQL_PASSWORD;issecret=true" in consumer.output) == (case == "current")
+    if shell == "pwsh" and case == "current":
+        phases = [
+            "SQL endpoint artifact: preparing staging directory.",
+            "SQL endpoint artifact: downloading archive.",
+            "SQL endpoint artifact: extracting archive.",
+            "SQL endpoint artifact: extraction complete.",
+        ]
+        assert [line for line in consumer.output.splitlines()
+                if line.startswith("SQL endpoint artifact:")] == phases * 2
     if case in ("missing-generation", "wrong-attempt", "unsafe-sentinel"):
         assert agent.uploads == []
 

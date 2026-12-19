@@ -1515,6 +1515,18 @@ def test_pipeline_tests_run_in_shared_validation(selector):
     assert not step.get("continueOnError", False)
 
 
+def test_pipeline_diagnostics_run_with_bash_in_shared_validation():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    step = next(s for s in linux["steps"] if s.get("displayName") == "Unit test Bash pipeline scripts")
+    command = next(line for line in step["bash"].splitlines() if "-m pytest" in line)
+    assert "scripts/test_pipeline_diagnostics.py" in command.split()
+    windows = next(job for job in build["jobs"] if job.get("job") == "Build_Windows")
+    step = next(s for s in windows["steps"] if s.get("displayName") == "Unit test packaging scripts and pipeline configuration")
+    assert "scripts/test_pipeline_diagnostics.py" not in step["pwsh"].split()
+
+
 def test_windows_validation_has_room_for_driver_test_suite():
     stages = load_template("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
