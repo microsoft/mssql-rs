@@ -71,8 +71,8 @@ parameters:
   default: RUST-UTIL-WUS3
 
 # Run the macOS jobs on ACES agents (AcesShared) against a SQL container on an
-# x64 agent, reached through the Azure P2S VPN, instead of hosted macOS-latest
-# with Colima. False produces exactly the hosted-agent jobs.
+# x64 agent, reached through the Azure P2S VPN, instead of hosted Apple silicon
+# agents that only build (no SQL Server).
 - name: macOSRemoteSql
   displayName: Run macOS jobs on ACES with SQL over the P2S VPN
   type: boolean
@@ -592,7 +592,8 @@ stages:
           - ImageOverride -equals ${{ parameters.macOSAcesImage }}
       ${{ else }}:
         name: Azure Pipelines
-        vmImage: macOS-latest
+        # Apple silicon preview image; this org is still enrolled, new orgs are not.
+        vmImage: macOS-15-arm64
     variables:
       # For details on this CARGO_TARGET_DIR setting, see https://eng.ms/docs/more/rust/topics/onebranch-workaround
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
@@ -622,9 +623,11 @@ stages:
         - template: build-python-wheels-template.yml
           parameters:
             osType: MacOS
-            architecture: x64
             ${{ if eq(parameters.macOSRemoteSql, true) }}:
+              architecture: x64
               usePythonVersionTask: false
+            ${{ else }}:
+              architecture: arm64
       - ${{ if eq(parameters.macOSRemoteSql, true) }}:
         - template: macos-aces-cleanup-template.yml
 
@@ -979,16 +982,21 @@ stages:
           - ImageOverride -equals ${{ parameters.macOSAcesImage }}
       ${{ else }}:
         name: Azure Pipelines
-        vmImage: macOS-latest
+        # Apple silicon preview image; this org is still enrolled, new orgs are not.
+        vmImage: macOS-15-arm64
     variables:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
       ${{ if eq(parameters.macOSRemoteSql, true) }}:
         SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
     steps:
+      # PRs build and verify mssql-python here; CI runs its tests on ACES.
       - template: test-mssql-python-macos-template.yml
         ${{ if eq(parameters.macOSRemoteSql, true) }}:
           parameters:
             remoteSql: true
+        ${{ else }}:
+          parameters:
+            pythonArchitecture: arm64
 
   # Same upstream suite, but with mssql-python's bundled msodbcsql18 binary
   # replaced by the Rust mssql-odbc driver. PRs use a pinned SHA and block on test
