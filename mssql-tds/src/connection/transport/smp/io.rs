@@ -330,7 +330,12 @@ fn read_held(
     let epoch = shared.catch_up_epoch();
     let mut cx = Context::from_waker(driver);
     let mut own_ready = false;
+    // Charge partial reads that do not complete a frame and `Interrupted`
+    // retries to `budget` so a slow-drip or repeatedly interrupted stream
+    // cannot hold the stream lock unboundedly across one poll.
+    let mut read_pending_charge = false;
     loop {
+        let mut dispatched_any = false;
         let needed = loop {
             match next_buffered_frame(&io.rx) {
                 Ok(BufferedFrame::Complete(header)) => {
@@ -342,6 +347,7 @@ fn read_held(
                         };
                     }
                     *budget -= 1;
+                    dispatched_any = true;
                     let frame_len = SMP_HEADER_SIZE + header.payload_len();
                     // A DATA payload for this reader's own session is split off `rx`
                     // instead of copied into the session's arena: the reader takes
@@ -379,6 +385,10 @@ fn read_held(
                 }
             }
         };
+        if read_pending_charge && !dispatched_any {
+            *budget = budget.saturating_sub(1);
+        }
+        read_pending_charge = false;
         if own_ready {
             return InlineRead::OwnData;
         }
@@ -391,8 +401,12 @@ fn read_held(
                 io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }
-            Poll::Ready(Ok(_)) => {}
-            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+            Poll::Ready(Ok(_)) => {
+                read_pending_charge = true;
+            }
+            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
+                *budget = budget.saturating_sub(1);
+            }
             Poll::Ready(Err(err)) => {
                 io.fatal = Some(FatalSmpError::io("SMP read failed", err));
                 return InlineRead::Stopped;
@@ -645,13 +659,24 @@ fn write_frame_held(
 ) -> FrameWrite {
     let mut cx = Context::from_waker(driver);
     let mut cursor = 0;
+    let mut write_ops = 0;
     while cursor < buf.len() {
+        if write_ops >= MAX_INLINE_FRAMES {
+            io.write = WriteState::Writing {
+                buf,
+                cursor,
+                deadline,
+                reusable: true,
+            };
+            return FrameWrite::HandedOver;
+        }
         let failure = match Pin::new(&mut *io.stream).poll_write(&mut cx, &buf[cursor..]) {
             Poll::Ready(Ok(0)) => FatalSmpError::Closed(
                 "Physical stream accepted zero bytes during SMP write".to_string(),
             ),
             Poll::Ready(Ok(n)) => {
                 cursor += n;
+                write_ops += 1;
                 continue;
             }
             Poll::Ready(Err(err)) => FatalSmpError::io("SMP write failed", err),
@@ -1587,7 +1612,8 @@ mod tests {
             read_inline(&weak, &shared, &driver, Some(0), &mut budget),
             InlineRead::OwnData
         );
-        assert_eq!(budget, MAX_INLINE_FRAMES - 2);
+        // 1 Interrupted retry + 1 incomplete 7-byte read + 2 completed frames = 4 ops.
+        assert_eq!(budget, MAX_INLINE_FRAMES - 4);
         assert_eq!(s0_wake.count(), 0, "own reader is running, not woken");
         assert_eq!(s1_wake.count(), 1, "sibling reader was woken");
         assert_eq!(driver_wake.count(), 0);
@@ -2415,6 +2441,201 @@ mod tests {
                 .unwrap()
                 .to_tds_error(),
             Error::Io(e) if e.kind() == ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_inline_bounds_partial_reads_and_interrupted_retries_without_marking_caught_up() {
+        // 1. Immediately-ready 1-byte partial reads stop after `MAX_INLINE_FRAMES`
+        // read ops without marking `caught_up`, and subsequent bounded polls finish
+        // reassembling the full frame intact.
+        let payload = vec![0x5Au8; 64];
+        let frame = encode_frame(SmpHeader::data(0, payload.len(), 1, 4).unwrap(), &payload);
+        let (mut stream, log) = MockStream::new(false);
+        for &byte in &frame {
+            stream.reads.push_back(ReadStep::Bytes(vec![byte]));
+        }
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        let epoch = shared.request_catch_up();
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let mut budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(&weak, &shared, &driver, Some(0), &mut budget),
+            InlineRead::Budget
+        );
+        assert_eq!(budget, 0);
+        assert_eq!(log.lock().unwrap().reads.len(), MAX_INLINE_FRAMES);
+        assert_eq!(cell.try_lock_io().unwrap().rx().len(), MAX_INLINE_FRAMES);
+        assert!(
+            !shared.caught_up_to(epoch),
+            "budget exhaustion on partial reads must not mark caught_up"
+        );
+
+        // Drain the rest across bounded polls until the 80-byte frame completes.
+        let mut polls = 1usize;
+        loop {
+            let mut b = MAX_INLINE_FRAMES;
+            match read_inline(&weak, &shared, &driver, Some(0), &mut b) {
+                InlineRead::OwnData => break,
+                InlineRead::Budget => {
+                    assert_eq!(b, 0);
+                    polls += 1;
+                    assert!(polls <= frame.len(), "must make bounded progress");
+                }
+                other => panic!("unexpected outcome while reassembling partial frame: {other:?}"),
+            }
+        }
+        assert_eq!(log.lock().unwrap().reads.len(), frame.len());
+        let (got, _) = entry
+            .core
+            .lock()
+            .unwrap()
+            .consume_recv_packet(Instant::now)
+            .expect("reassembled payload delivered");
+        assert_eq!(got.as_ref(), payload.as_slice());
+
+        // 2. Repeated ErrorKind::Interrupted retries charge the shared budget and
+        // yield `InlineRead::Budget` instead of spinning indefinitely.
+        let (mut int_stream, int_log) = MockStream::new(false);
+        for _ in 0..(MAX_INLINE_FRAMES * 3) {
+            int_stream
+                .reads
+                .push_back(ReadStep::Err(ErrorKind::Interrupted));
+        }
+        let int_cell = Arc::new(SmpReadCell::new(Box::new(int_stream)));
+        let int_shared = Arc::new(SmpShared::new());
+        let _int_entry = open_session(&int_shared);
+        let int_epoch = int_shared.request_catch_up();
+        let mut int_budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(
+                &Arc::downgrade(&int_cell),
+                &int_shared,
+                &Waker::from(Arc::clone(&int_shared)),
+                Some(0),
+                &mut int_budget,
+            ),
+            InlineRead::Budget
+        );
+        assert_eq!(int_budget, 0);
+        assert_eq!(int_log.lock().unwrap().reads.len(), MAX_INLINE_FRAMES);
+        assert!(
+            !int_shared.caught_up_to(int_epoch),
+            "budget exhaustion on Interrupted must not mark caught_up"
+        );
+
+        // 3. Partial reads followed by frame completion share one operation budget
+        // (3 incomplete 1-byte reads + 1 completing read = 4 units charged out of 8).
+        let small = encode_frame(SmpHeader::data(0, 4, 1, 4).unwrap(), b"abcd");
+        let (mut mix_stream, mix_log) = MockStream::new(false);
+        for &byte in &small[..3] {
+            mix_stream.reads.push_back(ReadStep::Bytes(vec![byte]));
+        }
+        mix_stream
+            .reads
+            .push_back(ReadStep::Bytes(small[3..].to_vec()));
+        let mix_cell = Arc::new(SmpReadCell::new(Box::new(mix_stream)));
+        let mix_shared = Arc::new(SmpShared::new());
+        let _mix_entry = open_session(&mix_shared);
+        let mut mix_budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(
+                &Arc::downgrade(&mix_cell),
+                &mix_shared,
+                &Waker::from(Arc::clone(&mix_shared)),
+                Some(0),
+                &mut mix_budget,
+            ),
+            InlineRead::OwnData
+        );
+        assert_eq!(mix_log.lock().unwrap().reads.len(), 4);
+        assert_eq!(
+            mix_budget,
+            MAX_INLINE_FRAMES - 4,
+            "3 incomplete reads + 1 completed frame share one budget"
+        );
+    }
+
+    #[test]
+    fn write_inline_and_ack_bound_partial_writes_and_hand_over_to_driver() {
+        // 1. write_inline on an immediately-ready 1-byte-per-write stream stops
+        // after MAX_INLINE_FRAMES writes, leaves WriteState::Writing with cursor == 8,
+        // never flushes mid-write, and wakes the driver task.
+        let (mut stream, log) = MockStream::new(false);
+        for _ in 0..64 {
+            stream.writes.push_back(WriteStep::Accept(1));
+        }
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        entry.core.lock().unwrap().stamp_syn();
+        let wake = WakeCounter::new();
+        let wake_handle = Waker::from(Arc::clone(&wake));
+        assert!(!shared.poll_abort_requested(&Context::from_waker(&wake_handle)));
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let payload = [0x33u8; 32];
+        let outcome = write_inline(&weak, &shared, &driver, &entry, &payload, None);
+        assert!(
+            matches!(outcome, InlineWrite::HandedOver(_)),
+            "1-byte partial writes must hand over after MAX_INLINE_FRAMES"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.write_calls, MAX_INLINE_FRAMES);
+            assert_eq!(log.written.len(), MAX_INLINE_FRAMES);
+            assert_eq!(log.flush_calls, 0, "must never flush mid-write");
+        }
+        assert_eq!(wake.count(), 1, "driver woken to finish remaining bytes");
+        assert!(matches!(
+            cell.try_lock_io().unwrap().write,
+            WriteState::Writing {
+                cursor: MAX_INLINE_FRAMES,
+                ..
+            }
+        ));
+
+        // 2. write_ack_inline obeys the exact same partial-write operation cap.
+        let (mut ack_stream, ack_log) = MockStream::new(false);
+        for _ in 0..32 {
+            ack_stream.writes.push_back(WriteStep::Accept(1));
+        }
+        let ack_cell = Arc::new(SmpReadCell::new(Box::new(ack_stream)));
+        let ack_shared = Arc::new(SmpShared::new());
+        let ack_entry = open_session(&ack_shared);
+        let ack_wake = WakeCounter::new();
+        let ack_wake_handle = Waker::from(Arc::clone(&ack_wake));
+        assert!(!ack_shared.poll_abort_requested(&Context::from_waker(&ack_wake_handle)));
+        {
+            let mut core = ack_entry.core.lock().unwrap();
+            core.on_recv_data(&SmpHeader::data(0, 1, 1, 4).unwrap(), b"a")
+                .unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+        }
+        assert!(write_ack_inline(
+            &Arc::downgrade(&ack_cell),
+            &ack_shared,
+            &Waker::from(Arc::clone(&ack_shared)),
+            &ack_entry,
+        ));
+        {
+            let log = ack_log.lock().unwrap();
+            assert_eq!(log.write_calls, MAX_INLINE_FRAMES);
+            assert_eq!(log.written.len(), MAX_INLINE_FRAMES);
+            assert_eq!(log.flush_calls, 0, "must never flush ACK mid-write");
+        }
+        assert_eq!(ack_wake.count(), 1);
+        assert!(matches!(
+            ack_cell.try_lock_io().unwrap().write,
+            WriteState::Writing {
+                cursor: MAX_INLINE_FRAMES,
+                ..
+            }
         ));
     }
 }

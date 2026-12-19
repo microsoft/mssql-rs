@@ -5447,3 +5447,229 @@ async fn see_arrived_dispatches_unread_fin_at_initial_epoch_and_after_prior_catc
     assert!(mux.saw_arrived());
     assert_eq!(s1.state(), SmpSessionState::FinReceived);
 }
+
+/// Inline reads and inline writes bound immediately-ready partial I/O and
+/// repeated `ErrorKind::Interrupted` retries to `MAX_INLINE_FRAMES` per poll,
+/// yielding/self-waking (or handing off to the driver) so cancellation and
+/// sibling tasks keep making progress on a current-thread runtime.
+#[tokio::test]
+async fn inline_io_bounds_partial_reads_interrupted_and_partial_writes_for_fairness() {
+    // 1. 1-byte immediately-ready stream in demand mode stops after
+    // MAX_INLINE_FRAMES reads, self-wakes, does not mark caught_up, and delivers
+    // the full payload across bounded polls.
+    let (mux, mut server_io, reads) = chunked_mux(1, INITIAL_SMP_WINDOW);
+    let session = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN
+    session.set_streaming(true);
+    let epoch = mux.shared.request_catch_up();
+
+    let payload = vec![0x42u8; 64];
+    write_smp_frame(
+        &mut server_io,
+        SmpHeader::data(0, payload.len(), 1, 4).unwrap(),
+        &payload,
+    )
+    .await;
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut budget = MAX_INLINE_FRAMES;
+    assert!(
+        session
+            .poll_recv_data_with_budget(&mut cx, true, &mut budget)
+            .is_pending()
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(reads.load(Ordering::SeqCst), MAX_INLINE_FRAMES);
+    assert_eq!(wakes.count(), 1, "exhausted partial-read poll self-wakes");
+    assert!(!mux.shared.caught_up_to(epoch));
+
+    let received = tokio::time::timeout(Duration::from_secs(2), session.recv_data())
+        .await
+        .expect("bounded inline polls finish reassembling frame")
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.as_ref(), payload.as_slice());
+
+    // 2. Repeated ErrorKind::Interrupted on inline read bounds poll_read calls
+    // and yields so cancellation / sibling tasks run on a current-thread runtime.
+    struct AlwaysInterruptedRead {
+        read_polls: Arc<AtomicUsize>,
+        syn_written: usize,
+    }
+    impl AsyncRead for AlwaysInterruptedRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.read_polls.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "repeated EINTR",
+            )))
+        }
+    }
+    impl AsyncWrite for AlwaysInterruptedRead {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.syn_written += buf.len();
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl Stream for AlwaysInterruptedRead {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
+    }
+
+    let int_reads = Arc::new(AtomicUsize::new(0));
+    let mux = SmpMultiplexer::start(
+        Box::new(AlwaysInterruptedRead {
+            read_polls: Arc::clone(&int_reads),
+            syn_written: 0,
+        }),
+        INITIAL_SMP_WINDOW,
+    );
+    let session = mux.open_session().unwrap();
+    session.set_streaming(true);
+    let baseline = int_reads.load(Ordering::SeqCst);
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut budget = MAX_INLINE_FRAMES;
+    assert!(
+        session
+            .poll_recv_data_with_budget(&mut cx, true, &mut budget)
+            .is_pending()
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(
+        int_reads.load(Ordering::SeqCst) - baseline,
+        MAX_INLINE_FRAMES
+    );
+    assert_eq!(wakes.count(), 1);
+    session.end_read_wait();
+
+    // Cooperative select yields so a cancellation / sibling branch completes.
+    let cancel = CancelHandle::new();
+    let sibling_ran = tokio::select! {
+        _ = session.recv_data() => false,
+        _ = async {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        } => true,
+    };
+    assert!(sibling_ran);
+    assert!(cancel.cancel_token.is_cancelled());
+    mux.abort();
+
+    // 3. Immediately-ready 1-byte partial inline write hands off to the driver
+    // after MAX_INLINE_FRAMES writes without hogging the sender thread or
+    // flushing mid-write, and completes cleanly via the driver.
+    struct OneByteReadyWrite {
+        inner: DuplexStream,
+        write_calls: Arc<AtomicUsize>,
+        write_in_progress: bool,
+        flushed_mid_write: Arc<AtomicBool>,
+    }
+    impl AsyncRead for OneByteReadyWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for OneByteReadyWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            let n = buf.len().min(1);
+            match Pin::new(&mut self.inner).poll_write(cx, &buf[..n]) {
+                Poll::Ready(Ok(w)) => {
+                    self.write_in_progress = w < buf.len();
+                    Poll::Ready(Ok(w))
+                }
+                other => other,
+            }
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.write_in_progress {
+                self.flushed_mid_write.store(true, Ordering::SeqCst);
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+    impl Stream for OneByteReadyWrite {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
+    }
+
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let flushed_mid_write = Arc::new(AtomicBool::new(false));
+    let mux = SmpMultiplexer::start(
+        Box::new(OneByteReadyWrite {
+            inner: client_io,
+            write_calls: Arc::clone(&write_calls),
+            write_in_progress: false,
+            flushed_mid_write: Arc::clone(&flushed_mid_write),
+        }),
+        INITIAL_SMP_WINDOW,
+    );
+    let session = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN (16 one-byte writes)
+
+    let before = write_calls.load(Ordering::SeqCst);
+    let payload = [0x7Fu8; 32];
+    let send = session.send_data(&payload, None, None);
+    tokio::pin!(send);
+    assert!(
+        futures::poll!(&mut send).is_pending(),
+        "inline write hands over after MAX_INLINE_FRAMES one-byte writes"
+    );
+    assert_eq!(
+        write_calls.load(Ordering::SeqCst) - before,
+        MAX_INLINE_FRAMES
+    );
+    {
+        let cell = mux.read_cell().unwrap();
+        let io = cell.lock_io();
+        assert!(matches!(
+            io.write,
+            WriteState::Writing {
+                cursor: MAX_INLINE_FRAMES,
+                ..
+            }
+        ));
+    }
+    mux.shared.wake_driver();
+    send.await.unwrap();
+    let (hdr, body) = read_smp_frame(&mut server_io).await;
+    assert_eq!(hdr, SmpHeader::data(0, payload.len(), 1, 4).unwrap());
+    assert_eq!(body.as_slice(), &payload);
+    assert!(!flushed_mid_write.load(Ordering::SeqCst));
+}

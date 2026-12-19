@@ -130,10 +130,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   immediately-ready stream with an already-expired deadline, assert zero bytes written and
   unchanged accounting (verified by a subsequent valid call emitting the unskipped sequence), and
   falsify by deleting the deadline guard.
-- Bound poll-driver teardown, partial I/O, half-close reads, and command-channel observation.
-  Inside a full-duplex poll driver, keep per-poll frame/operation caps enforced across graceful
-  teardown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted outside the
-  outer loop), and repeated `Interrupted` retries — and arm/fire the write-stall watchdog only
+- Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
+  reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
+  fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
+  caps enforced across graceful teardown fan-out, partial `poll_read`/`poll_write` loops (with
+  counters hoisted outside the outer loop and incomplete inline reads charged against the caller's
+  shared budget without advancing catch-up state), and repeated `Interrupted` retries (yielding,
+  self-waking, or handing remaining partial writes off to the driver once the cap is reached) —
+  and arm/fire the write-stall watchdog only
   when write/flush I/O actually returns `Poll::Pending`, never when a per-poll fairness yield
   (`BudgetReached`) pauses immediately-ready partial writes; keep any staged-queue predicate
   queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain
@@ -145,14 +149,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   stream; and keep polling the command channel during graceful teardown so an explicit ungraceful
   shutdown preempts a wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters
   and rejecting trailing non-abort commands while ignoring sender drop so graceful teardown
-  finishes). *Audit question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue
-  scan exceed the per-poll work cap; can a backpressured or half-closing peer deadlock or abort an
-  active, staged, or past-budget graceful shutdown; or can dropping the last sender during a wedged
-  write/flush or escalating to an ungraceful shutdown during wedged graceful teardown hang without
-  aborting? *Required test shape:* drive > 2× budget multi-poll teardown across delimited and
-  coalesced streams (including mid-shutdown abort preemption), single- and multi-frame partial
-  reads/writes (plus `Interrupted`, exact-boundary idle yield, and expired-deadline partial-write
-  vs. genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
+  finishes). *Audit question:* can teardown fan-out, a driver or inline partial-I/O/`Interrupted`
+  loop, or a linear staged-queue scan exceed the per-poll work cap while holding the stream lock;
+  can a backpressured or half-closing peer deadlock or abort an active, staged, or past-budget
+  graceful shutdown; or can dropping the last sender during a wedged write/flush or escalating to
+  an ungraceful shutdown during wedged graceful teardown hang without aborting? *Required test
+  shape:* drive > 2× budget multi-poll teardown across delimited and coalesced streams (including
+  mid-shutdown abort preemption), driver and inline single- and multi-frame partial reads/writes
+  (plus repeated `Interrupted` retries verifying self-wake/handoff, cancellation fairness, and
+  unmodified catch-up state, exact-boundary idle yield, and expired-deadline partial-write vs.
+  genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
   `tokio::time::advance` rather than real-clock `Instant::now() - 1ms` synchronous `Sleep` polls),
   small-duplex backpressured shutdown plus peer half-close EOF during active, staged
   (`Writing`/`Flushing`), and past-budget shutdown (with intervening inline read, non-shutdown EOF,

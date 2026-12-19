@@ -498,13 +498,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
-- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver can bypass fairness, and
-  peer EOF at a command-budget boundary can preempt a queued graceful shutdown.**
-  When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
-  whether graceful shutdown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted
-  outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
-  check and charge that same per-poll budget while holding the stream lock, whether the
-  write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
+- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver or inline stream helper
+  can bypass fairness, and peer EOF at a command-budget boundary can preempt a queued graceful
+  shutdown.**
+  When a driver or inline stream-borrowing helper enforces a per-poll frame budget and coalescing
+  byte cap on normal commands, ask whether graceful shutdown fan-out, driver or inline partial
+  `poll_read`/`poll_write` loops (with counters hoisted outside the outer poll loop and incomplete
+  inline reads charged against the shared budget without advancing catch-up state), or repeated
+  `Interrupted` retries check and charge that same per-poll budget while holding the stream lock,
+  whether the write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
   `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when
   `cmd_rx` still holds uninspected commands past the poll budget can abort a queued graceful
   shutdown before it is reached — whether recording deferred EOF also stops inline I/O so an
@@ -512,11 +514,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
   incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
   command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
-  multi-poll teardown tests (> 2× cap), single- and multi-frame partial-read/write + `Interrupted`
-  budget tests (using `#[tokio::test(start_paused = true)]` + `tokio::time::advance` for any
-  synchronous `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`), and a
-  graceful-shutdown past-budget + half-closed-peer EOF test (including an intervening inline read)
-  paired with both a drained non-shutdown control and a continuous-enqueue post-EOF control.
+  multi-poll teardown tests (> 2× cap), driver and inline single- and multi-frame partial-read/write
+  + repeated `Interrupted` budget tests (checking handoff/self-wake, cancellation fairness, and
+  unmodified catch-up state, and using `#[tokio::test(start_paused = true)]` +
+  `tokio::time::advance` for any synchronous `Sleep`/watchdog poll rather than real-clock
+  `Instant::now() - 1ms`), and a graceful-shutdown past-budget + half-closed-peer EOF test
+  (including an intervening inline read) paired with both a drained non-shutdown control and a
+  continuous-enqueue post-EOF control.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
