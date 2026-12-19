@@ -1220,6 +1220,25 @@ impl TdsClient {
                     self.execution_context.set_has_open_batch(false);
                     return processing_error.map_or(Ok(()), Err);
                 }
+                // A statement DONE that navigation collapses: no count, no error,
+                // and no message ahead of it (a message is parked above). A
+                // procedure called from a prepared or parameterized batch puts
+                // its EXEC statement's DONEINPROC between the row set's and the
+                // return tokens; msodbcsql reads through it to deliver output
+                // parameters on the fetch that ends the row set. It stops at a
+                // counted one, even SELECT-tagged (a `SET @v = ...` under
+                // NOCOUNT OFF), and leaves the outputs to the terminal
+                // SQLMoreResults (both measured on 18.07.0001).
+                Tokens::DoneInProc(done)
+                    if done.has_more()
+                        && !done.has_count()
+                        && !done.status.intersects(
+                            DoneStatus::ERROR | DoneStatus::ATTN | DoneStatus::SERVER_ERROR,
+                        ) =>
+                {
+                    let count = self.count_map.entry(done.cur_cmd).or_insert(0);
+                    *count = count.saturating_add(done.row_count);
+                }
                 other => {
                     self.parked_token = Some(Box::new(other));
                     return match processing_error {

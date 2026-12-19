@@ -16,7 +16,7 @@ use crate::api::output_params::write_back_output_params;
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult};
 
 use super::close_cursor::reset_cursor_state;
-use super::ird::{clear_ird_classification, populate_ird};
+use super::ird::{populate_ird, refresh_ended_batch_ird};
 use crate::api::exec_common::{is_continued_statement_error, post_claim_error};
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
@@ -27,7 +27,7 @@ use crate::api::sqlstate::{
 };
 use crate::error::free_errors;
 use crate::error::post_sql_error;
-use crate::handles::stmt::{STMT_STATE_CURSOR_OPEN, StmtState};
+use crate::handles::stmt::{STMT_STATE_CURSOR_OPEN, STMT_STATE_PREPARED, StmtState};
 use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
@@ -135,10 +135,10 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                 }
                 return SQL_ERROR;
             }
-            reset_cursor_state(&mut stmt_state);
+            end_batch(&mut stmt_state);
             post_tds_error(&mut stmt_state, &e, SQLSTATE_HY000);
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            refresh_ird_after_batch_end(stmt);
             return SQL_ERROR;
         }
         if stmt_state.batch_exhausted && stmt_state.pending_row_counts.is_empty() {
@@ -169,15 +169,11 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             } else {
                 SQL_SUCCESS
             };
-            reset_cursor_state(&mut stmt_state);
+            end_batch(&mut stmt_state);
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            let ird_rc = refresh_ird_after_batch_end(stmt);
             debug!("SQLMoreResults: batch already known exhausted; returning SQL_NO_DATA");
-            return if output_rc == SQL_SUCCESS {
-                SQL_NO_DATA
-            } else {
-                output_rc
-            };
+            return terminal_return(ird_rc, output_rc);
         }
         // A pure-DML batch queued one row count per statement; step through them
         // in memory (no cursor or connection) before falling back to the wire.
@@ -240,10 +236,11 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
         if matches!(result, StatementResult::Rows) {
             metadata = Some(client.get_metadata().clone());
             data_classification = super::data_classification::capture(&client);
-            // msodbcsql's navigation reads an empty parameter set through its
-            // DONE (OnDone), reporting that set's status and any error now
-            // rather than on the next fetch (measured on 18.6.2.1).
-            if !client.peek_past_current_row().await? && client.has_prepared_batch() {
+            // msodbcsql's navigation reads an empty result set through its
+            // DONE, reporting a parameter set's status and any error now rather
+            // than on the next fetch (measured on 18.6.2.1), and the outputs a
+            // final empty set's DONE brings (18.07.0001).
+            if !client.peek_past_current_row().await? {
                 settled = Some(client.complete_current_result().await?);
             }
         }
@@ -261,6 +258,8 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             let row_count = client.last_rows_affected();
             let info_messages = client.take_info_messages();
             let batch_done = settled == Some(true);
+            let pending_output_params =
+                batch_done.then(|| (client.get_return_values(), client.get_return_status()));
             let lease_return = if batch_done {
                 LeaseReturn::Release
             } else {
@@ -292,6 +291,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             stmt_state.error_result = error_result;
             stmt_state.result_set_exhausted = settled.is_some();
             stmt_state.batch_exhausted = batch_done;
+            stmt_state.pending_output_params = pending_output_params;
             // Refresh the count for the newly-positioned result set (-1 for a SELECT).
             stmt_state.row_count = row_count;
             let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages);
@@ -308,9 +308,15 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                 return SQL_ERROR;
             }
             debug!("SQLMoreResults: advanced to next result set");
+            // As on the execute that reaches an empty final row set.
+            let output_rc = super::output_params::deliver_pending_output_params(stmt);
+            if output_rc == SQL_ERROR {
+                super::exec_common::present_failed_outputs(stmt);
+                return SQL_ERROR;
+            }
             if array_rc != SQL_SUCCESS {
                 array_rc
-            } else if has_server_info {
+            } else if has_server_info || output_rc != SQL_SUCCESS {
                 SQL_SUCCESS_WITH_INFO
             } else {
                 SQL_SUCCESS
@@ -387,7 +393,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                 error!("SQLMoreResults: stmt mutex poisoned at batch end");
                 return SQL_ERROR;
             };
-            reset_cursor_state(&mut stmt_state);
+            end_batch(&mut stmt_state);
             post_tds_info_messages(&mut stmt_state, &info_messages);
             // ODBC makes output parameters and the return status readable only
             // once every result set the procedure produced has been consumed,
@@ -403,17 +409,16 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                 )
             };
             drop(stmt_state);
-            clear_ird_classification(stmt);
+            let ird_rc = refresh_ird_after_batch_end(stmt);
             debug!("SQLMoreResults: no more result sets");
-            if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
-                SQL_ERROR
-            } else if output_rc != SQL_SUCCESS {
-                output_rc
-            } else if array_rc != SQL_SUCCESS {
-                array_rc
-            } else {
-                SQL_NO_DATA
-            }
+            terminal_return(
+                if ird_rc == SQL_ERROR {
+                    SQL_ERROR
+                } else {
+                    array_rc
+                },
+                output_rc,
+            )
         }
         Err(e) => {
             error!(%e, "SQLMoreResults: advance failed");
@@ -458,7 +463,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             };
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 // Treat as terminal: clear cursor state and post diagnostic.
-                reset_cursor_state(&mut stmt_state);
+                end_batch(&mut stmt_state);
                 if continued {
                     // The failed last statement is the current result, so the
                     // previous one's count no longer applies.
@@ -469,9 +474,73 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
                     post_tds_error(&mut stmt_state, completion_error, SQLSTATE_HY000);
                 }
             }
-            clear_ird_classification(stmt);
+            refresh_ird_after_batch_end(stmt);
             SQL_ERROR
         }
+    }
+}
+
+/// [`refresh_ended_batch_ird`], posting `HY000` when the IRD cannot be
+/// rebuilt so the call fails rather than leaving the last result described.
+fn refresh_ird_after_batch_end(stmt: &StmtHandle) -> SqlReturn {
+    if refresh_ended_batch_ird(stmt).is_ok() {
+        return SQL_SUCCESS;
+    }
+    if let Ok(mut stmt_state) = stmt.inner.lock() {
+        post_sql_error(
+            &mut stmt_state,
+            SQLSTATE_HY000,
+            0,
+            "Internal error refreshing result-set metadata",
+        );
+    }
+    SQL_ERROR
+}
+
+/// The return code of a `SQLMoreResults` call that found no further result.
+///
+/// A warning from the output write-back (`01004`, `01S07`) or from the last
+/// parameter set (a failed set with a status array bound) stays posted but does
+/// not replace `SQL_NO_DATA`: `SQL_SUCCESS_WITH_INFO` would tell the application
+/// a result is positioned, so a caller looping on `SQL_SUCCEEDED` calls
+/// `SQLNumResultCols` or `SQLFetch` on nothing. msodbcsql's
+/// `ExportImp::SQLMoreResults` (`odbc/sqlcresl.cpp:350-358`) leaves early only
+/// on `SQL_ERROR` from `ProcessTDSStream`, then sets `SQL_NO_DATA_FOUND` once
+/// `RSType == RS_NONE`, keeping the posted records. Measured with
+/// `SQL_DRIVER_VER` 18.07.0001 against SQL Server 17.00.4025: `SQL_NO_DATA`
+/// with `01004` after a DML count, or with `42000` after a last parameter set
+/// that failed without a result; `SQL_ERROR` with `22018`, or with `42000` when
+/// no status array is bound. A row-returning procedure's outputs are reported
+/// by the fetch, execute or `SQLMoreResults` that reads its return tokens
+/// instead, and this call only sees them when nothing fetched to the end of the
+/// final row set, or when a block cursor was requested at execute
+/// (`outputs_await_more_results`).
+fn terminal_return(array_rc: SqlReturn, output_rc: SqlReturn) -> SqlReturn {
+    if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
+        SQL_ERROR
+    } else {
+        SQL_NO_DATA
+    }
+}
+
+/// Closes the statement's cursor once `SQLMoreResults` ends its batch. A
+/// prepared statement keeps describing its first row set to `SQLNumResultCols`,
+/// `SQLColAttribute` and `SQLDescribeCol`, standing in for the description
+/// msodbcsql keeps (`KEEP_PREPARED_INFO`, `sqlcresl.cpp:221-231`) and reads
+/// back in `GetIRDField` (`sqlcdesc.cpp:6046-6055`): measured on 18.07.0001,
+/// 1 column named `a` after `SELECT 1 AS a` then `SELECT 1 AS a, 2 AS b,
+/// 3 AS c`, 2 after a DML count then `SELECT 8, 9`, and 0 without a row set.
+/// Callers then rebuild the IRD from it (`refresh_ended_batch_ird`).
+fn end_batch(stmt_state: &mut StmtState) {
+    let description = stmt_state.has_state(STMT_STATE_PREPARED).then(|| {
+        stmt_state
+            .first_row_set
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut stmt_state.column_metadata))
+    });
+    reset_cursor_state(stmt_state);
+    if description.is_some() {
+        stmt_state.ended_batch_description = description;
     }
 }
 
@@ -511,16 +580,38 @@ mod tests {
         position_first_and_inject_with_continue(h, tokens, false)
     }
 
+    /// [`position_first_and_inject`] serving `rowsets[n]` as the integer rows of
+    /// the nth COLMETADATA.
+    fn position_first_and_inject_rows(
+        h: &TestHandles,
+        tokens: Vec<ScriptedToken>,
+        rowsets: Vec<Vec<Vec<i32>>>,
+    ) -> StatementResult {
+        use mssql_tds::test_client_support::tds_client_from_tokens_with_int_rowsets;
+        position_client(
+            h,
+            tds_client_from_tokens_with_int_rowsets(tokens, rowsets),
+            false,
+        )
+    }
+
     fn position_first_and_inject_with_continue(
         h: &TestHandles,
         tokens: Vec<ScriptedToken>,
+        continue_on_error: bool,
+    ) -> StatementResult {
+        position_client(h, tds_client_from_tokens(tokens), continue_on_error)
+    }
+
+    fn position_client(
+        h: &TestHandles,
+        mut client: mssql_tds::connection::tds_client::TdsClient,
         continue_on_error: bool,
     ) -> StatementResult {
         use mssql_tds::connection::tds_client::{BatchErrorMode, ExecuteOptions};
 
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let mut client = tds_client_from_tokens(tokens);
         let options = if continue_on_error {
             ExecuteOptions::new().on_error(BatchErrorMode::Continue)
         } else {
@@ -722,6 +813,15 @@ mod tests {
                 SQL_SUCCESS
             );
             assert_eq!(row_count(&handles), 2);
+            // A count does not defer outputs; only a counted DONEINPROC ahead of
+            // the return tokens or a block cursor does (msodbcsql 18.07.0001).
+            assert!(
+                !unsafe { handle_from_raw::<StmtHandle>(handles.stmt) }
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .outputs_await_more_results
+            );
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
             assert_eq!(row_count(&handles), -1, "later result: {later_result}");
             if later_result {
@@ -732,29 +832,210 @@ mod tests {
     }
 
     /// SQLMoreResults advances from one row set to the next, keeping the cursor
-    /// open and the connection busy on the same statement.
+    /// open and the connection busy on the same statement while a row waits,
+    /// and reports a truncated output from the call that reads the procedure's
+    /// return tokens. The terminal call keeps `SQL_NO_DATA`, so a
+    /// `SQL_SUCCEEDED` loop stops rather than calling `SQLNumResultCols` on no
+    /// result, and the prepared statement then reports its first row set's width.
     #[test]
-    fn more_results_advances_to_next_rowset() {
-        let h = TestHandles::with_env_dbc_stmt();
-        let first = position_first_and_inject(
-            &h,
-            vec![
-                col_metadata_empty(), // stmt1 row set
-                done_more(),          // terminates stmt1, more to come
-                col_metadata_empty(), // stmt2 row set
-                done_no_more(),
-            ],
-        );
-        assert_eq!(first, StatementResult::Rows);
+    fn more_results_advances_to_next_rowset_then_ends_the_batch() {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::col_attribute::sql_col_attribute_w;
+        use crate::api::describe_col::sql_describe_col_w;
+        use crate::api::fetch::sql_fetch;
+        use crate::api::num_result_cols::sql_num_result_cols;
+        use crate::api::odbc_types::{
+            SQL_C_CHAR, SQL_DESC_COUNT, SQL_INTEGER, SQL_PARAM_OUTPUT, SQL_VARCHAR,
+        };
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_in_proc_assignment, done_in_proc_more, done_proc_no_more,
+            int_columns, return_value,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
 
-        let ret = unsafe { sql_more_results(h.stmt) };
-        assert_eq!(ret, SQL_SUCCESS);
+        for (assignment, final_row) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut buffer = [0xffu8; 4];
+            let mut length = -1;
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_OUTPUT,
+                        SQL_C_CHAR,
+                        SQL_VARCHAR,
+                        8,
+                        0,
+                        buffer.as_mut_ptr().cast(),
+                        4,
+                        &raw mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut tokens = vec![
+                col_metadata(int_columns(2)), // stmt1 row set
+                done_more(),                  // terminates stmt1, more to come
+                col_metadata(int_columns(3)), // stmt2 row set
+                done_in_proc_more(),
+            ];
+            if assignment {
+                tokens.push(done_in_proc_assignment());
+            }
+            tokens.extend([
+                return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@P1".to_owned(),
+                    value: ColumnValues::String(SqlString::new(
+                        b"abcdefgh".to_vec(),
+                        EncodingType::Utf8,
+                    )),
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }),
+                done_proc_no_more(),
+            ]);
+            let first = position_first_and_inject_rows(
+                &h,
+                tokens,
+                vec![
+                    vec![],
+                    if final_row {
+                        vec![vec![1, 2, 3]]
+                    } else {
+                        vec![]
+                    },
+                ],
+            );
+            assert_eq!(first, StatementResult::Rows);
+            {
+                let mut state = stmt.inner.lock().unwrap();
+                state.set_state(STMT_STATE_PREPARED);
+                state.begin_batch(int_columns(2));
+            }
 
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert_eq!(
-            dbc.inner.lock().unwrap().wire.statement_owner(),
-            Some(h.stmt)
-        );
+            // msodbcsql 18.07 reports the outputs on the call that reads the
+            // return tokens: the fetch that ends a set with a row, or the
+            // SQLMoreResults that reaches an empty final set. The terminal
+            // SQLMoreResults is then clean. A counted DONEINPROC before the
+            // return tokens (an assignment under NOCOUNT OFF) stops that read,
+            // leaving the outputs to the terminal SQLMoreResults.
+            let ret = unsafe { sql_more_results(h.stmt) };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(stmt.inner.lock().unwrap().column_metadata.len(), 3);
+            if final_row {
+                assert_eq!(ret, SQL_SUCCESS);
+                assert_eq!(
+                    dbc.inner.lock().unwrap().wire.statement_owner(),
+                    Some(h.stmt)
+                );
+                assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_SUCCESS);
+                assert_eq!(length, -1);
+                assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+            } else {
+                assert_eq!(
+                    ret,
+                    if assignment {
+                        SQL_SUCCESS
+                    } else {
+                        SQL_SUCCESS_WITH_INFO
+                    }
+                );
+                assert_eq!(
+                    dbc.inner.lock().unwrap().wire.statement_owner(),
+                    assignment.then_some(h.stmt)
+                );
+            }
+            if assignment {
+                if !final_row {
+                    assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+                }
+                assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+                assert_eq!(length, -1);
+                assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+            }
+            assert_eq!(&buffer, b"abc\0");
+            assert_eq!(length, 8);
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records.len(), 1);
+                assert_eq!(state.diag_records[0].sql_state, *b"01004");
+            }
+            if !assignment {
+                if !final_row {
+                    assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+                    assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+                }
+                assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+                assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+            }
+            let mut columns = -1;
+            assert_eq!(
+                unsafe { sql_num_result_cols(h.stmt, &raw mut columns) },
+                SQL_SUCCESS
+            );
+            assert_eq!(columns, 2);
+            let mut count = -1;
+            assert_eq!(
+                unsafe {
+                    sql_col_attribute_w(
+                        h.stmt,
+                        0,
+                        SQL_DESC_COUNT,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &raw mut count,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(count, 2);
+            let ird = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ird()) };
+            assert_eq!(ird.inner.lock().unwrap().records.len(), 2);
+            let mut data_type = 0;
+            assert_eq!(
+                unsafe {
+                    sql_describe_col_w(
+                        h.stmt,
+                        2,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &raw mut data_type,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(data_type, SQL_INTEGER);
+            assert_eq!(
+                unsafe {
+                    sql_describe_col_w(
+                        h.stmt,
+                        3,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &raw mut data_type,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+            assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+        }
     }
 
     #[test]
@@ -869,15 +1150,18 @@ mod tests {
     /// waiting on the wire.
     #[test]
     fn more_results_reclaims_active_stmt_after_an_early_release() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns};
+
         let h = TestHandles::with_env_dbc_stmt();
-        let first = position_first_and_inject(
+        let first = position_first_and_inject_rows(
             &h,
             vec![
-                col_metadata_empty(), // stmt1 row set
-                done_more(),          // terminates stmt1, more to come
-                col_metadata_empty(), // stmt2 row set
+                col_metadata(int_columns(1)), // stmt1 row set
+                done_more(),                  // terminates stmt1, more to come
+                col_metadata(int_columns(1)), // stmt2 row set
                 done_no_more(),
             ],
+            vec![vec![], vec![vec![7]]],
         );
         assert_eq!(first, StatementResult::Rows);
 
@@ -933,15 +1217,18 @@ mod tests {
     /// very first `SQLFetch`.
     #[test]
     fn more_results_clears_a_stale_exhausted_flag_on_the_next_rowset() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns};
+
         let h = TestHandles::with_env_dbc_stmt();
-        let first = position_first_and_inject(
+        let first = position_first_and_inject_rows(
             &h,
             vec![
-                col_metadata_empty(), // stmt1 row set
-                done_more(),          // terminates stmt1, more to come
-                col_metadata_empty(), // stmt2 row set
+                col_metadata(int_columns(1)), // stmt1 row set
+                done_more(),                  // terminates stmt1, more to come
+                col_metadata(int_columns(1)), // stmt2 row set
                 done_no_more(),
             ],
+            vec![vec![], vec![vec![7]]],
         );
         assert_eq!(first, StatementResult::Rows);
         {
@@ -1189,25 +1476,29 @@ mod tests {
         use mssql_tds::test_client_support::int_columns;
         use mssql_tds::token::tokenitems::ReturnValueStatus;
 
-        for (value, c_type, expected_rc, expected_state) in [
-            (ColumnValues::Int(73), SQL_C_SLONG, SQL_NO_DATA, None),
+        for (value, c_type, expected_rc, expected_state, expected_length) in [
+            (ColumnValues::Int(73), SQL_C_SLONG, SQL_NO_DATA, None, 4),
             (
                 ColumnValues::Float(12.75),
                 SQL_C_SLONG,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 Some(*b"01S07"),
+                4,
             ),
             (
                 ColumnValues::String(SqlString::new(b"abcdefgh".to_vec(), EncodingType::Utf8)),
                 SQL_C_CHAR,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 Some(*b"01004"),
+                8,
             ),
+            // msodbcsql zeroes the indicator before a conversion that fails.
             (
                 ColumnValues::String(SqlString::new(b"invalid".to_vec(), EncodingType::Utf8)),
                 SQL_C_SLONG,
                 SQL_ERROR,
                 Some(*b"22018"),
+                0,
             ),
         ] {
             let h = TestHandles::with_env_dbc_stmt();
@@ -1253,9 +1544,9 @@ mod tests {
             assert_eq!(stmt.inner.lock().unwrap().row_count, 1);
             assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
             assert_eq!(unsafe { sql_more_results(h.stmt) }, expected_rc);
+            assert_eq!(length, expected_length);
             if expected_state.is_none() {
                 assert_eq!(i32::from_ne_bytes(buffer), 73);
-                assert_eq!(length, 4);
             }
             {
                 let state = stmt.inner.lock().unwrap();

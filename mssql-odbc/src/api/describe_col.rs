@@ -20,7 +20,6 @@ use crate::api::sqlstate::{
 };
 use crate::api::util::{copy_utf16_with_nul, copy_with_nul, write_if_some};
 use crate::error::free_errors;
-use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
 /// Gets metadata for a result-set column.
@@ -141,26 +140,26 @@ fn sql_describe_col_w_safe(
 
     free_errors(&mut stmt_state);
 
-    if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
+    let Some(column_count) = stmt_state.described_columns().map(<[_]>::len) else {
         let diag = super::ird::missing_result_diag(&stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
         post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
-    }
+    };
     // A result without columns is not a cursor specification for any column
     // number: msodbcsql's `GetIRDRec` finds no selection and `SQLDescribeColW`
     // posts 07005 (`sqlcdesc.cpp:7661-7665`, `5526-5531`; measured directly on
     // 18.6.2.1 for columns 0, 1 and 2 after an INSERT).
-    if stmt_state.error_result || stmt_state.column_metadata.is_empty() {
+    if stmt_state.error_result || column_count == 0 {
         post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
         return SQL_ERROR;
     }
 
-    if column_number == 0 || column_number as usize > stmt_state.column_metadata.len() {
+    if column_number == 0 || column_number as usize > column_count {
         post_diag(&mut stmt_state, ERR_INVALID_DESCRIPTOR_INDEX);
         return SQL_ERROR;
     }
 
-    let meta = &stmt_state.column_metadata[(column_number - 1) as usize];
+    let meta = &stmt_state.described_columns().unwrap_or_default()[(column_number - 1) as usize];
 
     let cached_name = stmt_state
         .column_names_utf16
@@ -355,6 +354,7 @@ mod tests {
     use std::ptr;
 
     use super::*;
+    use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
     use crate::test_support::TestHandles;
     use mssql_tds::test_client_support::{int_columns, udt_column};
 

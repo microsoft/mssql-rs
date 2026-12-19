@@ -206,6 +206,15 @@ fn done_in_proc_more() -> Tokens {
     })
 }
 
+/// The `DONEINPROC` of a `SET @v = ...` under `SET NOCOUNT OFF`.
+fn done_in_proc_assignment() -> Tokens {
+    Tokens::DoneInProc(DoneToken {
+        status: DoneStatus::MORE | DoneStatus::COUNT,
+        cur_cmd: CurrentCommand::Select,
+        row_count: 1,
+    })
+}
+
 fn done_proc_no_more() -> Tokens {
     Tokens::DoneProc(DoneToken {
         status: DoneStatus::FINAL,

@@ -1551,6 +1551,7 @@ fn fill_rowset(
     // re-derive which branch was taken or assume the helper's closure ran:
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
+    let mut output_rc = SQL_SUCCESS;
     let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
         if fetch_error.is_some() {
             let lease_return = if batch_continues {
@@ -1583,6 +1584,13 @@ fn fill_rowset(
             else {
                 return SQL_ERROR;
             };
+            // msodbcsql reads past a full rowset only once its bound columns are
+            // read; unbound rows, like a row left for SQLGetData, leave the
+            // outputs to the next fetch (measured on 18.07.0001).
+            let read_the_done = rows_filled < row_budget || !bindings.is_empty();
+            if delivery != RowDelivery::Buffered && read_the_done && !outcome.2 {
+                output_rc = super::output_params::deliver_pending_output_params(stmt);
+            }
             outcome
         } else {
             if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
@@ -1658,7 +1666,11 @@ fn fill_rowset(
         debug!("SQLFetchScroll: end of rowset");
         // A parameter set that completed with an error and no status array to
         // carry it fails the fetch that read its DONE, as msodbcsql's OnDone does.
-        return if array_failed { SQL_ERROR } else { SQL_NO_DATA };
+        return if array_failed || output_rc == SQL_ERROR {
+            SQL_ERROR
+        } else {
+            SQL_NO_DATA
+        };
     }
 
     // Mixed SQLGetData access is only well defined when the rowset holds a
@@ -1688,8 +1700,12 @@ fn fill_rowset(
     // failed: a block fetch demotes a row error to SQL_SUCCESS_WITH_INFO and
     // leaves the detail in the row status array, while a single-row fetch lets
     // the error stand (`sqlccurs.cpp`, gated on dwRowSize > 1).
-    if worst.issue().is_some() {
-        if row_array_size == 1 && matches!(worst, RowOutcome::Error(_)) {
+    // An output conversion follows the same rule as a row issue: msodbcsql
+    // returns `22018` as SQL_ERROR from a single-row fetch and demotes it on a
+    // block fetch (measured on 18.07.0001).
+    if worst.issue().is_some() || output_rc != SQL_SUCCESS {
+        if row_array_size == 1 && (matches!(worst, RowOutcome::Error(_)) || output_rc == SQL_ERROR)
+        {
             return SQL_ERROR;
         }
         return SQL_SUCCESS_WITH_INFO;
@@ -1844,6 +1860,14 @@ fn finish_exhausted_fetch(
             SQL_NO_DATA
         };
         (rc, deferred_array_update)
+    };
+    // Outputs a buffered row left parked are read with the set's DONE here.
+    let rc = if rc == SQL_NO_DATA
+        && super::output_params::deliver_pending_output_params(stmt) == SQL_ERROR
+    {
+        SQL_ERROR
+    } else {
+        rc
     };
     // msodbcsql reads the set's DONE on this fetch when the previous call left
     // it unread (an unbound row on the wire, or an ERROR token after the row).

@@ -76,7 +76,7 @@ pub(super) fn alias_type_name_for_column(
         };
         let Some(column) = column_number
             .checked_sub(1)
-            .and_then(|index| stmt_state.column_metadata.get(index))
+            .and_then(|index| stmt_state.described_columns()?.get(index))
         else {
             return Ok(None);
         };

@@ -363,6 +363,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   attempt-specific artifact terminate correctly if the producer is not retried?
 - **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
   saved identity, and can it distinguish the current job attempt from a stale one?
+- **A diagnostic can be correct but reported on the wrong call.** Which ODBC call reads
+  the tokens that produce it, in each driver? Require an e2e oracle that pins the
+  reporting call per driver, not one that accepts the diagnostic from any call. When a
+  describe call's answer changes, do the other describe calls and the IRD agree?
 - **Normalization can conflate supplied and retained lengths.** When truncation,
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total

@@ -1308,6 +1308,7 @@ fn stage_execution_claimed(
     // SAFETY: execution requires the bound buffers to be readable.
     let mut sent_dimensions =
         unsafe { super::exec_common::sent_vector_dimensions(&bound_params, &header) };
+    let block_cursor = super::exec_common::snapshot_block_cursor(stmt, "SQLExecute")?;
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLExecute: stmt mutex poisoned");
@@ -1578,6 +1579,7 @@ fn stage_execution_claimed(
     let query_timeout = stmt_state.query_timeout;
     stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
     stmt_state.clear_result_metadata();
+    stmt_state.execute_block_cursor = block_cursor && stmt_state.prepared_block_cursor;
     stmt_state.reset_row_stream();
     stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
     stmt_state.pending_row_counts.clear();
@@ -3680,33 +3682,37 @@ mod tests {
         assert_return_status_binding_error(false, SQLSTATE_07002);
     }
 
-    /// A `snapshot_bound_params` failure (here, a poisoned APD) must still
-    /// post an HY000 diagnostic, and post it as record 1 — not leave
-    /// `SQLGetDiagRec` reporting `SQL_NO_DATA`, and not append after a stale
-    /// record a previous call left behind (`free_errors` must run first).
+    /// A staging snapshot failure (a poisoned APD, or a poisoned ARD read for
+    /// the block-cursor request) must still post an HY000 diagnostic, and post
+    /// it as record 1 — not leave `SQLGetDiagRec` reporting `SQL_NO_DATA`, and
+    /// not append after a stale record a previous call left behind
+    /// (`free_errors` must run first).
     #[test]
     fn snapshot_failure_posts_hy000_as_the_first_diagnostic_record() {
-        let h = TestHandles::with_env_dbc_stmt();
-        set_prepared(h.stmt, "SELECT 1");
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner
-            .lock()
-            .unwrap()
-            .diag_records
-            .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
-        poison_apd(h.apd());
+        for poison_ard in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            set_prepared(h.stmt, "SELECT 1");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
+            poison_apd(if poison_ard { h.ard() } else { h.apd() });
 
-        let ret = unsafe { sql_execute(h.stmt) };
-        assert_eq!(ret, SQL_ERROR);
+            let ret = unsafe { sql_execute(h.stmt) };
+            assert_eq!(ret, SQL_ERROR);
 
-        let state = stmt.inner.lock().unwrap();
-        assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
-        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
-        assert!(
-            state.diag_records[0]
-                .message
-                .contains("Internal error reading parameter bindings")
-        );
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
+            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+            assert!(state.diag_records[0].message.contains(if poison_ard {
+                "Internal error reading the row descriptor"
+            } else {
+                "Internal error reading parameter bindings"
+            }));
+            assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+        }
     }
 
     #[test]
@@ -3795,6 +3801,73 @@ mod tests {
             assert_eq!(stmt.inner.lock().unwrap().column_metadata.len(), 1);
             assert_eq!(stmt.inner.lock().unwrap().row_count, -1);
             assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        }
+    }
+
+    /// A prepared execute defers its outputs to the terminal `SQLMoreResults`
+    /// only when a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
+    /// `SQL_ROWSET_SIZE`) was set before both `SQLPrepare` and `SQLExecute`
+    /// (msodbcsql 18.07.0001). The execute's half is the value staged with it:
+    /// a setter on another thread while the execute runs does not change it.
+    #[test]
+    fn block_cursor_request_is_snapshotted_at_staging() {
+        use crate::api::odbc_types::{SQL_ATTR_ROW_ARRAY_SIZE, SQL_ROWSET_SIZE, SqlInteger};
+        use crate::api::prepare::sql_prepare_w;
+        use crate::api::set_stmt_attr::sql_set_stmt_attr_w;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_no_more, int_columns, tds_client_from_tokens,
+        };
+
+        let set = |stmt: SqlHandle, attribute: SqlInteger, value: usize| {
+            assert_eq!(
+                unsafe { sql_set_stmt_attr_w(stmt, attribute, value as SqlPointer, 0) },
+                SQL_SUCCESS
+            );
+        };
+        for (attribute, at_prepare, at_execute, concurrent, deferred) in [
+            (SQL_ATTR_ROW_ARRAY_SIZE, 2, 2, Some(1), true),
+            (SQL_ATTR_ROW_ARRAY_SIZE, 2, 1, Some(2), false),
+            (SQL_ATTR_ROW_ARRAY_SIZE, 1, 2, None, false),
+            (SQL_ROWSET_SIZE, 2, 2, Some(1), true),
+            (SQL_ROWSET_SIZE, 1, 2, None, false),
+            (SQL_ROWSET_SIZE, 2, 1, None, false),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            set(h.stmt, attribute, at_prepare);
+            let sql: Vec<u16> = "SELECT 1 WHERE 1 = 0".encode_utf16().collect();
+            assert_eq!(
+                unsafe { sql_prepare_w(h.stmt, sql.as_ptr(), sql.len() as SqlInteger) },
+                SQL_SUCCESS
+            );
+            set(h.stmt, attribute, at_execute);
+            let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![
+                    col_metadata(int_columns(1)),
+                    done_no_more(),
+                ]));
+            if let Some(concurrent) = concurrent {
+                let raw = h.stmt.addr();
+                AFTER_EXECUTION_STAGING.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        std::thread::spawn(move || set(raw as SqlHandle, attribute, concurrent))
+                            .join()
+                            .unwrap();
+                    }));
+                });
+            }
+            assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_SUCCESS);
+            assert!(AFTER_EXECUTION_STAGING.with(|hook| hook.borrow().is_none()));
+            assert_eq!(
+                stmt.inner.lock().unwrap().outputs_await_more_results,
+                deferred,
+                "attribute={attribute}, prepare={at_prepare}, execute={at_execute}, concurrent={concurrent:?}"
+            );
         }
     }
 
@@ -5125,7 +5198,12 @@ mod tests {
         set_prepared(h.stmt, "SELECT 1");
         let orphan = StatementId::from_raw_for_test(42);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner.lock().unwrap().pending_unprepare = Some(orphan);
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.pending_unprepare = Some(orphan);
+            state.set_state(crate::handles::stmt::STMT_STATE_PREPARED);
+            state.ended_batch_description = Some(mssql_tds::test_client_support::int_columns(1));
+        }
 
         let ret = unsafe { sql_execute(h.stmt) };
         assert_eq!(ret, SQL_ERROR);
@@ -5146,6 +5224,11 @@ mod tests {
             "the pending orphan must be restored so its drop is not lost"
         );
         assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+        assert_eq!(
+            state.described_columns().map(<[_]>::len),
+            Some(1),
+            "a rejected execute keeps the ended batch's description"
+        );
     }
 
     #[test]
