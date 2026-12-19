@@ -75,6 +75,12 @@ pub(super) fn populate_ird(
 /// `SELECT 1 AS a; SELECT 1 AS a, 2 AS b, 3 AS c` (measured on 18.07.0001).
 /// The copy is once per batch, outside the row path. Call without the STMT
 /// lock held.
+///
+/// Gap: after a direct-execution batch ends, msodbcsql answers an IRD read with
+/// `HY007`, as `SQLNumResultCols` and `SQLColAttribute` do here, while this
+/// driver reports an empty IRD: `get_desc_field.rs` does not consult the owning
+/// statement's state, which also leaves the IRD stale after `SQLCloseCursor`
+/// (AB#52131).
 pub(super) fn refresh_ended_batch_ird(stmt: &StmtHandle) -> Result<(), ()> {
     let columns = stmt
         .inner
