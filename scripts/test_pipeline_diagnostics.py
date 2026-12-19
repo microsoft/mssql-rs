@@ -4,6 +4,7 @@
 """Regression tests for diagnostics in validation pipeline steps."""
 
 import os
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,6 +15,10 @@ import yaml
 _ROOT = Path(__file__).parents[1]
 _TEMPLATES = _ROOT / ".pipeline" / "templates"
 _BASH = shutil.which("bash")
+
+
+def _password(suffix=""):
+    return secrets.token_hex(12) + suffix
 
 
 def _find_step(node, name):
@@ -46,12 +51,14 @@ def test_kerberos_configure_step_fails_when_setup_fails(tmp_path, status):
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 def test_kerberos_user_setup_logs_redacted_samba_error(tmp_path):
-    secret = "Pw$-[x]*1"
+    sa_password = _password()
+    # Shell and pattern metacharacters check the redaction matches the password literally.
+    secret = _password("$-[x]*")
     work = tmp_path / "kerberos-test"
     work.mkdir()
     shutil.copyfile(_ROOT / "kerberos-test" / "configure-kerberos.sh", work / "configure-kerberos.sh")
     (work / ".env").write_text(
-        f"KERBEROS_SA_PASSWORD=sa\nKERBEROS_TEST_USER_PASSWORD='{secret}'\n", newline="\n",
+        f"KERBEROS_SA_PASSWORD={sa_password}\nKERBEROS_TEST_USER_PASSWORD='{secret}'\n", newline="\n",
     )
     stub = tmp_path / "bin"
     stub.mkdir()
@@ -84,6 +91,8 @@ def test_kerberos_user_setup_logs_redacted_samba_error(tmp_path):
     ]
     assert "samba-dc health: healthy" in out
     assert secret not in out
+    assert sa_password not in out
+
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize(("present", "can_stage", "expected"), [
@@ -104,7 +113,8 @@ def test_archive_diagnostics_keep_existing_copy_outcome(tmp_path, present, can_s
         (source / archive).write_bytes(b"fixture")
     script = (step["script"].replace("$(Build.SourcesDirectory)", source.as_posix())
               .replace("$(Build.ArtifactStagingDirectory)", stage.as_posix()))
-    run = subprocess.run([_BASH, "-s"], input=script, text=True, capture_output=True, check=True)
+    run = subprocess.run([_BASH, "-s"], input=script, text=True, capture_output=True)
+    assert run.returncode == 0, run.stdout + run.stderr
     if present:
         assert run.stdout.splitlines() == [
             "Nextest archive found; staging for the build drop.", expected,
