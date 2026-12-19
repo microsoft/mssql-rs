@@ -5266,7 +5266,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 30] = [
+    let malformed: [(&str, Vec<u8>); 31] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5381,6 +5381,13 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 2, 0, 0,
                 0, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN invalid sign byte 0x02",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
+                0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (

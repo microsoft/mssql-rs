@@ -632,10 +632,12 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
         )));
     }
     let props = &payload[2..2 + prop_len];
-    let data_len = len - 2 - prop_len;
+    let val_bytes = &payload[2 + prop_len..];
+    let data_len = val_bytes.len();
 
     let valid = match base_type {
-        INT1 | BIT => prop_len == 0 && data_len == 1,
+        INT1 => prop_len == 0 && data_len == 1,
+        BIT => prop_len == 0 && data_len == 1 && matches!(val_bytes[0], 0x00 | 0x01),
         INT2 => prop_len == 0 && data_len == 2,
         INT4 | DATETIM4 | FLT4 | MONEY4 => prop_len == 0 && data_len == 4,
         MONEY | DATETIME | FLT8 | INT8 => prop_len == 0 && data_len == 8,
@@ -664,6 +666,7 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
                 && (1..=38).contains(&props[0])
                 && props[1] <= props[0]
                 && matches!(data_len, 5 | 9 | 13 | 17)
+                && matches!(val_bytes[0], 0x00 | 0x01)
         }
         BIGVARBINARY | BIGBINARY => {
             if prop_len != 2 {
@@ -1245,11 +1248,18 @@ fn read_typed_value(
                     "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
                 )));
             }
-            Ok((
-                RpcParamValue::Other,
-                val.get(usize::from(len)..)
-                    .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?,
-            ))
+            let bytes = val
+                .get(..usize::from(len))
+                .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?;
+            if let Some(&sign) = bytes.first()
+                && !matches!(sign, 0x00 | 0x01)
+            {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN sign byte 0x{sign:02x} (expected 0x00 or 0x01, \
+                     MS-TDS 2.2.5.4.2)"
+                )));
+            }
+            Ok((RpcParamValue::Other, &val[usize::from(len)..]))
         }
         TdsTypeSpec::UShort { max_len, unicode } => {
             if unicode {
@@ -2755,6 +2765,22 @@ mod tests {
                 vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0x02, 0, 0, 0, 0x38, 0x00],
             ),
             (
+                "SSVARIANT DECIMALN invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x02, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT NUMERICN invalid sign byte 0xFF (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 10, 2, 0xFF, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "DECIMALN non-variant invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![0, 0, 0x6A, 5, 9, 2, 5, 0x02, 1, 0, 0, 0],
+            ),
+            (
                 "SSVARIANT value length exceeds max_len",
                 vec![0, 0, 0x62, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ),
@@ -2873,6 +2899,20 @@ mod tests {
                 "0x62",
                 vec![
                     0, 0, 0x62, 0x49, 0x1F, 0, 0, 6, 0, 0, 0, 0x38, 0, 42, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid DECIMALN negative sign 0x00",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 9, 2, 0x00, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid NUMERICN positive sign 0x01",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0x01, 1, 0, 0, 0,
                 ],
             ),
             (
