@@ -671,7 +671,8 @@ old exact-token key.
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
 seam. Native pooled admission permits SQL password and explicit user-assigned
 managed identity with a trusted tenant supplied through the private
-`managed_identity_tenant` seam (section 8.4). Trusted, raw-token, default-chain,
+`managed_identity_tenant` seam (section 8.4). Raw caller tokens are pooled under
+exact-token binding with unknown expiry. Trusted, default-chain,
 service-principal and system-assigned identity pooling stay gated until their
 preparation, caller binding contract, AQE operation activation and relevant
 live/platform evidence exist. Existing direct async authentication behavior is
@@ -830,12 +831,17 @@ with READ COMMITTED. Requested isolation therefore survives transaction starts
 and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
-SQL password, explicit user-assigned managed identity and a caller-owned async
-`token_provider` (keyed by its exact token, section 5.3) are the enabled pooled
-modes. Unsupported fields, trusted/raw-token authentication, other Entra
-modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled. A pooled `token_provider` combined with another
-authentication source is rejected before the provider is called.
+SQL password, explicit user-assigned managed identity, a caller-owned async
+`token_provider` and a caller-supplied raw access token (both keyed by the exact
+token, section 5.3) are the enabled pooled modes. Unsupported fields, trusted
+authentication, other Entra modes, MARS, and Always Encrypted are rejected before
+network I/O, including when a manager is disabled. A pooled `token_provider` or
+raw access token combined with another authentication source is rejected before
+the provider is called or any socket opens. mssql-python decodes
+`attrs_before[SQL_COPT_SS_ACCESS_TOKEN]` once at its boundary into the plain
+`access_token` string; raw tokens carry unknown expiry and no refresh promise,
+and share the exact-token rotation family of their physical options, so admitting
+a different token retires earlier tokens' idle sessions.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in

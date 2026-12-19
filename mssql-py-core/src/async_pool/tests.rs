@@ -1797,3 +1797,56 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+#[test]
+fn raw_access_token_is_the_only_source_and_never_reported() {
+    use crate::async_connection::validate_access_token_context;
+
+    Python::attach(|py| {
+        let token = "raw-access-token-must-stay-private";
+        let options = || {
+            let options = PyDict::new(py);
+            options.set_item("server", "tcp:localhost,1433").unwrap(); // DevSkim: ignore DS162092 -- Validation only; no transport is opened.
+            options.set_item("access_token", token).unwrap();
+            options
+        };
+        assert_eq!(
+            validate_access_token_context(&options())
+                .unwrap()
+                .as_deref(),
+            Some(token)
+        );
+        let absent = options();
+        absent.del_item("access_token").unwrap();
+        assert!(validate_access_token_context(&absent).unwrap().is_none());
+        absent.set_item("access_token", py.None()).unwrap();
+        assert!(validate_access_token_context(&absent).unwrap().is_none());
+        let explicit_no = options();
+        explicit_no.set_item("trusted_connection", "No").unwrap();
+        explicit_no.set_item("authentication", "").unwrap();
+        assert!(validate_access_token_context(&explicit_no).is_ok());
+
+        let rejected = |field: &str, value: Bound<'_, PyAny>| {
+            let input = options();
+            input.set_item(field, value).unwrap();
+            let error = validate_access_token_context(&input).err().unwrap();
+            assert!(error.is_instance_of::<InterfaceError>(py), "{field}");
+            assert!(!error.to_string().contains(token), "{field}");
+        };
+        for (field, value) in [
+            ("authentication", "ActiveDirectoryMSI"),
+            ("user_name", "user"),
+            ("password", "dummy-password"),
+            ("trusted_connection", "Yes"),
+            ("trusted_connection", "maybe"),
+            ("access_token", ""),
+        ] {
+            rejected(field, value.into_bound_py_any(py).unwrap());
+        }
+        rejected("access_token", 5.into_bound_py_any(py).unwrap());
+        rejected(
+            "entra_id_token_factory",
+            py.eval(c"lambda *args: b''", None, None).unwrap(),
+        );
+    });
+}

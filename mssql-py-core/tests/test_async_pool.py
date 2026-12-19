@@ -108,7 +108,8 @@ def test_shutdown_during_timeout_conversion_reports_closed():
 @pytest.mark.parametrize("option", [
     {"authentication": "ActiveDirectoryMSI"},
     {"trusted_connection": "Yes"},
-    {"access_token": "not-a-token"},
+    {"access_token": b"not-a-string-token"},
+    {"access_token": "token", "user_name": "user"},
     {"column_encryption": "Enabled"},
     {"column_encryption_setting": "Enabled"},
     {"mars_enabled": True},
