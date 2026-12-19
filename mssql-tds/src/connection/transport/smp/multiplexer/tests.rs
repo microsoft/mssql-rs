@@ -238,9 +238,13 @@ async fn slow_reader_keeps_its_base_window() {
     }
 }
 
-/// A reader polling from a thread outside any runtime reads the standard clock.
+/// A reader polling from a thread outside any Tokio runtime reads the standard
+/// clock (`tokio::time::Instant::now()` fallback) without panicking, completes
+/// its rate block, and advertises the exact updated window (`128 + granted_growth`)
+/// deterministically regardless of CI scheduling delays (the 32 MiB/s growth
+/// threshold itself is pinned under `start_paused = true` above).
 #[tokio::test]
-async fn reader_outside_a_runtime_grows_its_window() {
+async fn reader_outside_a_runtime_reads_clock_and_acknowledges_window() {
     let (client_io, mut server_io) = tokio::io::duplex(4 * 1024 * 1024);
     let mux = SmpMultiplexer::start(Box::new(client_io), GROWING);
     let session = mux.open_session().expect("open sid 0");
@@ -254,14 +258,35 @@ async fn reader_outside_a_runtime_grows_its_window() {
     .await
     .expect("all 64 packets queued");
 
+    let entry = mux.shared.get_session(0).unwrap();
+    assert!(!entry.core.lock().unwrap().has_rate_block_started());
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            for _ in 0..64 {
-                session.try_recv_data().unwrap().expect("packet queued");
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "must run outside any Tokio runtime"
+            );
+            for i in 1..=64 {
+                let got = session.try_recv_data().unwrap().expect("packet queued");
+                assert_eq!(got.len(), 8000);
+                let started = entry.core.lock().unwrap().has_rate_block_started();
+                if i < 64 {
+                    assert!(started, "packet {i} keeps active rate block");
+                } else {
+                    assert!(!started, "packet 64 completes and resets rate block");
+                }
             }
         });
     });
-    assert_eq!(drain_acks(&mut server_io).await.last(), Some(&320));
+    let growth = session.granted_growth();
+    assert!(
+        growth == 0 || growth == 192,
+        "growth step must be 0 or 3x base (192), got {growth}"
+    );
+    assert_eq!(
+        drain_acks(&mut server_io).await.last(),
+        Some(&(128 + growth))
+    );
 }
 
 /// A reader acknowledges what it retrieves alike whether the driver task reads

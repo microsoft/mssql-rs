@@ -387,6 +387,11 @@ impl SmpSessionCore {
         self.high_water_for_send
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_rate_block_started(&self) -> bool {
+        self.block_start.is_some()
+    }
+
     /// Window growth this session holds, borrowed from its pool.
     pub(crate) fn granted_growth(&self) -> u32 {
         self.granted
