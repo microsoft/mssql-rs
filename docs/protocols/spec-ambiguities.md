@@ -123,7 +123,8 @@ SQL Server's named pipes are message-type: each client write is one message, whi
 own under the same limit, without TLS too. At packet size 8,000, messages of whole frames up to
 8,016 bytes work and 8,032 bytes fail: SQL Server closes the pipe, and the client's next read fails
 with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames work, for example a
-`SYN` and a 136-byte `DATA` frame (168 bytes), or two `FIN`s (32 bytes).
+`SYN` and a `DATA` frame with a 136-byte payload (168 bytes total: `16 + 16 + 136`), or two `FIN`s
+(32 bytes).
 
 **Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
 `Stream::delimits_writes()` is false (`SmpReadCell::coalesce_writes()`), as for a TCP stream. Over
