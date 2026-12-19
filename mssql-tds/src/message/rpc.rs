@@ -938,6 +938,74 @@ mod tests {
         );
     }
 
+    /// The borrowed (ASCII `Utf8`) validation path keeps the preflight's
+    /// timing for every narrow type, including the byte-limited `text` and
+    /// `varchar(max)` ODBC sends for `SQL_LONGVARCHAR`. Trailing blanks still
+    /// fit, so the control writes.
+    #[test]
+    fn an_overlong_ascii_narrow_later_parameter_sends_nothing() {
+        use crate::datatypes::sql_string::EncodingType;
+
+        fn utf8(text: &str) -> Option<SqlString> {
+            Some(SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8))
+        }
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        for name in ["char", "varchar", "text", "varchar(max)"] {
+            for (text, rejected) in [("abcd", true), ("abc  ", false)] {
+                let (value, limit) = match name {
+                    "char" => (SqlType::Char(utf8(text), 3), None),
+                    "varchar" => (SqlType::Varchar(utf8(text), 3), None),
+                    "text" => (SqlType::Text(utf8(text)), Some(3)),
+                    _ => (SqlType::VarcharMax(utf8(text)), Some(3)),
+                };
+                let mut last = RpcParameter::new(None, StatusFlags::NONE, value);
+                if let Some(limit) = limit {
+                    last = last.with_narrow_string_byte_limit(limit);
+                }
+                let parameters = vec![
+                    RpcParameter::new(
+                        None,
+                        StatusFlags::NONE,
+                        SqlType::NVarchar(Some(SqlString::from_utf8_string("x".repeat(600))), 4000),
+                    ),
+                    last,
+                ];
+                let mut mock = MockNetworkWriter::new(512);
+                let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+                let rpc = SqlRpc::new(
+                    RpcType::ProcId(RpcProcs::ExecuteSql),
+                    Some(parameters),
+                    None,
+                    &collation,
+                    &ExecutionContext::new(),
+                );
+                let result = block_on(rpc.serialize_prefix(&mut writer));
+                drop(writer);
+                if rejected {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(crate::error::Error::EncodedValueTooLong {
+                                actual: 4,
+                                maximum: 3
+                            })
+                        ),
+                        "{name}: {result:?}"
+                    );
+                    assert!(mock.data.is_empty(), "{name}: sent before validation");
+                } else {
+                    assert!(result.is_ok(), "{name}: {result:?}");
+                    assert!(!mock.data.is_empty(), "{name}: control wrote nothing");
+                }
+            }
+        }
+    }
+
     struct BatchRun {
         result: String,
         wire: Vec<u8>,

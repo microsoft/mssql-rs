@@ -13,8 +13,8 @@ use crate::core::TdsResult;
 use crate::datatypes::column_values::{ColumnValues, SqlTime};
 use crate::datatypes::sql_json::SqlJson;
 use crate::datatypes::sql_string::{
-    EncodingType, NARROW_SUBSTITUTE_BYTE, NarrowEncoded, SqlString, encode_narrow,
-    encode_narrow_with, try_resolve_collation,
+    EncodingType, NARROW_SUBSTITUTE_BYTE, SqlString, encode_narrow, encode_narrow_cow,
+    try_resolve_collation,
 };
 use crate::datatypes::sql_vector::{SqlVector, VectorData};
 use crate::datatypes::sqldatatypes::TdsDataType;
@@ -183,7 +183,7 @@ impl TdsValueSerializer {
     }
 
     pub(crate) fn validate_narrow_string_length(
-        value: &ColumnValues,
+        value: &SqlString,
         ctx: &TdsTypeContext,
         narrow_string_byte_limit: Option<usize>,
     ) -> TdsResult<()> {
@@ -191,12 +191,8 @@ impl TdsValueSerializer {
             return Ok(());
         }
 
-        let narrow_string_byte_limit = match value {
-            ColumnValues::String(value) => {
-                Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit)
-            }
-            _ => narrow_string_byte_limit,
-        };
+        let narrow_string_byte_limit =
+            Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
         let Some(maximum) = Self::narrow_string_maximum(ctx, narrow_string_byte_limit) else {
             return Ok(());
         };
@@ -204,14 +200,13 @@ impl TdsValueSerializer {
         Ok(())
     }
 
+    /// The bytes a narrow string column sends, fitted to its limit. Borrows
+    /// from `value` whenever encoding leaves the bytes unchanged.
     pub(crate) fn narrow_string_bytes<'a>(
-        value: &'a ColumnValues,
+        value: &'a SqlString,
         ctx: &TdsTypeContext,
         narrow_string_byte_limit: Option<usize>,
     ) -> TdsResult<Option<(Cow<'a, [u8]>, bool)>> {
-        let ColumnValues::String(value) = value else {
-            return Ok(None);
-        };
         if !matches!(ctx.tds_type, VARCHAR | CHAR | TEXT) {
             return Ok(None);
         }
@@ -219,21 +214,19 @@ impl TdsValueSerializer {
         let narrow_string_byte_limit =
             Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
         let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
-        if let Some(bytes) = value.as_raw_wire_bytes() {
-            let bytes = match maximum {
-                Some(maximum) => Self::fit_narrow_bytes(bytes, maximum)?,
-                None => bytes,
-            };
-            return Ok(Some((Cow::Borrowed(bytes), false)));
-        }
-
-        let text = value.to_utf8_string();
-        let mut encoded = Self::encode_narrow_for_wire(&text, ctx.collation);
-        if let Some(maximum) = maximum {
-            let fitted_len = Self::fit_narrow_bytes(&encoded.bytes, maximum)?.len();
-            encoded.bytes.truncate(fitted_len);
-        }
-        Ok(Some((Cow::Owned(encoded.bytes), encoded.had_loss)))
+        let (bytes, had_loss) = Self::narrow_string_wire_bytes(value, ctx.collation);
+        let bytes = match (bytes, maximum) {
+            (bytes, None) => bytes,
+            (Cow::Borrowed(bytes), Some(maximum)) => {
+                Cow::Borrowed(Self::fit_narrow_bytes(bytes, maximum)?)
+            }
+            (Cow::Owned(mut bytes), Some(maximum)) => {
+                let fitted_len = Self::fit_narrow_bytes(&bytes, maximum)?.len();
+                bytes.truncate(fitted_len);
+                Cow::Owned(bytes)
+            }
+        };
+        Ok(Some((bytes, had_loss)))
     }
 
     /// Shared by the async string serializer and the batched RPC fast path so
@@ -1677,12 +1670,14 @@ impl TdsValueSerializer {
         if borrowed.is_some() && collation.is_some_and(|c| c.utf8()) {
             return (Cow::Borrowed(&value.bytes), false);
         }
-        let decoded = match borrowed {
-            Some(text) => Cow::Borrowed(text),
-            None => Cow::Owned(value.to_utf8_string()),
-        };
-        let encoded = Self::encode_narrow_for_wire(&decoded, collation);
-        (Cow::Owned(encoded.bytes), encoded.had_loss)
+        match borrowed {
+            Some(text) => Self::encode_narrow_for_wire(text, collation),
+            None => {
+                let text = value.to_utf8_string();
+                let (bytes, had_loss) = Self::encode_narrow_for_wire(&text, collation);
+                (Cow::Owned(bytes.into_owned()), had_loss)
+            }
+        }
     }
 
     /// Encodes `text` into the wire representation used for VARCHAR/CHAR/TEXT:
@@ -1713,7 +1708,7 @@ impl TdsValueSerializer {
     /// `mssql-odbc/docs/parity-deviations.md`.
     ///
     /// A character the resolved encoding cannot represent becomes
-    /// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`], matching
+    /// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`](crate::datatypes::sql_string::NarrowEncoded::had_loss), matching
     /// msodbcsql. That must not be left to `encoding_rs`, which emits a numeric
     /// character reference (`U+65E5` as the eight ASCII bytes `&#26085;`)
     /// rather than substituting a single byte (AB#47598); [`encode_narrow`]
@@ -1729,7 +1724,10 @@ impl TdsValueSerializer {
     /// rejection below reaches them too: a cell that fit before can now exceed
     /// its declared length once the encoding grows it, surfacing mid-stream
     /// rather than before the first row is written (AB#47584).
-    fn encode_narrow_for_wire(text: &str, collation: Option<SqlCollation>) -> NarrowEncoded {
+    fn encode_narrow_for_wire(
+        text: &str,
+        collation: Option<SqlCollation>,
+    ) -> (Cow<'_, [u8]>, bool) {
         let Some(collation) = collation else {
             return Self::encode_latin1_for_wire(text);
         };
@@ -1741,15 +1739,18 @@ impl TdsValueSerializer {
             );
             return Self::encode_latin1_for_wire(text);
         };
-        encode_narrow_with(text, resolved)
+        encode_narrow_cow(text, resolved)
     }
 
     /// The Latin-1-like mapping [`Self::encode_narrow_for_wire`] falls back to:
     /// a scalar value at or below U+00FF is its own byte, and anything above it
     /// becomes [`NARROW_SUBSTITUTE_BYTE`] -- one per UTF-16 code unit, for the
     /// reason [`crate::datatypes::sql_string::substitute_unmappable`]
-    /// documents.
-    fn encode_latin1_for_wire(text: &str) -> NarrowEncoded {
+    /// documents. ASCII maps to itself, so it borrows.
+    fn encode_latin1_for_wire(text: &str) -> (Cow<'_, [u8]>, bool) {
+        if text.is_ascii() {
+            return (Cow::Borrowed(text.as_bytes()), false);
+        }
         let mut had_loss = false;
         let mut bytes = Vec::with_capacity(text.len());
         for c in text.chars() {
@@ -1761,7 +1762,7 @@ impl TdsValueSerializer {
                 }
             }
         }
-        NarrowEncoded { bytes, had_loss }
+        (Cow::Owned(bytes), had_loss)
     }
 
     /// Resolves the final wire bytes for a narrow (non-UTF-16) string about to
@@ -1791,7 +1792,7 @@ impl TdsValueSerializer {
     ///
     /// # Loss
     ///
-    /// Reports [`NarrowEncoded::had_loss`] from [`encode_narrow`] alongside the
+    /// Reports [`NarrowEncoded::had_loss`](crate::datatypes::sql_string::NarrowEncoded::had_loss) from [`encode_narrow`] alongside the
     /// bytes. Raw wire bytes are passed through, so they never report loss:
     /// whatever encoding produced them already happened elsewhere.
     fn resolve_narrow_wire_bytes(
@@ -4904,9 +4905,9 @@ mod tests {
     /// U+00FF straight through, and report nothing.
     #[test]
     fn latin1_fallback_encodes_a_representable_character_without_loss() {
-        let encoded = TdsValueSerializer::encode_narrow_for_wire("Caf\u{e9}", None);
-        assert_eq!(encoded.bytes, b"Caf\xe9");
-        assert!(!encoded.had_loss);
+        let (bytes, had_loss) = TdsValueSerializer::encode_narrow_for_wire("Caf\u{e9}", None);
+        assert_eq!(bytes.as_ref(), b"Caf\xe9");
+        assert!(!had_loss);
     }
 
     /// The Latin-1 fallback is a second, independent `len_utf16()` site, so it
@@ -4927,14 +4928,112 @@ mod tests {
             sort_id: 0,
         };
         for collation in [None, Some(unmapped)] {
-            let encoded = TdsValueSerializer::encode_narrow_for_wire("\u{1F600}", collation);
-            assert_eq!(encoded.bytes, b"??", "collation {collation:?}");
-            assert!(encoded.had_loss, "collation {collation:?}");
+            let (bytes, had_loss) =
+                TdsValueSerializer::encode_narrow_for_wire("\u{1F600}", collation);
+            assert_eq!(bytes.as_ref(), b"??", "collation {collation:?}");
+            assert!(had_loss, "collation {collation:?}");
 
             // A representable neighbour keeps its own single byte, so the width
             // is per-character rather than a blanket doubling.
-            let mixed = TdsValueSerializer::encode_narrow_for_wire("\u{e9}\u{1F600}", collation);
-            assert_eq!(mixed.bytes, b"\xe9??", "collation {collation:?}");
+            let (mixed, _) =
+                TdsValueSerializer::encode_narrow_for_wire("\u{e9}\u{1F600}", collation);
+            assert_eq!(mixed.as_ref(), b"\xe9??", "collation {collation:?}");
+        }
+    }
+
+    /// AB#47576: ASCII is its own wire form under every encoding the narrow
+    /// arm can resolve to, so an ASCII `Utf8` value must come back as the
+    /// value's own bytes, not a copy. Literal bytes are the oracle; the pointer
+    /// check fails if a copy creeps back in.
+    #[test]
+    fn ascii_utf8_narrow_bytes_borrow_the_value_under_every_encoding() {
+        use crate::datatypes::sql_string::{EncodingType, SqlString, collation_code_page};
+        use std::borrow::Cow;
+
+        let lcid = |info| SqlCollation {
+            info,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let ascii: Vec<u8> = (0u8..=0x7F).collect();
+        let value = SqlString::new(ascii.clone(), EncodingType::Utf8);
+        for (collation, code_page) in [
+            (None, None),
+            (Some(lcid(0x000F_FFFF)), None),
+            (Some(utf8_collation()), Some(65001)),
+            (Some(sort_id_collation(30)), Some(437)),
+            (Some(sort_id_collation(40)), Some(850)),
+            (Some(lcid(0x041E)), Some(874)),
+            (Some(lcid(0x0411)), Some(932)),
+            (Some(lcid(0x0804)), Some(936)),
+            (Some(lcid(0x0412)), Some(949)),
+            (Some(lcid(0x0404)), Some(950)),
+            (Some(lcid(0x0405)), Some(1250)),
+            (Some(lcid(0x0419)), Some(1251)),
+            (Some(windows_1252_collation()), Some(1252)),
+            (Some(lcid(0x0408)), Some(1253)),
+            (Some(lcid(0x041F)), Some(1254)),
+            (Some(lcid(0x040D)), Some(1255)),
+            (Some(lcid(0x0401)), Some(1256)),
+            (Some(lcid(0x0425)), Some(1257)),
+            (Some(lcid(0x042A)), Some(1258)),
+        ] {
+            assert_eq!(collation.and_then(collation_code_page), code_page);
+            let (bytes, had_loss) = TdsValueSerializer::narrow_string_wire_bytes(&value, collation);
+            assert_eq!(bytes.as_ref(), ascii.as_slice(), "collation {collation:?}");
+            assert!(!had_loss, "collation {collation:?}");
+            assert!(
+                matches!(bytes, Cow::Borrowed(b) if b.as_ptr() == value.bytes.as_ptr()),
+                "collation {collation:?} copied an ASCII value"
+            );
+        }
+    }
+
+    /// Fitting a borrowed value slices it: trailing blanks beyond the limit
+    /// are dropped without a copy, anything else is still `22001`'s error. A
+    /// non-ASCII value keeps the owned, truncated path.
+    #[test]
+    fn narrow_string_bytes_fits_borrowed_and_owned_values_alike() {
+        use crate::datatypes::sql_string::{EncodingType, SqlString};
+        use std::borrow::Cow;
+
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 3,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(windows_1252_collation()),
+            is_nullable: true,
+        };
+        let utf8 = |text: &str| SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8);
+
+        let blanks = utf8("ab   ");
+        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(&blanks, &ctx, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"ab ");
+        assert!(!had_loss);
+        assert!(matches!(bytes, Cow::Borrowed(b) if b.as_ptr() == blanks.bytes.as_ptr()));
+
+        let accented = utf8("\u{e9}   ");
+        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(&accented, &ctx, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"\xe9  ");
+        assert!(!had_loss);
+        assert!(matches!(bytes, Cow::Owned(_)));
+
+        for overlong in ["abcd", "\u{e9}bcd"] {
+            assert!(matches!(
+                TdsValueSerializer::narrow_string_bytes(&utf8(overlong), &ctx, None),
+                Err(Error::EncodedValueTooLong {
+                    actual: 4,
+                    maximum: 3
+                })
+            ));
         }
     }
 
@@ -5052,10 +5151,10 @@ mod tests {
 
     #[test]
     fn explicit_limit_cannot_relax_non_plp_declaration() {
-        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+        let value = crate::datatypes::sql_string::SqlString::new(
             utf16le("ab"),
             crate::datatypes::sql_string::EncodingType::Utf16,
-        ));
+        );
         let ctx = TdsTypeContext {
             tds_type: VARCHAR,
             max_size: 1,
@@ -5160,10 +5259,10 @@ mod tests {
             .concat()
         );
 
-        let too_long = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+        let too_long = crate::datatypes::sql_string::SqlString::new(
             utf16le("éé"),
             crate::datatypes::sql_string::EncodingType::Utf16,
-        ));
+        );
         assert!(matches!(
             TdsValueSerializer::validate_narrow_string_length(&too_long, &ctx, Some(3)),
             Err(Error::EncodedValueTooLong {

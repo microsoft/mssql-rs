@@ -343,6 +343,58 @@ impl SqlType {
         }
     }
 
+    /// The value and [`TdsTypeContext`] of a narrow string type (`varchar`,
+    /// `varchar(max)`, `char`, `text`), borrowed, or `None` for any other type.
+    ///
+    /// Validation runs for every parameter before the RPC writes a byte and
+    /// only reads the value, so it must not pay the clone
+    /// [`Self::to_column_value_and_context`] makes (AB#47576).
+    pub(crate) fn narrow_string_parts(
+        &self,
+        db_collation: &SqlCollation,
+    ) -> Option<(Option<&SqlString>, TdsTypeContext)> {
+        let (value, tds_type, max_size, is_plp) = match self {
+            SqlType::Varchar(value, param_len) => {
+                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
+                    MAX_U16_LENGTH
+                } else {
+                    *param_len
+                };
+                let is_plp = param_len == MAX_U16_LENGTH;
+                let max_size = if is_plp {
+                    usize::MAX
+                } else {
+                    param_len as usize
+                };
+                (value, TdsDataType::BigVarChar, max_size, is_plp)
+            }
+            SqlType::VarcharMax(value) => (value, TdsDataType::BigVarChar, usize::MAX, true),
+            SqlType::Char(value, param_len) => {
+                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
+                    MAX_U16_LENGTH
+                } else {
+                    *param_len
+                };
+                (value, TdsDataType::BigChar, param_len as usize, false)
+            }
+            SqlType::Text(value) => (value, TdsDataType::Text, usize::MAX, false),
+            _ => return None,
+        };
+        Some((
+            value.as_ref(),
+            TdsTypeContext {
+                tds_type: tds_type as u8,
+                max_size,
+                is_plp,
+                is_fixed_length: false,
+                precision: None,
+                scale: None,
+                collation: Some(*db_collation),
+                is_nullable: true,
+            },
+        ))
+    }
+
     /// Convert this SqlType to a ColumnValues (for value serialization) and a TdsTypeContext.
     /// Returns (ColumnValues, TdsTypeContext).
     pub(crate) fn to_column_value_and_context(
@@ -592,65 +644,23 @@ impl SqlType {
                 (cv, ctx)
             }
 
-            // String types - Varchar
-            SqlType::Varchar(opt, param_len) => {
-                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
-                    MAX_U16_LENGTH
-                } else {
-                    *param_len
-                };
-                let is_plp = param_len == MAX_U16_LENGTH;
-                let cv = match opt {
+            // String types - Varchar, Char and Text share their context with
+            // validation, which reads the value without cloning it.
+            SqlType::Varchar(..)
+            | SqlType::VarcharMax(_)
+            | SqlType::Char(..)
+            | SqlType::Text(_) => {
+                let (value, ctx) = self
+                    .narrow_string_parts(db_collation)
+                    .unwrap_or((None, base_ctx));
+                let cv = match value {
                     Some(v) => ColumnValues::String(v.clone()),
                     None => ColumnValues::Null,
-                };
-                let ctx = TdsTypeContext {
-                    tds_type: TdsDataType::BigVarChar as u8,
-                    max_size: if is_plp {
-                        usize::MAX
-                    } else {
-                        param_len as usize
-                    },
-                    is_plp,
-                    collation: Some(*db_collation),
-                    ..base_ctx
-                };
-                (cv, ctx)
-            }
-            SqlType::VarcharMax(opt) => {
-                let cv = match opt {
-                    Some(v) => ColumnValues::String(v.clone()),
-                    None => ColumnValues::Null,
-                };
-                let ctx = TdsTypeContext {
-                    tds_type: TdsDataType::BigVarChar as u8,
-                    max_size: usize::MAX,
-                    is_plp: true,
-                    collation: Some(*db_collation),
-                    ..base_ctx
                 };
                 (cv, ctx)
             }
 
-            // Char/NChar
-            SqlType::Char(opt, param_len) => {
-                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
-                    MAX_U16_LENGTH
-                } else {
-                    *param_len
-                };
-                let cv = match opt {
-                    Some(v) => ColumnValues::String(v.clone()),
-                    None => ColumnValues::Null,
-                };
-                let ctx = TdsTypeContext {
-                    tds_type: TdsDataType::BigChar as u8,
-                    max_size: param_len as usize,
-                    collation: Some(*db_collation),
-                    ..base_ctx
-                };
-                (cv, ctx)
-            }
+            // NChar
             SqlType::NChar(opt, param_len) => {
                 let param_len = if *param_len > 4000 {
                     MAX_U16_LENGTH
@@ -670,20 +680,7 @@ impl SqlType {
                 (cv, ctx)
             }
 
-            // Text/NText (legacy LOB types)
-            SqlType::Text(opt) => {
-                let cv = match opt {
-                    Some(v) => ColumnValues::String(v.clone()),
-                    None => ColumnValues::Null,
-                };
-                let ctx = TdsTypeContext {
-                    tds_type: TdsDataType::Text as u8,
-                    max_size: usize::MAX,
-                    collation: Some(*db_collation),
-                    ..base_ctx
-                };
-                (cv, ctx)
-            }
+            // NText (legacy LOB type)
             SqlType::NText(opt) => {
                 let cv = match opt {
                     Some(v) => ColumnValues::String(v.clone()),
@@ -1485,12 +1482,13 @@ impl SqlType {
             | SqlType::Varchar(_, _)
             | SqlType::VarcharMax(_)
             | SqlType::Text(_) => {
-                let (value, ctx) = self.to_column_value_and_context(db_collation);
-                TdsValueSerializer::validate_narrow_string_length(
-                    &value,
-                    &ctx,
-                    narrow_string_byte_limit,
-                )?;
+                if let Some((Some(value), ctx)) = self.narrow_string_parts(db_collation) {
+                    TdsValueSerializer::validate_narrow_string_length(
+                        value,
+                        &ctx,
+                        narrow_string_byte_limit,
+                    )?;
+                }
                 self.validate_legacy_lob_length(db_collation, narrow_string_byte_limit)
             }
             _ => Ok(()),

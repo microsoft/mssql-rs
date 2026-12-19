@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use bitflags::bitflags;
 
-use crate::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
+use crate::datatypes::column_values::DEFAULT_VARTIME_SCALE;
 use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::sql_string::{EncodingType, SqlString};
 use crate::datatypes::sql_tvp::{
@@ -1184,9 +1184,11 @@ impl RpcParameter {
         ) {
             return Ok((Cow::Borrowed(value), false));
         }
-        let (column_value, context) = value.to_column_value_and_context(db_collation);
+        let Some((Some(original), context)) = value.narrow_string_parts(db_collation) else {
+            return Ok((Cow::Borrowed(value), false));
+        };
         let Some((bytes, had_loss)) = TdsValueSerializer::narrow_string_bytes(
-            &column_value,
+            original,
             &context,
             self.narrow_string_byte_limit,
         )?
@@ -1194,12 +1196,13 @@ impl RpcParameter {
             return Ok((Cow::Borrowed(value), false));
         };
 
+        // Only bytes already in wire form may stand in for the value as-is; a
+        // borrowed encode of a `Utf8` value must still be re-tagged with the
+        // collation it was encoded for.
         let bytes = match bytes {
             Cow::Borrowed(bytes)
-                if matches!(
-                    &column_value,
-                    ColumnValues::String(original) if bytes.len() == original.bytes.len()
-                ) =>
+                if original.as_raw_wire_bytes().is_some()
+                    && bytes.len() == original.bytes.len() =>
             {
                 return Ok((Cow::Borrowed(value), had_loss));
             }
