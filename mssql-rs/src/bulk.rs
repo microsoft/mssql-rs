@@ -97,6 +97,9 @@ use crate::error::{Error, Result};
 use crate::operation::Operation;
 use crate::{ExecuteResult, IntoSql};
 
+pub(crate) mod borrowed;
+pub(crate) use borrowed::BorrowedCell;
+
 // Re-export upstream types that callers will use directly.
 pub use mssql_tds::connection::bulk_copy::{
     BulkCopyOptions, BulkCopyProgress, BulkCopyResult, BulkLoadRow, ColumnMapping,
@@ -122,6 +125,10 @@ pub struct BulkInsert<'a> {
 }
 
 /// One row for the Tiberius-compatible incremental bulk API.
+///
+/// Eligible unencrypted MAX binary/text and XML cells borrow their existing
+/// storage into the checked chunked writer. The row still retains its input;
+/// scalar, non-MAX, encrypted and specialized values use ready conversion.
 #[derive(Debug, Default, Clone)]
 pub struct TokenRow<'a> {
     data: Vec<ColumnData<'a>>,
@@ -188,6 +195,12 @@ impl BulkLoadRow for TokenRow<'_> {
         column_index: &mut usize,
     ) -> TdsResult<()> {
         for value in &self.data {
+            if let Some(cell) = BorrowedCell::from_token(value)
+                && cell.try_write(writer, *column_index).await?
+            {
+                *column_index += 1;
+                continue;
+            }
             let value = value
                 .clone()
                 .into_column_value()
@@ -398,6 +411,10 @@ impl_into_row!(10; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
 /// Rows are retained until [`finalize`](Self::finalize), then sent through one
 /// native [`BulkInsert`] operation. Dropping the request before finalization
 /// sends nothing and leaves the connection usable.
+///
+/// This is retained-input compatibility, not bounded streaming. Prefer
+/// [`BulkInsert::send`] with a lazy iterator for new code. No deprecation warning
+/// or removal is scheduled until a notice release and migration are approved.
 pub struct BulkLoadRequest<'a> {
     bulk: BulkInsert<'a>,
     rows: Vec<TokenRow<'a>>,
@@ -582,9 +599,10 @@ impl<'a> BulkInsert<'a> {
 
     /// Stream the row iterator to the server.
     ///
-    /// Each `R: BulkLoadRow` writes its columns directly into the streaming
-    /// TDS packet — no intermediate buffering, no allocation per row beyond
-    /// what the row itself owns.
+    /// Each `R: BulkLoadRow` writes its columns into the same streaming TDS
+    /// writer. Eligible borrowed MAX cells use bounded per-cell staging;
+    /// ready conversion can allocate for the current cell. Input rows, batch
+    /// backing allocations and retained server diagnostics are separate costs.
     ///
     /// # Errors
     ///
