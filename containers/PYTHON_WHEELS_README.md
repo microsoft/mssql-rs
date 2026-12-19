@@ -100,6 +100,9 @@ To change the CPython 3.11 stable ABI floor, update these together:
   image, not just the wheel tag.
 - Both version checks in the [local test runner](../dev/test-python.sh), for
   fresh and reused virtual environments.
+- The Python version assertion in the [development image](../dev/Dockerfile)
+  `prerequisites` stage. Update the base image if its system Python is below the
+  new floor, then run `docker build --target prerequisites dev`.
 
 `abi3` does not support free-threaded CPython.
 
