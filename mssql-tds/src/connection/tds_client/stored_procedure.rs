@@ -111,7 +111,7 @@ impl TdsClient {
 
         // Store timeout and cancel handle for this operation
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 
@@ -164,7 +164,7 @@ impl TdsClient {
             // the per-operation timeout/cancel state; restore it for the
             // real RPC.
             self.remaining_request_timeout = request_timeout;
-            self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+            self.cancel_handle = cancel_handle.map(CancelHandle::observer);
             self.transport.reset_reader();
         }
 
@@ -257,7 +257,7 @@ impl TdsClient {
 
         // Store timeout and cancel handle for this operation
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 
@@ -291,7 +291,7 @@ impl TdsClient {
             // clears the per-operation timeout/cancel state; restore it for the
             // prepare RPC.
             self.remaining_request_timeout = request_timeout;
-            self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+            self.cancel_handle = cancel_handle.map(CancelHandle::observer);
             self.transport.reset_reader();
             Some(describe)
         } else {
@@ -434,7 +434,7 @@ impl TdsClient {
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 
