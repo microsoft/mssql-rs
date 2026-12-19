@@ -297,8 +297,13 @@ async fn raw_peer_resumes_after_more_than_one_flow_control_window() {
     }
     assert_eq!(response, RESULT_A);
     drop(client);
-    let (result, _) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    let (result, details) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
     result.unwrap();
+    assert!(
+        details.protocol_violations.is_empty(),
+        "{:?}",
+        details.protocol_violations
+    );
 }
 
 #[tokio::test]
@@ -335,8 +340,13 @@ async fn raw_peer_handles_empty_and_fragmented_smp_data() {
     }
     assert_eq!(response, RESULT_A);
     drop(client);
-    let (result, _) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    let (result, details) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
     result.unwrap();
+    assert!(
+        details.protocol_violations.is_empty(),
+        "{:?}",
+        details.protocol_violations
+    );
 }
 
 #[tokio::test]
@@ -401,8 +411,13 @@ async fn raw_peer_cancels_one_sid_without_interrupting_another() {
     );
     assert_eq!(payload, RESULT_B);
     drop(client);
-    let (result, _) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    let (result, details) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
     result.unwrap();
+    assert!(
+        details.protocol_violations.is_empty(),
+        "{:?}",
+        details.protocol_violations
+    );
 }
 
 /// A frame the mock sent: FLAGS, SID, SEQNUM, WNDW and payload length.

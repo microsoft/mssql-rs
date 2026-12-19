@@ -43,10 +43,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 3. **Vacuous value oracle.** Only checking `is_ok()` / `is_some()` / `!is_empty()` /
    `matches!(_, Variant(_))` without inspecting the decoded value, SQLSTATE, or bytes. *Fix:*
    assert the exact value/error. A check that reads a mock's evidence (negotiated modes, tokens,
-   counts) but not the violations the mock recorded while answering is this smell: the mock may
-   still answer deviations a server tolerates, so the evidence looks right for a broken client.
-   *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it. Reading a mock server's telemetry right after stopping its accept
+   counts) — or discards the mock engine's returned telemetry struct with `_` (such as
+   `let (result, _) = task.await...`) — without asserting the recorded violation list is empty is
+   this smell: the mock may still answer deviations a server tolerates, so the responses and
+   `Ok(())` look right for a broken client. *Audit question:* does any success test destructure
+   `(result, _)` or skip asserting `protocol_violations.is_empty()`? *Falsify:* a record carrying
+   one tolerated violation, or a client mutant that commits one (such as a nonzero `SYN` `SEQNUM`),
+   must fail the check and name it. Reading a mock server's telemetry right after stopping its accept
    loop without first waiting for every detached connection handler to close (`is_transport_closed`)
    is the same smell: late teardown/`FIN`/EOF violations are published only when each handler exits.
    *Audit question:* does the test wait (with a timeout) for every detached handler to mark its
