@@ -988,6 +988,16 @@ pub fn done_in_proc_more() -> ScriptedToken {
     }))
 }
 
+/// The `DONEINPROC` of a `SET @v = ...` under `SET NOCOUNT OFF`: SQL Server
+/// tags the assignment as a one-row SELECT and sets COUNT.
+pub fn done_in_proc_assignment() -> ScriptedToken {
+    ScriptedToken(Tokens::DoneInProc(DoneToken {
+        status: DoneStatus::MORE | DoneStatus::COUNT,
+        cur_cmd: CurrentCommand::Select,
+        row_count: 1,
+    }))
+}
+
 /// The `DONEINPROC` ending a statement that failed inside `EXEC` or
 /// `sp_executesql`; the procedure's RETURNSTATUS and DONEPROC still follow.
 pub fn done_in_proc_more_error() -> ScriptedToken {

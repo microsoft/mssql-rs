@@ -2173,10 +2173,7 @@ pub(super) fn finish_execute(
         // surfaced as SQLMoreResults advances onto each in turn (not pre-queued).
         stmt_state.row_count = row_count;
         stmt_state.clear_exhaustion_state();
-        // A counted result defers the outputs to the terminal SQLMoreResults,
-        // as a block cursor does; PRINT and RAISERROR (no count) do not
-        // (msodbcsql 18.07.0001).
-        stmt_state.outputs_await_more_results = stmt_state.execute_block_cursor || row_count >= 0;
+        stmt_state.outputs_await_more_results = stmt_state.execute_block_cursor;
         stmt_state.set_state(STMT_STATE_EXEC_CONTEXT | STMT_STATE_CURSOR_OPEN);
         stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
         let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages)
@@ -3252,7 +3249,7 @@ mod tests {
             {
                 let state = stmt.inner.lock().unwrap();
                 assert_eq!(state.row_count, 0);
-                assert!(state.outputs_await_more_results);
+
                 assert!(state.has_state(STMT_STATE_CURSOR_OPEN));
                 assert_eq!(state.diag_records.len(), usize::from(fractional_truncated));
                 if fractional_truncated {

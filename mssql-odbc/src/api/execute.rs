@@ -3802,22 +3802,45 @@ mod tests {
         }
     }
 
-    /// The block cursor an execute requests is the one staged with it: an ARD
-    /// array size set by another thread while the execute runs does not change
-    /// where its outputs are reported.
+    /// A prepared execute defers its outputs to the terminal `SQLMoreResults`
+    /// only when a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
+    /// `SQL_ROWSET_SIZE`) was set before both `SQLPrepare` and `SQLExecute`
+    /// (msodbcsql 18.07.0001). The execute's half is the value staged with it:
+    /// a setter on another thread while the execute runs does not change it.
     #[test]
     fn block_cursor_request_is_snapshotted_at_staging() {
+        use crate::api::odbc_types::{SQL_ATTR_ROW_ARRAY_SIZE, SQL_ROWSET_SIZE, SqlInteger};
+        use crate::api::prepare::sql_prepare_w;
+        use crate::api::set_stmt_attr::sql_set_stmt_attr_w;
         use mssql_tds::test_client_support::{
             col_metadata, done_no_more, int_columns, tds_client_from_tokens,
         };
 
-        for (staged, concurrent) in [(2, 1), (1, 2)] {
+        let set = |stmt: SqlHandle, attribute: SqlInteger, value: usize| {
+            assert_eq!(
+                unsafe { sql_set_stmt_attr_w(stmt, attribute, value as SqlPointer, 0) },
+                SQL_SUCCESS
+            );
+        };
+        for (attribute, at_prepare, at_execute, concurrent, deferred) in [
+            (SQL_ATTR_ROW_ARRAY_SIZE, 2, 2, Some(1), true),
+            (SQL_ATTR_ROW_ARRAY_SIZE, 2, 1, Some(2), false),
+            (SQL_ATTR_ROW_ARRAY_SIZE, 1, 2, None, false),
+            (SQL_ROWSET_SIZE, 2, 2, Some(1), true),
+            (SQL_ROWSET_SIZE, 1, 2, None, false),
+            (SQL_ROWSET_SIZE, 2, 1, None, false),
+        ] {
             let h = TestHandles::with_env_dbc_stmt();
             h.mark_dbc_connected();
-            set_prepared(h.stmt, "SELECT 1 WHERE 1 = 0");
+            set(h.stmt, attribute, at_prepare);
+            let sql: Vec<u16> = "SELECT 1 WHERE 1 = 0".encode_utf16().collect();
+            assert_eq!(
+                unsafe { sql_prepare_w(h.stmt, sql.as_ptr(), sql.len() as SqlInteger) },
+                SQL_SUCCESS
+            );
+            set(h.stmt, attribute, at_execute);
             let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            stmt.inner.lock().unwrap().prepared_block_cursor = true;
             dbc.inner
                 .lock()
                 .unwrap()
@@ -3826,25 +3849,22 @@ mod tests {
                     col_metadata(int_columns(1)),
                     done_no_more(),
                 ]));
-            set_array_size(h.ard(), staged);
-            let ard = h.ard().addr();
-            AFTER_EXECUTION_STAGING.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    std::thread::spawn(move || set_array_size(ard as SqlHandle, concurrent))
-                        .join()
-                        .unwrap();
-                }));
-            });
+            if let Some(concurrent) = concurrent {
+                let raw = h.stmt.addr();
+                AFTER_EXECUTION_STAGING.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        std::thread::spawn(move || set(raw as SqlHandle, attribute, concurrent))
+                            .join()
+                            .unwrap();
+                    }));
+                });
+            }
             assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_SUCCESS);
-            let ard = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ard()) };
-            assert_eq!(
-                ard.inner.lock().unwrap().header.array_size,
-                usize::try_from(concurrent).unwrap()
-            );
+            assert!(AFTER_EXECUTION_STAGING.with(|hook| hook.borrow().is_none()));
             assert_eq!(
                 stmt.inner.lock().unwrap().outputs_await_more_results,
-                staged > 1,
-                "staged={staged}"
+                deferred,
+                "attribute={attribute}, prepare={at_prepare}, execute={at_execute}, concurrent={concurrent:?}"
             );
         }
     }

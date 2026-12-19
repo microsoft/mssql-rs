@@ -90,9 +90,14 @@ on the `master` branch.
   columns, single-row and block fetches, empty and non-empty first and final
   row sets, and a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
   `SQL_ROWSET_SIZE`) set before or after execute, and before `SQLPrepare` for
-  a prepared statement. Include the batch's earlier results: a row count
-  before or between row sets, and a message-only result (PRINT or
-  low-severity RAISERROR), at execute and when `SQLMoreResults` lands on it.
+  a prepared statement. Include the batch's earlier results (a row count
+  before or between row sets, and a message-only result such as PRINT or
+  low-severity RAISERROR, at execute and when `SQLMoreResults` lands on it)
+  and the tokens between a row set's DONE and the
+  return tokens: a counted `DONEINPROC` (an assignment under
+  `SET NOCOUNT OFF` at the procedure's end) versus a count-less one, so
+  measure `NOCOUNT ON` and `OFF` at the procedure's end. Classify such a
+  `DONEINPROC` by its count flag, not by its command tag.
   Cross the axes: measure every row-set shape under each
   cursor setting, since a shape can change which call reports only under one
   setting. Every branch that opens a batch (row set first, count or message

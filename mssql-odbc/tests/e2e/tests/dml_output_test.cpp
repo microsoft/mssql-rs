@@ -197,32 +197,18 @@ void DmlOutputTest::TruncationWarningIsReportedOnceAfterTheCount() {
     ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
                                reinterpret_cast<SQLPOINTER>(2), 0),
                   SQL_HANDLE_STMT, stmt_);
-    int warnings = 0;
-    auto observe = [&](SQLRETURN rc, bool terminal) {
-        if (StmtDiagState().empty()) {
-            EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_NO_DATA);
-        } else {
-            EXPECT_EQ(terminal ? SQL_NO_DATA : SQL_SUCCESS_WITH_INFO, rc);
-            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
-            ++warnings;
-        }
-    };
-    // Drain the tail with a nonempty final rowset so unixODBC also exposes
-    // the reference driver's conversion warning instead of hiding it at EOF.
-    SQLRETURN rc;
-    do {
-        rc = SQLFetch(stmt_);
-        observe(rc, false);
-    } while (SQL_SUCCEEDED(rc));
-    rc = SQLMoreResults(stmt_);
-    observe(rc, true);
-    EXPECT_EQ(SQL_NO_DATA, rc);
-#ifdef _WIN32
-    EXPECT_EQ(1, warnings);
-#else
-    // unixODBC hides a warning posted with SQL_NO_DATA.
-    EXPECT_GE(1, warnings);
-#endif
+    // NOCOUNT ON before the trailing assignment leaves no counted DONEINPROC
+    // ahead of the return tokens, so both drivers read them on the fetch that
+    // ends the short rowset and report the truncation there, not again on the
+    // terminal SQLMoreResults.
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+    EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
+    EXPECT_EQ(8, length);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    NoDiagnostics();
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+    NoDiagnostics();
     EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
     EXPECT_EQ(8, length);
     output[0] = 'x';
