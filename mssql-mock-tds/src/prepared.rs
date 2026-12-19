@@ -836,9 +836,35 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             ));
         }
         let col_type = head[6];
-        if matches!(col_type, NULLTYPE | IMAGE | TEXT | NTEXT | TVP | UDT) {
+        // MS-TDS 2.2.5.5.3.3: TVP columns disallow legacy fixed/non-nullable TDS
+        // types (requiring their *N / Big* replacements), NULLTYPE, legacy LOBs,
+        // nested TVPs, and UDTs.
+        if !matches!(
+            col_type,
+            INTN | BITN
+                | FLTN
+                | MONEYN
+                | DATETIMN
+                | GUID
+                | DATEN
+                | TIMEN
+                | DATETIME2N
+                | DATETIMEOFFSETN
+                | DECIMALN
+                | NUMERICN
+                | BIGVARBINARY
+                | BIGBINARY
+                | BIGVARCHAR
+                | BIGCHAR
+                | NVARCHAR
+                | NCHAR
+                | XML
+                | JSON
+                | SSVARIANT
+                | VECTOR
+        ) {
             return Err(rpc_error(format!(
-                "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3)"
+                "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
             )));
         }
         let (spec, after_type) = parse_type_spec(col_type, &rest[7..])?;
@@ -2751,14 +2777,14 @@ mod tests {
             (
                 "TVP non-empty column ColName (01 78 00)",
                 vec![
-                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 1, b'x', 0,
-                    0x00, 0x00,
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4, 1, b'x',
+                    0, 0x00, 0x00,
                 ],
             ),
             (
                 "TVP truncated column ColName",
                 vec![
-                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38,
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4,
                 ],
             ),
             (
@@ -2783,16 +2809,35 @@ mod tests {
                 vec![0, 0x04, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
+                "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP forbidden legacy BIT (0x32) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x32, 0, 0x00, 0x00,
+                ],
+            ),
+            (
+                "TVP forbidden legacy DATETIME (0x3D) column type (MS-TDS 2.2.5.5.3.3)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x3D, 0, 0x00, 0x00,
+                ],
+            ),
+            (
                 "TVP encrypted column flag (fEncrypted = 0x0800)",
                 vec![
-                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x08, 0x38, 0, 0x00, 0x00,
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x08, INTN, 4, 0, 0x00,
+                    0x00,
                 ],
             ),
             (
                 "TVP undefined optional metadata token 0x12",
                 vec![
-                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x12, 1,
-                    0, 1, 0, 0x00, 0x00,
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4, 0, 0x12,
+                    1, 0, 1, 0, 0x00, 0x00,
                 ],
             ),
             (
@@ -2853,25 +2898,26 @@ mod tests {
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
                     1, 0, // col_count = 1
-                    0, 0, 0, 0, 0x01, 0x02, 0x38,
-                    0,    // UserType=0, Flags=NULLABLE|fDefault, INT4, ColName=""
+                    0, 0, 0, 0, 0x01, 0x02, INTN, 4,
+                    0,    // UserType=0, Flags=NULLABLE|fDefault, INTN(4), ColName=""
                     0x00, // end optional metadata
                     0x01, // TVP_ROW (cell omitted because col 1 has fDefault)
                     0x00, // end rows
                 ],
             ),
             (
-                "TVPTYPE (0xF3) TVP_COLUMN_ORDERING (0x11) reorders (INT4, NVARCHAR) as [2, 1]",
+                "TVPTYPE (0xF3) TVP_COLUMN_ORDERING (0x11) reorders (INTN(4), NVARCHAR) as [2, 1]",
                 "0xf3",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
                     2, 0, // col_count = 2
-                    0, 0, 0, 0, 0x01, 0x00, 0x38, 0, // col 1: INT4 (4B)
+                    0, 0, 0, 0, 0x01, 0x00, INTN, 4, 0, // col 1: INTN(4)
                     0, 0, 0, 0, 0x01, 0x00, 0xE7, 10, 0, 0x09, 0x04, 0xD0, 0x00, 0x34,
                     0, // col 2: NVARCHAR(5)
                     0x11, 2, 0, 2, 0, 1, 0,    // TVP_COLUMN_ORDERING: [2, 1]
                     0x00, // end optional metadata
-                    0x01, 2, 0, b'a', 0, 42, 0, 0, 0,    // TVP_ROW: NVARCHAR("a") then INT4(42)
+                    0x01, 2, 0, b'a', 0, 4, 42, 0, 0,
+                    0,    // TVP_ROW: NVARCHAR("a") then INTN(42)
                     0x00, // end rows
                 ],
             ),
