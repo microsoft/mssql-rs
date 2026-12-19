@@ -87,7 +87,10 @@ pub(super) fn execute(
         let session = client.client_connection_id();
         let procedure = Procedure::from_legacy(legacy);
         let effective_database = database.unwrap_or_else(|| client.database());
-        let modern = if !retry_legacy && client.negotiated_vector_version() != 0 {
+        let modern = if !retry_legacy
+            && (client.negotiated_json_version().is_some()
+                || client.negotiated_vector_version() != 0)
+        {
             if let Some(procedure) = procedure {
                 let mut state = dbc.inner.lock().map_err(|_| {
                     error!("catalog procedure cache: DBC mutex poisoned");

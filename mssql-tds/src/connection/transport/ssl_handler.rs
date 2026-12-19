@@ -596,6 +596,10 @@ impl<S: Stream> Stream for TlsOverTdsStream<S> {
     fn is_connection_dead(&self) -> bool {
         self.wrapped_stream.is_connection_dead()
     }
+
+    fn delimits_writes(&self) -> bool {
+        self.wrapped_stream.delimits_writes()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -612,6 +616,10 @@ impl Stream for BufferedTdsStream {
 
     fn is_connection_dead(&self) -> bool {
         self.tls_over_tds_stream.is_connection_dead()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.tls_over_tds_stream.delimits_writes()
     }
 }
 
@@ -1196,6 +1204,9 @@ mod tests {
     impl Stream for OneBytePerRead {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     /// MS-TDS 2.2.3.1: headers and payloads arriving one byte per read across consecutive packets

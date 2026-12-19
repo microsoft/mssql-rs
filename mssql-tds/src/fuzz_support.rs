@@ -979,7 +979,7 @@ impl TdsTokenStreamReader for MockTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.token_stream_reader
             .read_active_plp_bytes(plp_state, remaining_request_timeout, cancel_handle, out)

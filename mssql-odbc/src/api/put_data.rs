@@ -22,7 +22,7 @@ use super::exec_common::{abort_dae_with_diag, fail_with_tds, return_client_idle}
 use super::sqlstate::*;
 use crate::api::odbc_types::{
     SQL_C_CHAR, SQL_C_WCHAR, SQL_DEFAULT_PARAM, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS,
-    SQL_NULL_DATA, SQL_SUCCESS, SqlHandle, SqlLen, SqlPointer, SqlReturn,
+    SQL_NULL_DATA, SQL_SS_JSON, SQL_SUCCESS, SqlHandle, SqlLen, SqlPointer, SqlReturn,
 };
 use crate::conversion::param_convert::reserve_dae_buffer;
 use crate::error::{free_errors, post_sql_error};
@@ -467,7 +467,18 @@ unsafe fn sql_put_data_operation(
                 ERR_ATTEMPT_TO_CONCATENATE_NULL,
             );
         }
+        // Native sqlccmd.cpp::PutParamData counts cbDataAppGiven before
+        // ValidatePutDataLength floors WCHAR contributions to whole units.
         let app_total = dae.progress.bytes_sent.saturating_add(byte_count);
+        let byte_count = if dae.current_param().is_some_and(|param| {
+            matches!(param.target, DaeTarget::TvpCell { .. })
+                && param.binding.sql_type == SQL_SS_JSON
+                && param.binding.c_type == SQL_C_WCHAR
+        }) {
+            byte_count & !1
+        } else {
+            byte_count
+        };
         if let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
             && app_total > expected
         {
@@ -1007,12 +1018,15 @@ mod tests {
                 drop(elements);
                 header.data = std::ptr::null_mut();
                 assert!(header.data.is_null());
-                let state = stmt.inner.lock().unwrap();
-                let dae = state.dae.as_ref().unwrap();
+                let mut state = stmt.inner.lock().unwrap();
+                let dae = state.dae.as_mut().unwrap();
+                let param = dae.current_param().unwrap();
+                let (binding, client_encoding) = (param.binding, param.client_encoding);
                 let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
-                    &dae.current_param().unwrap().binding,
-                    &dae.progress.buffer,
+                    &binding,
+                    &mut dae.progress.buffer,
                     false,
+                    client_encoding,
                 )
                 .unwrap();
                 let mssql_tds::datatypes::sqltypes::SqlType::Vector(Some(value), dimensions, base) =
