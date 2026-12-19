@@ -839,38 +839,50 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             ));
         }
         let col_type = head[6];
-        // MS-TDS 2.2.5.5.3.3: TVP columns disallow legacy fixed/non-nullable TDS
-        // types (requiring their *N / Big* replacements), NULLTYPE, legacy LOBs,
-        // nested TVPs, and UDTs.
-        if !matches!(
-            col_type,
-            INTN | BITN
-                | FLTN
-                | MONEYN
-                | DATETIMN
-                | GUID
-                | DATEN
-                | TIMEN
-                | DATETIME2N
-                | DATETIMEOFFSETN
-                | DECIMALN
-                | NUMERICN
-                | BIGVARBINARY
-                | BIGBINARY
-                | BIGVARCHAR
-                | BIGCHAR
-                | NVARCHAR
-                | NCHAR
-                | XML
-                | JSON
-                | SSVARIANT
-                | VECTOR
-        ) {
-            return Err(rpc_error(format!(
-                "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
-            )));
-        }
-        let (spec, after_type) = parse_type_spec(col_type, &rest[7..])?;
+        let (spec, after_type) = if col_type == UDT {
+            // MS-TDS 2.2.5.5.2 / 2.2.5.5.3.1: CLR UDT columns in RPC TVPs carry
+            // UDT_INFO_IN_RPC (DB_NAME, SCHEMA_NAME, TYPE_NAME as B_VARCHAR; parts
+            // may be empty when server TVP metadata supplies the column type) and
+            // PLP row cells. Kept out of `parse_type_spec` so BulkLoad still rejects
+            // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.8).
+            let after_db = read_b_varchar(&rest[7..])?;
+            let after_schema = read_b_varchar(after_db)?;
+            let after_name = read_b_varchar(after_schema)?;
+            (TdsTypeSpec::Plp { unicode: false }, after_name)
+        } else {
+            // MS-TDS 2.2.5.5.3.3: TVP columns disallow legacy fixed/non-nullable TDS
+            // types (requiring their *N / Big* replacements), NULLTYPE, legacy LOBs,
+            // and nested TVPs.
+            if !matches!(
+                col_type,
+                INTN | BITN
+                    | FLTN
+                    | MONEYN
+                    | DATETIMN
+                    | GUID
+                    | DATEN
+                    | TIMEN
+                    | DATETIME2N
+                    | DATETIMEOFFSETN
+                    | DECIMALN
+                    | NUMERICN
+                    | BIGVARBINARY
+                    | BIGBINARY
+                    | BIGVARCHAR
+                    | BIGCHAR
+                    | NVARCHAR
+                    | NCHAR
+                    | XML
+                    | JSON
+                    | SSVARIANT
+                    | VECTOR
+            ) {
+                return Err(rpc_error(format!(
+                    "TDS type 0x{col_type:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
+                )));
+            }
+            parse_type_spec(col_type, &rest[7..])?
+        };
         // MS-TDS 2.2.5.5.3.1: ColName MUST be a zero-length string in the TVP.
         rest = read_empty_b_varchar(after_type, "TVP ColName")?;
         cols.push(spec);
@@ -3097,6 +3109,36 @@ mod tests {
                 vec![0, 0, BITN, 1, 1, 0x02],
             ),
             (
+                "TVP UDT (0xF0) truncated UDT_INFO_IN_RPC (missing TYPE_NAME)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0,
+                    0, // UserType, Flags, UDT, DB="", Schema="", EOF
+                ],
+            ),
+            (
+                "TVP UDT (0xF0) truncated PLP row cell",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0, 0, 1, b'p', 0,    // UDT_INFO_IN_RPC ("p")
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, 0xFF, 0xFF, // TVP_ROW with truncated PLP length
+                ],
+            ),
+            (
+                "TVP UDT (0xF0) non-empty ColName",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01, UDT, 0, 0, 1, b'p', 0, // UDT_INFO_IN_RPC ("p")
+                    1, b'c', 0, // non-empty ColName (forbidden by MS-TDS 2.2.5.5.3.1)
+                    0x00, 0x00,
+                ],
+            ),
+            (
                 "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
@@ -3234,6 +3276,37 @@ mod tests {
                     0x01, 1, 0x00, // row 1: false
                     0x01, 1, 0x01, // row 2: true
                     0x01, 0,    // row 3: NULL
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) CLR UDT (0xF0) column with fFixedLenCLRType and PLP/NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x01,
+                    UDT, // UserType=0, Flags=fNullable|fFixedLenCLRType, UDT
+                    0, 3, b'd', 0, b'b', 0, b'o', 0, 1, b'p',
+                    0,    // UDT_INFO_IN_RPC: "", "dbo", "p"
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    // row 1: PLP 4-byte payload [1,2,3,4] + 0-chunk terminator
+                    0x01, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0,
+                    // row 2: PLP_NULL
+                    0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) CLR UDT (0xF0) column with empty type name and fDefault",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 0, // TVP header (all empty names)
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x02, UDT, 0, 0, 0,    // UDT_INFO_IN_RPC empty, fDefault
+                    0,    // ColName = ""
+                    0x00, // end optional metadata
+                    0x01, // TVP_ROW (cell omitted because fDefault is set)
                     0x00, // end rows
                 ],
             ),

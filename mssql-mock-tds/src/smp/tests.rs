@@ -4487,6 +4487,15 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
         ),
         (
+            "TVPTYPE (0xF3) with CLR UDT (0xF0) column and PLP row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x01, 0xF0, 0, 3, b'd', 0,
+                b'b', 0, b'o', 0, 1, b'p', 0, 0, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0x00,
+            ],
+        ),
+        (
             "valid two-RPC batch after BatchFlag (0xFF)",
             "BatchFlag",
             vec![0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
