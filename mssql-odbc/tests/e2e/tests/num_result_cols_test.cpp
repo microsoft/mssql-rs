@@ -99,7 +99,8 @@ ODBC_TEST_F_MODES(NumResultColsLiveTest, MultiStatementBatchReportsFirstResultSe
     SQLCloseCursor(stmt_);
 
     // After a direct batch ends, msodbcsql answers the IRD with HY007; this
-    // driver reports an empty IRD (AB#52131).
+    // driver reports an empty IRD (AB#52131). unixODBC rejects the read itself
+    // once the statement is back in S1, for both drivers.
     ExecDirect("SELECT 1 AS a; SELECT 1 AS a, 2 AS b, 3 AS c");
     ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
     ASSERT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
@@ -111,7 +112,11 @@ ODBC_TEST_F_MODES(NumResultColsLiveTest, MultiStatementBatchReportsFirstResultSe
         const SQLRETURN ird_rc =
             SQLGetDescField(ird, 0, SQL_DESC_COUNT, &ird_count, 0, nullptr);
         const char* target = std::getenv("ODBC_TEST_TARGET");
-        if (target && std::string(target) == "msodbcsql") {
+        bool rejected = target && std::string(target) == "msodbcsql";
+#ifndef _WIN32
+        rejected = true;
+#endif
+        if (rejected) {
             EXPECT_EQ(SQL_ERROR, ird_rc);
             EXPECT_EQ("HY007", ODBCTestUtils::GetDiagState(SQL_HANDLE_DESC, ird));
         } else {
