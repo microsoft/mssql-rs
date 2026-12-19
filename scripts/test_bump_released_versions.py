@@ -345,7 +345,7 @@ def manifests(tmp_path):
     (tmp_path / bump.PYPROJECT).write_text(
         '[build-system]\nrequires = ["maturin"]\n\n'
         '[project]\nname = "mssql-python-rs"\nversion = "0.3.0"\n'
-        'requires-python = ">=3.10"\n',
+        'requires-python = ">=3.11"\n',
         encoding="utf-8",
     )
     return tmp_path

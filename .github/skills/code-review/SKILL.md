@@ -327,6 +327,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **Does a base image upgrade still provide every prerequisite on each architecture?**
+  Build the real prerequisite layers without private credentials and run the installed tools;
+  a Dockerfile syntax check cannot catch a missing package.
+- **Which interpreter does each consumer actually launch after a language minimum changes?**
+  Trace native builds, lint, opt-in suites, and nested `PATH` changes in the published image.
+  Exercise both fresh and reused local environments: reject an old interpreter before creating
+  the environment and reject a reused environment missing a required module. Verify that installs
+  use the environment's Python even if a tool launcher is missing and another copy is on `PATH`.
 - **Non-PR tool setup can escape green PR validation.** Would reverting only the runner
   image leave tool setup broken but PR checks green? Require a wiring test that derives the
   expected tool architecture from the selected image, checks task passthrough and unchanged
