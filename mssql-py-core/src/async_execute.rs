@@ -354,6 +354,8 @@ fn step_timeout(
 
 /// Cancels instead of dropping the work at the deadline: TDS then stops a
 /// reconnect or settles the sent request with ATTENTION before returning.
+/// Work that still finishes after the deadline is reported as timed out, since
+/// its cancelled handle must not reach a later read or row.
 async fn with_operation_deadline<T>(
     deadline: tokio::time::Instant,
     cancel: &mssql_tds::core::CancelHandle,
@@ -366,11 +368,20 @@ async fn with_operation_deadline<T>(
         () = tokio::time::sleep_until(deadline) => {}
     }
     cancel.cancel();
-    work.await.map_err(|mut failure| {
-        if matches!(failure.error, Error::OperationCancelledError(_)) {
-            failure.error = operation_timeout_error();
+    match work.await {
+        Ok(_) => Err(operation_timeout_error().into()),
+        Err(mut failure) => {
+            if matches!(failure.error, Error::OperationCancelledError(_)) {
+                failure.error = operation_timeout_error();
+            }
+            Err(failure)
         }
-        failure
+    }
+}
+
+fn operation_deadline(request: &ExecuteRequest<'_>) -> Option<tokio::time::Instant> {
+    (request.shared_deadline && request.timeout != 0).then(|| {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(request.timeout.into())
     })
 }
 
@@ -380,9 +391,7 @@ async fn execute_on_client(
     claim: &ExecuteClaim,
     request: ExecuteRequest<'_>,
 ) -> Result<ExecuteOutcome, ExecuteFailure> {
-    let deadline = (request.shared_deadline && request.timeout != 0).then(|| {
-        tokio::time::Instant::now() + std::time::Duration::from_secs(request.timeout.into())
-    });
+    let deadline = operation_deadline(&request);
     // Boxed: the statement future is large and the callers run on worker stacks.
     let work = Box::pin(execute_steps(
         client,
@@ -688,6 +697,43 @@ impl Drop for ExecuteManyInterruptionGuard {
     }
 }
 
+/// Executes one executemany row and buffers every result its batch produces.
+async fn execute_row(
+    client: &mut TdsClient,
+    prepared_state: &Mutex<PreparedState>,
+    claim: &ExecuteClaim,
+    request: ExecuteRequest<'_>,
+    deadline: Option<tokio::time::Instant>,
+    results: &mut VecDeque<BufferedRowSet>,
+    total: &mut Option<i64>,
+) -> Result<(), ExecuteFailure> {
+    match execute_steps(client, prepared_state, claim, request, deadline).await? {
+        ExecuteOutcome::Rows(metadata) => {
+            results.push_back(read_buffered_row_set(client, metadata).await?);
+        }
+        ExecuteOutcome::NoRows(count) | ExecuteOutcome::TerminalNoRows(count) => {
+            accumulate_rowcount(total, count);
+        }
+    }
+    while client.has_open_batch() {
+        let next = client
+            .advance()
+            .await
+            .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
+        match next {
+            StatementResult::Rows => {
+                let metadata = client.get_metadata().clone();
+                results.push_back(read_buffered_row_set(client, metadata).await?);
+            }
+            StatementResult::NoRows { rows_affected } => {
+                accumulate_rowcount(total, rowcount_from_rows_affected(rows_affected));
+            }
+            StatementResult::End => break,
+        }
+    }
+    Ok(())
+}
+
 async fn execute_many_on_client(
     client: &mut TdsClient,
     prepared_state: &Mutex<PreparedState>,
@@ -718,60 +764,34 @@ async fn execute_many_on_client(
 
     for (row_index, (rpc_parameters, parameter_signature)) in parameter_sets.into_iter().enumerate()
     {
-        let outcome = execute_on_client(
+        let request = ExecuteRequest {
+            operation: Cow::Borrowed(&operation),
+            rpc_parameters,
+            parameter_signature,
+            use_prepare,
+            reset_cursor: row_index == 0,
+            timeout,
+            autocommit,
+            drain_previous: row_index == 0 && claim.drain_previous,
+            streaming: None,
+            shared_deadline,
+        };
+        // A row's deadline also covers buffering its results and later statements.
+        let deadline = operation_deadline(&request);
+        let row = Box::pin(execute_row(
             client,
             prepared_state,
             claim,
-            ExecuteRequest {
-                operation: Cow::Borrowed(&operation),
-                rpc_parameters,
-                parameter_signature,
-                use_prepare,
-                reset_cursor: row_index == 0,
-                timeout,
-                autocommit,
-                drain_previous: row_index == 0 && claim.drain_previous,
-                streaming: None,
-                shared_deadline,
-            },
-        )
-        .await
+            request,
+            deadline,
+            &mut results,
+            &mut total,
+        ));
+        match deadline {
+            Some(deadline) => with_operation_deadline(deadline, &claim.cancel_handle, row).await,
+            None => row.await,
+        }
         .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
-        match outcome {
-            ExecuteOutcome::Rows(metadata) => {
-                results.push_back(
-                    read_buffered_row_set(client, metadata)
-                        .await
-                        .map_err(|failure| ExecuteManyFailure { failure, row_index })?,
-                );
-            }
-            ExecuteOutcome::NoRows(count) | ExecuteOutcome::TerminalNoRows(count) => {
-                accumulate_rowcount(&mut total, count);
-            }
-        }
-
-        while client.has_open_batch() {
-            let next = client
-                .advance()
-                .await
-                .map_err(|error| ExecuteFailure::after_request(client, error, true))
-                .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
-            match next {
-                StatementResult::Rows => {
-                    let metadata = client.get_metadata().clone();
-                    results.push_back(
-                        read_buffered_row_set(client, metadata)
-                            .await
-                            .map_err(|failure| ExecuteManyFailure { failure, row_index })?,
-                    );
-                }
-                StatementResult::NoRows { rows_affected } => {
-                    let count = rowcount_from_rows_affected(rows_affected);
-                    accumulate_rowcount(&mut total, count);
-                }
-                StatementResult::End => break,
-            }
-        }
         client.take_dml_result_counts();
         yield_at_interval(
             row_index + 1,
@@ -1667,6 +1687,18 @@ def rows(snapshot):
         .unwrap_err();
         assert!(matches!(failure.error, Error::TimeoutError(_)));
         assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+
+        // Work that completes after the deadline is still a timeout.
+        let cancel = CancelHandle::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let token = cancel.child_token();
+        let failure = super::with_operation_deadline(deadline, &cancel, async move {
+            token.cancelled().await;
+            Ok(())
+        })
+        .await
+        .expect_err("late success must not be published");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
 
         // Other failures, and work finishing first, are left untouched.
         let cancel = CancelHandle::new();

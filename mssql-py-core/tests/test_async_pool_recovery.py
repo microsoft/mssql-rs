@@ -672,3 +672,71 @@ def test_live_open_transaction_is_not_recovered(sql_context):
             await admin.close()
 
     asyncio.run(run())
+
+
+# SQL Server buffers small results; this sends the first one before the delayed tail.
+FLUSH = "RAISERROR('', 0, 1) WITH NOWAIT; "
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["execute", "executemany"])
+def test_live_unread_batch_drain_stays_within_the_next_operation_timeout(
+    sql_context, operation
+):
+    """A retained batch whose tail outlasts the next statement's timeout."""
+
+    async def run():
+        async with pool() as manager:
+            connection = await connect(sql_context, manager)
+            try:
+                connection.timeout = 2
+                cursor = connection.cursor()
+                await cursor.execute(
+                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:10'; SELECT 2",
+                    use_prepare=False,
+                )
+                assert await cursor.fetchone() == (1,)
+                started = time.monotonic()
+                # The drain keeps the cursor's fixed timeout, so it ends by the new deadline.
+                with pytest.raises(core.OperationalError, match="(?i)time"):
+                    if operation == "execute":
+                        await cursor.execute("SELECT 3", use_prepare=False)
+                    else:
+                        await cursor.executemany("SELECT ?", [(3,)], use_prepare=False)
+                elapsed = time.monotonic() - started
+                assert elapsed < 3, elapsed
+            finally:
+                await connection.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_live_executemany_row_deadline_covers_its_buffered_result_tail(sql_context):
+    async def run():
+        async with pool() as manager:
+            connection = await connect(sql_context, manager)
+            try:
+                connection.timeout = 2
+                cursor = connection.cursor()
+                # Draining this tail spends about 0.8 s of the next row's budget.
+                await cursor.execute(
+                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:00.800'; SELECT 2",
+                    use_prepare=False,
+                )
+                assert await cursor.fetchone() == (1,)
+                started = time.monotonic()
+                # The row's first result arrives at once; its tail lands after its deadline,
+                # though within the rounded-up budget TDS was given.
+                with pytest.raises(core.OperationalError, match="(?i)time"):
+                    await cursor.executemany(
+                        "SELECT ?; " + FLUSH + "WAITFOR DELAY '00:00:01.600'; SELECT 2",
+                        [(3,)],
+                        use_prepare=False,
+                    )
+                elapsed = time.monotonic() - started
+                assert elapsed < 2.4, elapsed
+            finally:
+                await connection.close()
+
+    asyncio.run(run())
