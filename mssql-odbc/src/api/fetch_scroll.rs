@@ -1271,8 +1271,17 @@ fn fill_rowset(
         let mut outcome = RowOutcome::Success;
         let mut columns_read = 0usize;
         if can_write_complete_rows {
-            let mut writer =
+            let row_start = mssql_tds::diag_counters::tsc();
+            {
+                use mssql_tds::diag_counters as diag;
+                let cpu = diag::current_cpu();
+                if diag::CPU_LAST.swap(cpu, std::sync::atomic::Ordering::Relaxed) != cpu {
+                    diag::CPU_SWITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let mut bound_writer =
                 BoundRowWriter::new(bindings, rows_filled as usize, bind_offset, text_output);
+            let mut writer = mssql_tds::diag_counters::TimedWriter(&mut bound_writer);
             let result = match client.try_next_buffered_row_into(&mut writer) {
                 Ok(BufferedRowPoll::Complete) => Ok(()),
                 Ok(BufferedRowPoll::Partial) => {
@@ -1298,12 +1307,21 @@ fn fill_rowset(
                 }
                 Err(error) => Err(error),
             };
+            drop(writer);
+            {
+                use mssql_tds::diag_counters as diag;
+                diag::ROW_TSC.fetch_add(
+                    diag::tsc().wrapping_sub(row_start),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                diag::ROW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Err(error) = result {
                 fetch_error = Some(error);
                 outcome = outcome.merge(RowOutcome::Error(RowIssue::Restricted));
             } else {
-                columns_read = writer.last_column_read;
-                outcome = outcome.merge(writer.outcome);
+                columns_read = bound_writer.last_column_read;
+                outcome = outcome.merge(bound_writer.outcome);
             }
         } else if can_buffer_get_data_row {
             let mut writer = BufferedGetDataRow::empty(&mut reusable_get_data_row, column_count);

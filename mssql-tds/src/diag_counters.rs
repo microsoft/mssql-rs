@@ -207,8 +207,15 @@ pub fn op_boundary() {
     let (dc, dn) = (cycles - state.fetch_cycles, calls - state.fetch_calls);
     if dn > 0 {
         let line = format!(
-            "op={} fetch_cyc={dc} fetch_calls={dn} rbuf={:x} enc={:x} plain={:x} binds={}\n",
+            "op={} fetch_cyc={dc} fetch_calls={dn} wr_tsc={} wr_calls={} row_tsc={} rows={} cpu={} cpu_switches={} sp={:x} rbuf={:x} enc={:x} plain={:x} binds={}\n",
             state.index,
+            WR_TSC.swap(0, Relaxed),
+            WR_CALLS.swap(0, Relaxed),
+            ROW_TSC.swap(0, Relaxed),
+            ROW_CALLS.swap(0, Relaxed),
+            current_cpu(),
+            CPU_SWITCHES.swap(0, Relaxed),
+            &state as *const _ as u64,
             READ_BUF_PTR.load(Relaxed),
             TLS_ENC_PTR.load(Relaxed),
             TLS_PLAIN_PTR.load(Relaxed),
@@ -226,9 +233,109 @@ pub fn op_boundary() {
 pub fn flush_op_log() {
     op_boundary();
     let Ok(dir) = std::env::var("S2_ADDR_DIR") else {
+        if let Ok(state) = OP_STATE.lock() {
+            for line in state.log.lines() {
+                eprintln!("S2OP {line}");
+            }
+        }
         return;
     };
     let Ok(state) = OP_STATE.lock() else { return };
     let path = std::path::Path::new(&dir).join(format!("addr-{}.txt", std::process::id()));
     let _ = std::fs::write(path, &state.log);
+}
+
+pub static WR_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static WR_TSC: AtomicU64 = AtomicU64::new(0);
+pub static ROW_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static ROW_TSC: AtomicU64 = AtomicU64::new(0);
+pub static CPU_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static CPU_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub fn tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: rdtsc has no preconditions on x86_64.
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+pub fn current_cpu() -> u64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcessorNumber() -> u32;
+        }
+        // SAFETY: no arguments, no preconditions.
+        u64::from(unsafe { GetCurrentProcessorNumber() })
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+/// Times every decode-sink call, so fetch time splits into TDS parsing and
+/// the consumer's conversion and stores.
+pub struct TimedWriter<'w, W: crate::datatypes::row_writer::RowWriter + ?Sized>(pub &'w mut W);
+
+macro_rules! timed {
+    ($self:ident, $call:expr) => {{
+        let start = tsc();
+        let result = $call;
+        WR_TSC.fetch_add(tsc().wrapping_sub(start), Relaxed);
+        WR_CALLS.fetch_add(1, Relaxed);
+        result
+    }};
+}
+
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $name(&mut self, $($arg: $ty),*) { timed!(self, self.0.$name($($arg),*)) })*
+    };
+}
+
+impl<W: crate::datatypes::row_writer::RowWriter + ?Sized> crate::datatypes::row_writer::RowWriter
+    for TimedWriter<'_, W>
+{
+    forward! {
+        write_null(col: usize);
+        write_bool(col: usize, val: bool);
+        write_u8(col: usize, val: u8);
+        write_i16(col: usize, val: i16);
+        write_i32(col: usize, val: i32);
+        write_i64(col: usize, val: i64);
+        write_f32(col: usize, val: f32);
+        write_f64(col: usize, val: f64);
+        write_string(col: usize, bytes: std::borrow::Cow<'_, [u8]>, encoding_type: crate::datatypes::sql_string::EncodingType);
+        write_bytes(col: usize, bytes: std::borrow::Cow<'_, [u8]>);
+        write_decimal(col: usize, val: crate::datatypes::decoder::DecimalParts);
+        write_numeric(col: usize, val: crate::datatypes::decoder::DecimalParts);
+        write_date(col: usize, val: crate::datatypes::column_values::SqlDate);
+        write_time(col: usize, val: crate::datatypes::column_values::SqlTime);
+        write_datetime(col: usize, val: crate::datatypes::column_values::SqlDateTime);
+        write_smalldatetime(col: usize, val: crate::datatypes::column_values::SqlSmallDateTime);
+        write_datetime2(col: usize, val: crate::datatypes::column_values::SqlDateTime2);
+        write_datetimeoffset(col: usize, val: crate::datatypes::column_values::SqlDateTimeOffset);
+        write_money(col: usize, val: crate::datatypes::column_values::SqlMoney);
+        write_smallmoney(col: usize, val: crate::datatypes::column_values::SqlSmallMoney);
+        write_uuid(col: usize, val: uuid::Uuid);
+        write_xml(col: usize, val: crate::datatypes::column_values::SqlXml);
+        write_json(col: usize, val: crate::datatypes::sql_json::SqlJson);
+        write_vector(col: usize, val: crate::datatypes::sql_vector::SqlVector);
+        write_variant_base_type(col: usize, base: crate::datatypes::sqldatatypes::TdsDataType);
+        end_row();
+        commit_value(col: usize, complete: bool);
+    }
+
+    fn value_destination<'a>(
+        &'a mut self,
+        col: usize,
+        kind: crate::datatypes::row_writer::ValueKind<'_>,
+        length: usize,
+    ) -> Option<&'a mut [std::mem::MaybeUninit<u8>]> {
+        self.0.value_destination(col, kind, length)
+    }
 }
