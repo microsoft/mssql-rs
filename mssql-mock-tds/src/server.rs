@@ -2215,9 +2215,9 @@ async fn handle_connection(
             // Extract the complete packet
             let packet_data = buffer.split_to(header.length as usize);
 
-            if !prelogin_body.is_empty() && header.packet_type != PacketType::PreLogin {
+            if !prelogin_handled && header.packet_type != PacketType::PreLogin {
                 return Err(ProtocolError::Protocol(format!(
-                    "Expected PreLogin continuation, got {:?} (MS-TDS 2.2.1.7)",
+                    "Expected PreLogin before {:?} (MS-TDS 2.2.1.7 / 3.3.5.1)",
                     header.packet_type
                 )));
             }
@@ -3997,6 +3997,15 @@ mod tests {
                 .concat(),
                 false,
             ),
+            (
+                "plain empty non-EOM PreLogin followed by Login7",
+                [
+                    packet(PacketType::PreLogin, 0x00, &[]),
+                    packet(PacketType::Login7, 0x01, &[0u8; 94]),
+                ]
+                .concat(),
+                false,
+            ),
         ] {
             let mut client = TcpStream::connect(addr).await.unwrap();
             if !wire.is_empty() {
@@ -4187,6 +4196,15 @@ mod tests {
                 .concat(),
                 false,
             ),
+            (
+                "strict empty non-EOM PreLogin followed by Login7",
+                [
+                    packet(PacketType::PreLogin, 0x00, &[]),
+                    packet(PacketType::Login7, 0x01, &[0u8; 94]),
+                ]
+                .concat(),
+                false,
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let local = listener.local_addr().unwrap();
@@ -4279,6 +4297,18 @@ mod tests {
             (
                 "legacy empty non-EOM PreLogin continuation EOF",
                 packet(PacketType::PreLogin, 0x00, &[]),
+            ),
+            (
+                "legacy empty non-EOM PreLogin followed by Login7",
+                [
+                    packet(PacketType::PreLogin, 0x00, &[]),
+                    packet(PacketType::Login7, 0x01, &[0u8; 94]),
+                ]
+                .concat(),
+            ),
+            (
+                "legacy direct Login7 without PreLogin",
+                packet(PacketType::Login7, 0x01, &[0u8; 94]),
             ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
