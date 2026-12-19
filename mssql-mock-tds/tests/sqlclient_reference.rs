@@ -2,18 +2,20 @@
 // Licensed under the MIT License.
 
 //! Microsoft.Data.SqlClient, an independent TDS and MC-SMP implementation, reads
-//! the mock's plain, typed, error and MARS responses through `tests/sqlclient`,
-//! unencrypted and over TLS. The client forces SqlClient's managed networking, so
-//! every OS runs the same client code. Needs the .NET 10 SDK and NuGet access,
-//! and the TLS run the mock's test certificates
-//! (`scripts/generate_mock_tds_server_certs.sh`, or `.ps1` on Windows):
+//! the mock's plain, typed, error, parameterized/prepared RPC, and MARS
+//! responses through `tests/sqlclient`, unencrypted and over TLS. The client
+//! forces SqlClient's managed networking, so every OS runs the same client code.
+//! Needs the .NET 10 SDK and NuGet access, and the TLS run the mock's test
+//! certificates (`scripts/generate_mock_tds_server_certs.sh`, or `.ps1` on
+//! Windows):
 //! `cargo nextest run -p mssql-mock-tds --test sqlclient_reference --run-ignored only`.
 
 use std::process::Output;
 use std::time::Duration;
 
 use mssql_mock_tds::{
-    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType, TerminalError,
+    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, RpcProcCall, SP_EXECUTE,
+    SP_EXECUTESQL, SP_PREPARE, SP_PREPEXEC, SP_UNPREPARE, SqlDataType, TerminalError,
 };
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -173,6 +175,9 @@ async fn check_reference_run(server: MockTdsServer, tls: bool) {
         registry.register("SELECT A", ints(&[11, 12]));
         registry.register(long_batch(), ints(&[11, 12]));
         registry.register("SELECT B", ints(&[21, 22]));
+        registry.register("SELECT PARAM", ints(&[31, 32]));
+        registry.register("SELECT PREP", ints(&[41, 42]));
+        registry.register("SELECT PREP2", ints(&[51, 52]));
         registry.register("SELECT TYPES", types());
         registry.register(
             "SELECT ERR",
@@ -206,8 +211,14 @@ async fn check_reference_run(server: MockTdsServer, tls: bool) {
              | 0,32767,1,'',NULL,7,0x,''",
             "error: 50001 16 1 1 mock failure \u{e9}\u{1f600}",
             "after error: [v:int] 21 | 22",
+            "param: [v:int] 31 | 32",
+            "prepared: [v:int] 41 | 42 ; [v:int] 41 | 42 ; [v:int] 51 | 52 ; [v:int] 51 | 52",
+            "sp_prepare: handle=3 exec=[v:int] 41 | 42 after_unprepare=[]",
             "mars: A=11 B=21 A=12 B=22",
             "mars long: [v:int] 11 | 12",
+            "mars param: [v:int] 31 | 32",
+            "mars prepared: [v:int] 41 | 42 ; [v:int] 41 | 42 ; [v:int] 51 | 52 ; [v:int] 51 | 52",
+            "mars sp_prepare: handle=3 exec=[v:int] 41 | 42 after_unprepare=[]",
         ]
     );
 
@@ -245,11 +256,13 @@ async fn check_reference_run(server: MockTdsServer, tls: bool) {
         "all connections must have released their transport"
     );
     let server_name = format!("tcp:127.0.0.1,{port}");
-    // MS-TDS 2.2.5.3.2: autocommit descriptors. Under MARS SqlClient sends its
-    // count of open results (TdsParser.WriteMarsHeaderData), so 2 for reader B,
-    // and 1 for the long batch, sent once both readers are closed.
-    let mars_headers = vec![(0, 1), (0, 2), (0, 1)];
-    for (&id, headers) in ids.iter().zip([vec![(0, 1); 4], mars_headers]) {
+    // MS-TDS 2.2.5.3.2: autocommit descriptors. Plain runs 4 SQL batches + 9 RPCs;
+    // under MARS SqlClient sends its count of open results (TdsParser.WriteMarsHeaderData),
+    // so 2 for reader B, 1 for the long batch once both readers close, then 1 for each
+    // sequential RPC (sp_executesql, sp_prepexec/sp_execute, sp_prepare/sp_execute/sp_unprepare).
+    let mut mars_headers = vec![(0, 1), (0, 2), (0, 1)];
+    mars_headers.extend(std::iter::repeat_n((0, 1), 9));
+    for (&id, headers) in ids.iter().zip([vec![(0, 1); 13], mars_headers]) {
         let info = store.get(id).unwrap();
         assert_eq!(
             info.received_server_name.as_deref(),
@@ -265,6 +278,60 @@ async fn check_reference_run(server: MockTdsServer, tls: bool) {
     // SqlClient opens a default MARS session (SID 0) after login, then a pooled
     // session per open reader (TdsParser.EnableMars and GetSession).
     assert_eq!(mars.opened_sids, [0, 1, 2]);
+    // Verify the full parameterized and prepared RPC lifecycle on the wire:
+    // sp_executesql, cmd.Prepare() -> sp_prepexec(-1) -> sp_execute(1) ->
+    // re-prepare sp_prepexec(1) -> sp_execute(2), and explicit
+    // sp_prepare(None) -> sp_execute(3) -> sp_unprepare(3) -> sp_execute(3).
+    assert!(
+        mars.rpc_calls
+            .iter()
+            .all(|(sid, _)| *sid != 0 && mars.opened_sids.contains(sid)),
+        "expected every RPC on an opened non-default MARS session: {:?}",
+        mars.rpc_calls
+    );
+    let mars_rpc_sequence: Vec<RpcProcCall> =
+        mars.rpc_calls.iter().map(|&(_, call)| call).collect();
+    assert_eq!(
+        mars_rpc_sequence,
+        [
+            RpcProcCall {
+                proc_id: SP_EXECUTESQL,
+                first_int: None,
+            },
+            RpcProcCall {
+                proc_id: SP_PREPEXEC,
+                first_int: Some(-1),
+            },
+            RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(1),
+            },
+            RpcProcCall {
+                proc_id: SP_PREPEXEC,
+                first_int: Some(1),
+            },
+            RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(2),
+            },
+            RpcProcCall {
+                proc_id: SP_PREPARE,
+                first_int: None,
+            },
+            RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(3),
+            },
+            RpcProcCall {
+                proc_id: SP_UNPREPARE,
+                first_int: Some(3),
+            },
+            RpcProcCall {
+                proc_id: SP_EXECUTE,
+                first_int: Some(3),
+            },
+        ]
+    );
     // A production client fills every packet that does not end its request to
     // the 4096 bytes the mock negotiates (MS-TDS 2.2.3.1.3), so the mock
     // records no violation of it, or of anything else.

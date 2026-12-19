@@ -336,9 +336,10 @@ No live SQL Server is needed for the mock-server tests.
 
 `tests/sqlclient_reference.rs` also runs an independent client,
 [Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
-through plain, typed, error, and MARS scenarios, once unencrypted and once over
-TLS. It forces SqlClient's managed networking, so every OS runs the same client
-code. The tests need the
+through plain, typed, error, parameterized/prepared RPC (`sp_executesql`,
+`sp_prepexec`, `sp_prepare`, `sp_execute`, `sp_unprepare`), and MARS scenarios,
+once unencrypted and once over TLS. It forces SqlClient's managed networking, so
+every OS runs the same client code. The tests need the
 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
 access, and the TLS run also needs the test certificates, so they are ignored
 by default; CI runs them on Linux x64 pull requests:
@@ -353,7 +354,7 @@ cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ig
 | `smp` | The server-side MC-SMP (MARS) engine, `SmpMockConfig` fault injection, and per-connection SMP telemetry |
 | `protocol` | TDS packets and token encoding/decoding |
 | `query_response` | Typed fixtures, query registry, and injection controls |
-| `prepared` | Prepared statements by handle: `sp_prepexec`, `sp_execute`, and `sp_unprepare` |
+| `prepared` | Prepared statements and system RPC dispatch: `sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare` |
 | `tls_helper`, `tds_tls_wrapper` | Certificate loading and TDS-wrapped TLS |
 
 ## Future enhancements

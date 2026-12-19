@@ -301,6 +301,14 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) and
   [`mssql-mock-tds-py/README.md`](../../mssql-mock-tds-py/README.md) in step with public modules,
   methods, getters, and supported behavior, using absolute links.
+- **Keep independent reference-client suites aligned with every supported mock dispatch surface.**
+  When adding or rewiring a mock wire-protocol request or response surface (such as parameterized
+  and prepared RPC execution, handle allocation/reuse/release, or transaction managers) that an
+  independent reference driver (`tests/sqlclient_reference.rs`) can drive, ask whether the
+  reference client still holds request kind constant at plain `SQL_BATCH` queries instead of
+  exercising the new dispatch surface, and add end-to-end reference scenarios across both non-MARS
+  and MARS (plaintext and TLS) asserting both client-visible results and server-recorded wire
+  telemetry (`rpc_calls`, headers, and empty `protocol_violations`).
 
 ## Validation
 
