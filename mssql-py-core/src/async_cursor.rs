@@ -121,6 +121,8 @@ impl CursorCleanup {
             if let Err(error) = &result {
                 client.observe_error(error);
             }
+            let auth = client.finish_auth();
+            let result = result.and(auth);
             let has_open_batch = client.has_open_batch();
             let info_messages = if result.is_err() {
                 client.take_info_messages()

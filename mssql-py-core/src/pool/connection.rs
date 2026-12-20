@@ -264,6 +264,15 @@ impl OpenedConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_recovery_for_test(
+        client: TdsClient,
+        auth: AuthMetadata,
+        recovery: RecoveryAuth,
+    ) -> Self {
+        Self::with_recovery(client, auth, recovery)
+    }
+
     pub(super) fn recovery_auth(&self) -> Option<&RecoveryAuth> {
         self.recovery.as_ref()
     }

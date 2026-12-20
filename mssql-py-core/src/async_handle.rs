@@ -10,6 +10,7 @@ use std::time::Duration;
 use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::{Error, TimeoutErrorType};
+use mssql_tds::security::SecurityError;
 use pyo3::prelude::*;
 use tokio::sync::{Mutex, MutexGuard, watch};
 use tokio::time::{Instant, timeout_at};
@@ -147,6 +148,35 @@ pub(crate) struct OperationAccess<'a> {
 impl OperationAccess<'_> {
     pub(crate) fn is_pooled(&self) -> bool {
         matches!(self.handle.as_ref(), Some(ConnHandle::Pooled(_)))
+    }
+
+    /// Ends the operation's credential scope before its result is published.
+    /// A binding or metadata failure retires the connection and must replace a
+    /// successful result; an expiring recovery token only forbids reuse. Drop
+    /// still settles a scope left unfinished by an interrupted operation.
+    pub(crate) fn finish_auth(&mut self) -> Result<(), Error> {
+        let (Some(ConnHandle::Pooled(lease)), Some(auth)) =
+            (self.handle.as_mut(), self.auth.take())
+        else {
+            return Ok(());
+        };
+        match lease.complete_auth(auth) {
+            AuthCompletion::Clean => Ok(()),
+            AuthCompletion::Ineligible => {
+                self.state.mark_for_discard();
+                Ok(())
+            }
+            AuthCompletion::Failed(error) => {
+                tracing::debug!(%error, "pooled operation credential scope failed");
+                lease.mark_discard();
+                lease.client_mut().mark_connection_dead();
+                self.state.mark_broken();
+                Err(Error::Security(SecurityError::AuthenticationDenied(
+                    "Pooled Entra credential binding or expiry check failed; connection discarded"
+                        .into(),
+                )))
+            }
+        }
     }
 
     /// A pooled session whose recovery failed or was refused, for example inside

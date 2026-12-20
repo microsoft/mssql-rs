@@ -9,6 +9,7 @@ Live cases need a SQL Server login that may KILL its own sessions.
 """
 
 import asyncio
+import contextlib
 import time
 import warnings
 from types import SimpleNamespace
@@ -206,6 +207,24 @@ def test_borrowed_session_recovers_after_idle_disconnect(server, context, count,
             await cursor.close()
             await connection.close()
             assert server.connection_count() == 2
+
+    asyncio.run(run())
+
+
+def test_omitted_retry_settings_recover_with_the_defaults(server, context):
+    async def run():
+        options = dict(context)
+        options.pop("connect_retry_interval")
+        async with pool() as manager:
+            connection = await connect(options, manager)
+            await drop_idle_session(server, connection)
+            cursor = connection.cursor()
+            await cursor.execute("SELECT 1", use_prepare=False)
+            assert await cursor.fetchone() == (1,)
+            await cursor.close()
+            await connection.close()
+        assert recovery_logins(server) == 1
+        assert server.connection_count() == 2
 
     asyncio.run(run())
 
@@ -670,11 +689,12 @@ def test_service_principal_recovery_cleanup_is_joined_by_pool_shutdown(
 ):
     async def run():
         manager = pool()
+        # Created before any await so the cleanup below never depends on setup.
+        closing = asyncio.Event()
+        release = asyncio.Event()
         try:
             connection = await principal_connect(principal_context, manager)
             await drop_idle_session(server, connection)
-            closing = asyncio.Event()
-            release = asyncio.Event()
 
             async def slow_close(instance):
                 if len(credentials.instances) > 1:
@@ -827,6 +847,14 @@ def test_live_killed_borrowed_session_recovers_with_a_new_session(sql_context):
     asyncio.run(run())
 
 
+async def wait_for_committed_row(admin, table, timeout=10):
+    deadline = time.monotonic() + timeout
+    # READPAST skips the uncommitted row instead of waiting on its lock.
+    while await scalar(admin, f"SELECT COUNT(*) FROM {table} WITH (READPAST)") != 1:
+        assert time.monotonic() < deadline, "the INSERT did not commit before the deadline"
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.integration
 def test_live_session_lost_mid_execute_is_not_replayed(sql_context):
     async def run():
@@ -846,7 +874,15 @@ def test_live_session_lost_mid_execute_is_not_replayed(sql_context):
                         use_prepare=False,
                     )
                 )
-                await asyncio.sleep(1)
+                # KILL only once the INSERT has committed, so the count below
+                # tells replay apart from a statement that never ran.
+                try:
+                    await wait_for_committed_row(admin, table)
+                except BaseException:
+                    pending.cancel()
+                    with contextlib.suppress(BaseException):
+                        await pending
+                    raise
                 await kill(admin, spid(identity))
                 with pytest.raises(core.DatabaseError):
                     await asyncio.wait_for(pending, 10)
@@ -955,6 +991,40 @@ def test_live_executemany_row_deadline_covers_its_buffered_result_tail(sql_conte
                     )
                 elapsed = time.monotonic() - started
                 assert elapsed < 2.4, elapsed
+            finally:
+                await connection.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_live_cursor_keeps_its_creation_timeout_across_executions(sql_context):
+    """A cursor cannot pair an untimed retained batch with a timed execute."""
+
+    async def run():
+        async with pool() as manager:
+            connection = await connect(sql_context, manager)
+            try:
+                cursor = connection.cursor()
+                assert cursor.timeout == 0
+                await cursor.execute(
+                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:03'; SELECT 2",
+                    use_prepare=False,
+                )
+                assert await cursor.fetchone() == (1,)
+                connection.timeout = 1
+                assert cursor.timeout == 0
+                with pytest.raises(AttributeError):
+                    cursor.timeout = 1
+                started = time.monotonic()
+                # Still untimed: the drain waits out the tail instead of timing out.
+                await cursor.execute("SELECT 3", use_prepare=False)
+                assert await cursor.fetchone() == (3,)
+                assert time.monotonic() - started >= 2
+                await cursor.close()
+                later = connection.cursor()
+                assert later.timeout == 1
+                await later.close()
             finally:
                 await connection.close()
 

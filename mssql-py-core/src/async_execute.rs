@@ -354,21 +354,29 @@ fn step_timeout(
 
 /// Cancels instead of dropping the work at the deadline: TDS then stops a
 /// reconnect or settles the sent request with ATTENTION before returning.
-/// Work that still finishes after the deadline is reported as timed out, since
-/// its cancelled handle must not reach a later read or row.
+/// Work that finishes after the deadline, including work found ready only
+/// when a delayed worker resumes past it, is reported as timed out; a
+/// cancelled handle must not reach a later read or row.
 async fn with_operation_deadline<T>(
     deadline: tokio::time::Instant,
     cancel: &mssql_tds::core::CancelHandle,
     work: impl Future<Output = Result<T, ExecuteFailure>>,
 ) -> Result<T, ExecuteFailure> {
     tokio::pin!(work);
-    tokio::select! {
+    let ready = tokio::select! {
         biased;
-        result = &mut work => return result,
-        () = tokio::time::sleep_until(deadline) => {}
-    }
-    cancel.cancel();
-    match work.await {
+        result = &mut work => Some(result),
+        () = tokio::time::sleep_until(deadline) => None,
+    };
+    let result = match ready {
+        Some(result) if tokio::time::Instant::now() < deadline => return result,
+        Some(result) => result,
+        None => {
+            cancel.cancel();
+            work.await
+        }
+    };
+    match result {
         Ok(_) => Err(operation_timeout_error().into()),
         Err(mut failure) => {
             if matches!(failure.error, Error::OperationCancelledError(_)) {
@@ -1068,9 +1076,15 @@ pub(crate) fn execute<'py>(
                     map_claim_error(error)
                 })?;
             request.shared_deadline = client.is_pooled();
-            let result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
+            let mut result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
             if let Err(failure) = &result {
                 client.observe_error(&failure.error);
+            }
+            // A failed credential check must not publish completed work.
+            if let Err(error) = client.finish_auth()
+                && result.is_ok()
+            {
+                result = Err(ExecuteFailure::broken(error));
             }
             let info_messages = if matches!(
                 result,
@@ -1317,10 +1331,19 @@ pub(crate) fn executemany<'py>(
                         map_claim_error(error)
                     })?;
                 request.shared_deadline = client.is_pooled();
-                let result =
+                let mut result =
                     execute_many_on_client(&mut client, &prepared_state, &claim, request).await;
                 if let Err(failure) = &result {
                     client.observe_error(&failure.failure.error);
+                }
+                // A failed credential check must not publish completed rows.
+                if let Err(error) = client.finish_auth()
+                    && result.is_ok()
+                {
+                    result = Err(ExecuteManyFailure {
+                        failure: ExecuteFailure::broken(error),
+                        row_index: batch_count.saturating_sub(1),
+                    });
                 }
                 let info_messages = if result.is_err() {
                     client.take_info_messages()
@@ -1698,6 +1721,21 @@ def rows(snapshot):
         })
         .await
         .expect_err("late success must not be published");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+
+        // A worker resuming past the deadline cannot publish work it finds ready.
+        let cancel = CancelHandle::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let failure = super::with_operation_deadline(deadline, &cancel, async { Ok(5) })
+            .await
+            .expect_err("ready work past the deadline must not be published");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        let failure = super::with_operation_deadline(deadline, &cancel, async {
+            Err::<(), _>(Error::OperationCancelledError("cancelled".into()).into())
+        })
+        .await
+        .expect_err("cancelled work stays a failure");
         assert!(matches!(failure.error, Error::TimeoutError(_)));
 
         // Other failures, and work finishing first, are left untouched.
