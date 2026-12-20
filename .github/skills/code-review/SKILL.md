@@ -584,7 +584,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   total time stays within budget with a timeout error while in-budget rows succeed, plus
   a charge-source × carrying-path (e.g., session kind) × clock-start (before wait, after
   wait, none) matrix asserting the request ends at the one deadline and failing under a
-  double-charge mutant. For retry loops, check that a
+  double-charge mutant. For shared `&mut budget` frame/operation caps split across direct-queued
+  and inline-dispatched paths, ask whether removing the direct charge or dropping the
+  no-double-charge flag still passes every test; require exact post-call remaining-budget
+  assertions on both paths (including `budget = 1` yielding with self-wake on a second queued item)
+  and independent falsification of both mutants. For retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.

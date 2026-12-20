@@ -117,7 +117,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   charged by every consumer and never reset per call or per inner state-machine arm — including
   teardown fan-out and partial-I/O (`Ok(small)` / `Interrupted`) loops inside a budgeted poll
   driver (hoist operation counters outside the outer loop so consecutive frames/batches in one
-  poll share the cap). Test with a delay injected at each wait before the response, waits inside
+  poll share the cap). When a shared `&mut budget` is charged on either a direct-queued path or an
+  inline-dispatched path (using a flag to avoid double charging), assert the exact post-call
+  remaining budget on *both* paths — including exhausting `budget = 1` across two queued items to
+  verify `Pending` + self-wake — and falsify both missing-charge and double-charge mutants
+  independently. Test with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
