@@ -119,8 +119,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   driver (hoist operation counters outside the outer loop so consecutive frames/batches in one
   poll share the cap). When a shared `&mut budget` is charged on either a direct-queued path or an
   inline-dispatched path (using a flag to avoid double charging), assert the exact post-call
-  remaining budget on *both* paths — including exhausting `budget = 1` across two queued items to
-  verify `Pending` + self-wake — and falsify both missing-charge and double-charge mutants
+  remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
+  hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
+  self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
   independently. Test with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting

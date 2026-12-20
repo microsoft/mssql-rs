@@ -6005,29 +6005,50 @@ async fn poll_recv_data_with_budget_charges_queued_payloads_once_and_does_not_do
     let session = mux.open_session().unwrap();
     let _ = read_smp_frame(&mut server_io).await; // SYN
 
-    // Leg 1 — eager mode (driver dispatches): queue two non-empty DATA frames,
-    // pop the first with budget = 1 (budget drops to 0), then poll again with
-    // budget = 0 (Pending + exactly one self-wake, second frame still queued).
+    // Leg 1 — eager mode (driver dispatches): queue three non-empty DATA frames,
+    // pop the first starting from budget = 2 (must leave budget == 1, catching
+    // both missing charges and saturating overcharges), pop the second with the
+    // remaining budget = 1 (drops to 0), then poll again at budget = 0 (Pending
+    // + exactly one self-wake, third frame still queued).
     write_smp_frame(&mut server_io, SmpHeader::data(0, 3, 1, 4).unwrap(), b"one").await;
     write_smp_frame(&mut server_io, SmpHeader::data(0, 3, 2, 4).unwrap(), b"two").await;
-    wait_queued(&session, 2).await;
+    write_smp_frame(
+        &mut server_io,
+        SmpHeader::data(0, 5, 3, 4).unwrap(),
+        b"three",
+    )
+    .await;
+    wait_queued(&session, 3).await;
 
     let wakes = Arc::new(WakeCount::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut budget = 1usize;
+    let mut budget = 2usize;
     match session.poll_recv_data_with_budget(&mut cx, true, &mut budget) {
         Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"one"),
         other => panic!("expected first queued payload, got {other:?}"),
     }
-    assert_eq!(budget, 0, "taking a queued payload must consume 1 budget");
+    assert_eq!(
+        budget, 1,
+        "taking a queued payload from budget = 2 must leave exactly 1 (no missing or overcharge)"
+    );
+    assert_eq!(wakes.count(), 0);
+
+    match session.poll_recv_data_with_budget(&mut cx, true, &mut budget) {
+        Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"two"),
+        other => panic!("expected second queued payload, got {other:?}"),
+    }
+    assert_eq!(
+        budget, 0,
+        "taking a second queued payload must exhaust budget to 0"
+    );
     assert_eq!(wakes.count(), 0);
 
     assert!(
         session
             .poll_recv_data_with_budget(&mut cx, true, &mut budget)
             .is_pending(),
-        "zero budget must yield instead of popping the second queued payload"
+        "zero budget must yield instead of popping the third queued payload"
     );
     assert_eq!(budget, 0);
     assert_eq!(
@@ -6037,12 +6058,12 @@ async fn poll_recv_data_with_budget_charges_queued_payloads_once_and_does_not_do
     );
     assert_eq!(session.recv_queue_len(), 1);
 
-    budget = 1;
+    budget = 2;
     match session.poll_recv_data_with_budget(&mut cx, true, &mut budget) {
-        Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"two"),
-        other => panic!("expected second queued payload, got {other:?}"),
+        Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"three"),
+        other => panic!("expected third queued payload, got {other:?}"),
     }
-    assert_eq!(budget, 0);
+    assert_eq!(budget, 1);
     assert_eq!(wakes.count(), 1);
 
     // Drain the delayed ACK emitted after consuming 2 packets.
@@ -6054,7 +6075,7 @@ async fn poll_recv_data_with_budget_charges_queued_payloads_once_and_does_not_do
     session.set_streaming(true);
     write_smp_frame(
         &mut server_io,
-        SmpHeader::data(0, 6, 3, 4).unwrap(),
+        SmpHeader::data(0, 6, 4, 4).unwrap(),
         b"inline",
     )
     .await;
@@ -6080,11 +6101,26 @@ async fn poll_recv_data_with_budget_charges_queued_payloads_once_and_does_not_do
     );
     assert_eq!(wakes.count(), 0);
 
-    // Boundary leg: demand mode with budget = 1 returns the inline payload with
-    // budget = 0 rather than failing on a second charge.
+    // Non-saturating inline leg (`budget = 2 -> 1`) and boundary leg (`budget = 1 -> 0`).
     write_smp_frame(
         &mut server_io,
-        SmpHeader::data(0, 4, 4, 4).unwrap(),
+        SmpHeader::data(0, 7, 5, 4).unwrap(),
+        b"inline2",
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert_eq!(session.recv_queue_len(), 0);
+    let mut budget = 2usize;
+    match session.poll_recv_data_with_budget(&mut cx, true, &mut budget) {
+        Poll::Ready(Ok(Some(payload))) => assert_eq!(payload.as_ref(), b"inline2"),
+        other => panic!("expected second inline payload, got {other:?}"),
+    }
+    assert_eq!(budget, 1);
+    assert_eq!(wakes.count(), 0);
+
+    write_smp_frame(
+        &mut server_io,
+        SmpHeader::data(0, 4, 6, 4).unwrap(),
         b"edge",
     )
     .await;
