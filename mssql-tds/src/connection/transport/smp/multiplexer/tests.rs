@@ -4693,51 +4693,102 @@ async fn phase_two_deadline_wait_covers_success_early_io_error_and_dropped_drive
         other => panic!("expected Error::Io(BrokenPipe), got {other:?}"),
     }
 
-    // 3. Driver runtime shutdown dropping a pending write's oneshot reports dead_error.
+    // 3. Driver runtime shutdown while a queued send is parked in Phase 2
+    // (`done_rx.await`) reports `dead_error` both when `SmpDriver::drop` sends
+    // `Err(dead_error)` over `done_tx` (`hold_cell = false`) and when `done_tx`
+    // is dropped unsent as `SmpReadCell` drops (`hold_cell = true`, exercising
+    // the `RecvError` arms).
     for with_deadline in [false, true] {
-        let driver_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let aborted = Arc::new(AtomicBool::new(false));
-        let mux = {
-            let _entered = driver_rt.enter();
-            SmpMultiplexer::start(
-                Box::new(WedgeAfter {
-                    accepted: 0,
-                    limit: SMP_HEADER_SIZE,
-                    aborted: Arc::clone(&aborted),
-                }),
-                INITIAL_SMP_WINDOW,
-            )
-        };
-        let s = Arc::new(mux.open_session().unwrap());
-        let deadline = with_deadline.then(|| Instant::now() + Duration::from_secs(30));
-        let send = tokio::spawn({
-            let s = Arc::clone(&s);
-            async move {
-                s.send_data_with_hook(b"wedged", deadline, None, true, false, || {})
+        for hold_cell in [false, true] {
+            let driver_rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let aborted = Arc::new(AtomicBool::new(false));
+            let mux = {
+                let _entered = driver_rt.enter();
+                SmpMultiplexer::start(
+                    Box::new(WedgeAfter {
+                        accepted: 0,
+                        limit: SMP_HEADER_SIZE,
+                        aborted: Arc::clone(&aborted),
+                    }),
+                    INITIAL_SMP_WINDOW,
+                )
+            };
+            let s = Arc::new(mux.open_session().unwrap());
+            let deadline = with_deadline.then(|| Instant::now() + Duration::from_secs(30));
+            let (enqueued_tx, enqueued_rx) = oneshot::channel();
+            let mut enqueued_tx = Some(enqueued_tx);
+            let send = tokio::spawn({
+                let s = Arc::clone(&s);
+                async move {
+                    s.send_data_with_hook(b"wedged", deadline, None, true, false, || {
+                        if let Some(tx) = enqueued_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    })
                     .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !mux.shared.has_queued_cmds() && !aborted.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .ok();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        driver_rt.shutdown_background();
-        let err = tokio::time::timeout(Duration::from_secs(2), send)
+                }
+            });
+
+            // Wait for Phase 1 commit (`on_enqueued`) and for SmpDriver to dequeue
+            // both SYN and DATA into `WriteState::Writing`, proving `send` is
+            // parked in Phase 2's `done_rx` wait before shutting down the runtime.
+            tokio::time::timeout(Duration::from_secs(2), enqueued_rx)
+                .await
+                .expect("DATA enqueued before driver drop")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while mux.shared.queued_cmds_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
-            .expect("send completes on driver drop")
-            .unwrap();
-        assert!(
-            matches!(&err, Err(Error::ConnectionClosed(msg)) if msg == "SMP driver task stopped"),
-            "with_deadline={with_deadline}: {err:?}"
-        );
+            .expect("driver dequeued SYN and DATA into wedged write");
+            assert_eq!(mux.data_frame_paths(), (0, 1));
+            assert!(
+                !send.is_finished(),
+                "send must be parked in Phase 2 write-completion wait"
+            );
+
+            if hold_cell {
+                let cell = mux.read_cell().expect("driver still holds cell");
+                let (held_tx, held_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let holder = std::thread::spawn(move || {
+                    let _guard = cell.lock_io();
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                held_rx.recv().unwrap();
+                tokio::task::spawn_blocking(move || {
+                    driver_rt.shutdown_timeout(Duration::from_secs(2));
+                })
+                .await
+                .unwrap();
+                // Releasing the last strong `Arc<SmpReadCell>` drops `io.batch_done`
+                // without sending on `done_tx`, exercising `RecvError` in Phase 2.
+                release_tx.send(()).unwrap();
+                holder.join().unwrap();
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    driver_rt.shutdown_timeout(Duration::from_secs(2));
+                })
+                .await
+                .unwrap();
+            }
+
+            let err = tokio::time::timeout(Duration::from_secs(2), send)
+                .await
+                .expect("send completes on driver drop")
+                .unwrap();
+            assert!(
+                matches!(&err, Err(Error::ConnectionClosed(msg)) if msg == "SMP driver task stopped"),
+                "with_deadline={with_deadline} hold_cell={hold_cell}: {err:?}"
+            );
+        }
     }
 }
 
