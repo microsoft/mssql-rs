@@ -769,6 +769,115 @@ def test_service_principal_recovery_failure_redacts_the_secret(
     asyncio.run(run())
 
 
+@pytest.fixture
+def failing_scope_imports(monkeypatch):
+    """Makes building a credential scope fail with text that must stay private."""
+    import builtins
+
+    real_import = builtins.__import__
+    state = SimpleNamespace(active=False)
+
+    def guarded_import(name, *args, **kwargs):
+        if state.active and name == "azure.identity.aio":
+            error = RuntimeError(f"sdk import failed for {SECRET} in {TENANT}")
+            if hasattr(error, "add_note"):
+                error.add_note(f"sdk note {SECRET}")
+            raise error
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    return state
+
+
+@pytest.mark.parametrize("operation", ["execute", "executemany", "close"])
+@pytest.mark.parametrize("mode", ["managed-identity", "service-principal"])
+def test_failed_credential_scope_setup_is_reported_and_retires_the_connection(
+    server,
+    identity_context,
+    principal_context,
+    credentials,
+    failing_scope_imports,
+    mode,
+    operation,
+):
+    import traceback
+
+    messages = []
+
+    class Logger:
+        def py_core_log(self, _level, message, _module, _line):
+            messages.append(message)
+
+    async def borrow(manager):
+        if mode == "managed-identity":
+            return await connect(
+                identity_context, manager, managed_identity_tenant=TENANT, python_logger=Logger()
+            )
+        return await principal_connect(principal_context, manager, python_logger=Logger())
+
+    async def run():
+        async with pool() as manager:
+            connection = await borrow(manager)
+            cursor = connection.cursor()
+            failing_scope_imports.active = True
+            with pytest.raises(core.OperationalError) as caught:
+                if operation == "execute":
+                    await cursor.execute("SELECT 1", use_prepare=False)
+                elif operation == "executemany":
+                    await cursor.executemany("SELECT ?", [(1,)], use_prepare=False)
+                else:
+                    await cursor.close()
+            failing_scope_imports.active = False
+            with pytest.raises(core.InterfaceError, match="broken"):
+                connection.cursor()
+            await connection.close()
+
+            # max_size=1: the retired lease was discarded and its slot released.
+            replacement = await asyncio.wait_for(borrow(manager), 5)
+            await select_one(replacement)
+            await replacement.close()
+        error = caught.value
+        assert "credential scope setup failed" in str(error)
+        assert isinstance(error.__cause__, RuntimeError)
+        assert str(error.__cause__) == "Async Entra credential provider failed"
+        rendered = "".join(traceback.format_exception(error))
+        logs = "\n".join(messages)
+        assert any("credential scope setup failed" in message for message in messages)
+        for private in (SECRET, "sdk import failed", "sdk note"):
+            assert private not in rendered
+            assert private not in logs
+        # Construction failed before any credential or token request.
+        assert len(credentials.instances) == 2
+        assert recovery_logins(server) == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lease", ["sql-password", "recovery-disabled"])
+def test_leases_without_a_credential_scope_ignore_scope_setup(
+    server, context, identity_context, credentials, failing_scope_imports, lease
+):
+    async def run():
+        async with pool() as manager:
+            if lease == "sql-password":
+                connection = await connect(context, manager)
+            else:
+                connection = await connect(
+                    dict(identity_context, connect_retry_count=0),
+                    manager,
+                    managed_identity_tenant=TENANT,
+                )
+            failing_scope_imports.active = True
+            await select_one(connection)
+            cursor = connection.cursor()
+            await cursor.executemany("SELECT ?", [(1,)], use_prepare=False)
+            await cursor.close()
+            failing_scope_imports.active = False
+            await connection.close()
+
+    asyncio.run(run())
+
+
 # Live SQL Server. KILL from a separate session is the standard way to exercise
 # ODBC-style connection resiliency.
 

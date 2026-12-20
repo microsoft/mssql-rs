@@ -982,7 +982,21 @@ impl PyAsyncCursor {
                 });
             }
             let mut cleanup = cursor.cleanup()?;
-            cleanup.auth = cleanup.client.operation_auth(py);
+            let auth = {
+                let _guard = cursor
+                    .tracing_dispatch
+                    .as_ref()
+                    .map(tracing::dispatcher::set_default);
+                cleanup.client.operation_auth(py)
+            };
+            cleanup.auth = match auth {
+                Ok(auth) => auth,
+                Err(error) => {
+                    // The retired parent lets a later close finish locally.
+                    cursor.cleanup_started.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            };
             (
                 cleanup,
                 cursor.cleanup_started.clone(),

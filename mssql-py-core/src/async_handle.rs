@@ -134,6 +134,20 @@ impl PooledEntraAuth {
     }
 }
 
+/// Matches pooled login failures: a controlled cause, never the provider's exception.
+fn credential_scope_error(py: Python<'_>) -> PyErr {
+    let error = OperationalError::new_err(
+        "Async Entra credential scope setup failed; connection discarded",
+    );
+    error.set_cause(
+        py,
+        Some(pyo3::exceptions::PyRuntimeError::new_err(
+            "Async Entra credential provider failed",
+        )),
+    );
+    error
+}
+
 /// Exclusive physical access for one claimed operation.
 ///
 /// For a pooled lease, dropping this access settles the operation's credential
@@ -289,14 +303,25 @@ impl LogicalConnection {
     }
 
     /// Builds the credential bridge for one operation on the caller's running loop.
-    /// `None` when no scope applies or it cannot be built; recovery then fails closed.
-    pub(crate) fn operation_auth(&self, py: Python<'_>) -> Option<AsyncPythonEntraIdTokenFactory> {
-        let auth = self.pooled_auth()?;
+    /// `Ok(None)` when no scope applies: a non-Entra or recovery-disabled lease,
+    /// or a closed connection. A scope that cannot be built retires the
+    /// connection, so it is never left to fail later as an inactive callback.
+    pub(crate) fn operation_auth(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<AsyncPythonEntraIdTokenFactory>> {
+        let Some(auth) = self.pooled_auth() else {
+            return Ok(None);
+        };
         match (auth.build)(py) {
-            Ok(factory) => Some(factory),
+            Ok(factory) => Ok(Some(factory)),
             Err(error) => {
-                tracing::debug!(%error, "pooled operation has no credential scope");
-                None
+                // Dependency or SDK text can name identities; never log or chain it.
+                drop(error);
+                tracing::warn!("Pooled Entra credential scope setup failed; connection discarded");
+                self.state.mark_broken();
+                self.release_pooled_auth();
+                Err(credential_scope_error(py))
             }
         }
     }
@@ -640,7 +665,11 @@ mod tests {
                 1,
                 "undelivered={undelivered}"
             );
-            assert!(Python::attach(|py| connection.operation_auth(py)).is_none());
+            assert!(
+                Python::attach(|py| connection.operation_auth(py))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

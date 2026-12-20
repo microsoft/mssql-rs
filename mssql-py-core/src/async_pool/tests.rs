@@ -1790,7 +1790,7 @@ fn pooled_entra_recovery_requires_the_operations_active_bound_scope() {
                     let claim = logical.state.claim_execute(1).unwrap();
                     if mode == "changed-before" {
                         set("epoch", 2);
-                        let auth = Python::attach(|py| logical.operation_auth(py));
+                        let auth = Python::attach(|py| logical.operation_auth(py)).unwrap();
                         assert!(auth.is_some());
                         assert!(matches!(
                             logical
@@ -1805,7 +1805,7 @@ fn pooled_entra_recovery_requires_the_operations_active_bound_scope() {
                         let auth = if mode == "inactive" {
                             None
                         } else {
-                            Python::attach(|py| logical.operation_auth(py))
+                            Python::attach(|py| logical.operation_auth(py)).unwrap()
                         };
                         let mut access = logical
                             .lock_operation_with_auth(claim.operation_id, auth)
