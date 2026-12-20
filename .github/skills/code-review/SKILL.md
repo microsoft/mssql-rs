@@ -90,7 +90,7 @@ happen to be reviewing. Skill maintenance is not that author's problem.
    One search for a name like `mark_known_dead` surfaces the thread that already
    settled it, far cheaper than re-reading the whole history.
 
-   *If* an automated **Code Coverage Report** comment is present, read it before
+   *If* the **Code Coverage Report** comment is present, read it before
    writing any coverage finding; its absence is usually expected rather than a CI
    failure. Both under "Verify Before You Claim".
 4. Verify claims against the actual code — do not assume. Read surrounding code when
@@ -255,16 +255,16 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
   redaction test whose secret rendered as `[171, 171, 171, 171]` and was never
   asserted against. Also check whether it passes on `$BASE` — a cursor the fix was
   meant to sweep had already been swept by the setup.
-- **Coverage**: when the automated "Code Coverage Report" comment is present, read it
-  rather than computing your own. A local `cargo llvm-cov --lib` badly understates the
-  CI number for `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite
-  into it — one PR measured 83.9% locally and 97% in CI. The report also says diff
-  coverage is *reported, not enforced*.
-  - **Its absence is usually expected, not a CI failure.** `pr-code-coverage.yml`
-    mirrors the ADO path excludes, so a PR touching only `.github/**`, `docs/**`,
-    `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` or
-    `es-metadata.yml` never generates one; fork PRs need a maintainer to comment
-    `/coverage`. Read the workflow's `paths-ignore` before reporting a missing report.
+- **Coverage**: when the Code Coverage Report comment is present, read it rather
+  than computing your own. A local `cargo llvm-cov --lib` badly understates the CI number for
+  `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite into it — one
+  PR measured 83.9% locally and 97% in CI. The comment shows diff and overall
+  coverage against an 85% diff target that is *reported, not enforced*.
+  - **Its absence is usually expected, not a CI failure.** The ADO PR validation build
+    posts it as `azure-pipelines[bot]`. A PR touching only `.github/**`,
+    `docs/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+    `LICENSE` or `es-metadata.yml` (which ADO skips) never gets one. Fork PR
+    builds do not run the comment job.
 - **Coverage gaps**: don't assert one, prove it. Introduce the bug the missing test
   would catch, run the affected crate's suite, show it still passes, then restore.
   One incremental build and a suite run converts a concern into a fact.
@@ -324,6 +324,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Escaping disjoint pairs can leave an overlapping command prefix.** For
+  CI logs with untrusted text, check the emitted output, not just the input
+  replacement. Probe two, three, and longer consecutive hashes in ordinary
+  output and warning text, and require no command prefix in either payload.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
@@ -494,6 +498,55 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
+- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver can bypass fairness, and
+  peer EOF at a command-budget boundary can preempt a queued graceful shutdown.**
+  When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
+  whether graceful shutdown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted
+  outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
+  check and charge that same per-poll budget while holding the stream lock, whether the
+  write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
+  `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when
+  `cmd_rx` still holds uninspected commands past the poll budget can abort a queued graceful
+  shutdown before it is reached — whether recording deferred EOF also stops inline I/O so an
+  intervening inline read cannot turn persistent peer EOF into a fatal error before shutdown runs,
+  whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
+  incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
+  command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
+  multi-poll teardown tests (> 2× cap), single- and multi-frame partial-read/write + `Interrupted`
+  budget tests (using `#[tokio::test(start_paused = true)]` + `tokio::time::advance` for any
+  synchronous `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`), and a
+  graceful-shutdown past-budget + half-closed-peer EOF test (including an intervening inline read)
+  paired with both a drained non-shutdown control and a continuous-enqueue post-EOF control.
+- **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
+  When sessions are registered in a shared table before their opening handshake frame reaches the
+  wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
+  or follow-up frame for an entity whose opening frame is still queued behind shutdown or unsent;
+  require a test queuing shutdown before a concurrent open plus direct unstamped commands,
+  asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
+- **Full-duplex graceful shutdown deadlocks backpressured peers if physical reads stop early,
+  aborts on peer half-close if staged shutdowns stay in normal read mode, and active-write or
+  graceful-teardown states hang if `cmd_rx` is polled only in `Idle`.** When a background I/O
+  driver stops reading on graceful shutdown, stages commands during active writes, or skips
+  `cmd_rx` during pending writes or graceful teardown, ask whether a peer blocked writing its
+  response deadlocks shutdown, whether peer EOF while graceful shutdown is staged behind a pending
+  write or flush aborts outbound teardown, whether dropping the last command sender during a
+  pending no-deadline write or flush wedges the task forever, and whether an explicit ungraceful
+  shutdown can preempt a wedged teardown write, flush, or `poll_shutdown` (failing both shutdown
+  waiters without treating sender drop as fatal); require a small-duplex backpressured-peer
+  shutdown test, peer half-close tests for staged shutdown behind both pending `Writing` and
+  `Flushing` (checking FIFO order), last-sender-drop tests during wedged `Writing` and `Flushing`,
+  and ungraceful-escalation tests during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
+- **Coalesced duplicate close commands and rejected/drained unstamped-entry cleanups must release
+  table registrations by session instance identity, not recycled numeric ID.** When a batching
+  driver attaches a duplicate close waiter to the active batch flush, rejects a late open command
+  during graceful teardown, or drains queued open commands on exit, ask whether rejected unstamped
+  open commands leak their shared-table registrations, whether a recycled numeric ID can let a
+  stale entry evict a live session or inherit its batch error, or whether a duplicate close resolves
+  before its own batch flushes; require coalesced duplicate-close tests across pending/failing
+  writes, late-open teardown, terminal-drain, and isolated direct pre-open close tests asserting
+  immediate table removal and pre-registered reader/send-window waiter wakeups, a post-flush
+  immediate-success control, and recycled-ID stale-entry controls falsifying `Arc::ptr_eq` /
+  instance-identity matching.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
