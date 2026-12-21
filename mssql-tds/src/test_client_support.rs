@@ -1127,6 +1127,15 @@ pub fn env_change_reset_connection() -> ScriptedToken {
     }))
 }
 
+/// A terminal DONE token carrying a row count, as a single DML statement ends.
+pub fn done_with_count(row_count: u64) -> ScriptedToken {
+    ScriptedToken(Tokens::Done(DoneToken {
+        status: DoneStatus::FINAL | DoneStatus::COUNT,
+        cur_cmd: CurrentCommand::Update,
+        row_count,
+    }))
+}
+
 /// A DONE token carrying a row count and the MORE flag (e.g. a DML statement
 /// followed by more statements in the batch).
 pub fn done_more_with_count(row_count: u64) -> ScriptedToken {

@@ -5,7 +5,7 @@
 # The UsePythonVersion-selected interpreter is a managed, writable, on-PATH Python,
 # so there is no PEP 668 externally-managed-environment problem (no
 # --break-system-packages) and the maturin/wheel console scripts land on PATH.
-# abi3 needs only one interpreter regardless of the wheel's >=3.9 compatibility.
+# abi3 needs only one interpreter regardless of the wheel's >=3.11 compatibility.
 set -euo pipefail
 
 python -m pip install --upgrade pip

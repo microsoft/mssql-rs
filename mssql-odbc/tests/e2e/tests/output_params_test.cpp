@@ -727,3 +727,102 @@ ODBC_TEST_F_MODES(OutputParamsTest, RunUniqueOutputParametersReturnToTheirOwnBuf
     ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(Direct("DROP PROCEDURE " + proc), SQL_HANDLE_STMT, stmt_);
 }
+
+// Every output type the driver can declare that a RETURNVALUE carries as a
+// fixed-length or INTN/FLTN/BITN/GUID value, after a row set and with a NULL
+// round between two valued ones, so a stale or misdecoded output fails here.
+// These are the outputs mssql-tds reads from a buffered procedure tail without
+// its async parser; the others take that parser and are covered above.
+ODBC_TEST_F(OutputParamsTest, FixedWidthOutputsAfterARowSetRoundTripWithNulls) {
+    SQLCHAR null_round = 0;
+    SQLCHAR ti = 0, b = 0;
+    SQLSMALLINT si = 0;
+    SQLINTEGER i = 0;
+    SQLBIGINT bi = 0;
+    SQLREAL r = 0;
+    SQLDOUBLE f = 0;
+    SQLGUID g = {};
+    std::array<SQLLEN, 9> lengths = {};
+    // The outputs are assigned before the row set, so their RETURNVALUEs
+    // follow its DONEINPROC directly, as sp_prepexec's own @handle does.
+    const SqlTString call = ODBCTestUtils::ToSqlTStr(
+        "SET NOCOUNT ON; DECLARE @null bit = ?; SELECT"
+        " ? = CASE @null WHEN 0 THEN 200 END, ? = CASE @null WHEN 0 THEN -30000 END,"
+        " ? = CASE @null WHEN 0 THEN -2000000000 END,"
+        " ? = CASE @null WHEN 0 THEN -9000000000000000000 END,"
+        " ? = CASE @null WHEN 0 THEN 1.5 END, ? = CASE @null WHEN 0 THEN -2.25 END,"
+        " ? = CASE @null WHEN 0 THEN 1 END,"
+        " ? = CASE @null WHEN 0 THEN '6F9619FF-8B86-D011-B42D-00C04FC964FF' END;"
+        " SELECT 7 AS r");
+    ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(call.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    struct Binding {
+        SQLSMALLINT direction, c_type, sql_type;
+        SQLPOINTER value;
+    };
+    const std::array<Binding, 9> bindings = {{
+        {SQL_PARAM_INPUT, SQL_C_BIT, SQL_BIT, &null_round},
+        {SQL_PARAM_OUTPUT, SQL_C_UTINYINT, SQL_TINYINT, &ti},
+        {SQL_PARAM_OUTPUT, SQL_C_SSHORT, SQL_SMALLINT, &si},
+        {SQL_PARAM_OUTPUT, SQL_C_SLONG, SQL_INTEGER, &i},
+        {SQL_PARAM_OUTPUT, SQL_C_SBIGINT, SQL_BIGINT, &bi},
+        {SQL_PARAM_OUTPUT, SQL_C_FLOAT, SQL_REAL, &r},
+        {SQL_PARAM_OUTPUT, SQL_C_DOUBLE, SQL_FLOAT, &f},
+        {SQL_PARAM_OUTPUT, SQL_C_BIT, SQL_BIT, &b},
+        {SQL_PARAM_OUTPUT, SQL_C_GUID, SQL_GUID, &g},
+    }};
+    for (SQLUSMALLINT n = 0; n < bindings.size(); ++n) {
+        const Binding& binding = bindings[n];
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, n + 1, binding.direction, binding.c_type,
+                                       binding.sql_type, 0, 0, binding.value, 0, &lengths[n]),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+
+    for (const bool nulls : {false, true, false}) {
+        SCOPED_TRACE(nulls ? "NULL round" : "valued round");
+        null_round = nulls ? 1 : 0;
+        ti = b = 0xAA;
+        si = 0x5A5A;
+        i = bi = -1;
+        r = f = -1;
+        g = {};
+        lengths.fill(-7);
+        lengths[0] = 0;
+
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER row = 0;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &row, 0, nullptr), SQL_HANDLE_STMT,
+                      stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(7, row);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        EXPECT_EQ(SQL_NO_DATA, Exhaust());
+
+        if (nulls) {
+            for (size_t n = 1; n < lengths.size(); ++n) {
+                EXPECT_EQ(SQL_NULL_DATA, lengths[n]) << "parameter " << n + 1;
+            }
+        } else {
+            EXPECT_EQ(200, ti);
+            EXPECT_EQ(-30000, si);
+            EXPECT_EQ(-2000000000, i);
+            EXPECT_EQ(-9000000000000000000LL, bi);
+            EXPECT_EQ(1.5f, r);
+            EXPECT_EQ(-2.25, f);
+            EXPECT_EQ(1, b);
+            EXPECT_EQ(0x6F9619FFu, g.Data1);
+            EXPECT_EQ(0x8B86, g.Data2);
+            EXPECT_EQ(0xD011, g.Data3);
+            const std::array<unsigned char, 8> tail = {0xB4, 0x2D, 0x00, 0xC0,
+                                                       0x4F, 0xC9, 0x64, 0xFF};
+            EXPECT_TRUE(std::equal(tail.begin(), tail.end(), g.Data4)) << "GUID Data4";
+            const std::array<SQLLEN, 8> sizes = {1, 2, 4, 8, 4, 8, 1, sizeof(SQLGUID)};
+            for (size_t n = 0; n < sizes.size(); ++n) {
+                EXPECT_EQ(sizes[n], lengths[n + 1]) << "parameter " << n + 2;
+            }
+        }
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+}

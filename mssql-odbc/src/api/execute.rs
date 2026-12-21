@@ -1321,20 +1321,22 @@ fn stage_execution_claimed(
     // the rest of this execute.
     stmt_state.bound_params = bound_params;
     stmt_state.call_returns_status = false;
-    let output_flags: Vec<bool> = stmt_state
-        .bound_params
-        .iter()
-        .map(|param| {
-            param
-                .as_ref()
-                .is_some_and(|param| is_output_direction(param.param.input_output_type))
-        })
-        .collect();
     let Some(plan) = stmt_state.prepared.as_ref() else {
         post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
         return Err(SQL_ERROR);
     };
-    if !plan.original_sql.is_empty() {
+    // Without `{`, translation ignores NOSCAN and output bindings, so the text
+    // SQLPrepare already rewrote is what execution would produce again.
+    if plan.original_sql.as_bytes().contains(&b'{') {
+        let output_flags: Vec<bool> = stmt_state
+            .bound_params
+            .iter()
+            .map(|param| {
+                param
+                    .as_ref()
+                    .is_some_and(|param| is_output_direction(param.param.input_output_type))
+            })
+            .collect();
         let (sql, marker_count, call) = match super::escape::translate_for_execution(
             &plan.original_sql,
             stmt_state.inert_attrs.noscan(),

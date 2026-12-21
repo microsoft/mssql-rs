@@ -32,13 +32,13 @@ def write_wheel(
     directory: Path,
     platform: str,
     *,
-    python_tag: str = "cp310",
+    python_tag: str = "cp311",
     abi_tag: str = "abi3",
     distribution: str = "mssql_python_rs",
     include_odbc: bool = True,
     include_extension: bool = True,
     uppercase_odbc: bool = False,
-    requires_python: str = ">=3.10",
+    requires_python: str = ">=3.11",
     metadata_name: str = "mssql-python-rs",
     metadata_version: str = "0.1.0",
     wheel_tag: str | None = None,
@@ -133,7 +133,7 @@ def test_validator_rejects_missing_odbc_driver(tmp_path: Path) -> None:
 def test_validator_rejects_wrong_case_odbc_driver(tmp_path: Path) -> None:
     wheels = write_wheel_matrix(tmp_path)
     linux_wheel = next(
-        wheel for wheel in wheels if "cp310-abi3-manylinux_2_34_x86_64" in wheel.name
+        wheel for wheel in wheels if "cp311-abi3-manylinux_2_34_x86_64" in wheel.name
     )
     linux_wheel.unlink()
     write_wheel(tmp_path, "manylinux_2_34_x86_64", uppercase_odbc=True)
@@ -166,7 +166,7 @@ def test_validator_rejects_legacy_filename(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "Wheel matrix mismatch" in result.stderr
-    assert "mssql_py_core-0.1.0-cp310-abi3-win_amd64.whl" in result.stderr
+    assert "mssql_py_core-0.1.0-cp311-abi3-win_amd64.whl" in result.stderr
 
 
 def test_validator_rejects_incomplete_matrix(tmp_path: Path) -> None:
@@ -225,16 +225,16 @@ def test_validator_rejects_same_count_with_unexpected_wheel(tmp_path: Path) -> N
 
     assert result.returncode != 0
     assert "Wheel matrix mismatch" in result.stderr
-    assert "cp310-abi3-win_amd64" in result.stderr
+    assert "cp311-abi3-win_amd64" in result.stderr
     assert "cp400-abi3-win_amd64" in result.stderr
 
 
 def test_validator_rejects_wrong_case_wheel_filename(tmp_path: Path) -> None:
     wheels = write_wheel_matrix(tmp_path)
     linux_wheel = next(
-        wheel for wheel in wheels if "cp310-abi3-manylinux_2_34_x86_64" in wheel.name
+        wheel for wheel in wheels if "cp311-abi3-manylinux_2_34_x86_64" in wheel.name
     )
-    uppercase_name = linux_wheel.name.replace("cp310", "CP310")
+    uppercase_name = linux_wheel.name.replace("cp311", "CP311")
     linux_wheel.rename(linux_wheel.with_name(uppercase_name))
 
     result = run_validator(tmp_path)
@@ -251,19 +251,19 @@ def test_validator_rejects_unsupported_python_floor(tmp_path: Path) -> None:
     result = run_validator(tmp_path)
 
     assert result.returncode != 0
-    assert "is'>=3.8',expected'>=3.10'" in normalized_stderr(result)
+    assert "is'>=3.8',expected'>=3.11'" in normalized_stderr(result)
 
 
 def test_validator_rejects_non_abi3_tag(tmp_path: Path) -> None:
     wheels = write_wheel_matrix(tmp_path)
     wheels[0].unlink()
-    write_wheel(tmp_path, "win_amd64", wheel_tag="cp310-cp310-win_amd64")
+    write_wheel(tmp_path, "win_amd64", wheel_tag="cp311-cp311-win_amd64")
 
     result = run_validator(tmp_path)
 
     normalized = normalized_stderr(result)
     assert result.returncode != 0
-    assert "expectedonlyTag:cp310-abi3-win_amd64" in normalized
+    assert "expectedonlyTag:cp311-abi3-win_amd64" in normalized
 
 
 def test_validator_rejects_extra_wheel_tag(tmp_path: Path) -> None:
@@ -272,15 +272,15 @@ def test_validator_rejects_extra_wheel_tag(tmp_path: Path) -> None:
     write_wheel(
         tmp_path,
         "win_amd64",
-        extra_wheel_tags=("cp310-cp310-win_amd64",),
+        extra_wheel_tags=("cp311-cp311-win_amd64",),
     )
 
     result = run_validator(tmp_path)
 
     normalized = normalized_stderr(result)
     assert result.returncode != 0
-    assert "cp310-abi3-win_amd64,cp310-cp310-win_amd64" in normalized
-    assert "expectedonlyTag:cp310-abi3-win_amd64" in normalized
+    assert "cp311-abi3-win_amd64,cp311-cp311-win_amd64" in normalized
+    assert "expectedonlyTag:cp311-abi3-win_amd64" in normalized
 
 
 def test_validator_rejects_missing_stable_abi_extension(tmp_path: Path) -> None:
@@ -297,7 +297,7 @@ def test_validator_rejects_missing_stable_abi_extension(tmp_path: Path) -> None:
 def test_validator_rejects_non_pypi_linux_tag(tmp_path: Path) -> None:
     wheels = write_wheel_matrix(tmp_path)
     manylinux_wheel = next(
-        wheel for wheel in wheels if "cp310-abi3-manylinux_2_34_x86_64" in wheel.name
+        wheel for wheel in wheels if "cp311-abi3-manylinux_2_34_x86_64" in wheel.name
     )
     manylinux_wheel.unlink()
     write_wheel(tmp_path, "linux_x86_64", include_odbc=False)

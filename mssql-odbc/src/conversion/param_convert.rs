@@ -38,10 +38,11 @@ use mssql_tds::token::tokens::SqlCollation;
 use uuid::Uuid;
 
 use crate::api::odbc_types::{
-    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_NUMERIC, SQL_C_SS_VECTOR,
-    SQL_C_WCHAR, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DEFAULT_PARAM, SQL_DOUBLE, SQL_FLOAT,
-    SQL_GUID, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY, SQL_LONGVARCHAR,
-    SQL_NULL_DATA, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TIME2,
+    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_LONG, SQL_C_NUMERIC,
+    SQL_C_SBIGINT, SQL_C_SHORT, SQL_C_SLONG, SQL_C_SS_VECTOR, SQL_C_SSHORT, SQL_C_TINYINT,
+    SQL_C_UTINYINT, SQL_C_WCHAR, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DEFAULT_PARAM,
+    SQL_DOUBLE, SQL_FLOAT, SQL_GUID, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY,
+    SQL_LONGVARCHAR, SQL_NULL_DATA, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TIME2,
     SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_VECTOR_ELEMENT_SIZE,
     SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY,
     SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlGuid, SqlLen, SqlNumericStruct,
@@ -482,6 +483,28 @@ unsafe fn bound_param_to_value_encoded(
         }
         Indicator::Length(len) => len,
     };
+
+    // The indicator check above establishes that the value pointer is non-null.
+    // These pairs have identical widths and signedness, so no range check is needed.
+    let ptr = param.parameter_value_ptr;
+    let native_integer = match (param.c_type, param.sql_type) {
+        (SQL_C_TINYINT | SQL_C_UTINYINT, SQL_TINYINT) => Some(SqlType::TinyInt(Some(unsafe {
+            ptr.cast::<u8>().read_unaligned()
+        }))),
+        (SQL_C_SHORT | SQL_C_SSHORT, SQL_SMALLINT) => Some(SqlType::SmallInt(Some(unsafe {
+            ptr.cast::<i16>().read_unaligned()
+        }))),
+        (SQL_C_LONG | SQL_C_SLONG, SQL_INTEGER) => Some(SqlType::Int(Some(unsafe {
+            ptr.cast::<i32>().read_unaligned()
+        }))),
+        (SQL_C_SBIGINT, SQL_BIGINT) => Some(SqlType::BigInt(Some(unsafe {
+            ptr.cast::<i64>().read_unaligned()
+        }))),
+        _ => None,
+    };
+    if let Some(value) = native_integer {
+        return Ok(((value, None), ConvOk::Exact));
+    }
 
     if param.sql_type == SQL_SS_JSON
         && param.c_type == SQL_C_WCHAR
@@ -3090,6 +3113,63 @@ mod tests {
         let mut p = param(c_type, ptr, ind);
         p.sql_type = sql_type;
         p
+    }
+
+    #[test]
+    fn matching_integer_bindings_read_unaligned_and_honor_indicators() {
+        #[repr(align(8))]
+        struct Buffer([u8; 9]);
+
+        let cases = &[
+            (
+                SQL_C_TINYINT,
+                SQL_TINYINT,
+                &[255][..],
+                SqlType::TinyInt(Some(255)),
+                SqlType::TinyInt(None),
+            ),
+            (
+                SQL_C_SHORT,
+                SQL_SMALLINT,
+                &i16::MIN.to_ne_bytes(),
+                SqlType::SmallInt(Some(i16::MIN)),
+                SqlType::SmallInt(None),
+            ),
+            (
+                SQL_C_LONG,
+                SQL_INTEGER,
+                &i32::MIN.to_ne_bytes(),
+                SqlType::Int(Some(i32::MIN)),
+                SqlType::Int(None),
+            ),
+            (
+                SQL_C_SBIGINT,
+                SQL_BIGINT,
+                &i64::MAX.to_ne_bytes(),
+                SqlType::BigInt(Some(i64::MAX)),
+                SqlType::BigInt(None),
+            ),
+        ];
+        for (c_type, sql_type, bytes, expected, null) in cases {
+            let mut storage = Buffer([0; 9]);
+            let value = &mut storage.0[1..=bytes.len()];
+            value.copy_from_slice(bytes);
+            let mut convert = |mut indicator| {
+                let binding = int_param(
+                    *c_type,
+                    *sql_type,
+                    value.as_mut_ptr().cast(),
+                    &mut indicator,
+                );
+                unsafe { bound_param_to_value(&binding) }
+            };
+            assert_eq!(convert(0).unwrap(), (expected.clone(), None));
+            assert_eq!(convert(SQL_NULL_DATA).unwrap(), (null.clone(), None));
+            assert!(matches!(
+                convert(SQL_DEFAULT_PARAM),
+                Err(ParamBuildError::InvalidUseOfDefaultParam)
+            ));
+        }
     }
 
     // ---- Scalar conversions ---------------------------------------------
