@@ -330,3 +330,57 @@ async fn dropping_in_flight_transaction_requests_retires_the_session() {
         assert_eq!(conn.transaction_manager_requests, expected);
     }
 }
+
+async fn count(client: &mut Client) -> i32 {
+    scalar(client, "SELECT COUNT(*) FROM #savepoints").await
+}
+
+async fn savepoint_client() -> Client {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #savepoints (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table");
+    client
+}
+
+fn assert_usage_error(result: Result<()>) {
+    assert!(
+        matches!(result, Err(Error::Tds(TdsError::UsageError(_)))),
+        "expected usage error, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_save_transaction_keeps_the_transaction_open() {
+    let mut client = savepoint_client().await;
+    let session = scalar(&mut client, "SELECT CAST(@@SPID AS int)").await;
+    assert_sql_error(client.save_transaction("sp").await, 628);
+    assert!(!client.is_connection_dead());
+
+    client.begin_transaction().await.expect("begin");
+    client
+        .execute("INSERT #savepoints VALUES (1)", &[])
+        .await
+        .expect("insert");
+    leave_unread_rows(&mut client).await;
+    client
+        .save_transaction("a]b'c\"[d ;--")
+        .await
+        .expect("save quoting-sensitive name");
+    client
+        .save_transaction("a]b'c\"[d ;--")
+        .await
+        .expect("reuse name");
+    assert_usage_error(client.save_transaction("").await);
+    assert_usage_error(client.save_transaction("x".repeat(33)).await);
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(count(&mut client).await, 1);
+    assert_eq!(
+        scalar(&mut client, "SELECT CAST(@@SPID AS int)").await,
+        session
+    );
+}
