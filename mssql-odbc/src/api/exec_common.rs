@@ -1939,7 +1939,12 @@ pub(super) fn build_tvp_dae_params(
 /// Every execute names every bound parameter. The name stays a number until
 /// it is written, so building it allocates nothing (see [`ParameterName`]).
 pub(super) fn parameter_name(index: usize) -> ParameterName {
-    ParameterName::ordinal(index.saturating_add(1))
+    let ordinal = index.saturating_add(1);
+    let name = ParameterName::ordinal(ordinal);
+    // Parameter numbers are `SQLUSMALLINT` (`SQLBindParameter`), so a bound
+    // index always names a valid ordinal.
+    debug_assert!(name.is_ok(), "parameter index {index} exceeds SQLUSMALLINT");
+    name.unwrap_or_else(|_| ParameterName::Text(format!("@P{ordinal}")))
 }
 
 pub(super) fn finish_execute_with_param_warning(
@@ -2375,12 +2380,11 @@ mod tests {
 
     #[test]
     fn parameter_name_matches_decimal_ordinal() {
-        for index in (0..2100).chain([2100, 9_999, 65_534, 65_535, usize::MAX - 1]) {
+        for index in (0..2100).chain([2100, 9_999, 65_534]) {
             let name = parameter_name(index);
-            assert_eq!(
+            assert!(
                 matches!(name, ParameterName::Ordinal(_)),
-                index < usize::from(u16::MAX),
-                "index {index} must stay a number whenever it fits"
+                "index {index} must stay a number"
             );
             assert_eq!(name.into_string(), format!("@P{}", index + 1));
         }

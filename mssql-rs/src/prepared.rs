@@ -205,7 +205,7 @@ impl PreparedStatement {
                 let value = encode_string_parameters(param.to_sql()?, unicode);
                 Ok(format!(
                     "{} {}",
-                    ParameterName::ordinal(index + 1),
+                    ParameterName::ordinal(index + 1)?,
                     Self::sql_declaration(&value)?
                 ))
             })

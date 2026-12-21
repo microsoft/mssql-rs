@@ -392,7 +392,7 @@ mod tests {
         let mut values: Vec<RpcParameter> = (1..=12)
             .map(|ordinal| {
                 RpcParameter::new(
-                    Some(ParameterName::ordinal(ordinal)),
+                    Some(ParameterName::ordinal(ordinal).unwrap()),
                     StatusFlags::NONE,
                     SqlType::Int(None),
                 )

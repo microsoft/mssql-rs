@@ -3,6 +3,9 @@
 
 use std::num::NonZeroU16;
 
+use crate::core::TdsResult;
+use crate::error::Error;
+
 /// An RPC parameter's name, as declared in the `@params` string and sent with
 /// its value, e.g. `@id`.
 ///
@@ -12,7 +15,7 @@ use std::num::NonZeroU16;
 /// `CRPCSQLSender::SendParamList`), so naming every parameter of every execute
 /// allocates nothing and a warm `sp_execute` never renders them at all.
 ///
-/// Names compare as text: `ParameterName::ordinal(1)` equals `"@P1".into()`.
+/// Names compare as text: `ParameterName::ordinal(1)?` equals `"@P1".into()`.
 #[derive(Clone)]
 pub enum ParameterName {
     /// A caller-supplied name, including its leading `@`.
@@ -34,13 +37,23 @@ impl From<&str> for ParameterName {
 }
 
 impl ParameterName {
-    /// `@P{ordinal}`. Kept as a number when `ordinal` is in `1..=65535`;
-    /// otherwise falls back to [`ParameterName::Text`].
-    pub fn ordinal(ordinal: usize) -> Self {
-        match u16::try_from(ordinal).ok().and_then(NonZeroU16::new) {
-            Some(ordinal) => Self::Ordinal(ordinal),
-            None => Self::Text(format!("@P{ordinal}")),
-        }
+    /// `@P{ordinal}`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UsageError`] when `ordinal` is outside `1..=65535`. SQL Server
+    /// accepts at most 2,100 parameters per request ("Maximum capacity
+    /// specifications for SQL Server"), so no request it would run needs one.
+    pub fn ordinal(ordinal: usize) -> TdsResult<Self> {
+        u16::try_from(ordinal)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .map(Self::Ordinal)
+            .ok_or_else(|| {
+                Error::UsageError(format!(
+                    "Parameter ordinal {ordinal} is outside the supported range 1..=65535."
+                ))
+            })
     }
 
     pub(crate) fn render(&self) -> ParameterNameStr<'_> {
@@ -181,6 +194,7 @@ impl std::fmt::Display for ParameterNameStr<'_> {
 #[cfg(test)]
 mod tests {
     use super::ParameterName;
+    use crate::error::Error;
 
     #[test]
     fn ordinal_names_render_and_compare_as_text() {
@@ -196,10 +210,9 @@ mod tests {
             (9999, "@P9999"),
             (10_000, "@P10000"),
             (65_535, "@P65535"),
-            (65_536, "@P65536"),
         ] {
-            let name = ParameterName::ordinal(ordinal);
-            assert_eq!(matches!(name, ParameterName::Ordinal(_)), ordinal <= 65_535);
+            let name = ParameterName::ordinal(ordinal).unwrap();
+            assert!(matches!(name, ParameterName::Ordinal(_)));
             assert_eq!(format!("{name:?}"), format!("{text:?}"));
             // A mismatch here would silently switch prepared values from
             // ordinal to named binding.
@@ -209,13 +222,26 @@ mod tests {
             assert_ne!(name, text.to_lowercase().as_str());
             assert_eq!(name.into_string(), text);
         }
-        assert_ne!(ParameterName::ordinal(1), ParameterName::ordinal(10));
+        assert_ne!(
+            ParameterName::ordinal(1).unwrap(),
+            ParameterName::ordinal(10).unwrap()
+        );
+    }
+
+    #[test]
+    fn ordinal_outside_u16_range_is_a_usage_error() {
+        for ordinal in [0, 65_536, usize::MAX] {
+            assert!(
+                matches!(ParameterName::ordinal(ordinal), Err(Error::UsageError(_))),
+                "{ordinal}"
+            );
+        }
     }
 
     #[test]
     fn parse_ordinal_accepts_exactly_the_rendered_names() {
         for ordinal in 1..=u16::MAX {
-            let name = ParameterName::ordinal(usize::from(ordinal));
+            let name = ParameterName::ordinal(usize::from(ordinal)).unwrap();
             let parsed = name.with_str(ParameterName::parse_ordinal);
             assert_eq!(parsed.map(|n| n.get()), Some(ordinal));
         }
