@@ -25,6 +25,11 @@ It explains why mssql-odbc is slower than Microsoft ODBC Driver 18
 - **Fixing one thing at a time moves only a few microseconds.** Closing most of
   the gap probably needs a lighter request/response path, not a list of
   micro-fixes. This is an inference; see [Possible next steps](#possible-next-steps).
+- **Update, 2026-12-21:** on current `main`, the Windows lab gap is about half
+  what it was a week earlier. mssql-odbc still uses 1.6-2.1x msodbcsql's
+  calling-thread CPU per small call (see [The lab gap](#the-lab-gap)). The
+  CPU profile below was taken before the perf PRs that merged in between, and
+  it has not been re-taken.
 
 ## Background
 
@@ -48,18 +53,39 @@ is the PR #939 build (per-connection `current_thread` runtime). msodbcsql is
 reads the value with `SQLGetData`.
 
 The gap is still there on current `main`, which does not include #939.
-Nightly runs 199452 (Linux) and 199537 (Windows) on `main` @ `ec41b721`
-(2026-12-13/14):
+The table compares two nightly runs on `main`, a week apart:
 
-| Benchmark (us/call) | OS | mssql-odbc `main` | msodbcsql | Gap |
+- 2026-12-13/14: runs 199452 (Linux) and 199537 (Windows), `main` @ `ec41b721`
+- 2026-12-21: runs 202357 (Linux) and 202332 (Windows), `main` @ `12b3c240`
+
+| Benchmark (us/call) | OS | `main` 12-14 | `main` 12-21 | msodbcsql 12-14 | msodbcsql 12-21 | Gap 12-14 | Gap 12-21 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `latency/exec_direct_select1` | Linux | 211.1 | 214.1 | 187.5 | 183.0 | +23.6 | +31.1 |
+| `latency/exec_direct_select1` | Windows | 210.6 | 191.1 | 164.7 | 169.9 | +45.9 | +21.2 |
+| `param/bind_1_int_4b/execute_fetchone` | Linux | 158.3 | 149.1 | 120.1 | 135.9 | +38.2 | +13.2 |
+| `param/bind_1_int_4b/execute_fetchone` | Windows | 161.7 | 128.7 | 94.2 | 91.1 | +67.5 | +37.6 |
+
+- **Windows:** `main` got 19.5 us/call faster on `exec_direct_select1` and
+  33.0 us/call faster on `bind_1_int_4b`. msodbcsql moved by 5.2 us/call at
+  most, so the gap roughly halved.
+- **Linux:** the week-to-week comparison is not reliable. msodbcsql's
+  `bind_1_int_4b` moved by 15.8 us/call although that driver did not change,
+  so these lab VMs vary by at least that much between runs.
+- In the 2026-12-13/14 runs, msodbcsql was within 2.4 us/call of its values in
+  runs 196347/196348.
+- Several small-call perf PRs merged between the two dates (see
+  [Possible next steps](#possible-next-steps)). Which ones caused the Windows
+  improvement was not bisected.
+
+`main` still uses more calling-thread CPU than msodbcsql in the 2026-12-21
+runs:
+
+| `cpu_time` (us/call), 2026-12-21 | OS | `main` | msodbcsql | Ratio |
 |---|---|---:|---:|---:|
-| `latency/exec_direct_select1` | Linux | 211.1 | 187.5 | +23.6 |
-| `latency/exec_direct_select1` | Windows | 210.6 | 164.7 | +45.9 |
-| `param/bind_1_int_4b/execute_fetchone` | Linux | 158.3 | 120.1 | +38.2 |
-| `param/bind_1_int_4b/execute_fetchone` | Windows | 161.7 | 94.2 | +67.5 |
-
-msodbcsql is within 2.4 us of its values in runs 196347/196348 for both
-benchmarks, so the lab VMs are comparable across the two dates.
+| `latency/exec_direct_select1` | Linux | 39.0 | 23.7 | 1.6x |
+| `latency/exec_direct_select1` | Windows | 46.9 | 25.0 | 1.9x |
+| `param/bind_1_int_4b/execute_fetchone` | Linux | 45.2 | 26.8 | 1.7x |
+| `param/bind_1_int_4b/execute_fetchone` | Windows | 71.9 | 34.4 | 2.1x |
 
 ### The hypothesis that was tested
 
@@ -241,20 +267,37 @@ Inferred from the breakdown (shares are for this capture):
 These are recommendations, not commitments. Savings are local profile numbers
 unless noted.
 
-- **Rate-limit the liveness probe** to once per 5 ms, as msodbcsql does.
-  About 7 us/call locally.
+- **Rate-limit the liveness probe.** About 7 us/call locally. *Done in
+  [#947](https://github.com/microsoft/mssql-rs/pull/947):* the probe is skipped
+  for 1 s after the last server response, while msodbcsql's window is 5 ms
+  ([parity-deviations.md](parity-deviations.md) item 55).
+  [#825](https://github.com/microsoft/mssql-rs/pull/825) also changed the probe
+  to a non-consuming socket peek. Per #947, the lab confirmed no speedup.
 - **Remove tracing spans and `Instant::now`** from the per-call hot path where
   possible.
 - **Reduce allocations and copies on the execute path.** This includes
   `SQLExecute` staging: the parameter snapshot, running SQL text translation
-  again, and building the parameters.
+  again, and building the parameters. *Partly done:*
+  - [#1097](https://github.com/microsoft/mssql-rs/pull/1097) converts matching
+    integer parameters directly.
+  - [#1099](https://github.com/microsoft/mssql-rs/pull/1099) skips escape
+    translation when the SQL has no `{`, and builds `@Pn` names without
+    `format!`.
 - **Prototype a synchronous request/response fast path:** blocking send and
   receive on the application thread, without mio. This measures how much of
   the async-architecture share can be recovered. A sans-IO protocol core is
-  the larger version of this idea.
-- **Profile on a lab VM.** The local machine compresses the gap between the
-  drivers even without tracing (see [Profiling overhead](#profiling-overhead)),
-  so only a lab profile can show whether the shares hold there.
+  the larger version of this idea. Related changes have merged since the
+  profile; none of them were measured separately here:
+  - [#945](https://github.com/microsoft/mssql-rs/pull/945),
+    [#1073](https://github.com/microsoft/mssql-rs/pull/1073) and
+    [#1102](https://github.com/microsoft/mssql-rs/pull/1102) handle some
+    buffered reads without entering the runtime.
+  - [#1094](https://github.com/microsoft/mssql-rs/pull/1094) buffers TLS
+    transport reads, to cut receive syscalls.
+- **Profile on a lab VM, on current `main`.** The local machine compresses the
+  gap between the drivers even without tracing (see
+  [Profiling overhead](#profiling-overhead)). Only a lab profile can show
+  whether the shares hold there, and which buckets the PRs above reduced.
 
 ## How it was measured
 
@@ -322,6 +365,10 @@ Not established:
 
 ## Caveats
 
+- The CPU profile is a snapshot of `cdf1d278` (early December 2026). It was
+  taken before the PRs listed in [Possible next steps](#possible-next-steps)
+  merged. On current `main`, the liveness-probe, receive-path and parameter
+  staging costs are probably lower, but this was not re-profiled.
 - Windows only. Linux and the original `multi_thread` runtime were not
   profiled.
 - The local reference was msodbcsql 18.7.1; the lab uses 18.6.2.1.
