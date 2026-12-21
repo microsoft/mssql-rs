@@ -519,4 +519,83 @@ mod tests {
         assert!(ask(&held).await.is_err());
         assert!(acquisition.failed());
     }
+
+    /// Diagnose's tests register stand-in providers, so this is the only test
+    /// of which methods the shared ones are made for.
+    #[test]
+    fn only_the_methods_that_acquire_a_token_have_a_shared_provider() {
+        let provider_for = |authentication: &Authentication| {
+            credential_provider(authentication, Some(8), "tcp:db01,1433").is_some()
+        };
+        let acquiring = [
+            Authentication::EntraIntegrated,
+            Authentication::EntraServicePrincipal {
+                client_id: "id".to_string(),
+                secret: "secret".to_string(),
+            },
+            Authentication::EntraManagedIdentity { client_id: None },
+            Authentication::EntraInteractive { login_hint: None },
+        ];
+        for authentication in &acquiring {
+            assert!(
+                authentication.acquires_token() && provider_for(authentication),
+                "{authentication:?}"
+            );
+        }
+        let others = [
+            Authentication::SqlPassword {
+                user: "sa".to_string(),
+                password: "x".to_string(),
+            },
+            Authentication::Integrated,
+            Authentication::EntraPassword {
+                user: "alice@contoso.com".to_string(),
+                password: "x".to_string(),
+            },
+            Authentication::EntraAccessToken {
+                file: "token".to_string(),
+            },
+            Authentication::Other {
+                name: "ActiveDirectoryDeviceCode".to_string(),
+            },
+        ];
+        for authentication in &others {
+            assert!(
+                !authentication.acquires_token() && !provider_for(authentication),
+                "{authentication:?}"
+            );
+        }
+    }
+
+    /// The shared service-principal provider, not a stand-in, behind the
+    /// wrapper: a server-provided authority it refuses (not HTTPS) fails
+    /// before any request is made, so no network is needed, and the failure
+    /// is the wrapper's: noted, and with neither the secret, the client id
+    /// nor the authority in what goes on.
+    #[tokio::test]
+    async fn the_shared_service_principal_provider_fails_through_the_wrapper_without_a_request() {
+        let acquisition = TokenAcquisition::default();
+        let authentication = Authentication::EntraServicePrincipal {
+            client_id: "sentinel-client-id".to_string(),
+            secret: "Sentinel-client-secret".to_string(),
+        };
+        let provider = Acquiring::new(
+            acquisition.clone(),
+            credential_provider(&authentication, None, "tcp:db01,1433").unwrap(),
+        );
+        let factory: &dyn EntraIdTokenFactory = &provider;
+        let error = factory
+            .create_token(
+                "https://database.windows.net/".to_string(),
+                "http://sentinel-authority.invalid/sentinel-tenant".to_string(),
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            )
+            .await
+            .unwrap_err();
+        assert!(acquisition.failed());
+        assert!(matches!(error, Error::UsageError(_)), "{error:?}");
+        for sentinel in ["sentinel", "Sentinel"] {
+            assert!(!error.to_string().contains(sentinel), "{error}");
+        }
+    }
 }

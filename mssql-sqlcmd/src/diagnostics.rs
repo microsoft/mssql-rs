@@ -23459,6 +23459,52 @@ pub(crate) mod tests {
         assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
     }
 
+    /// The same for the methods whose token diagnose acquires: a server that
+    /// ends the login after the token it was given is Microsoft Entra's
+    /// rejection (the token was sent), not the credential provider's failure.
+    #[test]
+    fn a_server_that_refuses_a_token_diagnose_acquired_rejects_it() {
+        let mut methods = vec![
+            Authentication::EntraServicePrincipal {
+                client_id: CLIENT_ID.to_string(),
+                secret: SECRET.to_string(),
+            },
+            Authentication::EntraManagedIdentity { client_id: None },
+        ];
+        if cfg!(windows) {
+            methods.push(Authentication::EntraInteractive { login_hint: None });
+        }
+        for authentication in methods {
+            let method = authentication.name().to_string();
+            let mut entra = request(
+                "tcp:db01.database.windows.net,1433",
+                Depth::ConnectionAttempt,
+            );
+            entra.authentication = authentication;
+            let report = observed(
+                entra,
+                entra_attempt_stages(),
+                Ended::Failed(server_error(
+                    18456,
+                    "Login failed for user '<token-identified principal>'.",
+                )),
+            );
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(attempt.coverage, Coverage::Diagnosed, "{method}");
+            assert_eq!(
+                attempt.domain,
+                Some(Domain::specific("security.authentication.entra")),
+                "{method}"
+            );
+            assert_eq!(
+                attempt.field("entraStage"),
+                Some("serverRejection"),
+                "{method}"
+            );
+            assert_eq!(report.authentication, Some(AuthOutcome::Failed), "{method}");
+        }
+    }
+
     /// With sqlcmd's own driver connection, SQL Server ending a Microsoft Entra
     /// login is its rejection too, for either method; the same refusal of a SQL
     /// login is not an Entra stage.
@@ -24941,6 +24987,324 @@ pub(crate) mod tests {
             assert!(asked.lock().unwrap().is_empty(), "{method}");
             assert_eq!(report.authentication, Some(AuthOutcome::Succeeded));
         }
+    }
+
+    /// A depth that stops before the login acquires nothing: the provider is
+    /// not asked (so no sign-in window opens and no identity endpoint is
+    /// called), and the server sees no login, let alone a token.
+    #[test]
+    fn a_depth_that_stops_before_the_login_asks_no_provider_and_sends_no_login() {
+        let server = EntraServer::start();
+        for depth in [
+            Depth::ConnectionInput,
+            Depth::EndpointResolution,
+            Depth::NetworkReachability,
+        ] {
+            for (authentication, _) in acquiring_methods() {
+                let method = authentication.name().to_string();
+                let (provider, asked) = FakeProvider::new(Ok("Sentinel-access-token"));
+                let report = run_with(server.request(depth, authentication), |diagnosis| {
+                    diagnosis.credential_provider = Some(Box::new(provider));
+                });
+                assert!(asked.lock().unwrap().is_empty(), "{depth:?} {method}");
+                assert_ne!(report.authentication, Some(AuthOutcome::Succeeded));
+                assert!(!report::json(&report).unwrap().contains("Sentinel"));
+            }
+        }
+        let logins: Vec<_> = server
+            .store
+            .blocking_lock()
+            .all()
+            .values()
+            .cloned()
+            .collect();
+        assert!(
+            logins
+                .iter()
+                .all(|l| l.received_token.is_none() && l.fedauth_workflow.is_none()),
+            "{logins:#?}"
+        );
+    }
+
+    /// Each method tells the server its own sign-in workflow, as the ODBC
+    /// driver does (service principal as a password, managed identity as an
+    /// interactive one, an interactive request off Windows as an integrated
+    /// one), so the server's reply is the one the method's provider is made for.
+    #[test]
+    fn each_method_that_acquires_its_token_announces_its_own_workflow() {
+        for (authentication, _) in acquiring_methods() {
+            let method = authentication.name().to_string();
+            let expected: u8 = match &authentication {
+                Authentication::EntraIntegrated => 0x02,
+                Authentication::EntraServicePrincipal { .. } => 0x01,
+                Authentication::EntraManagedIdentity { .. } => 0x03,
+                _ if cfg!(windows) => 0x03,
+                _ => 0x02,
+            };
+            let Some((server, encrypt)) = server_asking_for_a_token(&authentication) else {
+                continue;
+            };
+            let mut request = server.request(Depth::ConnectionAttempt, authentication);
+            request.encrypt = encrypt;
+            let _ = run(request);
+            assert_eq!(
+                server.logins(1)[0].fedauth_workflow,
+                Some(expected),
+                "{method}"
+            );
+        }
+    }
+
+    /// A credential provider that never answers: a sign-in left waiting, or
+    /// an identity endpoint that does not reply.
+    #[derive(Clone)]
+    struct HangingProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl mssql_tds::connection::client_context::EntraIdTokenFactory for HangingProvider {
+        async fn create_token(
+            &self,
+            _spn: String,
+            _sts_url: String,
+            _method: TdsAuthenticationMethod,
+        ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    /// [`run_with`] a [`HangingProvider`] on a thread of its own, so a run
+    /// that blocks fails the test after ten seconds instead of hanging it.
+    fn run_with_a_hanging_provider(
+        request: Request,
+    ) -> (
+        std::sync::mpsc::Receiver<(Report, Duration)>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = HangingProvider(asked.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let report = run_with(request, |diagnosis| {
+                diagnosis.credential_provider = Some(Box::new(provider));
+            });
+            let _ = sender.send((report, started.elapsed()));
+        });
+        (receiver, asked)
+    }
+
+    /// A provider that never gives its token does not hold the diagnosis past
+    /// the login time limit: the attempt ends there, with the provider asked
+    /// once, and nothing the provider could say.
+    #[test]
+    fn a_provider_that_never_answers_is_bounded_by_the_login_time_limit() {
+        for (authentication, _) in acquiring_methods() {
+            let method = authentication.name().to_string();
+            let Some((server, encrypt)) = server_asking_for_a_token(&authentication) else {
+                continue;
+            };
+            let mut request = server.request(Depth::ConnectionAttempt, authentication);
+            request.encrypt = encrypt;
+            request.login_timeout_seconds = 1;
+            let (receiver, asked) = run_with_a_hanging_provider(request);
+            let (report, took) = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the run did not end within 10 s");
+            assert!(took < Duration::from_secs(6), "{method}: {took:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{method}");
+            assert_eq!(
+                checked(&report, CheckId::ConnectionAttempt).coverage,
+                Coverage::Inconclusive,
+                "{method}: {report:#?}"
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("timedOut")),
+                "{method}: {:#?}",
+                report.errors
+            );
+            assert_ne!(report.authentication, Some(AuthOutcome::Succeeded));
+            assert_ne!(report.exit_code(), 0, "{method}");
+            assert_eq!(server.logins(1)[0].received_token, None, "{method}");
+        }
+    }
+
+    /// A cancel is seen while the provider is still working, and ends the run
+    /// at once, though the time limit is long.
+    #[test]
+    fn a_cancel_is_seen_while_the_provider_is_working() {
+        for (authentication, _) in acquiring_methods() {
+            let method = authentication.name().to_string();
+            let Some((server, encrypt)) = server_asking_for_a_token(&authentication) else {
+                continue;
+            };
+            let mut request = server.request(Depth::ConnectionAttempt, authentication);
+            request.encrypt = encrypt;
+            request.login_timeout_seconds = 60;
+            let (receiver, asked) = run_with_a_hanging_provider(request);
+            let waiting = Instant::now();
+            while asked.load(Ordering::SeqCst) == 0 {
+                assert!(waiting.elapsed() < Duration::from_secs(8), "{method}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel();
+            let (report, _) = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the run did not end within 10 s");
+            assert_eq!(
+                report.execution_status,
+                ExecutionStatus::Canceled,
+                "{method}"
+            );
+            assert_eq!(report.exit_code(), 4, "{method}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{method}");
+        }
+    }
+
+    /// Live counterparts, through `diagnose`, of the tests of mssql-tds and
+    /// mssql-py-core that need a real server or identity. Each is `#[ignore]`d
+    /// as the Kerberos tests of mssql-tds are, and returns without testing
+    /// unless the environment that enables its counterpart is set, so a run
+    /// without it skips them and one with `--run-ignored` and the environment
+    /// runs them. Nothing here is shown or stored but the report, which never
+    /// holds a token or a secret.
+    fn live_variable(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    }
+
+    /// A request to a live server: encrypted, its certificate validated, and
+    /// through to the session validation.
+    fn live_request(
+        server: String,
+        database: Option<String>,
+        authentication: Authentication,
+    ) -> Request {
+        let mut live = request(&server, Depth::SessionValidation);
+        live.database = database;
+        live.authentication = authentication;
+        live.trust_server_certificate = false;
+        live.login_timeout_seconds = 30;
+        live
+    }
+
+    /// The login worked, and the report holds none of `secrets`.
+    fn assert_live_login(report: &Report, secrets: &[&str]) {
+        let text = report::text(report);
+        let json = report::json(report).unwrap();
+        assert_eq!(
+            report.authentication,
+            Some(AuthOutcome::Succeeded),
+            "{text}"
+        );
+        assert_eq!(report.exit_code(), 0, "{text}");
+        for rendered in [&text, &json] {
+            for secret in secrets {
+                assert!(!rendered.contains(secret), "a secret is in {rendered}");
+            }
+        }
+    }
+
+    /// With `AQE_ENTRA_TEST=1`, `SQL_SERVER`, `SQL_DATABASE`, `AZURE_CLIENT_ID`
+    /// and `AZURE_CLIENT_SECRET` (the live test of mssql-py-core's), a service
+    /// principal signs in through the shared provider, not a stand-in.
+    #[test]
+    #[ignore = "Requires a live Microsoft Entra setup - set AQE_ENTRA_TEST=1 to run"]
+    fn a_live_service_principal_logs_in_through_diagnose() {
+        let (Some(_), Some(server), Some(database), Some(client_id), Some(secret)) = (
+            live_variable("AQE_ENTRA_TEST").filter(|value| value == "1"),
+            live_variable("SQL_SERVER"),
+            live_variable("SQL_DATABASE"),
+            live_variable("AZURE_CLIENT_ID"),
+            live_variable("AZURE_CLIENT_SECRET"),
+        ) else {
+            println!("Skipping the live service principal test - its environment is not set");
+            return;
+        };
+        let live = live_request(
+            server,
+            Some(database),
+            Authentication::EntraServicePrincipal {
+                client_id: client_id.clone(),
+                secret: secret.clone(),
+            },
+        );
+        let report = run_with(live, |diagnosis| diagnosis.credential_provider = None);
+        assert_live_login(&report, &[&client_id, &secret]);
+    }
+
+    /// With `AQE_ENTRA_TEST=1`, `SQL_SERVER` and `SQL_DATABASE`, on a host that
+    /// has an Azure identity (`MI_CLIENT_ID` selects a user-assigned one), a
+    /// managed identity signs in through the shared provider.
+    #[test]
+    #[ignore = "Requires an Azure managed identity - set AQE_ENTRA_TEST=1 to run"]
+    fn a_live_managed_identity_logs_in_through_diagnose() {
+        let (Some(_), Some(server), Some(database)) = (
+            live_variable("AQE_ENTRA_TEST").filter(|value| value == "1"),
+            live_variable("SQL_SERVER"),
+            live_variable("SQL_DATABASE"),
+        ) else {
+            println!("Skipping the live managed identity test - its environment is not set");
+            return;
+        };
+        let client_id = live_variable("MI_CLIENT_ID");
+        let live = live_request(
+            server,
+            Some(database),
+            Authentication::EntraManagedIdentity {
+                client_id: client_id.clone(),
+            },
+        );
+        let report = run_with(live, |diagnosis| diagnosis.credential_provider = None);
+        assert_live_login(
+            &report,
+            &client_id.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
+    /// With `ACCESS_TOKEN` and `SQL_SERVER` (the access token fixture of
+    /// mssql-py-core's tests), the token goes to the server as sqlcmd sends it
+    /// from a token file.
+    #[test]
+    #[ignore = "Requires an access token - set ACCESS_TOKEN and SQL_SERVER to run"]
+    fn a_live_access_token_logs_in_through_diagnose() {
+        let (Some(token), Some(server)) =
+            (live_variable("ACCESS_TOKEN"), live_variable("SQL_SERVER"))
+        else {
+            println!("Skipping the live access token test - its environment is not set");
+            return;
+        };
+        let file = entra::testing::file_with(&entra::testing::utf16le(&token));
+        let live = live_request(
+            server,
+            live_variable("SQL_DATABASE"),
+            entra_access_token(&file),
+        );
+        let report = run(live);
+        assert_live_login(&report, &[&token]);
+    }
+
+    /// With `KERBEROS_TEST=1`, a Kerberos ticket and the test server of
+    /// `kerberos-test/` (the e2e tests of mssql-tds), an integrated login
+    /// through the client's GSSAPI works.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
+    fn kerberos_integrated_login_works_through_diagnose() {
+        if live_variable("KERBEROS_TEST").is_none() {
+            println!("Skipping Kerberos test - set KERBEROS_TEST=1 to enable");
+            return;
+        }
+        let mut live = live_request(
+            "sql.example.local,1433".to_string(),
+            None,
+            Authentication::Integrated,
+        );
+        live.trust_server_certificate = true;
+        live.login_timeout_seconds = 60;
+        assert_live_login(&run(live), &[]);
     }
 
     /// The methods are named as the ODBC driver names them, and nothing but the
