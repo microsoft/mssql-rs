@@ -57,8 +57,9 @@ separate from the data API scenarios above. The four matching methods take
 | [`Client::commit_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L813-L825) | Same method; commits using SQL Server's semantics without opening another transaction. |
 | [`Client::rollback_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L827-L839) | Same method; rolls back without opening another transaction. |
 | [`Client::save_transaction(name)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L841-L857) | Same call shape (`impl Into<Cow<str>>`); rejects an empty name or one over 32 UTF-16 code units before any I/O. |
+| T-SQL `ROLLBACK TRANSACTION <name>` | Intentional improvement: `Client::rollback_to_savepoint(name)` sends the name in a Transaction Manager request instead of interpolated SQL. |
 
-All five methods drain unread results before sending the transaction request,
+All six methods drain unread results before sending the transaction request,
 matching [Tiberius's `flush_stream` call](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L859-L868).
 The error behavior differs: [Tiberius discards unread packet payloads](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client/connection.rs#L471-L512)
 without interpreting their SQL diagnostics. `mssql-rs` returns an unread SQL
@@ -82,8 +83,32 @@ it, committing the work only when it reaches zero; one rollback undoes all level
 Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
 need no escaping. SQL Server compares names using the current database's
 collation, so a case-insensitive database matches `sp` and `SP`; reuse the
-exact name to stay portable. Reusing a name creates another savepoint. Outside
-a transaction, SQL Server returns error 628 and the connection remains usable.
+exact name to stay portable. Reusing a name creates another savepoint, and a
+rollback reaches the latest one first. A partial rollback keeps the transaction
+open for more work, commit, or full rollback.
+
+SQL Server also accepts the enclosing transaction's name (from
+`BEGIN TRANSACTION name`) in a rollback request and then rolls back the whole
+transaction. MS-TDS 2.2.6.9 has no savepoint-only flag that would prevent this.
+`rollback_to_savepoint` reports it as an
+`Error::Tds(UsageError)` when a transaction was active before the call and
+none is active after it. The rollback has already happened at that point, and
+the connection remains usable. An empty name, which SQL Server treats as a full
+rollback, is rejected without being sent. Outside a transaction, SQL Server
+returns error 628 for a save and 3903 for a rollback; an unknown savepoint,
+including a case mismatch on a case-sensitive database, returns 6401 and leaves
+the transaction active.
+
+```rust
+async fn keep_first(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
+    client.begin_transaction().await?;
+    client.execute("INSERT INTO items (id) VALUES (1)", &[]).await?;
+    client.save_transaction("before_second").await?;
+    client.execute("INSERT INTO items (id) VALUES (2)", &[]).await?;
+    client.rollback_to_savepoint("before_second").await?;
+    client.commit_transaction().await // only id 1 is committed
+}
+```
 
 ## Conversions and rows
 

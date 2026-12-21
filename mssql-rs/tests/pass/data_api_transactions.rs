@@ -11,6 +11,7 @@ async fn explicit_transactions(client: &mut Client) -> Result<()> {
         .await?;
     client.save_transaction("before_update").await?;
     client.save_transaction(String::from("owned")).await?;
+    client.rollback_to_savepoint("before_update").await?;
     client.rollback_transaction().await
 }
 
