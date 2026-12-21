@@ -120,8 +120,6 @@ pub(crate) struct BufferedGetDataRow {
     pub(crate) consumed: usize,
     /// The TDS cursor still owns deferred columns after the captured prefix.
     pub(crate) wire_deferred: bool,
-    /// SQLFetch already peeked and parked the next row after capturing this one.
-    pub(crate) next_row_parked: bool,
 }
 
 #[derive(Debug)]
@@ -3472,7 +3470,6 @@ mod tests {
                 variant_bases: vec![Some(TdsDataType::Int4)],
                 consumed: 0,
                 wire_deferred: false,
-                next_row_parked: true,
             });
 
             s.begin_row();

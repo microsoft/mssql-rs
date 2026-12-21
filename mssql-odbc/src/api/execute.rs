@@ -146,23 +146,6 @@ pub(crate) struct BatchClientResults {
     processed: SqlULen,
 }
 
-#[cfg(test)]
-impl BatchClientResults {
-    pub(super) fn empty_for_test() -> Self {
-        Self {
-            outputs: ParamArrayOutputs {
-                paramset_size: 2,
-                param_status_ptr: std::ptr::null_mut(),
-                params_processed_ptr: std::ptr::null_mut(),
-            },
-            client_side_failures: 0,
-            truncated_rows: Vec::new(),
-            rows_affected: None,
-            processed: 0,
-        }
-    }
-}
-
 enum ExecutionStaging {
     Ready(Execution),
     NeedData(DaeExecution),
@@ -942,16 +925,6 @@ pub(crate) struct ParameterArrayUpdate {
 }
 
 impl ParameterArrayUpdate {
-    #[cfg(test)]
-    pub(super) fn empty_for_test() -> Self {
-        Self {
-            has_more: false,
-            result: None,
-            current_set: None,
-            quiet_set: None,
-        }
-    }
-
     /// Whether a set this update completes reported a server error.
     pub(super) fn has_failed_set(&self) -> bool {
         self.result

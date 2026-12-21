@@ -1047,13 +1047,6 @@ fn finish_get_data(
     // A buffered fetch deferred the set's completion; msodbcsql reads its DONE
     // once SQLGetData reaches the last column, unless an ERROR token follows
     // the row, which it leaves for the next fetch (measured on 18.6.2.1).
-    let skip_redundant_peek = ready
-        && stmt_state
-            .buffered_get_data_row
-            .as_ref()
-            .is_some_and(|row| row.next_row_parked && !row.wire_deferred)
-        && stmt_state.deferred_array_update.is_none()
-        && stmt_state.parameter_array.is_none();
     let deferred_array_update = if ready {
         stmt_state.spare_get_data_row = stmt_state.buffered_get_data_row.take();
         if stmt_state
@@ -1070,9 +1063,6 @@ fn finish_get_data(
     };
     drop(stmt_state);
     if !ready {
-        return rc;
-    }
-    if skip_redundant_peek {
         return rc;
     }
     let rc = match deferred_array_update {
@@ -1104,7 +1094,7 @@ fn finish_get_data(
     // A row's column was genuinely captured to reach this point (`ready`
     // requires it), so a row was always delivered here — unlike
     // `fetch_scroll.rs`'s zero-row fetch case.
-    let Ok(outcome) = release_busy_if_row_exhausted(
+    let Ok((has_server_info, _, cancelled, _)) = release_busy_if_row_exhausted(
         dbc,
         stmt,
         statement_handle,
@@ -1114,9 +1104,9 @@ fn finish_get_data(
     ) else {
         return SQL_ERROR;
     };
-    if outcome.cancelled {
+    if cancelled {
         SQL_ERROR
-    } else if rc == SQL_SUCCESS && outcome.has_server_info {
+    } else if rc == SQL_SUCCESS && has_server_info {
         SQL_SUCCESS_WITH_INFO
     } else {
         rc
@@ -6886,7 +6876,6 @@ mod tests {
             values: values.into_iter().map(Some).collect(),
             consumed: 0,
             wire_deferred: false,
-            next_row_parked: false,
         });
     }
 
@@ -6905,7 +6894,6 @@ mod tests {
             values: vec![Some(ColumnValues::String(value))],
             consumed: 0,
             wire_deferred: false,
-            next_row_parked: false,
         });
     }
 
@@ -6922,7 +6910,6 @@ mod tests {
                 variant_bases: vec![None, None],
                 consumed: 0,
                 wire_deferred: false,
-                next_row_parked: false,
             });
         }
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -6994,131 +6981,6 @@ mod tests {
         assert_eq!(state.diag_records.len(), 1);
         assert_eq!(state.diag_records[0].sql_state, *b"01003");
         assert_eq!(state.diag_records[0].native_error, 8153);
-    }
-
-    fn install_terminal_done(h: &TestHandles) {
-        h.mark_dbc_connected();
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let mut client = mssql_tds::test_client_support::tds_client_from_tokens(vec![
-            mssql_tds::test_client_support::col_metadata_empty(),
-            mssql_tds::test_client_support::done_no_more(),
-        ]);
-        dbc.runtime
-            .block_on(client.execute("SELECT buffered row".to_string(), ()))
-            .unwrap();
-        let mut state = dbc.inner.lock().unwrap();
-        state.wire.put_client_for_test(client);
-        state.wire.set_owner_for_test(Some(h.stmt));
-    }
-
-    fn read_buffered_int(h: &TestHandles) -> SqlReturn {
-        let mut value = 0_i32;
-        let mut indicator = 0;
-        let rc = unsafe {
-            sql_get_data(
-                h.stmt,
-                1,
-                SQL_C_SLONG,
-                (&mut value as *mut i32).cast(),
-                std::mem::size_of::<i32>() as SqlLen,
-                &mut indicator,
-            )
-        };
-        assert_eq!((value, indicator), (42, 4));
-        rc
-    }
-
-    #[test]
-    fn buffered_get_data_skips_a_redundant_peek_for_a_parked_next_row() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_buffered_get_data_row(&h, vec![42]);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner
-            .lock()
-            .unwrap()
-            .buffered_get_data_row
-            .as_mut()
-            .unwrap()
-            .next_row_parked = true;
-        install_terminal_done(&h);
-
-        assert_eq!(read_buffered_int(&h), SQL_SUCCESS);
-
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert_eq!(
-            dbc.inner.lock().unwrap().wire.statement_owner(),
-            Some(h.stmt),
-            "the terminal DONE must remain unread when SQLFetch already parked another row"
-        );
-        assert!(!stmt.inner.lock().unwrap().result_set_exhausted);
-    }
-
-    #[test]
-    fn buffered_get_data_does_not_skip_with_an_active_parameter_array() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_buffered_get_data_row(&h, vec![42]);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut state = stmt.inner.lock().unwrap();
-            state
-                .buffered_get_data_row
-                .as_mut()
-                .unwrap()
-                .next_row_parked = true;
-            state.parameter_array = Some(crate::api::execute::BatchClientResults::empty_for_test());
-        }
-        install_terminal_done(&h);
-
-        assert_eq!(read_buffered_int(&h), SQL_SUCCESS);
-
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
-    }
-
-    #[test]
-    fn buffered_get_data_does_not_skip_after_wire_deferred_delivery() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_buffered_get_data_row(&h, vec![42]);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut state = stmt.inner.lock().unwrap();
-            let row = state.buffered_get_data_row.as_mut().unwrap();
-            row.next_row_parked = true;
-            row.wire_deferred = true;
-        }
-        install_terminal_done(&h);
-
-        assert_eq!(read_buffered_int(&h), SQL_SUCCESS);
-
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
-    }
-
-    #[test]
-    fn buffered_get_data_does_not_skip_a_deferred_parameter_array_update() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_buffered_get_data_row(&h, vec![42]);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut state = stmt.inner.lock().unwrap();
-            state
-                .buffered_get_data_row
-                .as_mut()
-                .unwrap()
-                .next_row_parked = true;
-            state.deferred_array_update = Some(Box::new(
-                crate::api::execute::ParameterArrayUpdate::empty_for_test(),
-            ));
-        }
-        install_terminal_done(&h);
-
-        assert_eq!(read_buffered_int(&h), SQL_SUCCESS);
-
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
     }
 
     #[test]
@@ -12857,7 +12719,6 @@ mod tests {
                     variant_bases: vec![None; 2],
                     consumed: 0,
                     wire_deferred: false,
-                    next_row_parked: false,
                 });
             }
             let mut output = [0xcc; 8];

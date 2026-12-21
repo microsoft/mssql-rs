@@ -41,7 +41,7 @@ use super::sqlstate::*;
 use crate::api::describe_col::odbc_sql_type;
 use crate::api::exec_common::post_claim_error;
 use crate::api::exec_common::{
-    ReleaseBusyOutcome, RowDelivery, is_continued_statement_error, release_busy_if_row_exhausted,
+    RowDelivery, is_continued_statement_error, release_busy_if_row_exhausted,
 };
 use crate::api::get_data::{
     TextError, column_value_to_bytes, column_value_to_text, convert_typed_c,
@@ -95,7 +95,6 @@ impl BufferedGetDataRow {
             variant_bases: Vec::new(),
             consumed: 0,
             wire_deferred: false,
-            next_row_parked: false,
         });
         if row.values.len() != column_count {
             row.values.clear();
@@ -109,7 +108,6 @@ impl BufferedGetDataRow {
         }
         row.consumed = 0;
         row.wire_deferred = false;
-        row.next_row_parked = false;
         row
     }
 
@@ -1553,44 +1551,45 @@ fn fill_rowset(
     // re-derive which branch was taken or assume the helper's closure ran:
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
-    let release_outcome = if fetch_error.is_some() {
-        let lease_return = if batch_continues {
-            LeaseReturn::KeepReservation
+    let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
+        if fetch_error.is_some() {
+            let lease_return = if batch_continues {
+                LeaseReturn::KeepReservation
+            } else {
+                LeaseReturn::Release
+            };
+            if !dbc.return_lease(client, lease_return) {
+                return SQL_ERROR;
+            }
+            (false, false, false, false)
+        } else if peek_is_safe {
+            // Everything the rows produced goes in through the closure rather than
+            // being posted below: it all left the wire before anything the release
+            // peek finds, and posting it afterward would invert the order
+            // SQLGetDiagRec reports it in.
+            // msodbcsql leaves a row buffered here for SQLGetData on the wire, so
+            // it has not read the set's DONE yet.
+            let delivery = if buffered_get_data_row.is_some() {
+                RowDelivery::Buffered
+            } else if rows_filled > 0 {
+                RowDelivery::Read
+            } else {
+                RowDelivery::None
+            };
+            let Ok(outcome) =
+                release_busy_if_row_exhausted(dbc, stmt, statement_handle, client, delivery, |s| {
+                    post_row_diagnostics(s, &info_messages, worst)
+                })
+            else {
+                return SQL_ERROR;
+            };
+            outcome
         } else {
-            LeaseReturn::Release
+            if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+                return SQL_ERROR;
+            }
+            (false, false, false, false)
         };
-        if !dbc.return_lease(client, lease_return) {
-            return SQL_ERROR;
-        }
-        ReleaseBusyOutcome::default()
-    } else if peek_is_safe {
-        // Everything the rows produced goes in through the closure rather than
-        // being posted below: it all left the wire before anything the release
-        // peek finds, and posting it afterward would invert the order
-        // SQLGetDiagRec reports it in.
-        // msodbcsql leaves a row buffered here for SQLGetData on the wire, so
-        // it has not read the set's DONE yet.
-        let delivery = if buffered_get_data_row.is_some() {
-            RowDelivery::Buffered
-        } else if rows_filled > 0 {
-            RowDelivery::Read
-        } else {
-            RowDelivery::None
-        };
-        let Ok(outcome) =
-            release_busy_if_row_exhausted(dbc, stmt, statement_handle, client, delivery, |s| {
-                post_row_diagnostics(s, &info_messages, worst)
-            })
-        else {
-            return SQL_ERROR;
-        };
-        outcome
-    } else {
-        if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
-            return SQL_ERROR;
-        }
-        ReleaseBusyOutcome::default()
-    };
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLFetchScroll: stmt mutex poisoned recording rowset");
@@ -1604,7 +1603,7 @@ fn fill_rowset(
     unsafe { write_if_some(rows_fetched_ptr, rows_filled) };
     mark_no_rows(row_status_ptr, rows_filled, row_array_size);
 
-    if release_outcome.cancelled {
+    if cancelled {
         return SQL_ERROR;
     }
     if let Some(e) = fetch_error {
@@ -1647,23 +1646,19 @@ fn fill_rowset(
         }
     }
 
-    let row_has_server_info = if release_outcome.preceding_ran {
+    let row_has_server_info = if row_diags_posted {
         false
     } else {
         post_row_diagnostics(&mut stmt_state, &info_messages, worst)
     };
-    let has_server_info = release_outcome.has_server_info || row_has_server_info;
+    let has_server_info = release_has_server_info || row_has_server_info;
 
     if rows_filled == 0 {
         stmt_state.reset_row_stream();
         debug!("SQLFetchScroll: end of rowset");
         // A parameter set that completed with an error and no status array to
         // carry it fails the fetch that read its DONE, as msodbcsql's OnDone does.
-        return if release_outcome.array_failed {
-            SQL_ERROR
-        } else {
-            SQL_NO_DATA
-        };
+        return if array_failed { SQL_ERROR } else { SQL_NO_DATA };
     }
 
     // Mixed SQLGetData access is only well defined when the rowset holds a
@@ -1675,10 +1670,7 @@ fn fill_rowset(
         // already consumed, so a following SQLGetData continues from there
         // rather than re-reading a column the fill loop took.
         stmt_state.begin_row();
-        if let Some(mut row) = buffered_get_data_row {
-            debug_assert!(!release_outcome.next_row_parked || last_column_read == column_count);
-            row.next_row_parked = release_outcome.next_row_parked;
-            debug_assert!(!row.next_row_parked || !row.wire_deferred);
+        if let Some(row) = buffered_get_data_row {
             stmt_state.buffered_get_data_row = Some(row);
         } else {
             stmt_state.current_row_last_col = last_column_read;
@@ -5008,7 +5000,6 @@ mod tests {
             variant_bases: vec![Some(TdsDataType::Int4)],
             consumed: 1,
             wire_deferred: true,
-            next_row_parked: true,
         });
         let mut row = BufferedGetDataRow::empty(&mut reusable, 24);
         let decimal = DecimalParts::new(true, 18, 4, 1_234_500);
@@ -5096,7 +5087,6 @@ mod tests {
         assert_eq!(row.variant_bases[1], Some(TdsDataType::Int4));
         assert_eq!(row.consumed, 0);
         assert!(!row.wire_deferred);
-        assert!(!row.next_row_parked);
     }
 
     #[test]
@@ -5559,52 +5549,6 @@ mod tests {
         state.wire.set_owner_for_test(Some(h.stmt));
     }
 
-    fn inline_get_data_stmt(h: &TestHandles, rows: Vec<Vec<i32>>) {
-        h.mark_dbc_connected();
-        let column_count = rows.first().map_or(0, Vec::len);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut state = stmt.inner.lock().unwrap();
-            state.set_state(STMT_STATE_CURSOR_OPEN);
-            state.begin_result_set(int_columns(column_count));
-        }
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let mut client = tds_client_from_int_rows(rows);
-        dbc.runtime
-            .block_on(client.execute("SELECT inline rows".to_string(), ()))
-            .unwrap();
-        let mut state = dbc.inner.lock().unwrap();
-        state.wire.put_client_for_test(client);
-        state.wire.set_owner_for_test(Some(h.stmt));
-    }
-
-    #[test]
-    fn fetch_records_only_a_parked_next_row() {
-        for (rows, expected) in [
-            (vec![vec![10, 20]], false),
-            (vec![vec![10, 20], vec![30, 40]], true),
-        ] {
-            let h = TestHandles::with_env_dbc_stmt();
-            inline_get_data_stmt(&h, rows);
-
-            assert_eq!(
-                unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
-                SQL_SUCCESS
-            );
-
-            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let state = stmt.inner.lock().unwrap();
-            assert_eq!(
-                state
-                    .buffered_get_data_row
-                    .as_ref()
-                    .unwrap()
-                    .next_row_parked,
-                expected
-            );
-        }
-    }
-
     #[test]
     fn fetch_captures_inline_prefix_and_defers_lob() {
         let h = TestHandles::with_env_dbc_stmt();
@@ -5627,7 +5571,6 @@ mod tests {
             ]
         );
         assert_eq!(state.current_row_last_col, 0);
-        assert!(!row.next_row_parked);
     }
 
     #[test]
@@ -5654,7 +5597,6 @@ mod tests {
                 variant_bases: vec![None; 8],
                 consumed: 0,
                 wire_deferred: false,
-                next_row_parked: false,
             });
         }
 
