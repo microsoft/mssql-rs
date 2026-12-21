@@ -85,7 +85,7 @@ impl ConnectionWire {
     /// The parked client even while a statement holds the wire reserved for
     /// unread results; `None` while a lease is out. Only for operations that
     /// leave the session's wire state untouched, such as a socket peek.
-    pub(crate) fn parked_client_ignoring_reservation(&mut self) -> Option<&mut TdsClient> {
+    pub(crate) fn client_mut(&mut self) -> Option<&mut TdsClient> {
         self.client.as_deref_mut()
     }
 

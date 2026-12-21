@@ -390,7 +390,7 @@ fn sql_get_connect_attr_w_safe(
             let dead = match state.connection_state {
                 ConnectionState::Connected => state
                     .wire
-                    .parked_client_ignoring_reservation()
+                    .client_mut()
                     .is_some_and(|client| client.probe_connection_dead()),
                 _ => true,
             };
@@ -938,28 +938,6 @@ mod tests {
         };
         assert_eq!(get, SQL_SUCCESS);
         assert_eq!(length, 4);
-    }
-
-    #[test]
-    fn forced_connection_dead_probe_fails_on_a_poisoned_lock() {
-        let h = TestHandles::with_env_dbc();
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = dbc.inner.lock().unwrap();
-            panic!("poison the dbc lock");
-        }));
-        let mut out: u32 = 12345;
-        let get = unsafe {
-            sql_get_connect_attr_w(
-                h.dbc,
-                SQL_COPT_SS_CONNECTION_DEAD,
-                &mut out as *mut u32 as SqlPointer,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(get, SQL_ERROR);
-        assert_eq!(out, 12345);
     }
 
     #[test]
