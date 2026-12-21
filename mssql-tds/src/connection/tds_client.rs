@@ -21,7 +21,8 @@ use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::message::bulk_load::{StreamingBulkLoadWriter, build_insert_bulk_command};
 use crate::message::messages::{PacketType, ResetConnectionMode};
 use crate::message::parameters::rpc_parameters::{
-    RequestText, RpcParameter, StatusFlags, StreamedSqlType, build_parameter_list_string,
+    ParameterName, RequestText, RpcParameter, StatusFlags, StreamedSqlType,
+    build_parameter_list_string,
 };
 use crate::message::rpc::{RpcProcs, RpcType, SqlRpc, ValueBinding, write_rpc_value};
 use crate::message::transaction_management::{
@@ -45,7 +46,6 @@ use crate::{
         ColMetadataToken, CurrentCommand, DoneStatus, DoneToken, EnvChangeTokenSubType, Tokens,
     },
 };
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -603,7 +603,7 @@ struct StreamedWriteContext {
 struct StreamedPreparedContext {
     issued_id: Option<StatementId>,
     /// Parameter names of the issued plan's declaration, in order.
-    declaration: Box<[Cow<'static, str>]>,
+    declaration: Box<[ParameterName]>,
     orphaned: Option<StatementId>,
 }
 
@@ -2037,7 +2037,7 @@ pub struct PreparedStatement {
     id: Option<StatementId>,
     /// Parameter names of the live plan's `@params` declaration, in order;
     /// `None` when unknown.
-    declaration: Option<Box<[Cow<'static, str>]>>,
+    declaration: Option<Box<[ParameterName]>>,
 }
 
 impl PreparedStatement {
@@ -2070,7 +2070,7 @@ impl PreparedStatement {
         &self.sql
     }
 
-    fn materialize(&mut self, id: StatementId, declaration: Box<[Cow<'static, str>]>) {
+    fn materialize(&mut self, id: StatementId, declaration: Box<[ParameterName]>) {
         self.id = Some(id);
         self.declaration = Some(declaration);
     }
@@ -2100,9 +2100,7 @@ impl PreparedStatement {
 
 /// Names of `values` in order: the declaration `build_parameter_list_string`
 /// produces from them.
-fn declared_names<'p>(
-    values: impl IntoIterator<Item = &'p RpcParameter>,
-) -> Box<[Cow<'static, str>]> {
+fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[ParameterName]> {
     values
         .into_iter()
         .filter_map(|value| value.name.clone())

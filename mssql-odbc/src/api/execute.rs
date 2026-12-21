@@ -2120,7 +2120,7 @@ mod tests {
                             let dae = &execution.dae_params[0];
                             let template = unsafe {
                                 crate::conversion::param_convert::buffered_dae_template(
-                                    Some("@P1".into()),
+                                    Some(mssql_tds::message::parameters::rpc_parameters::ParameterName::positional(1)),
                                     &dae.binding,
                                     dae.udt_names.as_deref(),
                                     dae.long_as_max,
@@ -5239,11 +5239,11 @@ mod tests {
         }
     }
 
-    /// Cached `@Pn` names reach the `@params` declaration verbatim, and the
+    /// Generated `@Pn` names reach the `@params` declaration verbatim, and the
     /// values stay unnamed and in order on `sp_prepexec` and on the reused
     /// `sp_execute`.
     #[test]
-    fn cached_parameter_names_declare_in_order_and_send_values_unnamed() {
+    fn positional_parameter_names_declare_in_order_and_send_values_unnamed() {
         use mssql_tds::datatypes::column_values::ColumnValues;
         use mssql_tds::query::result::ReturnValue;
         use mssql_tds::test_client_support::{

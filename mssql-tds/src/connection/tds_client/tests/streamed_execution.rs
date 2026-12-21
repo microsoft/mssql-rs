@@ -388,8 +388,8 @@ async fn streamed_write_pause_state_preserves_pending_and_collation() {
         StreamedWriteState::Active(ctx) => {
             // @a is open for data; @b and @c remain pending, in order.
             assert_eq!(ctx.pending.len(), 2);
-            assert_eq!(ctx.pending[0].name.as_deref(), Some("@b"));
-            assert_eq!(ctx.pending[1].name.as_deref(), Some("@c"));
+            assert_eq!(ctx.pending[0].name.as_ref().map(ToString::to_string).as_deref(), Some("@b"));
+            assert_eq!(ctx.pending[1].name.as_ref().map(ToString::to_string).as_deref(), Some("@c"));
             assert_eq!(ctx.db_collation, expected_collation);
         }
         StreamedWriteState::Idle => panic!("streamed write should be Active after begin"),
@@ -1381,7 +1381,7 @@ mod value_binding {
             create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         let mut streamed = streamed_varbinary("@P2");
         streamed = RpcParameter::data_at_exec(
-            streamed.name.take().map(std::borrow::Cow::into_owned),
+            streamed.name.take().map(crate::message::parameters::rpc_parameters::ParameterName::into_string),
             StatusFlags::BY_REF_VALUE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -1420,12 +1420,12 @@ mod value_binding {
             .unwrap_or_else(|| panic!("{needle:02X?} was not sent"))
     }
 
-    fn pending_names(client: &TdsClient) -> Vec<&str> {
+    fn pending_names(client: &TdsClient) -> Vec<String> {
         match &client.streamed_write_state {
             StreamedWriteState::Active(ctx) => ctx
                 .pending
                 .iter()
-                .filter_map(|p| p.name.as_deref())
+                .filter_map(|p| p.name.as_ref().map(ToString::to_string))
                 .collect(),
             StreamedWriteState::Idle => Vec::new(),
         }

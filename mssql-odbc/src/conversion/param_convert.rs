@@ -32,7 +32,7 @@ use mssql_tds::datatypes::sql_udt::UdtTypeName;
 use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{
-    RpcParameter, RpcTypeMetadata, StatusFlags, StreamedSqlType,
+    ParameterName, RpcParameter, RpcTypeMetadata, StatusFlags, StreamedSqlType,
 };
 use mssql_tds::token::tokens::SqlCollation;
 use uuid::Uuid;
@@ -257,14 +257,14 @@ pub(crate) unsafe fn bound_param_to_rpc(
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
-    let name = name.into().map(Cow::Owned);
+    let name = name.into().map(ParameterName::Text);
     unsafe { bound_param_to_rpc_encoded(name, param, udt_names, long_as_max, ClientEncoding::UTF8) }
 }
 
 /// # Safety
 /// Same buffer contract as [`bound_param_to_rpc`].
 pub(crate) unsafe fn bound_param_to_rpc_encoded(
-    name: Option<Cow<'static, str>>,
+    name: Option<ParameterName>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -276,7 +276,7 @@ pub(crate) unsafe fn bound_param_to_rpc_encoded(
 /// # Safety
 /// Same buffer contract as [`bound_param_to_rpc_encoded`].
 unsafe fn bound_param_to_rpc_inner(
-    name: Option<Cow<'static, str>>,
+    name: Option<ParameterName>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -344,7 +344,7 @@ unsafe fn bound_param_to_rpc_inner(
 /// # Safety
 /// The binding's metadata must be valid; its value buffer is never accessed.
 pub(crate) unsafe fn buffered_dae_template(
-    name: Option<Cow<'static, str>>,
+    name: Option<ParameterName>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -995,7 +995,7 @@ pub(crate) fn buffered_dae_to_rpc(
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
     buffered_dae_to_rpc_encoded(
-        Some(Cow::Owned(name)),
+        Some(ParameterName::Text(name)),
         binding,
         udt_names,
         buffer,
@@ -1007,7 +1007,7 @@ pub(crate) fn buffered_dae_to_rpc(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buffered_dae_to_rpc_encoded(
-    name: Option<Cow<'static, str>>,
+    name: Option<ParameterName>,
     binding: &BoundParam,
     udt_names: Option<&UdtNames>,
     buffer: &[u8],
@@ -9244,9 +9244,10 @@ mod tests {
             let (rpc, _) =
                 buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
             assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
-            let template =
-                unsafe { buffered_dae_template(Some("@P1".into()), &binding, None, false) }
-                    .unwrap();
+            let template = unsafe {
+                buffered_dae_template(Some(ParameterName::positional(1)), &binding, None, false)
+            }
+            .unwrap();
             assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
         }
     }
@@ -9306,7 +9307,12 @@ mod tests {
             strlen_or_ind_ptr: &raw mut indicator,
             octet_length_ptr: &raw mut indicator,
         };
-        assert!(unsafe { buffered_dae_template(Some("@P1".into()), &param, None, false) }.is_ok());
+        assert!(
+            unsafe {
+                buffered_dae_template(Some(ParameterName::positional(1)), &param, None, false)
+            }
+            .is_ok()
+        );
     }
 
     /// msodbcsql declares a data-at-execution vector from `ColumnSize` and

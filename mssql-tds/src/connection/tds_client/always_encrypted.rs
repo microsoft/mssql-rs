@@ -53,8 +53,8 @@ impl TdsClient {
             .iter()
             .position(|p| {
                 p.name
-                    .as_deref()
-                    .map(|n| n.eq_ignore_ascii_case(&info.parameter_name))
+                    .as_ref()
+                    .map(|n| n.as_str().eq_ignore_ascii_case(&info.parameter_name))
                     .unwrap_or(false)
             })
             .or_else(|| {
@@ -121,9 +121,8 @@ impl TdsClient {
             if !reported_encrypted {
                 let name = params[index]
                     .name
-                    .as_deref()
-                    .unwrap_or("<positional>")
-                    .to_string();
+                    .as_ref()
+                    .map_or_else(|| "<positional>".to_string(), ToString::to_string);
                 return Err(crate::error::Error::ColumnEncryptionError(format!(
                     "Parameter {name} has ForceColumnEncryption set, but the server did not \
                      report it as encrypted; refusing to send it as plaintext.",
@@ -238,10 +237,9 @@ impl TdsClient {
     ) -> TdsResult<(String, String)> {
         use std::fmt::Write as _;
 
-        for named in named_params
-            .iter()
-            .filter_map(|param| param.name.as_deref())
-        {
+        for named in named_params.iter().filter_map(|param| param.name.as_ref()) {
+            let named = named.as_str();
+            let named: &str = &named;
             for ordinal in 0..positional_params.len() {
                 let synthetic = format!("@{SYNTHETIC_POSITIONAL_PARAM_PREFIX}{ordinal}");
                 if named.eq_ignore_ascii_case(&synthetic) {
@@ -280,9 +278,11 @@ impl TdsClient {
 
         // Named parameters: bound by name.
         for param in named_params {
-            let Some(name) = param.name.as_deref() else {
+            let Some(name) = param.name.as_ref() else {
                 continue;
             };
+            let name = name.as_str();
+            let name: &str = &name;
             let output = if param.is_output() { " OUTPUT" } else { "" };
 
             if first {

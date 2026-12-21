@@ -83,7 +83,7 @@ pub(crate) fn output_names_by_ordinal<'p>(
         .filter_map(|(index, value)| {
             Some((
                 u16::try_from(first_ordinal + index).ok()?,
-                value.name.as_deref()?.to_owned(),
+                value.name.as_ref()?.to_string(),
             ))
         })
         .collect()
@@ -108,9 +108,14 @@ pub(crate) async fn write_rpc_value(
         )
         .await
         .map_err(|error| {
-            error.with_tvp_parameter_context(parameter.tvp_parameter_ref(TvpParameterRef::Name(
-                parameter.name.as_deref().unwrap_or("unnamed").to_string(),
-            )))
+            error.with_tvp_parameter_context(
+                parameter.tvp_parameter_ref(TvpParameterRef::Name(
+                    parameter
+                        .name
+                        .as_ref()
+                        .map_or_else(|| "unnamed".to_string(), ToString::to_string),
+                )),
+            )
         })
 }
 
@@ -1740,7 +1745,11 @@ mod tests {
             }
             21 => {
                 let mut parameter = encrypted_param();
-                parameter.name = Some(format!("@P{index}").into());
+                parameter.name = Some(
+                    crate::message::parameters::rpc_parameters::ParameterName::Text(format!(
+                        "@P{index}"
+                    )),
+                );
                 return parameter;
             }
             22 => {

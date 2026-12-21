@@ -231,7 +231,11 @@ impl TdsClient {
                     .cloned()
                     .enumerate()
                     .map(|(index, mut parameter)| {
-                        parameter.name = Some(format!("@P{}", index + 1).into());
+                        parameter.name = Some(
+                            crate::message::parameters::rpc_parameters::ParameterName::positional(
+                                index + 1,
+                            ),
+                        );
                         parameter
                     })
                     .collect();

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::num::NonZeroU16;
 
 use bitflags::bitflags;
 
@@ -310,6 +311,123 @@ struct NumericDeclaration {
     scale: u8,
 }
 
+/// An RPC parameter's name.
+///
+/// Generated positional names (`@P1`, `@P2`, ...) are kept as their number and
+/// rendered on the stack only when written, as msodbcsql does
+/// (`sqlccmd.cpp` `CRPCSQLSender::SendParamList`): a driver names every
+/// parameter of every execute, and a warm `sp_execute` never writes them.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum ParameterName {
+    Text(String),
+    /// `@P{n}`.
+    Ordinal(NonZeroU16),
+}
+
+impl ParameterName {
+    /// `@P{ordinal}`, kept as a number when it fits in `u16`.
+    pub fn positional(ordinal: usize) -> Self {
+        match u16::try_from(ordinal).ok().and_then(NonZeroU16::new) {
+            Some(ordinal) => Self::Ordinal(ordinal),
+            None => Self::Text(format!("@P{ordinal}")),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> ParameterNameStr<'_> {
+        match self {
+            Self::Text(text) => ParameterNameStr::Text(text),
+            Self::Ordinal(ordinal) => ParameterNameStr::Ordinal(OrdinalName::new(*ordinal)),
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Text(text) => text,
+            Self::Ordinal(ordinal) => OrdinalName::new(ordinal).to_string(),
+        }
+    }
+}
+
+/// Text equality, so a positional name equals the same name supplied as text.
+impl PartialEq for ParameterName {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ordinal(left), Self::Ordinal(right)) => left == right,
+            _ => *self.as_str() == *other.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ParameterName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for ParameterName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.as_str())
+    }
+}
+
+/// `@P` and up to five digits: `u16::MAX` is `@P65535`.
+#[derive(Clone, Copy)]
+pub(crate) struct OrdinalName {
+    bytes: [u8; 7],
+    len: u8,
+}
+
+impl OrdinalName {
+    fn new(ordinal: NonZeroU16) -> Self {
+        let mut digits = [0u8; 5];
+        let mut start = digits.len();
+        let mut rest = ordinal.get();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        let mut bytes = [0u8; 7];
+        bytes[..2].copy_from_slice(b"@P");
+        let len = 2 + digits.len() - start;
+        bytes[2..len].copy_from_slice(&digits[start..]);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+}
+
+impl std::ops::Deref for OrdinalName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        // Only ASCII `@`, `P` and digits are ever written.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+/// A [`ParameterName`] as text, borrowed or rendered on the stack.
+pub(crate) enum ParameterNameStr<'a> {
+    Text(&'a str),
+    Ordinal(OrdinalName),
+}
+
+impl std::ops::Deref for ParameterNameStr<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Ordinal(name) => name,
+        }
+    }
+}
+
 /// A single parameter in a TDS RPC request.
 ///
 /// Construct with [`RpcParameter::new`], supplying an optional name, status
@@ -320,7 +438,7 @@ struct NumericDeclaration {
 pub struct RpcParameter {
     /// The name of the parameter, if applicable. For positional
     /// parameters, this will be `None`.
-    pub(crate) name: Option<Cow<'static, str>>,
+    pub(crate) name: Option<ParameterName>,
 
     /// Options for the parameter. This is a bitmask
     /// represents whether the parameter is input, output, or both, as well as the encryption setting.
@@ -368,15 +486,14 @@ pub struct RpcParameter {
 impl RpcParameter {
     /// Creates a new RPC parameter.
     pub fn new(name: Option<String>, options: StatusFlags, value: SqlType) -> Self {
-        Self::new_with_name(name.map(Cow::Owned), options, value)
+        Self::new_with_name(name.map(ParameterName::Text), options, value)
     }
 
-    /// [`Self::new`] for a caller that can lend a name for the life of the
-    /// process: drivers name every parameter of every execute, and a borrowed
-    /// name saves that allocation.
+    /// [`Self::new`] taking a [`ParameterName`], so a driver's generated
+    /// `@Pn` names need no allocation.
     #[doc(hidden)]
     pub fn new_with_name(
-        name: Option<Cow<'static, str>>,
+        name: Option<ParameterName>,
         options: StatusFlags,
         value: SqlType,
     ) -> Self {
@@ -428,7 +545,7 @@ impl RpcParameter {
 
     fn with_value(name: Option<String>, options: StatusFlags, value: RpcValue) -> Self {
         Self {
-            name: name.map(Cow::Owned),
+            name: name.map(ParameterName::Text),
             options,
             value,
             type_metadata: None,
@@ -479,8 +596,8 @@ impl RpcParameter {
             .map(TvpParameterRef::OdbcOrdinal)
             .or_else(|| {
                 self.name
-                    .as_deref()
-                    .map(|name| TvpParameterRef::Name(name.to_owned()))
+                    .as_ref()
+                    .map(|name| TvpParameterRef::Name(name.to_string()))
             })
             .unwrap_or(fallback)
     }
@@ -538,7 +655,11 @@ impl RpcParameter {
         let parameter = ordinal
             .map(TvpParameterRef::OdbcOrdinal)
             .unwrap_or_else(|| {
-                TvpParameterRef::Name(self.name.map(Cow::into_owned).unwrap_or_default())
+                TvpParameterRef::Name(
+                    self.name
+                        .map(ParameterName::into_string)
+                        .unwrap_or_default(),
+                )
             });
         Some((table.columns, parameter))
     }
@@ -975,7 +1096,9 @@ impl RpcParameter {
     /// would reject a positional parameter whose unused name happens to be
     /// overlong.
     pub(crate) fn validate_named_before_send(&self, db_collation: &SqlCollation) -> TdsResult<()> {
-        if let Some(name) = &self.name {
+        // `@P65535` is the longest ordinal name; rendering one per parameter per
+        // execute just to measure it would cost more than the check.
+        if let Some(ParameterName::Text(name)) = &self.name {
             Self::validate_name_length(name)?;
         }
         self.validate_before_send(db_collation)
@@ -1056,11 +1179,12 @@ impl RpcParameter {
         } else {
             match self.name {
                 Some(ref name) => {
-                    Self::validate_name_length(name)?;
+                    let name = name.as_str();
+                    Self::validate_name_length(&name)?;
                     let name_length = name.len() as u8;
                     // We can only send byte length.
                     packet_writer.write_byte_async(name_length).await?;
-                    packet_writer.write_string_unicode_async(name).await?;
+                    packet_writer.write_string_unicode_async(&name).await?;
                 }
                 None => {
                     // Since this is not a positional parameter,
@@ -1418,7 +1542,7 @@ fn build_parameter_list_string_impl<'p>(
             } else {
                 params_list.push(',');
             }
-            param.write_declaration_entry(param_name, params_list)?;
+            param.write_declaration_entry(&param_name.as_str(), params_list)?;
         }
     }
     Ok(())
@@ -1487,6 +1611,32 @@ mod tests {
     use crate::message::messages::PacketType;
     use crate::token::tokens::SqlCollation;
     use futures::executor::block_on;
+
+    #[test]
+    fn positional_names_render_and_compare_as_text() {
+        use super::ParameterName;
+
+        for (ordinal, text) in [
+            (1, "@P1"),
+            (9, "@P9"),
+            (10, "@P10"),
+            (99, "@P99"),
+            (100, "@P100"),
+            (2100, "@P2100"),
+            (65_535, "@P65535"),
+            (65_536, "@P65536"),
+        ] {
+            let name = ParameterName::positional(ordinal);
+            assert_eq!(matches!(name, ParameterName::Ordinal(_)), ordinal <= 65_535);
+            assert_eq!(format!("{name:?}"), format!("{text:?}"));
+            // A mismatch here would silently switch prepared values from
+            // ordinal to named binding.
+            assert_eq!(name, ParameterName::Text(text.to_string()));
+            assert_ne!(name, ParameterName::Text(text.to_lowercase()));
+            assert_eq!(name.into_string(), text);
+        }
+        assert_ne!(ParameterName::positional(1), ParameterName::positional(10));
+    }
 
     #[test]
     fn encrypted_narrow_value_uses_the_fitted_wire_plaintext() {
