@@ -635,24 +635,14 @@ impl RowWriter for BoundRowWriter<'_> {
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Copies binary data straight from the borrowed bytes into a
-    /// `SQL_C_BINARY` binding; other targets take the established conversion
-    /// path. Avoiding the per-row `Vec` matters on Windows, where a process
-    /// can enter a heap state in which each small allocation costs about 5×.
+    /// Copies `SQL_C_BINARY` targets straight from the borrowed bytes; other
+    /// targets take the established conversion path.
     fn write_bytes(&mut self, col: usize, bytes: Cow<'_, [u8]>) {
         let Some(binding) = self.take_binding(col) else {
             return;
         };
         let delivered = if binding.target_type == SQL_C_BINARY {
-            unsafe {
-                let BoundSlot {
-                    slot,
-                    stride,
-                    indicator,
-                    octet_length,
-                } = bound_slot(binding, self.row_index, self.bind_offset);
-                deliver_binary_slot(slot, stride, indicator, octet_length, &bytes)
-            }
+            unsafe { deliver_binary(binding, self.row_index, self.bind_offset, &bytes) }
         } else {
             unsafe {
                 deliver_bound(
@@ -2949,12 +2939,22 @@ unsafe fn deliver_bound(
     // BufferLength 0, which msodbcsql treats as a length probe: the indicator
     // gets the available length and the buffer is left alone. The copy below
     // already does exactly that, so this is not rejected up front.
-    let BoundSlot {
-        slot,
-        stride,
-        indicator,
-        octet_length,
-    } = unsafe { bound_slot(binding, row_index, bind_offset) };
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+
+    // SQL_ATTR_ROW_BIND_OFFSET_PTR displaces both bases by the same byte count.
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    // Independent of `indicator` per the ODBC "Deferred Fields" spec: this is
+    // where the returned data's length is reported (SQL_DESC_OCTET_LENGTH_PTR),
+    // while `indicator` carries only NULL status (SQL_DESC_INDICATOR_PTR).
+    // `SQLBindCol` writes the same pointer to both (`ColumnBinding::write_to_record`),
+    // so this is the same location as `indicator` for the common case. Every
+    // delivery function in this file (`deliver_fixed_bound`,
+    // `deliver_encoded_string`, `deliver_bound_plp`, `deliver_binary` and this
+    // one) resolves and writes both fields the same way, so a descriptor-field
+    // bind that points them at different buffers delivers to both correctly on
+    // every path, never just this one.
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
 
     let is_null = matches!(value, ColumnValues::Null);
     if is_null && indicator.is_null() {
@@ -2962,6 +2962,12 @@ unsafe fn deliver_bound(
         // would read back as the previous row's value.
         return RowOutcome::Error(RowIssue::IndicatorRequired);
     }
+
+    let slot = if binding.target_value_ptr.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
+    };
 
     if is_null {
         unsafe { write_if_some(indicator, SQL_NULL_DATA) };
@@ -3004,7 +3010,7 @@ unsafe fn deliver_bound(
         let Some(bytes) = column_value_to_bytes(value) else {
             return RowOutcome::Error(RowIssue::Unsupported);
         };
-        return unsafe { deliver_binary_slot(slot, stride, indicator, octet_length, bytes) };
+        return unsafe { deliver_binary(binding, row_index, bind_offset, bytes) };
     }
 
     if binding.target_type != SQL_C_CHAR && binding.target_type != SQL_C_WCHAR {
@@ -3101,67 +3107,29 @@ unsafe fn deliver_bound(
     RowOutcome::Success
 }
 
-/// The displaced pointers one bound row slot is delivered through.
-struct BoundSlot {
-    /// Start of the row's element, or null when the binding has no target.
-    slot: *mut u8,
-    stride: usize,
-    indicator: *mut SqlLen,
-    octet_length: *mut SqlLen,
-}
-
-/// Resolves `binding`'s pointers for row `row_index`.
-///
-/// `SQL_ATTR_ROW_BIND_OFFSET_PTR` displaces every base by the same byte count.
-/// `octet_length` is independent of `indicator` per the ODBC "Deferred Fields"
-/// spec: it is where the returned data's length is reported
-/// (`SQL_DESC_OCTET_LENGTH_PTR`), while `indicator` carries only NULL status
-/// (`SQL_DESC_INDICATOR_PTR`). `SQLBindCol` writes the same pointer to both
-/// (`ColumnBinding::write_to_record`), so they coincide in the common case.
-/// Every delivery function in this file (`deliver_fixed_bound`,
-/// `deliver_encoded_string`, `deliver_bound_plp`, `deliver_bound` and
-/// `deliver_binary_slot`) writes both fields the same way, so a descriptor-field
-/// bind that points them at different buffers delivers to both on every path.
-///
-/// # Safety
-/// Same contract as [`deliver_bound`].
-unsafe fn bound_slot(binding: &ColumnBinding, row_index: usize, bind_offset: usize) -> BoundSlot {
-    let stride = element_stride(binding.target_type, binding.buffer_length);
-    let slot = if binding.target_value_ptr.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
-    };
-    BoundSlot {
-        slot,
-        stride,
-        indicator: unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) },
-        octet_length: unsafe {
-            displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index)
-        },
-    }
-}
-
 /// Copies binary data into one bound `SQL_C_BINARY` slot.
 ///
 /// Binary is not a string: no terminator, and the untruncated byte count goes
 /// to `octet_length` exactly as the character targets do.
 ///
 /// # Safety
-/// `slot` must be writable for `stride` bytes when `bytes` is non-empty and
-/// `stride` is non-zero; `indicator` and `octet_length` must each be null or
-/// writable for one `SqlLen`. `slot` must not overlap `bytes`.
-unsafe fn deliver_binary_slot(
-    slot: *mut u8,
-    stride: usize,
-    indicator: *mut SqlLen,
-    octet_length: *mut SqlLen,
+/// Same contract as [`deliver_bound`]; the target slot must not overlap `bytes`.
+unsafe fn deliver_binary(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
     bytes: &[u8],
 ) -> RowOutcome {
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
     unsafe { write_if_some(octet_length, bytes.len() as SqlLen) };
     let take = bytes.len().min(stride);
     if take > 0 {
+        let slot =
+            unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) };
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot, take) };
     }
     if take < bytes.len() {
