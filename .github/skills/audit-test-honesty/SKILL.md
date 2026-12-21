@@ -69,12 +69,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    - `unwrap_or(None)`, `unwrap_or_default()` or `unwrap_or_else(|_| …)` on a `Result`, turning
      the error into the "no value" the test then expects;
    - `.ok()` followed by an `is_none()` / `is_some()` assertion, which passes on an error as
-     readily as on the expected outcome;
+     readily as on the expected outcome — including framed-stream test readers that call
+     `read_exact(...).ok()?` on headers or payloads so `UnexpectedEof` on a truncated frame
+     masquerades as clean 0-byte EOF under `assert!(next_frame.is_none())`;
    - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts.
 
    *Fix:* propagate with `?` / `unwrap()`, or match the exact error variant a test that expects an
-   error is about, and assert the outcome. `let _ =` on cleanup after the asserted result was
-   captured is acceptable when a comment says why the cleanup's outcome does not matter.
+   error is about, and assert the outcome. In a framed-stream test helper, return `None` only on
+   `Ok(0)` before byte 0 and panic (or return `Err`) on truncated headers/payloads, falsified by
+   feeding partial header and partial payload bytes followed by EOF. `let _ =` on cleanup after
+   the asserted result was captured is acceptable when a comment says why the cleanup's outcome
+   does not matter.
 7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
    or dead branches asserted as tautologies. *Fix:* replace with a falsifiable assertion.
 8. **Fossilized disabled test.** Forgotten `#[ignore]` or commented-out assertions not tied to a

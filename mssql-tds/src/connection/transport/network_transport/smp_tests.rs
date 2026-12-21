@@ -1431,18 +1431,29 @@ fn done_token(status: u16) -> [u8; 13] {
     done_of(TokenType::Done, status)
 }
 
-/// The next frame the client sent the peer, skipping ACKs; `None` once the
-/// client ended the stream.
+/// The next frame the client sent the peer, skipping ACKs; `None` only on clean
+/// EOF before the first header byte. Truncated headers, truncated payloads, and
+/// I/O errors panic so callers asserting `None` cannot swallow a partial write.
 async fn read_peer_frame(peer: &mut DuplexStream) -> Option<(SmpHeader, Vec<u8>)> {
     loop {
         let mut raw = [0u8; SMP_HEADER_SIZE];
-        timeout(Duration::from_secs(5), peer.read_exact(&mut raw))
+        let first = timeout(Duration::from_secs(5), peer.read(&mut raw[..1]))
             .await
             .expect("the client writes or ends the stream")
-            .ok()?;
+            .expect("peer header read must not fail");
+        if first == 0 {
+            return None;
+        }
+        timeout(Duration::from_secs(5), peer.read_exact(&mut raw[1..]))
+            .await
+            .expect("truncated SMP header timed out")
+            .expect("truncated SMP header before EOF");
         let header = SmpHeader::decode(&raw).unwrap();
         let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
-        peer.read_exact(&mut payload).await.ok()?;
+        timeout(Duration::from_secs(5), peer.read_exact(&mut payload))
+            .await
+            .expect("truncated SMP payload timed out")
+            .expect("truncated SMP payload before EOF");
         if header.flags != SmpFlags::Ack {
             return Some((header, payload));
         }
@@ -3331,5 +3342,247 @@ async fn connection_known_dead_reflects_smp_driver_eof_and_sibling_retirement() 
         let parked = NetworkTransport::from_smp_template_parked(&template);
         assert!(!TdsTransport::connection_known_dead(&parked));
         assert!(TdsTransport::is_connection_dead(&parked));
+    }
+}
+
+/// When an EOM packet ends the last streaming session during a budgeted read
+/// poll, the catch-up triggered by `set_streaming_with_budget(false, budget)`
+/// must draw from the caller's remaining outer-poll `budget` (deferring to the
+/// driver task via `wake_driver` once `budget == 0`), never minting a fresh
+/// `MAX_INLINE_FRAMES` budget to dispatch sibling frames behind the EOM.
+#[tokio::test(start_paused = true)]
+async fn streaming_eom_catchup_respects_remaining_outer_poll_budget() {
+    for wait in [false, true] {
+        for (label, leading_sibling, trailing_sibling, expected_inline_trailing) in [
+            (
+                "budget exhausted at EOM (0 remaining)",
+                MAX_INLINE_FRAMES - 1,
+                4usize,
+                0usize,
+            ),
+            (
+                "partial remaining budget at EOM (2 remaining)",
+                MAX_INLINE_FRAMES - 3,
+                5usize,
+                2usize,
+            ),
+        ] {
+            let (mut streaming, mut server) =
+                create_smp_network_transport_with_window(512, 32).await;
+            let mux = streaming.smp_session_for_test().multiplexer();
+            let sibling = mux.open_session().unwrap();
+            let mut sibling_syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut sibling_syn).await.unwrap();
+            assert_eq!(
+                SmpHeader::decode(&sibling_syn).unwrap(),
+                SmpHeader::syn(1, 32)
+            );
+
+            // Put session 0 into streaming (demand) mode.
+            streaming.smp_session_for_test().set_streaming(true);
+            assert!(mux.demand_mode(), "{label} (wait={wait})");
+
+            // Queue `leading_sibling` frames on sibling session 1, then one EOM
+            // TDS packet on session 0 (leaving `MAX_INLINE_FRAMES - leading_sibling
+            // - 1` units of budget at EOM framing), followed by `trailing_sibling`
+            // frames on sibling session 1 ready behind the EOM.
+            let mut seq1 = 0u32;
+            for _ in 0..leading_sibling {
+                seq1 += 1;
+                let sib_pkt = tabular_packet(&[seq1 as u8], true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(1, sib_pkt.len(), seq1, 32).unwrap(),
+                    &sib_pkt,
+                )
+                .await;
+            }
+            let eom_pkt = tabular_packet(b"done", true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, eom_pkt.len(), 1, 32).unwrap(),
+                &eom_pkt,
+            )
+            .await;
+            for _ in 0..trailing_sibling {
+                seq1 += 1;
+                let sib_pkt = tabular_packet(&[seq1 as u8], true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(1, sib_pkt.len(), seq1, 32).unwrap(),
+                    &sib_pkt,
+                )
+                .await;
+            }
+
+            // Let the driver park cleanly in demand mode with zero read waiters,
+            // so on the `wait = false` leg nothing wakes it before EOM catch-up.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(
+                sibling.recv_queue_len(),
+                0,
+                "{label} (wait={wait}): pre-poll"
+            );
+
+            // Run ONE synchronous outer poll with a fresh `MAX_INLINE_FRAMES`
+            // budget before yielding to the background driver task.
+            let mut budget = MAX_INLINE_FRAMES;
+            let size = streaming
+                .poll_new_tds_packet_with_budget(
+                    &mut Context::from_waker(Waker::noop()),
+                    wait,
+                    &mut budget,
+                )
+                .unwrap()
+                .expect("EOM packet fits within one budget");
+            assert_eq!(size, eom_pkt.len(), "{label} (wait={wait})");
+            assert!(
+                !mux.demand_mode(),
+                "{label} (wait={wait}): EOM ended streaming mode"
+            );
+            assert_eq!(
+                budget, 0,
+                "{label} (wait={wait}): budget exhausted across EOM + catch-up"
+            );
+            assert_eq!(
+                sibling.recv_queue_len(),
+                leading_sibling + expected_inline_trailing,
+                "{label} (wait={wait}): EOM catch-up must not exceed caller's remaining budget"
+            );
+
+            // The driver task must have been woken to drain the remaining trailing
+            // sibling frames and clear idle catch-up pending.
+            let total_sibling = leading_sibling + trailing_sibling;
+            timeout(Duration::from_secs(5), async {
+                while sibling.recv_queue_len() < total_sibling || mux.idle_catch_up_pending() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("driver task wakes to finish sibling catch-up");
+            assert_eq!(
+                sibling.recv_queue_len(),
+                total_sibling,
+                "{label} (wait={wait})"
+            );
+        }
+    }
+
+    // Leg 3: exact budget exhaustion with empty `rx` (`backlog == false`) under
+    // `wait = false`: `read_inline` neither saw a backlog nor registered
+    // `driver_waker` on `Pending`, so ONLY `read_available_with_budget`'s
+    // zero-budget `wake_driver()` wakes the driver to finish catch-up and read
+    // subsequent sibling frames.
+    {
+        let (mut streaming, mut server) = create_smp_network_transport_with_window(512, 32).await;
+        let mux = streaming.smp_session_for_test().multiplexer();
+        let sibling = mux.open_session().unwrap();
+        let mut sibling_syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_syn).await.unwrap();
+        streaming.smp_session_for_test().set_streaming(true);
+        assert!(mux.demand_mode());
+
+        let leading = MAX_INLINE_FRAMES - 1;
+        for seq1 in 1..=(leading as u32) {
+            let sib_pkt = tabular_packet(&[seq1 as u8], true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(1, sib_pkt.len(), seq1, 32).unwrap(),
+                &sib_pkt,
+            )
+            .await;
+        }
+        let eom_pkt = tabular_packet(b"done", true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, eom_pkt.len(), 1, 32).unwrap(),
+            &eom_pkt,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(sibling.recv_queue_len(), 0);
+
+        let mut budget = MAX_INLINE_FRAMES;
+        let size = streaming
+            .poll_new_tds_packet_with_budget(
+                &mut Context::from_waker(Waker::noop()),
+                false,
+                &mut budget,
+            )
+            .unwrap()
+            .expect("EOM packet fits within one budget");
+        assert_eq!(size, eom_pkt.len());
+        assert_eq!(budget, 0);
+        assert!(!mux.demand_mode());
+        assert!(mux.idle_catch_up_pending());
+
+        // Write one more sibling frame AFTER the poll and verify the woken
+        // driver finishes catch-up and delivers it.
+        let later_pkt = tabular_packet(b"after", true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(1, later_pkt.len(), leading as u32 + 1, 32).unwrap(),
+            &later_pkt,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while sibling.recv_queue_len() < leading + 1 || mux.idle_catch_up_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("zero-budget EOM catch-up must wake the driver when rx is empty");
+    }
+}
+
+/// `read_peer_frame` returns `None` only on clean 0-byte EOF at a frame
+/// boundary and panics on truncated SMP headers or payloads so zero-wire-frame
+/// assertions cannot swallow partial writes.
+#[tokio::test(start_paused = true)]
+async fn read_peer_frame_rejects_truncated_header_and_payload() {
+    // 1. Clean 0-byte EOF -> None.
+    {
+        let (writer, mut reader) = duplex(64);
+        drop(writer);
+        assert!(read_peer_frame(&mut reader).await.is_none());
+    }
+
+    // 2. Complete ACK followed by clean 0-byte EOF -> None.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        write_smp_frame(&mut writer, SmpHeader::ack(0, 0, 4), &[]).await;
+        drop(writer);
+        assert!(read_peer_frame(&mut reader).await.is_none());
+    }
+
+    // 3. Truncated SMP header (5 bytes before EOF) -> panics.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 8, 1, 4).unwrap().encode(&mut raw);
+        writer.write_all(&raw[..5]).await.unwrap();
+        drop(writer);
+        let handle = tokio::spawn(async move { read_peer_frame(&mut reader).await });
+        let err = handle.await.unwrap_err();
+        assert!(
+            err.is_panic(),
+            "truncated SMP header must panic, not return None"
+        );
+    }
+
+    // 4. Complete SMP header with truncated payload (3 of 8 bytes before EOF) -> panics.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 8, 1, 4).unwrap().encode(&mut raw);
+        writer.write_all(&raw).await.unwrap();
+        writer.write_all(&[0x06, 0x01, 0x00]).await.unwrap();
+        drop(writer);
+        let handle = tokio::spawn(async move { read_peer_frame(&mut reader).await });
+        let err = handle.await.unwrap_err();
+        assert!(
+            err.is_panic(),
+            "truncated SMP payload must panic, not return None"
+        );
     }
 }

@@ -1333,23 +1333,25 @@ struct SmpTransportIo {
 }
 
 /// Packets a response runs to before it counts as streamed and the connection
-/// reads it on demand ([`SmpSession::set_streaming`]). A shorter one the driver
-/// task reads eagerly, decrypting and dispatching it in parallel with its reader
-/// at the cost of at most this many wakes; a longer one would wake the task, on
-/// SQL Server's CPU over loopback, for nearly every packet.
+/// reads it on demand ([`SmpSession::set_streaming_with_budget`]). A shorter
+/// one the driver task reads eagerly, decrypting and dispatching it in parallel
+/// with its reader at the cost of at most this many wakes; a longer one would
+/// wake the task, on SQL Server's CPU over loopback, for nearly every packet.
 const STREAMED_RESPONSE_PACKETS: u32 = 16;
 
 impl SmpTransportIo {
     /// Counts the current response's packets as they are framed
-    /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`].
-    fn note_packet_framed(&mut self, end_of_message: bool) {
+    /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`]. Any catch-up
+    /// triggered when EOM ends the last streaming session draws from the
+    /// caller's remaining `budget` (deferring to the driver task when spent).
+    fn note_packet_framed(&mut self, end_of_message: bool, budget: &mut usize) {
         if end_of_message {
             self.unended_packets = 0;
-            self.session.set_streaming(false);
+            self.session.set_streaming_with_budget(false, budget);
         } else {
             self.unended_packets = self.unended_packets.saturating_add(1);
             if self.unended_packets == STREAMED_RESPONSE_PACKETS {
-                self.session.set_streaming(true);
+                self.session.set_streaming_with_budget(true, budget);
             }
         }
     }
@@ -3240,6 +3242,7 @@ impl NetworkTransport {
         &mut self,
         base_offset: usize,
         bytes_available: usize,
+        budget: &mut usize,
     ) -> TdsResult<Option<usize>> {
         if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
             return Ok(None);
@@ -3281,7 +3284,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.set_end_of_message(is_end_of_message);
+        self.set_end_of_message(is_end_of_message, budget);
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -3310,14 +3313,15 @@ impl NetworkTransport {
     /// Records whether the packet just framed ends its message. Ending one is a
     /// complete server response, so it also restarts the response clock when
     /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at))
-    /// and updates `[MC-SMP]` response framing state.
-    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+    /// and updates `[MC-SMP]` response framing state within the caller's
+    /// remaining `budget`.
+    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: &mut usize) {
         self.tds_read_buffer.end_of_message = is_end_of_message;
         if is_end_of_message && let Some(at) = &mut self.last_response_at {
             *at = std::time::Instant::now();
         }
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.note_packet_framed(is_end_of_message);
+            smp.note_packet_framed(is_end_of_message, budget);
         }
         if is_end_of_message {
             self.smp_response_owed = false;
@@ -3374,7 +3378,7 @@ impl NetworkTransport {
 
         loop {
             if let Some(packet_size) =
-                self.complete_tds_packet_if_available(base_offset, bytes_available)?
+                self.complete_tds_packet_if_available(base_offset, bytes_available, budget)?
             {
                 return Ok(Some(packet_size));
             }
@@ -3456,11 +3460,14 @@ impl NetworkTransport {
         }
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
+        let mut direct_budget = MAX_INLINE_FRAMES;
 
         loop {
-            if let Some(packet_size) =
-                self.complete_tds_packet_if_available(base_offset, bytes_available)?
-            {
+            if let Some(packet_size) = self.complete_tds_packet_if_available(
+                base_offset,
+                bytes_available,
+                &mut direct_budget,
+            )? {
                 return Ok(packet_size);
             }
 

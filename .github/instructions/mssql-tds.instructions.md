@@ -122,7 +122,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
   hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
   self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
-  independently. Test with a delay injected at each wait before the response, waits inside
+  independently. Any mode-transition catch-up hook invoked inside a budgeted poll (such as ending
+  demand-driven streaming on end-of-message) must also charge the caller's remaining `&mut budget`
+  and defer to the background driver when `budget == 0` instead of minting a fresh budget. *Audit
+  question:* can a state-transition catch-up triggered inside a budgeted poll mint a fresh frame
+  budget after the outer poll already spent part or all of its cap? *Required test shape:* drive
+  the transition at both `remaining == 0` and `0 < remaining < cap` with ready sibling frames
+  behind it, assert the exact synchronous sibling dispatch count before yielding (`0` and
+  `remaining`, respectively) and that the driver task wakes to deliver the rest, and falsify by
+  minting a fresh budget or dropping the driver wake. Test with a delay injected at each wait before
+  the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during

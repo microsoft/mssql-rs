@@ -125,22 +125,27 @@ impl SmpMultiplexer {
         write_ack_inline(&self.io, &self.shared, &self.driver_waker, entry)
     }
 
-    /// Reads what the stream holds on the caller's thread, leaving the driver task
-    /// registered for more, or wakes the task when this thread cannot.
-    fn read_available(&self) {
-        if !matches!(
-            self.dispatch_arrived(),
-            InlineRead::WouldBlock | InlineRead::Incomplete
-        ) {
+    /// Reads what the stream holds on the caller's thread within the caller's
+    /// remaining `budget`, leaving the driver task registered for more, or wakes
+    /// the task when `budget` is exhausted or this thread cannot finish catching
+    /// up.
+    fn read_available_with_budget(&self, budget: &mut usize) {
+        if *budget == 0
+            || !matches!(
+                self.read_inline(None, budget),
+                InlineRead::WouldBlock | InlineRead::Incomplete
+            )
+        {
             self.shared.wake_driver();
         }
     }
 
-    /// Dispatches everything that arrived, within one read budget. Only
-    /// `WouldBlock` means all of it was seen.
-    fn dispatch_arrived(&self) -> InlineRead {
+    /// Reads what the stream holds on the caller's thread within one fresh
+    /// inline read budget, leaving the driver task registered for more, or wakes
+    /// the task when this thread cannot.
+    fn read_available(&self) {
         let mut budget = MAX_INLINE_FRAMES;
-        self.read_inline(None, &mut budget)
+        self.read_available_with_budget(&mut budget);
     }
 
     /// See [`SmpShared::idle_catch_up_pending`].
@@ -952,19 +957,29 @@ impl SmpSession {
     ///
     /// When the last streaming session on the connection stops, the driver task,
     /// which did not poll the stream meanwhile, reads eagerly again. This reader
-    /// catches up with what arrived and leaves the task registered for more,
-    /// without waking it: a wake per response costs a thread hand-off. A failure
-    /// it finds is left for the task to publish; until a pass catches up,
-    /// admission waits for that ([`SmpShared::idle_catch_up_pending`]), so an idle
-    /// connection can still recover.
-    pub(crate) fn set_streaming(&self, streaming: bool) {
+    /// catches up with what arrived within the caller's remaining `budget` and
+    /// leaves the task registered for more without waking it when catch-up
+    /// finishes inline; when `budget` is exhausted (or the stream is busy or
+    /// hit a failure), it wakes the driver task so one outer poll never exceeds
+    /// its frame budget. Until a pass catches up, admission waits for that
+    /// ([`SmpShared::idle_catch_up_pending`]), so an idle connection can still
+    /// recover.
+    pub(crate) fn set_streaming_with_budget(&self, streaming: bool, budget: &mut usize) {
         if self
             .mux
             .shared
             .set_session_streaming(&self.entry, streaming)
         {
-            self.mux.read_available();
+            self.mux.read_available_with_budget(budget);
         }
+    }
+
+    /// Test convenience wrapper for [`Self::set_streaming_with_budget`] with a
+    /// fresh [`MAX_INLINE_FRAMES`] budget.
+    #[cfg(test)]
+    pub(crate) fn set_streaming(&self, streaming: bool) {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.set_streaming_with_budget(streaming, &mut budget);
     }
 
     /// Dispatches what the stream holds when a response streams and nobody may be

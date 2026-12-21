@@ -588,8 +588,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and inline-dispatched paths, ask whether removing the direct charge, overcharging via
   `saturating_sub(2)`, or dropping the no-double-charge flag still passes every test; require exact
   post-call remaining-budget assertions on both paths starting from `budget >= 2` (plus `budget = 1`
-  yielding with self-wake on exhaustion) and independent falsification of all three mutants. For
-  retry loops, check that a
+  yielding with self-wake on exhaustion) and independent falsification of all three mutants; also
+  check whether any mode-transition catch-up hook invoked inside a budgeted poll (such as ending
+  demand mode on end-of-message) mints a fresh budget instead of charging the caller's remaining
+  `&mut budget` and waking the driver at zero, requiring exact-exhaustion and partial-remaining
+  sibling-frame regressions. For retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
@@ -612,8 +615,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
-  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
-  one-byte-per-read tests span consecutive frames.
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads), that 3+ /
+  one-byte-per-read tests span consecutive frames, and that test frame readers never
+  use `read_exact(...).ok()?` (which conflates truncated headers/payloads with clean
+  0-byte EOF under `is_none()` assertions).
 - **Protocol state machines need atomic transitions, encapsulated state, invariant-preserving clamping, and full dark-launched coverage.**
   When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
