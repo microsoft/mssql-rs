@@ -123,9 +123,9 @@ pub(super) fn finish_dae_unwind(
 ) {
     if let Some(mut client) = client {
         // `cancel_streamed_write` writes the request's cancel and drains the
-        // response, so it needs the scheduler's worker to drive the socket.
-        // During `DLL_PROCESS_DETACH` that worker is already terminated and
-        // `block_on` would park this thread forever (AB#47510) — reachable
+        // response through `block_on`. During `DLL_PROCESS_DETACH` a thread the
+        // OS terminated inside `block_on` may still own the runtime's core, so
+        // this thread would park forever (AB#47510) — reachable
         // because `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE
         // sequence before freeing. The half-written request dies with the
         // connection the exiting process is about to drop, so only the client

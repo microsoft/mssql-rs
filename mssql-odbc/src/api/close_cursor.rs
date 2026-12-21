@@ -427,9 +427,9 @@ fn abandon_and_release_with_hook(
     // Let the test observe the lease without holding the DBC mutex.
     after_claim();
 
-    // The drain is a server round-trip, so it needs the scheduler's worker to
-    // drive the socket. During `DLL_PROCESS_DETACH` the OS has already
-    // terminated that worker and `block_on` would park this thread forever
+    // The drain is a server round-trip through `block_on`. During
+    // `DLL_PROCESS_DETACH` a thread the OS terminated inside `block_on` may
+    // still own the runtime's core, so this thread would park forever
     // (AB#47510). Reached whenever a host frees a statement with an open cursor
     // from an `onexit` handler. Skipping costs nothing the exit does not
     // already cost: the undrained rows die with the connection, and the client

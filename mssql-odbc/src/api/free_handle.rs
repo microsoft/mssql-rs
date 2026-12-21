@@ -492,11 +492,10 @@ fn best_effort_unprepare_on_free_inner(
         return;
     };
 
-    // Same trade as the skip above, on a harder deadline. `block_on` parks this
-    // thread until the scheduler's worker drives the socket, and during
-    // `DLL_PROCESS_DETACH` the OS has already terminated that worker — the
-    // round-trip would never complete, hanging a process that has finished its
-    // work. Reached whenever a host frees its handles from an `onexit` handler
+    // Same trade as the skip above, on a harder deadline. During
+    // `DLL_PROCESS_DETACH` a thread the OS terminated inside `block_on` may
+    // still own the runtime's core, so `block_on` here would never return,
+    // hanging a process that has finished its work. Reached whenever a host frees its handles from an `onexit` handler
     // with a prepared statement still outstanding (AB#47510).
     if process_is_shutting_down {
         debug!(

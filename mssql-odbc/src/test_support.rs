@@ -410,7 +410,7 @@ impl Drop for OtherConnection {
 ///
 /// The server runs on its own dedicated Tokio runtime/thread — never the
 /// DBC's own runtime — matching how a real SQL Server is a separate process
-/// that never competes with the driver for the runtime's worker thread. This
+/// that never shares the driver's runtime. This
 /// is what lets a query-timeout regression test tell "the timeout bounded the
 /// wait" from "the server just answered quickly": the server can independently
 /// delay a response for seconds while the DBC-side call is timed.

@@ -55,16 +55,16 @@ impl TryFrom<u32> for OdbcVersion {
 /// lock. Synchronizing with those threads is what the loader documentation
 /// forbids during detach.
 ///
-/// **Any teardown path that would touch the shared runtime must consult this
+/// **Any teardown path that would touch a connection runtime must consult this
 /// first.** `SharedRuntime::drop` is not the only one: an ODBC handle freed
 /// from a host's `onexit` table cascades into cursor drains, `sp_unprepare`
 /// round-trips, and data-at-execution unwinds, each of which reaches
 /// `Runtime::block_on`. That is strictly worse than the `shutdown_background`
-/// this type avoids — `block_on` parks the calling thread and needs the
-/// scheduler's worker to drive the socket, so with that worker already
-/// terminated the round-trip can never complete. Every such site is
-/// best-effort cleanup the server redoes when the connection drops, so the
-/// correct move during shutdown is to skip it (AB#47510).
+/// this type avoids: a thread the loader terminated inside `block_on` may
+/// still own the `current_thread` runtime's core, so a new `block_on` waits
+/// for it forever. Every such site is best-effort cleanup the server redoes
+/// when the connection drops, so the correct move during shutdown is to skip
+/// it (AB#47510).
 ///
 /// Declared by hand rather than taken from the `windows` crate this crate
 /// already depends on: the flag is an `ntdll` export that the Win32 metadata
