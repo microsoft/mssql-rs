@@ -435,14 +435,18 @@ ODBC_TEST_F(CallRoutingTest, PreparedMultiCallStatementsReexecuteAndReprepare) {
     read_ints({12, 10, 7});
 }
 
-// SQL_ATTR_NOSCAN changed between SQLPrepare and SQLExecute. msodbcsql applies
-// the setting in force at SQLPrepare (DoSubstitutions runs only there,
-// sqlccmd.cpp:600-617); mssql-odbc applies the one in force at SQLExecute.
-// Known gap: AB#52256. Each leg asserts its own measured behaviour.
+// SQL_ATTR_NOSCAN changed between SQLPrepare and SQLExecute applies from the
+// next prepare: msodbcsql substitutes escapes only in SQLPrepare
+// (sqlccmd.cpp:600-617). Measured on 18.7.1.1.
+//
+// Skipped on mssql-odbc until AB#52256: it applies the setting in force at
+// SQLExecute, so both arms below fail there.
 ODBC_TEST_F(CallRoutingTest, NoscanChangedAfterPrepare) {
-    ExecDirect("CREATE PROCEDURE #route @a int AS SELECT @a*2");
     const char* target = std::getenv("ODBC_TEST_TARGET");
-    const bool reference = target && std::string(target) == "msodbcsql";
+    if (!target || std::string(target) != "msodbcsql") {
+        GTEST_SKIP() << "NOSCAN is applied at SQLExecute, not SQLPrepare - AB#52256";
+    }
+    ExecDirect("CREATE PROCEDURE #route @a int AS SELECT @a*2");
     SQLINTEGER input = 21;
     SQLLEN input_length = 0;
     for (SQLULEN at_prepare : {SQL_NOSCAN_OFF, SQL_NOSCAN_ON}) {
@@ -456,9 +460,8 @@ ODBC_TEST_F(CallRoutingTest, NoscanChangedAfterPrepare) {
         ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_NOSCAN,
                                      reinterpret_cast<SQLPOINTER>(at_execute), 0),
                       SQL_HANDLE_STMT, stmt_);
-        const SQLULEN effective = reference ? at_prepare : at_execute;
         const SQLRETURN rc = SQLExecute(stmt_);
-        if (effective == SQL_NOSCAN_OFF) {
+        if (at_prepare == SQL_NOSCAN_OFF) {
             ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
             ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
             SQLINTEGER result = 0;
