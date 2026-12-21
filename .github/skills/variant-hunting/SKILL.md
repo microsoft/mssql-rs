@@ -91,6 +91,13 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      when post-`.await` logic reconciles a side effect the callee may have committed before
      returning `Pending`, cross external poll-then-drop before and after commit across every send
      variant (non-final, final, header-only, abort/ignore) and direct owner drop without detach.
+     For cancellation futures that commit an out-of-band cancellation packet before awaiting its
+     acknowledgement, cross poll-then-drop after commit with re-entry into every cancellation and
+     outbound send path (same-path and cross-path) while the first acknowledgement is queued,
+     asserting rejection, zero duplicate wire bytes, and connection retirement.
+   - **Shared-transport death propagation:** when multiple logical handles share one background I/O
+     driver, cross both peer EOF and sibling retirement against an untouched handle across every
+     cached (non-probing) and live liveness predicate before that handle attempts I/O.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its

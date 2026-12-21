@@ -741,6 +741,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   by `or`, check that each obligation binds only to its matching trigger rather than forcing
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
   an existing single-purpose skill or instruction.
+- **Re-entering cancellation or outbound sends after a dropped cancellation future can emit a
+  duplicate cancellation packet.** When a cancellation future commits its cancellation packet to
+  the wire and is dropped before its acknowledgement is read, ask whether re-entering any
+  cancellation or outbound send path emits a second cancellation (which can consume the first
+  acknowledgement and leave the second to contaminate a later response) instead of rejecting and
+  retiring the connection; require same-path and cross-path poll-commit-drop-re-enter tests with
+  the first acknowledgement queued, asserting rejection, zero duplicate bytes, and retirement.
+- **Cached liveness checks on multiplexed handles can miss driver-published shared death.** When a
+  multiplexed transport's background driver observes peer EOF or a sibling handle retires the
+  shared connection, ask whether every socket-free cached liveness predicate on an untouched handle
+  still reads only a local flag; require peer-EOF and sibling-retirement tests asserting every
+  cached and live liveness predicate reports dead before the untouched handle attempts I/O.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
   CLI calls bypass scripted teardown** (full pipeline rules in
   [`pipelines.instructions.md`](../../instructions/pipelines.instructions.md); timing

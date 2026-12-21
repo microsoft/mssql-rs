@@ -1468,6 +1468,16 @@ async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> Td
             Ok(())
         }
         AttentionSender::Smp(session) => {
+            if session.attention_outstanding() {
+                if session.state() == SmpSessionState::Established {
+                    session.retire_connection();
+                }
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Cannot send ATTENTION: an earlier ATTENTION is still unacknowledged on this \
+                     SMP session"
+                        .to_string(),
+                ));
+            }
             // Defensive: the one caller, `send_attention_and_complete_read`, ends
             // this send with `timeout_at` on the same deadline, and an ATTENTION
             // that times out retires the connection, which aborts a frame wedged
@@ -1856,6 +1866,13 @@ impl NetworkWriter for NetworkTransport {
         if self.known_dead {
             return Err(crate::error::Error::ConnectionClosed(
                 "Cannot send: connection or session is closed or broken".to_string(),
+            ));
+        }
+        if self.attention_outstanding() {
+            self.set_known_dead();
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: an earlier ATTENTION is still unacknowledged on this SMP session"
+                    .to_string(),
             ));
         }
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
@@ -2294,6 +2311,16 @@ impl NetworkTransport {
         if !std::mem::replace(&mut self.known_dead, true) {
             self.retire_if_request_may_be_active("failed before it was settled");
         }
+    }
+
+    /// Cached, socket-free liveness: true once this transport was marked dead
+    /// locally or its shared `[MC-SMP]` multiplexer observed failure/retirement.
+    fn is_known_dead_cached(&self) -> bool {
+        self.known_dead
+            || match &self.stream {
+                Some(TransportIo::Smp(smp)) => smp.session.is_dead(),
+                _ => false,
+            }
     }
 
     /// How this `[MC-SMP]` session is settled before it is cached again; see
@@ -4663,7 +4690,7 @@ impl NetworkTransport {
             return Ok(token);
         }
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let outcome = {
             let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
@@ -4739,7 +4766,7 @@ impl NetworkTransport {
             return Ok(None);
         }
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let outcome = {
             let mut read = std::pin::pin!(receive_data_classification_internal(self, version));
             read_to_attention_boundary(
@@ -4804,7 +4831,7 @@ impl NetworkTransport {
         // silently cost an allocation on every subsequent row.
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
             let mut read = std::pin::pin!(receive_row_into_internal(
@@ -4864,7 +4891,7 @@ impl NetworkTransport {
         // between the two points.
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
             let mut read = std::pin::pin!(receive_row_header_internal(
@@ -4931,7 +4958,7 @@ impl NetworkTransport {
     {
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let drain_context = ParserContext::ColumnMetadata(Arc::clone(&pause_state.metadata), None);
         let outcome = {
             let mut read =
@@ -4989,7 +5016,7 @@ impl NetworkTransport {
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
-        let already_dead = self.known_dead;
+        let already_dead = self.is_known_dead_cached();
         let drain_context =
             ParserContext::ColumnMetadata(Arc::clone(&plp_state.row_pause_state.metadata), None);
         let outcome = {
@@ -5216,7 +5243,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     fn connection_known_dead(&self) -> bool {
-        self.known_dead
+        self.is_known_dead_cached()
     }
 
     fn response_fully_received(&self) -> bool {

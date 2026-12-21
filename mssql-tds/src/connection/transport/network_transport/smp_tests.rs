@@ -3039,3 +3039,297 @@ async fn dropped_eom_send_reconciles_facts_and_attention_never_arms_bulk_load() 
         assert!(transport.is_smp_clean());
     }
 }
+
+/// Dropping a cancellation future (either an interruptible read via
+/// `send_attention_packet` or `send_attention_with_timeout` via
+/// `NetworkWriter::send`) after its ATTENTION commits leaves an unacknowledged
+/// ATTENTION on the SMP session. Re-entering either cancellation path,
+/// `NetworkWriter::send`, or `settle_smp_session` must reject without emitting
+/// a second ATTENTION (or request) frame, mark the transport dead, and retire
+/// the connection.
+#[tokio::test(start_paused = true)]
+async fn reentering_cancellation_after_dropped_attention_rejects_and_retires() {
+    for first_path in ["interruptible_read", "send_attention_with_timeout"] {
+        for reentry in [
+            "interruptible_read",
+            "send_attention_with_timeout",
+            "direct_send",
+            "settle_smp_session",
+        ] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            transport
+                .send(&tabular_packet(b"request", true))
+                .await
+                .unwrap();
+            let _req = read_peer_frame(&mut server).await.unwrap();
+
+            let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+                panic!("an SMP transport");
+            };
+            let _mux = session.multiplexer();
+
+            // 1. Poll the first cancellation path until its ATTENTION reaches the wire,
+            // then drop the future before the server sends DONE_ATTN.
+            match first_path {
+                "interruptible_read" => {
+                    let cancel = cancelled_handle();
+                    let context = ParserContext::None(());
+                    let mut read =
+                        std::pin::pin!(transport.receive_token(&context, None, Some(&cancel)));
+                    tokio::select! {
+                        res = &mut read => panic!("no ACK sent yet: {res:?}"),
+                        frame = read_peer_frame(&mut server) => {
+                            assert_eq!(
+                                frame.unwrap().1,
+                                crate::test_packet_support::ATTENTION_PACKET,
+                                "{first_path} -> {reentry}"
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let context = ParserContext::None(());
+                    let mut attn = std::pin::pin!(TdsTransport::send_attention_with_timeout(
+                        &mut transport,
+                        &context,
+                        Duration::from_secs(5),
+                    ));
+                    tokio::select! {
+                        res = &mut attn => panic!("no ACK sent yet: {res:?}"),
+                        frame = read_peer_frame(&mut server) => {
+                            assert_eq!(
+                                frame.unwrap().1,
+                                crate::test_packet_support::ATTENTION_PACKET,
+                                "{first_path} -> {reentry}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            assert!(
+                session.attention_outstanding(),
+                "{first_path} -> {reentry}: first ATTENTION must be recorded outstanding"
+            );
+            assert!(
+                !transport.known_dead,
+                "{first_path} -> {reentry}: dropped future has not yet marked local known_dead"
+            );
+            assert!(
+                !session.connection_retired(),
+                "{first_path} -> {reentry}: connection not yet retired before re-entry"
+            );
+
+            // Queue the first ATTENTION's acknowledgement BEFORE re-entering:
+            // without the re-entry guard, the second cancellation would send a
+            // duplicate ATTENTION and wrongly accept this first DONE_ATTN as
+            // settling it, leaving the session alive and unretired.
+            let first_ack = tabular_packet(&done_token(0x0020), true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, first_ack.len(), 1, 4).unwrap(),
+                &first_ack,
+            )
+            .await;
+
+            // 2. Re-enter the second path and assert immediate rejection,
+            // known-dead state, connection retirement, and ZERO second wire frame.
+            match reentry {
+                "interruptible_read" => {
+                    let cancel = cancelled_handle();
+                    let res = transport
+                        .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                        .await;
+                    assert!(
+                        matches!(res, Err(OperationCancelledError(_))),
+                        "{first_path} -> {reentry}: {res:?}"
+                    );
+                }
+                "send_attention_with_timeout" => {
+                    let res = TdsTransport::send_attention_with_timeout(
+                        &mut transport,
+                        &ParserContext::None(()),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{first_path} -> {reentry}: {res:?}"
+                    );
+                }
+                "direct_send" => {
+                    let res = transport.send(&tabular_packet(b"second", true)).await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{first_path} -> {reentry}: {res:?}"
+                    );
+                }
+                _ => {
+                    let res = transport
+                        .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                        .await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{first_path} -> {reentry}: {res:?}"
+                    );
+                }
+            }
+
+            assert!(
+                TdsTransport::connection_known_dead(&transport),
+                "{first_path} -> {reentry}: transport must be known-dead"
+            );
+            assert!(
+                session.connection_retired(),
+                "{first_path} -> {reentry}: duplicate send/re-entry must retire the connection"
+            );
+            assert!(
+                session.is_dead(),
+                "{first_path} -> {reentry}: multiplexer must be dead"
+            );
+            // Peer must see EOF (driver aborted), never a second DATA/ATTENTION frame.
+            let next_frame = read_peer_frame(&mut server).await;
+            assert!(
+                next_frame.is_none(),
+                "{first_path} -> {reentry}: unexpected second wire frame: {next_frame:?}"
+            );
+        }
+    }
+}
+
+/// `TdsTransport::connection_known_dead` (and therefore
+/// `AnyTransport::connection_known_dead` and `TdsClient::is_connection_dead`)
+/// must immediately reflect `SmpSession::is_dead()` when the SMP driver sees
+/// EOF or a sibling session retires the connection, before this transport
+/// attempts any I/O, while staying `false` for a healthy or parked transport.
+#[tokio::test(start_paused = true)]
+async fn connection_known_dead_reflects_smp_driver_eof_and_sibling_retirement() {
+    use crate::connection::execution_context::ExecutionContext;
+    use crate::connection::tds_client::TdsClient;
+    use crate::connection::transport::any_transport::AnyTransport;
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+
+    let wrap_client = |transport: NetworkTransport| {
+        TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        )
+    };
+
+    // 1. Driver EOF on an untouched SMP transport.
+    {
+        let (transport, server) = create_smp_network_transport(512).await;
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let client = wrap_client(transport);
+        assert!(!client.is_connection_dead());
+        assert!(!client.transport.connection_known_dead());
+        assert!(!client.transport.is_connection_dead());
+        assert!(client.transport.as_network().unwrap().is_smp_clean());
+
+        drop(server);
+        timeout(Duration::from_secs(5), async {
+            while !session.is_dead() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("driver observes peer EOF");
+
+        // Zero I/O performed on this transport/client since EOF.
+        assert!(
+            !client.transport.as_network().unwrap().known_dead,
+            "local known_dead flag is still false before I/O"
+        );
+        assert!(
+            client.transport.connection_known_dead(),
+            "AnyTransport::connection_known_dead must see SmpSession::is_dead()"
+        );
+        assert!(
+            client.is_connection_dead(),
+            "TdsClient::is_connection_dead must see SmpSession::is_dead()"
+        );
+        assert!(client.transport.is_connection_dead());
+        assert!(!client.transport.as_network().unwrap().is_smp_clean());
+    }
+
+    // 2. Sibling session retires the shared multiplexer while this transport is idle.
+    {
+        let (mut active_sibling, _server) = create_smp_network_transport(512).await;
+        let mux = active_sibling.smp_session_for_test().multiplexer();
+        let template = active_sibling.smp_transport_template();
+        let untouched = NetworkTransport::from_smp_session(mux.open_session().unwrap(), &template);
+        let client = wrap_client(untouched);
+        assert!(!client.is_connection_dead());
+
+        active_sibling
+            .send(&tabular_packet(b"in-flight", true))
+            .await
+            .unwrap();
+        drop(active_sibling);
+
+        assert!(mux.is_dead());
+        assert!(!client.transport.as_network().unwrap().known_dead);
+        assert!(
+            client.transport.connection_known_dead(),
+            "sibling retirement must surface via connection_known_dead()"
+        );
+        assert!(
+            client.is_connection_dead(),
+            "sibling retirement must surface via TdsClient::is_connection_dead()"
+        );
+        assert!(client.transport.is_connection_dead());
+        assert!(!client.transport.as_network().unwrap().is_smp_clean());
+    }
+
+    // 3. A cancelled read on an SMP session whose multiplexer already died
+    // finishes immediately without waiting out ATTENTION_TIMEOUT_SECONDS and
+    // syncs local `known_dead`.
+    {
+        let (mut transport, server) = create_smp_network_transport(512).await;
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        drop(server);
+        timeout(Duration::from_secs(5), async {
+            while !session.is_dead() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("driver observes peer EOF");
+        assert!(!transport.known_dead);
+
+        let started = Instant::now();
+        let cancel = cancelled_handle();
+        let res = transport
+            .receive_token(&ParserContext::None(()), None, Some(&cancel))
+            .await;
+        assert!(matches!(res, Err(OperationCancelledError(_))), "{res:?}");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "already-dead SMP session must not wait for ATTENTION"
+        );
+        assert!(transport.known_dead);
+    }
+
+    // 4. Control: parked placeholder has `connection_known_dead() == false`.
+    {
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 4096,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let parked = NetworkTransport::from_smp_template_parked(&template);
+        assert!(!TdsTransport::connection_known_dead(&parked));
+        assert!(TdsTransport::is_connection_dead(&parked));
+    }
+}

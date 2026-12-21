@@ -226,6 +226,27 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
+- Reject and retire on any outbound send or cancellation re-entry while a prior cancellation packet
+  is unacknowledged. When an async cancellation future commits its cancellation packet to the wire
+  and is then dropped before the acknowledgement arrives, re-entering any cancellation or outbound
+  send path must never emit a duplicate cancellation (or new request) that could accept the first
+  acknowledgement while leaving the second to contaminate a later response. *Audit question:* if a
+  cancellation future is dropped after committing its packet but before its acknowledgement is
+  read, can re-entering any cancellation or outbound send path emit another frame instead of
+  rejecting and retiring the connection? *Required test shape:* poll each cancellation entry point
+  until its packet commits, drop the future before acknowledgement arrives, queue the first
+  acknowledgement, re-enter every cancellation and send path (same-path and cross-path), assert
+  rejection, zero duplicate wire bytes, known-dead state, and connection retirement, and falsify
+  each guard independently.
+- Propagate driver-published shared-transport death through every socket-free cached liveness
+  predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
+  connection retirement asynchronously, cached liveness checks cannot read only a per-handle local
+  flag that stays false until that handle performs failing I/O. *Audit question:* when a shared
+  driver observes EOF or a sibling retires the connection, does every cached (non-probing) liveness
+  check on an untouched handle report dead immediately before any I/O? *Required test shape:* drive
+  both peer EOF and sibling retirement with an untouched sibling handle, assert every cached and
+  live liveness check reports dead before any I/O (with healthy and parked controls), and falsify
+  by reading only the local flag.
 
 ## Testing & Validation
 
