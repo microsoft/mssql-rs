@@ -374,35 +374,13 @@ pub struct RpcParameter {
 
 impl RpcParameter {
     /// Creates a new RPC parameter.
-    pub fn new(name: Option<String>, options: StatusFlags, value: SqlType) -> Self {
-        Self::new_with_name(name.map(ParameterName::Text), options, value)
-    }
-
-    /// [`Self::new`] taking a [`ParameterName`], so a driver's generated
-    /// `@Pn` names need no allocation.
-    #[doc(hidden)]
-    pub fn new_with_name(
-        name: Option<ParameterName>,
-        options: StatusFlags,
-        value: SqlType,
-    ) -> Self {
-        Self {
-            name,
-            options,
-            value: RpcValue::Materialized(value),
-            type_metadata: None,
-            numeric_declaration: None,
-            streamed_declaration: None,
-            narrow_string_byte_limit: None,
-            encrypted: None,
-            force_column_encryption: false,
-            odbc_ordinal: 0,
-        }
+    pub fn new(name: Option<ParameterName>, options: StatusFlags, value: SqlType) -> Self {
+        Self::with_value(name, options, RpcValue::Materialized(value))
     }
 
     /// Creates a data-at-execution (streamed) RPC parameter.
     pub fn data_at_exec(
-        name: Option<String>,
+        name: Option<ParameterName>,
         options: StatusFlags,
         sql_type: StreamedSqlType,
     ) -> Self {
@@ -420,7 +398,7 @@ impl RpcParameter {
     /// so client memory is bounded by the rows being written rather than by the
     /// whole table. Closing the parameter with no rows sends an empty table.
     pub fn data_at_exec_table(
-        name: Option<String>,
+        name: Option<ParameterName>,
         options: StatusFlags,
         type_name: TvpTypeName,
         columns: Vec<TvpColumnDef>,
@@ -432,9 +410,9 @@ impl RpcParameter {
         )
     }
 
-    fn with_value(name: Option<String>, options: StatusFlags, value: RpcValue) -> Self {
+    fn with_value(name: Option<ParameterName>, options: StatusFlags, value: RpcValue) -> Self {
         Self {
-            name: name.map(ParameterName::Text),
+            name,
             options,
             value,
             type_metadata: None,
@@ -1495,7 +1473,7 @@ mod tests {
             sort_id: 0,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
@@ -1527,7 +1505,7 @@ mod tests {
             sort_id: 52,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
@@ -1554,7 +1532,7 @@ mod tests {
             sort_id: 52,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(SqlString::new(
@@ -1647,7 +1625,7 @@ mod tests {
             sort_id: 52,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(SqlString::new(
@@ -1675,7 +1653,7 @@ mod tests {
             sort_id: 52,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::VarBinaryMax(Some(vec![1; 8192])),
         );
@@ -1695,7 +1673,7 @@ mod tests {
             sort_id: 0,
         };
         let parameter = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(Some(SqlString::from_utf8_string("ab".to_string())), 1),
         )
@@ -2048,11 +2026,8 @@ mod tests {
     /// CryptoMetaData block.
     #[test]
     fn serialize_encrypted_short_value() {
-        let mut param = RpcParameter::new(
-            Some("@p".to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(5)),
-        );
+        let mut param =
+            RpcParameter::new(Some("@p".into()), StatusFlags::NONE, SqlType::Int(Some(5)));
         param.set_encrypted(Some(vec![0xAA, 0xBB, 0xCC, 0xDD]), sample_metadata(), false);
 
         let mut expected = vec![0x02, 0x40, 0x00, 0x70, 0x00]; // name: len 2, "@p" UTF-16LE
@@ -2070,7 +2045,7 @@ mod tests {
     #[test]
     fn encrypted_conversion_loss_is_carried_by_the_rpc_message() {
         let mut param = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
@@ -2101,7 +2076,7 @@ mod tests {
     #[test]
     fn serialize_encrypted_bit_writes_bitn_base_type() {
         let mut param = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::Bit(Some(true)),
         );
@@ -2123,11 +2098,7 @@ mod tests {
     /// still followed by the CryptoMetaData block.
     #[test]
     fn serialize_encrypted_null_value() {
-        let mut param = RpcParameter::new(
-            Some("@p".to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(None),
-        );
+        let mut param = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, SqlType::Int(None));
         param.set_encrypted(None, sample_metadata(), false);
 
         let mut expected = vec![0x02, 0x40, 0x00, 0x70, 0x00];
@@ -2148,7 +2119,7 @@ mod tests {
     fn serialize_encrypted_plp_value() {
         let ciphertext = vec![0x55u8; 8001];
         let mut param = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             SqlType::VarBinaryMax(None),
         );
@@ -2173,7 +2144,7 @@ mod tests {
     #[test]
     fn serialize_encrypted_preserves_output_flag() {
         let mut param = RpcParameter::new(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Int(Some(5)),
         );
@@ -2190,11 +2161,8 @@ mod tests {
     /// `EncryptedRpcValue` round-trips through `set_encrypted`.
     #[test]
     fn set_encrypted_stores_value() {
-        let mut param = RpcParameter::new(
-            Some("@p".to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(5)),
-        );
+        let mut param =
+            RpcParameter::new(Some("@p".into()), StatusFlags::NONE, SqlType::Int(Some(5)));
         param.set_encrypted(Some(vec![9, 9]), sample_metadata(), false);
         let stored: &EncryptedRpcValue = param.encrypted.as_ref().expect("encrypted set");
         assert_eq!(stored.ciphertext.as_deref(), Some(&[9u8, 9][..]));
@@ -2250,7 +2218,7 @@ mod tests {
     #[test]
     fn type_metadata_drives_declaration_and_wire_metadata() {
         let param = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Decimal(None),
         )
@@ -2482,11 +2450,7 @@ mod tests {
     /// the parameter-encryption path uses before encrypting.
     #[test]
     fn value_returns_plaintext() {
-        let param = RpcParameter::new(
-            Some("@p".to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(42)),
-        );
+        let param = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, SqlType::Int(Some(42)));
         assert_eq!(param.value().unwrap(), &SqlType::Int(Some(42)));
     }
 
@@ -2608,7 +2572,7 @@ mod tests {
     #[test]
     fn serialize_data_at_exec_named() {
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::NVarcharMax,
         );
@@ -2626,7 +2590,7 @@ mod tests {
     #[test]
     fn serialize_data_at_exec_varchar_max_named() {
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarcharMax,
         );
@@ -2654,11 +2618,8 @@ mod tests {
 
     #[test]
     fn serialize_data_at_exec_xml_named() {
-        let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
-            StatusFlags::NONE,
-            StreamedSqlType::Xml,
-        );
+        let param =
+            RpcParameter::data_at_exec(Some("@p".into()), StatusFlags::NONE, StreamedSqlType::Xml);
 
         let mut expected = vec![0x02, 0x40, 0x00, 0x70, 0x00];
         expected.push(StatusFlags::NONE.bits());
@@ -2671,7 +2632,7 @@ mod tests {
     fn serialize_data_at_exec_udt_includes_type_name() {
         let type_name = UdtTypeName::new(None, Some("dbo".to_string()), "Point".to_string());
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::Udt(type_name.clone()),
         );
@@ -2714,7 +2675,7 @@ mod tests {
     #[test]
     fn serialize_data_at_exec_json_has_no_collation_or_schema() {
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::BY_REF_VALUE,
             StreamedSqlType::Json,
         );
@@ -2747,7 +2708,7 @@ mod tests {
 
         for (streamed, expected_name) in cases {
             let params = vec![RpcParameter::data_at_exec(
-                Some("@p".to_string()),
+                Some("@p".into()),
                 StatusFlags::NONE,
                 streamed.clone(),
             )];
@@ -2761,7 +2722,7 @@ mod tests {
     #[test]
     fn data_at_exec_constructor_requires_streamed_sql_type() {
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -2772,7 +2733,7 @@ mod tests {
     #[test]
     fn serialize_data_at_exec_rejects_encrypted() {
         let mut param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -2793,7 +2754,7 @@ mod tests {
     #[test]
     fn value_on_streamed_param_returns_usage_error() {
         let param = RpcParameter::data_at_exec(
-            Some("@p".to_string()),
+            Some("@p".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -2805,15 +2766,12 @@ mod tests {
     /// [`RpcParameter::value`] or an incomplete serialization.
     #[test]
     fn reject_data_at_exec_rejects_only_streamed_params() {
-        let materialized = RpcParameter::new(
-            Some("@id".to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(1)),
-        );
+        let materialized =
+            RpcParameter::new(Some("@id".into()), StatusFlags::NONE, SqlType::Int(Some(1)));
         assert!(RpcParameter::reject_data_at_exec([&materialized]).is_ok());
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -2830,19 +2788,15 @@ mod tests {
         use crate::datatypes::sql_tvp::TvpTypeName;
 
         let params = vec![
+            RpcParameter::new(Some("@P1".into()), StatusFlags::NONE, SqlType::Int(Some(1))),
             RpcParameter::new(
-                Some("@P1".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(1)),
-            ),
-            RpcParameter::new(
-                Some("@P2".to_string()),
+                Some("@P2".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::NVarchar(None, 40),
             ),
             RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(2))),
             RpcParameter::new(
-                Some("@P3".to_string()),
+                Some("@P3".into()),
                 StatusFlags::NONE,
                 SqlType::Udt(
                     UdtTypeName::new(None, Some("dbo".to_string()), "Point".to_string()),
@@ -2850,7 +2804,7 @@ mod tests {
                 ),
             ),
             RpcParameter::new(
-                Some("@P4".to_string()),
+                Some("@P4".into()),
                 StatusFlags::NONE,
                 SqlType::Table(
                     TvpTypeName::new(Some("dbo".to_string()), "IntList".to_string()),
@@ -2858,12 +2812,12 @@ mod tests {
                 ),
             ),
             RpcParameter::data_at_exec(
-                Some("@P5".to_string()),
+                Some("@P5".into()),
                 StatusFlags::BY_REF_VALUE,
                 StreamedSqlType::VarBinaryMax,
             ),
             RpcParameter::new(
-                Some("@P6".to_string()),
+                Some("@P6".into()),
                 StatusFlags::NONE,
                 SqlType::NVarcharMax(None),
             ),

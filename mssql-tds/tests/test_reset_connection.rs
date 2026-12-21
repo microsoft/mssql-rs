@@ -218,13 +218,8 @@ mod reset_connection {
         use mssql_tds::datatypes::sqltypes::SqlType;
         use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
-        let make_param = || {
-            RpcParameter::new(
-                Some("@P1".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(7)),
-            )
-        };
+        let make_param =
+            || RpcParameter::new(Some("@P1".into()), StatusFlags::NONE, SqlType::Int(Some(7)));
 
         let mut conn = begin_connection(&build_tcp_datasource()).await;
 

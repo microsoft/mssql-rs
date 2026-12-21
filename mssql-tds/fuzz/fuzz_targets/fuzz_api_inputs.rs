@@ -218,7 +218,7 @@ impl FuzzRpcParameter {
         };
         
         let sql_type = self.value.to_sql_type();
-        let param = RpcParameter::new(self.name.clone(), flags, sql_type);
+        let param = RpcParameter::new(self.name.clone().map(Into::into), flags, sql_type);
         match self.metadata.to_type_metadata() {
             Some(metadata) => param.with_type_metadata(metadata),
             None => param,

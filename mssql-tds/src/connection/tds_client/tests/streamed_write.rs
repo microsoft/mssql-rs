@@ -963,12 +963,12 @@ async fn retract_partial_request_skips_the_withdrawal_on_a_dead_connection() {
 async fn a_send_site_rejects_encoded_overflow_before_writing() {
     let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
     let big = RpcParameter::new(
-        Some("@big".to_string()),
+        Some("@big".into()),
         StatusFlags::NONE,
         SqlType::VarcharMax(Some(SqlString::from_utf8_string("a".repeat(20_000)))),
     );
     let overlong = RpcParameter::new(
-        Some("@bad".to_string()),
+        Some("@bad".into()),
         StatusFlags::NONE,
         SqlType::Varchar(
             Some(SqlString::from_utf8_string("abcdefghij".to_string())),
@@ -994,12 +994,12 @@ async fn a_send_site_rejects_encoded_overflow_before_writing() {
 fn cursor_params_with_encoded_overflow() -> Vec<RpcParameter> {
     vec![
         RpcParameter::new(
-            Some("@big".to_string()),
+            Some("@big".into()),
             StatusFlags::NONE,
             SqlType::VarcharMax(Some(SqlString::from_utf8_string("a".repeat(20_000)))),
         ),
         RpcParameter::new(
-            Some("@bad".to_string()),
+            Some("@bad".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(SqlString::from_utf8_string("abcdefghij".to_string())),

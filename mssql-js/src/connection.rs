@@ -108,7 +108,7 @@ impl Connection {
                     }
                 };
                 Ok(RpcParameter::new(
-                    Some(param_name),
+                    Some(param_name.into()),
                     StatusFlags::NONE,
                     param_value,
                 ))
@@ -159,7 +159,11 @@ impl Connection {
                         )));
                     }
                 };
-                Ok(RpcParameter::new(Some(param_name), options, param_value))
+                Ok(RpcParameter::new(
+                    Some(param_name.into()),
+                    options,
+                    param_value,
+                ))
             })
             .collect();
 

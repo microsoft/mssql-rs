@@ -3,23 +3,40 @@
 
 use std::num::NonZeroU16;
 
-/// An RPC parameter's name.
+/// An RPC parameter's name, as declared in the `@params` string and sent with
+/// its value, e.g. `@id`.
 ///
-/// Generated positional names (`@P1`, `@P2`, ...) are kept as their number and
-/// rendered on the stack only when written, as msodbcsql does
-/// (`sqlccmd.cpp` `CRPCSQLSender::SendParamList`): a driver names every
-/// parameter of every execute, and a warm `sp_execute` never writes them.
-#[doc(hidden)]
+/// Drivers that generate `@P1`, `@P2`, ... should use
+/// [`ParameterName::ordinal`]: the name is kept as its number and rendered on
+/// the stack only when written, as msodbcsql does (`sqlccmd.cpp`
+/// `CRPCSQLSender::SendParamList`), so naming every parameter of every execute
+/// allocates nothing and a warm `sp_execute` never renders them at all.
+///
+/// Names compare as text: `ParameterName::ordinal(1)` equals `"@P1".into()`.
 #[derive(Clone)]
 pub enum ParameterName {
+    /// A caller-supplied name, including its leading `@`.
     Text(String),
-    /// `@P{n}`.
+    /// `@P{n}`, rendered only when written.
     Ordinal(NonZeroU16),
 }
 
+impl From<String> for ParameterName {
+    fn from(name: String) -> Self {
+        Self::Text(name)
+    }
+}
+
+impl From<&str> for ParameterName {
+    fn from(name: &str) -> Self {
+        Self::Text(name.to_owned())
+    }
+}
+
 impl ParameterName {
-    /// `@P{ordinal}`, kept as a number when it fits in `u16`.
-    pub fn positional(ordinal: usize) -> Self {
+    /// `@P{ordinal}`. Kept as a number when `ordinal` is in `1..=65535`;
+    /// otherwise falls back to [`ParameterName::Text`].
+    pub fn ordinal(ordinal: usize) -> Self {
         match u16::try_from(ordinal).ok().and_then(NonZeroU16::new) {
             Some(ordinal) => Self::Ordinal(ordinal),
             None => Self::Text(format!("@P{ordinal}")),
@@ -53,6 +70,7 @@ impl ParameterName {
         digits.parse::<u16>().ok().and_then(NonZeroU16::new)
     }
 
+    /// The name as an owned `String`, rendering an ordinal name.
     pub fn into_string(self) -> String {
         match self {
             Self::Text(text) => text,
@@ -61,13 +79,27 @@ impl ParameterName {
     }
 }
 
-/// Text equality, so a positional name equals the same name supplied as text.
+/// Text equality, so an ordinal name equals the same name supplied as text.
 impl PartialEq for ParameterName {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ordinal(left), Self::Ordinal(right)) => left == right,
             _ => *self.render() == *other.render(),
         }
+    }
+}
+
+impl Eq for ParameterName {}
+
+impl PartialEq<str> for ParameterName {
+    fn eq(&self, other: &str) -> bool {
+        *self.render() == *other
+    }
+}
+
+impl PartialEq<&str> for ParameterName {
+    fn eq(&self, other: &&str) -> bool {
+        *self.render() == **other
     }
 }
 
@@ -151,7 +183,7 @@ mod tests {
     use super::ParameterName;
 
     #[test]
-    fn positional_names_render_and_compare_as_text() {
+    fn ordinal_names_render_and_compare_as_text() {
         for (ordinal, text) in [
             (1, "@P1"),
             (9, "@P9"),
@@ -166,22 +198,24 @@ mod tests {
             (65_535, "@P65535"),
             (65_536, "@P65536"),
         ] {
-            let name = ParameterName::positional(ordinal);
+            let name = ParameterName::ordinal(ordinal);
             assert_eq!(matches!(name, ParameterName::Ordinal(_)), ordinal <= 65_535);
             assert_eq!(format!("{name:?}"), format!("{text:?}"));
             // A mismatch here would silently switch prepared values from
             // ordinal to named binding.
             assert_eq!(name, ParameterName::Text(text.to_string()));
             assert_ne!(name, ParameterName::Text(text.to_lowercase()));
+            assert_eq!(name, text);
+            assert_ne!(name, text.to_lowercase().as_str());
             assert_eq!(name.into_string(), text);
         }
-        assert_ne!(ParameterName::positional(1), ParameterName::positional(10));
+        assert_ne!(ParameterName::ordinal(1), ParameterName::ordinal(10));
     }
 
     #[test]
     fn parse_ordinal_accepts_exactly_the_rendered_names() {
         for ordinal in 1..=u16::MAX {
-            let name = ParameterName::positional(usize::from(ordinal));
+            let name = ParameterName::ordinal(usize::from(ordinal));
             let parsed = name.with_str(ParameterName::parse_ordinal);
             assert_eq!(parsed.map(|n| n.get()), Some(ordinal));
         }

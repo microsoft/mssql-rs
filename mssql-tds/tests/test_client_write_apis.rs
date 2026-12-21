@@ -49,7 +49,7 @@ mod streamed_plp_write {
         let wire = utf16le(&value);
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::NVarcharMax,
         );
@@ -121,13 +121,9 @@ mod streamed_plp_write {
         let wire = utf16le(&value);
 
         let params = vec![
-            RpcParameter::new(
-                Some("@id".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(7)),
-            ),
+            RpcParameter::new(Some("@id".into()), StatusFlags::NONE, SqlType::Int(Some(7))),
             RpcParameter::data_at_exec(
-                Some("@v".to_string()),
+                Some("@v".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::NVarcharMax,
             ),
@@ -188,7 +184,7 @@ mod streamed_plp_write {
         let value: Vec<u8> = (0..30_000u32).map(|i| (i % 256) as u8).collect();
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -251,12 +247,12 @@ mod streamed_plp_write {
 
         let params = vec![
             RpcParameter::data_at_exec(
-                Some("@a".to_string()),
+                Some("@a".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::NVarcharMax,
             ),
             RpcParameter::data_at_exec(
-                Some("@b".to_string()),
+                Some("@b".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::NVarcharMax,
             ),
@@ -347,17 +343,17 @@ mod streamed_plp_write {
         let b = "B".repeat(6_000);
         let params = vec![
             RpcParameter::data_at_exec(
-                Some("@a".to_string()),
+                Some("@a".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::NVarcharMax,
             ),
             RpcParameter::new(
-                Some("@id".to_string()),
+                Some("@id".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             ),
             RpcParameter::data_at_exec(
-                Some("@b".to_string()),
+                Some("@b".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::NVarcharMax,
             ),
@@ -439,7 +435,7 @@ mod streamed_plp_write {
             let value = format!("row-{id}-").repeat(3_000);
 
             let streamed = RpcParameter::data_at_exec(
-                Some("@v".to_string()),
+                Some("@v".into()),
                 StatusFlags::NONE,
                 StreamedSqlType::VarcharMax,
             );
@@ -528,7 +524,7 @@ mod streamed_plp_write {
         // A NULL max parameter is materialized (value None -> PLP_NULL), so
         // execute_sp_executesql completes atomically with no NeedData.
         let null_param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             SqlType::NVarcharMax(None),
         );
@@ -587,7 +583,7 @@ mod streamed_plp_write {
         client.close_query().await?;
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::NVarcharMax,
         );
@@ -642,7 +638,7 @@ mod streamed_plp_write {
         client.close_query().await?;
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::NVarcharMax,
         );
@@ -702,7 +698,7 @@ mod streamed_plp_write {
         let wire = utf16le(&value);
 
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::NVarcharMax,
         );
@@ -765,7 +761,7 @@ mod streamed_plp_write {
 
         let value: Vec<u8> = (0..5_000u32).map(|i| (i % 256) as u8).collect();
         let streamed = RpcParameter::data_at_exec(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         );
