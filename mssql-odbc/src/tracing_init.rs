@@ -2503,6 +2503,10 @@ mod tests {
         std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
     #[cfg(unix)]
+    static EXIT_STMT: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+    #[cfg(unix)]
     thread_local! {
         static EXIT_PROBE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2513,10 +2517,15 @@ mod tests {
     /// Apple Libc `stdlib/FreeBSD/exit.c`, `_tlv_exit`).
     #[cfg(unix)]
     extern "C" fn free_env_at_exit() {
-        use crate::api::odbc_types::{SQL_HANDLE_DBC, SQL_HANDLE_ENV};
+        use crate::api::odbc_types::{SQL_HANDLE_DBC, SQL_HANDLE_ENV, SQL_HANDLE_STMT};
         use crate::api::{SQLDisconnect, SQLFreeHandle};
 
         let destroyed = EXIT_PROBE.try_with(|_| ()).is_err();
+        let stmt = EXIT_STMT.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !stmt.is_null() {
+            let free = unsafe { SQLFreeHandle(SQL_HANDLE_STMT, stmt) };
+            println!("exit handler: SQLFreeHandle(STMT)={free}");
+        }
         let dbc = EXIT_DBC.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if !dbc.is_null() {
             let disconnect = unsafe { SQLDisconnect(dbc) };
@@ -2531,28 +2540,30 @@ mod tests {
     /// Connects and queries, then really exits with the ENV still allocated, as
     /// mssql-python does on Linux. In `open` mode the connection and its open
     /// cursor are left for the exit handler, as a host that never closes them
-    /// would. In `worker` mode another thread does all of that work, so the late
-    /// free is the exiting thread's first driver call; std's thread handle on
-    /// the exiting thread, which other code has used, is destroyed by then.
+    /// would; in `stmt` mode the handler also frees that statement itself,
+    /// first, as a host releasing its handles child-first would. In `worker`
+    /// mode another thread does all of that work, so the late free is the
+    /// exiting thread's first driver call; std's thread handle on the exiting
+    /// thread, which other code has used, is destroyed by then.
     #[cfg(unix)]
     fn exit_with_env_freed_by_atexit_handler(mode: &str) -> ! {
         if mode == "worker" {
-            std::thread::spawn(|| connect_and_query(true))
+            std::thread::spawn(|| connect_and_query("closed"))
                 .join()
                 .unwrap();
             let _ = std::thread::current();
         } else {
-            connect_and_query(mode == "closed");
+            connect_and_query(mode);
         }
         EXIT_PROBE.with(|_| ());
         assert_eq!(unsafe { libc::atexit(free_env_at_exit) }, 0);
         std::process::exit(0)
     }
 
-    /// Leaves the ENV, and with `close_first` unset the DBC, for the exit
-    /// handler.
+    /// Leaves the ENV for the exit handler, plus the DBC in `open` mode and
+    /// the DBC and its open-cursor STMT in `stmt` mode.
     #[cfg(unix)]
-    fn connect_and_query(close_first: bool) {
+    fn connect_and_query(mode: &str) {
         use crate::api::odbc_types::{
             SQL_ATTR_ODBC_VERSION, SQL_C_SLONG, SQL_DRIVER_NOPROMPT, SQL_HANDLE_DBC,
             SQL_HANDLE_ENV, SQL_HANDLE_STMT, SQL_NTS, SQL_NULL_HANDLE, SQL_OV_ODBC3_80,
@@ -2628,11 +2639,14 @@ mod tests {
                 ),
                 SQL_SUCCESS
             );
-            if close_first {
+            if mode == "closed" {
                 assert_eq!(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_SUCCESS);
                 assert_eq!(SQLDisconnect(dbc), SQL_SUCCESS);
                 assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc), SQL_SUCCESS);
             } else {
+                if mode == "stmt" {
+                    EXIT_STMT.store(stmt, Ordering::SeqCst);
+                }
                 EXIT_DBC.store(dbc, Ordering::SeqCst);
             }
         }
@@ -2652,7 +2666,7 @@ mod tests {
             exit_with_env_freed_by_atexit_handler(mode.to_str().unwrap());
         }
 
-        for mode in ["closed", "open", "worker"] {
+        for mode in ["closed", "open", "stmt", "worker"] {
             let dir = test_directory(&format!("exit-free-{mode}"));
             for sink in ["off", "stderr", "file"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2698,7 +2712,12 @@ mod tests {
                 );
                 assert_eq!(
                     stdout.contains("exit handler: SQLDisconnect=0 SQLFreeHandle(DBC)=0"),
-                    mode == "open",
+                    matches!(mode, "open" | "stmt"),
+                    "{leg}: {stdout}"
+                );
+                assert_eq!(
+                    stdout.contains("exit handler: SQLFreeHandle(STMT)=0"),
+                    mode == "stmt",
                     "{leg}: {stdout}"
                 );
                 if sink == "stderr" {

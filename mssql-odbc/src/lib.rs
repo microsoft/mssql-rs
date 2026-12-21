@@ -46,10 +46,7 @@ macro_rules! ffi_entry {
                 $entry;
                 $body
             });
-            let (ret, panicked) = match result {
-                ::std::result::Result::Ok(rc) => (rc, false),
-                ::std::result::Result::Err(_) => ($crate::api::odbc_types::SQL_ERROR, true),
-            };
+            let (ret, panicked) = $crate::settle(result);
             // The first call's `init_tracing` can install the sink inside the body.
             if ::mssql_tds::trace_context::enabled() {
                 $crate::report_guarded(|| $crate::ffi_entry!(@report $name, ret, panicked));
@@ -96,15 +93,22 @@ unsafe fn traced_entry(
         }
         body()
     }));
-    let (ret, panicked) = match result {
-        Ok(rc) => (rc, false),
-        Err(_) => (api::odbc_types::SQL_ERROR, true),
-    };
+    let (ret, panicked) = settle(result);
     report_guarded(move || {
         report(ret, panicked);
         drop(scope);
     });
     ret
+}
+
+/// An entry point's return code, and whether its body panicked.
+fn settle(
+    result: std::thread::Result<api::odbc_types::SqlReturn>,
+) -> (api::odbc_types::SqlReturn, bool) {
+    match result {
+        Ok(rc) => (rc, false),
+        Err(_) => (api::odbc_types::SQL_ERROR, true),
+    }
 }
 
 /// Runs trace work that must not unwind: a call's reporting once its result is
