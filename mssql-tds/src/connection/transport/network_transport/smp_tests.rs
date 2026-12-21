@@ -2749,6 +2749,27 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
             "FinReceived with unread queued DATA must be Close, not Ended"
         );
     }
+    // Zero-byte DATA + FIN has `has_queued_recv_bytes() == false`, so
+    // `ended_by_peer()` alone keeps `FinReceived` classified as `Close` until
+    // the zero-byte frame is retrieved.
+    {
+        let (transport, mut server) = create_smp_network_transport(512).await;
+        write_smp_frame(&mut server, SmpHeader::data(0, 0, 1, 4).unwrap(), &[]).await;
+        write_smp_frame(&mut server, SmpHeader::fin(0, 1, 4), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+        assert!(!transport.smp_session_for_test().has_queued_recv_bytes());
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Close,
+            "FinReceived with queued 0-byte DATA must stay Close until drained"
+        );
+    }
     {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         transport
@@ -3862,5 +3883,202 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
         assert!(!transport.is_smp_clean());
         assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
         assert!(!mux.is_dead());
+    }
+
+    // 5. `Tail` + extra packet queued in a SEPARATE SMP DATA frame (sitting in
+    // `SmpSessionCore.recv_queue`, outside both `tds_read_buffer.pending_bytes`
+    // and `smp.pending`).
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let done_pkt = tabular_packet(&done_token(0x0000), false);
+        let tail_pkt = tabular_packet(&[], true);
+        let extra_pkt = tabular_packet(b"stale", true);
+        let mut wire = encode_frame(SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(), &done_pkt);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, tail_pkt.len(), 2, 4).unwrap(),
+            &tail_pkt,
+        ));
+        wire.extend(encode_frame(
+            SmpHeader::data(0, extra_pkt.len(), 3, 4).unwrap(),
+            &extra_pkt,
+        ));
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues DONE, empty EOM, and extra DATA as 3 separate frames");
+
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "Tail with separate queued extra DATA frame must not return Ok(()): {err:?}"
+        );
+        assert_eq!(transport.tds_read_buffer.pending_bytes, 0);
+        assert!(transport.smp_session_for_test().has_queued_recv_bytes());
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+    }
+
+    // 6. `Withdrawal` and `Attention` with an extra packet queued in a separate
+    // SMP DATA frame immediately behind `DONE_ERROR` / `DONE(ATTN)`.
+    for is_withdrawal in [true, false] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        if is_withdrawal {
+            transport
+                .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
+                .await
+                .unwrap();
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+        } else {
+            transport
+                .send(&tabular_packet(b"request", true))
+                .await
+                .unwrap();
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Attention);
+        }
+        let settle = settle_in_background(transport).await;
+        let _first = read_peer_frame(&mut server).await.unwrap();
+        let _second = read_peer_frame(&mut server).await.unwrap();
+        let answer = tabular_packet(
+            &done_token(if is_withdrawal { 0x0002 } else { 0x0020 }),
+            true,
+        );
+        let extra = tabular_packet(b"stale", true);
+        let mut wire = encode_frame(SmpHeader::data(0, answer.len(), 1, 4).unwrap(), &answer);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, extra.len(), 2, 4).unwrap(),
+            &extra,
+        ));
+        server.write_all(&wire).await.unwrap();
+
+        let (transport, result) = settle.await.unwrap();
+        assert!(
+            matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
+            "is_withdrawal={is_withdrawal}: separate queued extra DATA must fail settlement: {result:?}"
+        );
+        assert!(transport.smp_session_for_test().has_queued_recv_bytes());
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+    }
+
+    // 7. Pre-drain `Discard` and `smp_mid_message` with a separate queued DATA
+    // frame: must classify as `Close` (not `Discard`) and `Unsettleable` (not
+    // `Withdrawal`), respectively.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let reply = tabular_packet(&done_token(0x0000), true);
+        let extra = tabular_packet(b"stale", true);
+        let mut wire = encode_frame(SmpHeader::data(0, reply.len(), 1, 4).unwrap(), &reply);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, extra.len(), 2, 4).unwrap(),
+            &extra,
+        ));
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues both frames");
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Close,
+            "unread EOM + separate queued DATA frame must be Close, not Discard"
+        );
+    }
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        let extra = tabular_packet(b"unsolicited", true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, extra.len(), 1, 4).unwrap(),
+            &extra,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_session_for_test().has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues unsolicited frame");
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Unsettleable,
+            "mid-message + separate queued DATA frame must be Unsettleable, not Withdrawal"
+        );
+    }
+
+    // 8. Control: a 0-byte SMP DATA frame (`MC-SMP 2.2.5`) queued behind an
+    // EOM tail on an Established session carries no payload bytes and does not
+    // falsely reject settlement.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let done_pkt = tabular_packet(&done_token(0x0000), false);
+        let tail_pkt = tabular_packet(&[], true);
+        let mut wire = encode_frame(SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(), &done_pkt);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, tail_pkt.len(), 2, 4).unwrap(),
+            &tail_pkt,
+        ));
+        wire.extend(encode_frame(SmpHeader::data(0, 0, 3, 4).unwrap(), &[]));
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues DONE, empty EOM, and 0-byte DATA");
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+        transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(transport.is_smp_clean());
     }
 }

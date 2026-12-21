@@ -248,16 +248,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   rejection, zero duplicate wire bytes, known-dead state, and connection retirement, and falsify
   each guard independently.
 - Re-evaluate the state classifier after every async settlement or drain that promises a clean,
-  reusable handle on `Ok(())`. A peer close frame or unsolicited trailing bytes arriving behind the
-  expected terminator can transition the handle to a non-reusable state during the drain, so
-  returning the inner drain's `Ok(())` without re-checking the classifier lets a caller treat a
+  reusable handle on `Ok(())`, and inspect every inbound buffer tier (transport read buffer,
+  partial-frame slice, and underlying session receive queue) in that classifier. A peer close frame
+  or unsolicited trailing bytes arriving behind the expected terminator — whether coalesced into
+  the same frame or queued in a separate inbound frame — can leave the handle non-reusable, so
+  returning the inner drain's `Ok(())` without re-checking every buffer tier lets a caller treat a
   peer-ended or dirty handle as clean. *Audit question:* if peer termination or trailing unframed
-  bytes arrive queued behind the final packet of any async settlement arm, can settlement return
-  `Ok(())` while its own classifier reports a non-clean state? *Required test shape:* drive every
-  async settlement arm with a peer termination frame bundled right behind the final response frame
-  (plus a trailing-unframed-bytes control), assert settlement returns `Err` and marks the handle
-  known-dead without retiring a healthy shared connection, and falsify by deleting the post-drain
-  classifier recheck.
+  bytes arrive queued behind the final packet of any async settlement arm (in the same frame or in
+  a separate queued session frame), can settlement return `Ok(())` while stale payload remains?
+  *Required test shape:* drive every async settlement arm with a peer termination frame and with a
+  separate already-queued payload frame bundled behind the final response frame (plus a same-frame
+  trailing-bytes case and a zero-byte-frame control), assert settlement returns `Err` and marks the
+  handle known-dead without retiring a healthy shared connection, and falsify both the post-drain
+  recheck and each inbound buffer-tier check independently.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

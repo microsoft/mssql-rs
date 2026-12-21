@@ -431,6 +431,16 @@ impl SmpSession {
         core.state() == SmpSessionState::FinReceived && !core.has_recv_data()
     }
 
+    /// True when at least one non-empty received `DATA` payload sits queued on
+    /// this session (`Session.ReceivePacketQueue`).
+    pub(crate) fn has_queued_recv_bytes(&self) -> bool {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .has_queued_recv_bytes()
+    }
+
     /// Receive-window growth this session holds, borrowed from its connection's
     /// pool, in packets.
     pub(crate) fn granted_growth(&self) -> u32 {

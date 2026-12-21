@@ -2357,7 +2357,8 @@ impl NetworkTransport {
             || matches!(
                 self.stream.as_ref(),
                 Some(TransportIo::Smp(smp)) if smp.pending_offset < smp.pending.len()
-            );
+            )
+            || session.has_queued_recv_bytes();
         if !self.smp_request_may_be_active() {
             // Owed with nothing active means the response's final DONE was read:
             // whatever is unframed is its framing, which the tail read checks.
