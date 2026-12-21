@@ -94,7 +94,7 @@ Where it differs from go-sqlcmd: the token is acquired before sqlcmd connects,
 so a tenant `-U` does not give comes from `AZURE_TENANT_ID`, and the audience
 (Azure SQL's, per cloud) comes from the server's name; a service principal's
 client certificate is not supported; and `ActiveDirectoryDefault` leaves out
-Visual Studio, Visual Studio Code and Azure PowerShell. The methods the ODBC
+Azure PowerShell. The methods the ODBC
 driver provides itself (`ActiveDirectoryInteractive`, `ActiveDirectoryPassword`,
 ...) stay with `-G`. `mssql-tds` is 64-bit only, so `win-x86` builds leave this
 out: `mssql_sqlcmd_entra_acquire_token` returns `MSSQL_SQLCMD_UNSUPPORTED`.

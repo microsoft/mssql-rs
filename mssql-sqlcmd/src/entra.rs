@@ -19,8 +19,7 @@
 //!   so the tenant comes from `AZURE_TENANT_ID` and the audience from the name
 //!   of the server ([`scope_for_server`]).
 //! - A service principal's client certificate is not supported.
-//! - The `Default` chain leaves out Visual Studio, Visual Studio Code and Azure
-//!   PowerShell.
+//! - The `Default` chain leaves out Azure PowerShell.
 
 mod chain;
 mod credentials;

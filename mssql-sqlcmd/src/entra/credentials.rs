@@ -276,8 +276,7 @@ fn environment(env: &dyn Env) -> Result<Arc<dyn TokenCredential>, EntraError> {
 /// order: the environment's, a workload identity, a managed identity, the Azure
 /// CLI and the Azure Developer CLI.
 ///
-/// go's chain also tries Visual Studio, Visual Studio Code and Azure
-/// PowerShell, which this one does not.
+/// go's chain also tries Azure PowerShell, which this one does not.
 fn default_chain(env: &dyn Env, programs: &Programs) -> Arc<dyn TokenCredential> {
     Arc::new(default_links(env, programs))
 }
