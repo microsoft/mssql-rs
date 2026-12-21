@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::{
     Arc, Mutex,
@@ -59,7 +59,7 @@ struct State<C: Send + 'static> {
     generation: u64,
     config: PoolConfig,
     pools: HashMap<PoolKey, Arc<PerKeyPool<C>>>,
-    exact_families: HashMap<Box<[u8]>, Vec<PoolKey>>,
+    exact_families: HashMap<Box<[u8]>, HashSet<PoolKey>>,
     last_sweep: Instant,
 }
 
@@ -69,7 +69,7 @@ impl<C: Send + 'static> State<C> {
             self.exact_families
                 .entry(family.into())
                 .or_default()
-                .push(key.clone());
+                .insert(key.clone());
         }
         self.pools.insert(key, pool);
     }
@@ -78,7 +78,7 @@ impl<C: Send + 'static> State<C> {
         let pool = self.pools.remove(key)?;
         if let Some(family) = key.exact_token_family() {
             let remove_family = self.exact_families.get_mut(family).is_some_and(|keys| {
-                keys.retain(|candidate| candidate != key);
+                keys.remove(key);
                 keys.is_empty()
             });
             if remove_family {
@@ -269,11 +269,9 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         let interval = state.config.idle_timeout().max(Duration::from_secs(1));
         if now.saturating_duration_since(state.last_sweep) >= interval {
             let mut inactive = Vec::new();
+            let skipped: HashSet<&PoolKey> = exact_candidates.iter().collect();
             for (other_key, pool) in &state.pools {
-                if exact_candidates
-                    .iter()
-                    .any(|candidate| candidate == other_key)
-                {
+                if skipped.contains(other_key) {
                     continue;
                 }
                 if *other_key != key {
