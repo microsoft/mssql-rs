@@ -582,6 +582,22 @@ async fn prepared_batch_rejects_forced_encryption_before_writing() {
     assert!(sent.lock().unwrap().is_empty());
 }
 
+/// `@P65536` has no `ParameterName::Ordinal`; reject it before connecting
+/// rather than send a request SQL Server cannot accept.
+#[tokio::test]
+async fn prepared_batch_rejects_unnameable_ordinal_before_writing() {
+    let (mut client, sent) = create_capturing_client(Vec::new());
+    let params = vec![RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(1))); 65_536];
+    let mut statement = PreparedStatement::new("SELECT 1".to_string());
+
+    let error = client
+        .execute_prepared_batch(&mut statement, vec![Ok((0, params))], &mut None, ())
+        .await
+        .expect_err("ordinal 65536 cannot be named");
+    assert!(matches!(&error, UsageError(message) if message.contains("65536")));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
     use crate::datatypes::sqldatatypes::VectorBaseType;

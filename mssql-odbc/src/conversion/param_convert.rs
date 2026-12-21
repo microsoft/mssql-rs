@@ -9245,7 +9245,12 @@ mod tests {
                 buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
             assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
             let template = unsafe {
-                buffered_dae_template(Some(ParameterName::ordinal(1)), &binding, None, false)
+                buffered_dae_template(
+                    Some(ParameterName::ordinal(1).unwrap()),
+                    &binding,
+                    None,
+                    false,
+                )
             }
             .unwrap();
             assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
@@ -9308,8 +9313,15 @@ mod tests {
             octet_length_ptr: &raw mut indicator,
         };
         assert!(
-            unsafe { buffered_dae_template(Some(ParameterName::ordinal(1)), &param, None, false) }
-                .is_ok()
+            unsafe {
+                buffered_dae_template(
+                    Some(ParameterName::ordinal(1).unwrap()),
+                    &param,
+                    None,
+                    false,
+                )
+            }
+            .is_ok()
         );
     }
 
