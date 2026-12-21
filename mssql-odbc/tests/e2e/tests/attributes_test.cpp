@@ -100,6 +100,7 @@
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -107,6 +108,7 @@
 #include <random>
 #include <vector>
 #include <string>
+#include <string_view>
 
 #ifndef SQL_ATTR_CURRENT_CATALOG
 #define SQL_ATTR_CURRENT_CATALOG 109
@@ -2217,6 +2219,83 @@ SQLRETURN ConnectWith(SQLHDBC dbc, const std::string& extra) {
                             &out_len, SQL_DRIVER_NOPROMPT);
 }
 
+bool IsConnectRetryKeyword(std::string_view key) {
+    while (!key.empty() &&
+           std::isspace(static_cast<unsigned char>(key.front()))) {
+        key.remove_prefix(1);
+    }
+    while (!key.empty() &&
+           std::isspace(static_cast<unsigned char>(key.back()))) {
+        key.remove_suffix(1);
+    }
+
+    auto equals_ignore_case = [key](std::string_view expected) {
+        if (key.size() != expected.size()) return false;
+        for (size_t i = 0; i < key.size(); ++i) {
+            char actual = key[i];
+            if (actual >= 'A' && actual <= 'Z') actual += 'a' - 'A';
+            if (actual != expected[i]) return false;
+        }
+        return true;
+    };
+    return equals_ignore_case("connectretrycount") ||
+           equals_ignore_case("connectretryinterval");
+}
+
+// Keep braced values intact while removing configured retry overrides.
+std::string WithoutConnectRetryKeywords(const std::string& connstr) {
+    std::string result;
+    size_t start = 0;
+    bool in_braces = false;
+    for (size_t i = 0; i <= connstr.size(); ++i) {
+        if (i < connstr.size()) {
+            if (connstr[i] == '{' && !in_braces) {
+                in_braces = true;
+            } else if (connstr[i] == '}' && in_braces) {
+                if (i + 1 < connstr.size() && connstr[i + 1] == '}') {
+                    ++i;
+                    continue;
+                }
+                in_braces = false;
+            }
+            if (connstr[i] != ';' || in_braces) continue;
+        }
+
+        const std::string_view attribute(connstr.data() + start, i - start);
+        const size_t equals = attribute.find('=');
+        if (equals == std::string_view::npos ||
+            !IsConnectRetryKeyword(attribute.substr(0, equals))) {
+            result.append(connstr, start, i - start);
+            if (i < connstr.size()) result.push_back(';');
+        }
+        start = i + 1;
+    }
+    return result;
+}
+
+SqlTString ConnectRetryConnStrWith(const std::string& extra) {
+    const std::string base = WithoutConnectRetryKeywords(
+        ODBCTestUtils::ToNarrow(ODBCTestUtils::BuildConnectionString()));
+    return ODBCTestUtils::ToSqlTStr(extra + base);
+}
+
+TEST(ConnectRetryConnectionString, RemovesOverridesAndPreservesBracedValues) {
+    EXPECT_EQ(
+        "Server={host;label=ConnectRetryCount=5};Database=master;",
+        WithoutConnectRetryKeywords(
+            "Server={host;label=ConnectRetryCount=5};"
+            "CONNECTRETRYCOUNT=7;ConnectRetryInterval=2;Database=master;"));
+}
+
+SQLRETURN ConnectWithRetrySettings(SQLHDBC dbc, const std::string& extra) {
+    const SqlTString conn = ConnectRetryConnStrWith(extra);
+    SQLTCHAR out[1024] = {};
+    SQLSMALLINT out_len = 0;
+    return SQLDriverConnect(dbc, nullptr, const_cast<SQLTCHAR*>(conn.c_str()),
+                            static_cast<SQLSMALLINT>(conn.size()), out, 1024,
+                            &out_len, SQL_DRIVER_NOPROMPT);
+}
+
 // What the server says about this session, which is the only witness that an
 // attribute actually reached the wire rather than merely being stored.
 std::string EncryptOption(SQLHDBC dbc) {
@@ -2728,7 +2807,7 @@ TEST_F(AttributesTest, ConnectRetryGettersReportTheKeywordValues) {
 
         SQLHDBC dbc = SQL_NULL_HDBC;
         ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
-        ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, c.keywords)))
+        ASSERT_TRUE(SQL_SUCCEEDED(ConnectWithRetrySettings(dbc, c.keywords)))
             << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
 
         SQLRETURN rc = SQL_ERROR;
@@ -2777,7 +2856,8 @@ TEST_F(AttributesTest, ConnectRetryGettersRequireAConnection) {
 
     expect_not_connected("before connect");
 
-    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "ConnectRetryCount=2;")))
+    ASSERT_TRUE(SQL_SUCCEEDED(
+        ConnectWithRetrySettings(dbc, "ConnectRetryCount=2;")))
         << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
     SQLRETURN rc = SQL_ERROR;
     SQLINTEGER written = 0;

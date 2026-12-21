@@ -262,8 +262,8 @@ fn sql_get_connect_attr_w_safe(
             let value = match attribute {
                 SQL_ATTR_CONNECTION_TIMEOUT => dbc.connection_timeout(),
                 // Read from the cached value rather than the server: msodbcsql
-                // does the same for both (`sqlcmisc.cpp:3426`), so a get never
-                // costs a round trip.
+                // does the same for both (`sqlcmisc.cpp:3413-3439, 3489-3496`),
+                // so a get never costs a round trip.
                 SQL_ATTR_AUTOCOMMIT => {
                     if state.autocommit {
                         SQL_AUTOCOMMIT_ON
@@ -373,7 +373,7 @@ fn sql_get_connect_attr_w_safe(
             SQL_SUCCESS
         }
         SQL_COPT_SS_CONNECT_RETRY_COUNT | SQL_COPT_SS_CONNECT_RETRY_INTERVAL => {
-            // msodbcsql (`sqlcmisc.cpp:3322-3342`): 08003 without a live
+            // msodbcsql (`sqlcmisc.cpp:3327-3347`): 08003 without a live
             // connection; otherwise a 16-bit write via `GetParamValue<SQLSMALLINT>`
             // that also sets `*StringLength = 2`. A null `ValuePtr` is not an
             // error there -- only the length is reported -- so it is not here.
@@ -963,7 +963,7 @@ mod tests {
         }
     }
 
-    /// Defaults to `SQL_WARN_NO` as msodbcsql's does (`sqlcconn.cpp:596`), and
+    /// Defaults to `SQL_WARN_NO` as msodbcsql's does (`sqlcconn.cpp:625-629`), and
     /// round-trips whatever the set side normalized it to (AB#47598).
     #[test]
     fn warn_on_cp_error_defaults_to_no_and_round_trips() {
