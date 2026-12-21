@@ -360,8 +360,11 @@ Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
 sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
 the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
 start on disks that report sectors larger than 4 KB. The image normally reports
-4 KB, so this report shows whether any agent deployment differs when SQL Server
-crashes at boot (#1133).
+4 KB, but some agent VMs report 8 KB physical sectors, and SQL Server crashed at
+boot on them (PR builds 202458 and 202459; #1133). When SQL Server crashed or
+fails to restart on such a disk with no `ForcedPhysicalSectorSizeInBytes`
+override, the step prints a `Likely cause` warning. A job cannot fix it: the
+override takes effect only after a reboot, so the agent image must set it.
 
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a
