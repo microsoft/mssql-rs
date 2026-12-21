@@ -44,6 +44,26 @@ once and consumed; subsequent stream polling does not repeat it.
 The native `Client::query` and `Client::simple_query` methods return buffered
 results. `query_streamed` and `simple_query_streamed` provide row-only streams.
 
+## Transactions
+
+The transaction reference is [prisma/tiberius `35605c90` (v0.13.0 plus four commits)](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L773-L839),
+separate from the data API scenarios above.
+
+| Tiberius | mssql-rs |
+| --- | --- |
+| `Client::begin_transaction()` | Same method; uses the current session isolation. |
+| `Client::begin_transaction_with_isolation(level)` | Same method; takes the crate's `IsolationLevel` (`Unspecified`, `ReadUncommitted`, `ReadCommitted`, `RepeatableRead`, `Serializable`, `Snapshot`). |
+| `Client::commit_transaction()` / `rollback_transaction()` | Same methods; finish the current transaction without opening another one. |
+| `Client::save_transaction(name)` | Not part of the explicit begin/commit/rollback API. |
+
+All four methods drain unread results before sending the transaction request.
+If draining fails, the method returns that error and does not send the request.
+A level set by `begin_transaction_with_isolation` remains in effect on the
+SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
+Server and native errors keep their existing liveness classification. Dropping
+an in-flight call retires the connection without retrying; the transaction outcome
+may be unknown. The API does not add transaction guards or nesting abstractions.
+
 ## Conversions and rows
 
 `ColumnData`, `FromSqlOwned`, and `IntoSql` are available at the crate root and

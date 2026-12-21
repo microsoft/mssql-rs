@@ -86,6 +86,34 @@ offset datetimes require valid UTC and local dates and whole-minute offsets with
 [data API compatibility guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md)
 for details.
 
+### Transactions
+
+Use explicit begin, commit, and rollback methods on the same client:
+
+```rust
+use mssql_rs::{Client, IsolationLevel, Result};
+
+async fn add_item(client: &mut Client, id: i32) -> Result<()> {
+    client
+        .begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+        .await?;
+    match client.execute("INSERT INTO items (id) VALUES (@P1)", &[&id]).await {
+        Ok(_) => client.commit_transaction().await,
+        Err(error) => {
+            client.rollback_transaction().await?;
+            Err(error)
+        }
+    }
+}
+```
+
+`begin_transaction()` leaves the session isolation unchanged (normally `READ COMMITTED`
+on a new connection). An explicitly requested level remains in effect for the
+session after commit or rollback. Each transaction method drains unread query
+results first and returns any drain error without sending the request. There is no
+transaction guard or automatic rollback. If an in-flight call is dropped,
+discard the connection; SQL Server may already have acted on the request.
+
 ### Pooling behavior change
 
 `TdsManager::new` and `TdsManager::create_pool` now reset reused sessions using
