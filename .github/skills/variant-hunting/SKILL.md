@@ -121,15 +121,16 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      switch. Test the call that performs the switch, from the off state in a fresh process, not
      only calls before and after it.
    - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
-     handler, and a guard or entered span held in a thread-local across teardown. Follow it with
-     a fresh thread: dependency thread-local storage can pass to the next thread that reuses the
-     id. Destructors run in reverse registration order, so register the holder at each position
-     between the teardown sentinels or guards and assert that position from inside the holder:
-     each one decides which state is already gone when it drops. Also cover a thread whose first
-     use comes after teardown, with state other code registered there before it (std's thread
-     handle), and host callbacks that run after the runtime's own cleanup: pthread-key
-     destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys thread-locals
-     first.
+     handler, under each cleanup order a host uses there (explicit child-first frees, handles left
+     for the parent's free), and a guard or entered span held in a thread-local across teardown.
+     Follow it with a fresh thread: dependency thread-local storage can pass to the next thread
+     that reuses the id. Destructors run in reverse registration order, so register the holder at
+     each position between the teardown sentinels or guards and assert that position from inside
+     the holder: each one decides which state is already gone when it drops. Also cover a thread
+     whose first use comes after teardown, with state other code registered there before it
+     (std's thread handle), and host callbacks that run after the runtime's own cleanup:
+     pthread-key destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys
+     thread-locals first.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. For TLS I/O wrappers, probe installation at both immediate

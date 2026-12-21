@@ -590,13 +590,16 @@ on; these guarantees were verified against msodbcsql's behavior.
   Audit question: can this run after the thread's TLS is destroyed, and does
   every thread-local it reaches — ours or a dependency's — tolerate that?
   Test shape: a child process that really exits and calls the driver from an
-  `atexit` handler with each trace sink, including a thread whose first
-  driver call is that one; a thread-local destructor that calls the driver
-  during thread teardown; a pthread-key destructor that runs after std's
-  cleanup key, on a thread that never traced; a span held in a thread-local
-  registered at each position between the sentinels, checked from inside the
-  holder and followed by a fresh thread; and a panicking sink on the call
-  that enables tracing. Falsify each guard by removing it.
+  `atexit` handler with each trace sink and each host cleanup order (every
+  handle closed early; the connection and open cursor left for the handler;
+  the handler freeing them child-first, statement then connection then
+  environment), including a thread whose first driver call is that one; a
+  thread-local destructor that calls the driver during thread teardown; a
+  pthread-key destructor that runs after std's cleanup key, on a thread that
+  never traced; a span held in a thread-local registered at each position
+  between the sentinels, checked from inside the holder and followed by a
+  fresh thread; and a panicking sink on the call that enables tracing.
+  Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
