@@ -591,7 +591,7 @@ fn complete_current_result(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bo
 /// so it has to be recorded first; its return value reports whether it posted
 /// a server message. Callers with nothing pending pass `|_| false`.
 ///
-/// Returns `(has_server_info, preceding_ran, cancelled, array_failed)`.
+/// Returns a [`ReleaseBusyOutcome`].
 /// `preceding_ran` is `false` when the statement lock was poisoned and the
 /// closure therefore never ran, so a caller that relies on it having posted can
 /// fall back rather than assume. `array_failed` reports a completed parameter
@@ -607,6 +607,16 @@ fn complete_current_result(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bo
 /// Only call this once every column of the row positioned when `client` was
 /// claimed has been read — like `next_row_cursor`, the peek discards
 /// anything left unread on that row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReleaseBusyOutcome {
+    pub(super) has_server_info: bool,
+    pub(super) preceding_ran: bool,
+    pub(super) cancelled: bool,
+    pub(super) array_failed: bool,
+    /// The lookahead returned `Ok(true)` and parked another row in this result set.
+    pub(super) next_row_parked: bool,
+}
+
 pub(super) fn release_busy_if_row_exhausted(
     dbc: &DbcHandle,
     stmt: &StmtHandle,
@@ -614,9 +624,10 @@ pub(super) fn release_busy_if_row_exhausted(
     mut client: WireLease,
     delivery: RowDelivery,
     post_preceding: impl FnOnce(&mut StmtState) -> bool,
-) -> Result<(bool, bool, bool, bool), SqlReturn> {
+) -> Result<ReleaseBusyOutcome, SqlReturn> {
     debug_assert_eq!(client.owner(), WireOwner::Statement(statement_handle));
     let peek_result = peek_past_current_row(dbc, &mut client);
+    let next_row_parked = matches!(&peek_result, Ok(true));
 
     // `Ok(true)`: another row, already parked for the next fetch — never
     // exhausted. `Ok(false)`: the current result set's own DONE token was
@@ -740,12 +751,13 @@ pub(super) fn release_busy_if_row_exhausted(
     // internal failure fails the call rather than downgrading to a warning.
     let array_rc = super::execute::try_apply_parameter_array_update(stmt, array_update?)?;
     has_server_info |= array_rc != SQL_SUCCESS;
-    Ok((
+    Ok(ReleaseBusyOutcome {
         has_server_info,
         preceding_ran,
         cancelled,
-        array_rc == SQL_ERROR,
-    ))
+        array_failed: array_rc == SQL_ERROR,
+        next_row_parked,
+    })
 }
 
 /// How a call that releases an exhausted cursor read the row it delivered.
@@ -3277,7 +3289,7 @@ mod tests {
         assert!(
             !release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
@@ -3348,7 +3360,7 @@ mod tests {
         assert!(
             !release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
@@ -3452,7 +3464,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0,
+                .has_server_info,
             "the fetch caller must be told to return SQL_SUCCESS_WITH_INFO"
         );
 
@@ -3632,7 +3644,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0,
+                .has_server_info,
             "the caller must be told a server message was posted"
         );
 
@@ -3683,7 +3695,7 @@ mod tests {
         assert!(
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| false)
                 .unwrap()
-                .0
+                .has_server_info
         );
 
         assert!(
@@ -3734,12 +3746,13 @@ mod tests {
         );
 
         let ran = std::cell::Cell::new(false);
-        let (_, preceding_ran, _, _) =
+        let preceding_ran =
             release_busy_if_row_exhausted(dbc, stmt, h.stmt, client, RowDelivery::None, |_| {
                 ran.set(true);
                 true
             })
-            .unwrap();
+            .unwrap()
+            .preceding_ran;
 
         assert!(!ran.get(), "the poisoned lock must skip the closure");
         assert!(
@@ -3786,7 +3799,7 @@ mod tests {
                 post_tds_info_messages(s, &earlier)
             })
             .unwrap()
-            .0
+            .has_server_info
         );
 
         let ss = stmt.inner.lock().unwrap();
