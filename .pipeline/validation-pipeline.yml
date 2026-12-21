@@ -55,7 +55,7 @@ parameters:
   values:
   - remote
   - local-sqldb
-  default: remote
+  default: local-sqldb  # TEMPORARY: exercise local-sqldb in this PR's validation; revert to remote before merge
 
 variables:
   # msodbcsql18 reference-driver version for the ODBC C++ e2e parity comparison.
