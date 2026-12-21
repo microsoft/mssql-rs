@@ -162,6 +162,7 @@ impl SmpReadCell {
 
     /// Whether the underlying stream preserves write boundaries (TLS records or
     /// named-pipe messages, `MC-SMP 2.1`).
+    #[cfg(test)]
     pub(crate) fn delimits_writes(&self) -> bool {
         self.delimits_writes
     }

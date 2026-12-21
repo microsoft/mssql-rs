@@ -1608,9 +1608,13 @@ impl TdsClient {
             && Self::is_sync_rpc_tail_token(&token)
         {
             let start = self.request_timeout_start();
+            let ends_response = matches!(
+                &token,
+                Tokens::Done(done) | Tokens::DoneProc(done) if done.ends_response()
+            );
             let consumed = self
                 .transport
-                .consume_buffered_token(length)
+                .consume_buffered_token(length, ends_response)
                 .map_err(Self::buffered_read_error);
             if let Some(start) = start {
                 self.update_remaining_timeout(start);

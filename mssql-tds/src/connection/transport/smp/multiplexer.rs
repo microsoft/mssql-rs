@@ -346,6 +346,16 @@ impl SmpMultiplexer {
     pub(crate) fn active_sid_count(&self) -> usize {
         self.shared.active_sid_count()
     }
+
+    #[cfg(test)]
+    pub(crate) fn demand_mode(&self) -> bool {
+        self.shared.demand_mode()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_read_waiters(&self) -> bool {
+        self.shared.has_read_waiters()
+    }
 }
 
 /// Handle to one logical SMP session (`SID`) multiplexed over [`SmpMultiplexer`].
