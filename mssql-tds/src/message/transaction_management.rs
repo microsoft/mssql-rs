@@ -9,12 +9,42 @@
 
 use crate::connection::execution_context::ExecutionContext;
 use crate::core::TdsResult;
+use crate::error::Error::UsageError;
 use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
 use crate::message::headers::{TdsHeaders, TransactionDescriptorHeader, write_headers};
 use crate::message::messages::PacketType::TransactionManager;
 use crate::message::messages::{PacketType, Request};
 use async_trait::async_trait;
-use std::io::Error;
+
+const MAX_TRANSACTION_NAME_UNITS: usize = 32;
+
+fn name_byte_length(name: Option<&str>) -> TdsResult<u8> {
+    let units = name.map_or(0, |name| {
+        name.encode_utf16()
+            .take(MAX_TRANSACTION_NAME_UNITS + 1)
+            .count()
+    });
+    if units > MAX_TRANSACTION_NAME_UNITS {
+        return Err(UsageError(format!(
+            "Transaction and savepoint names must not exceed {MAX_TRANSACTION_NAME_UNITS} UTF-16 code units."
+        )));
+    }
+    // MS-TDS 2.2.6.9: B_VARBYTE counts UTF-16LE bytes, not code units.
+    // See docs/protocols/spec-ambiguities.md for the server's identifier limit.
+    Ok((units * 2) as u8)
+}
+
+async fn write_name(
+    writer: &mut PacketWriter<'_>,
+    name: Option<&str>,
+    byte_length: u8,
+) -> TdsResult<()> {
+    writer.write_byte_async(byte_length).await?;
+    if let Some(name) = name {
+        writer.write_string_unicode_async(name).await?;
+    }
+    Ok(())
+}
 
 /// Parameters for creating a new transaction via `BEGIN TRANSACTION`.
 #[derive(Debug, Clone)]
@@ -26,19 +56,9 @@ pub struct CreateTxnParams {
 }
 
 impl CreateTxnParams {
-    async fn serialize(&self, writer: &mut PacketWriter<'_>) -> TdsResult<()> {
+    async fn serialize(&self, writer: &mut PacketWriter<'_>, name_length: u8) -> TdsResult<()> {
         writer.write_byte_async(self.level.clone() as u8).await?;
-        match self.name.as_ref() {
-            Some(name) => {
-                writer.write_byte_async((name.len() * 2) as u8).await?;
-                writer.write_string_unicode_async(name).await?;
-                Ok(())
-            }
-            None => {
-                writer.write_byte_async(0).await?;
-                Ok(())
-            }
-        }
+        write_name(writer, self.name.as_deref(), name_length).await
     }
 }
 
@@ -72,6 +92,36 @@ pub enum TransactionManagementType {
     } = 8,
     /// Create a savepoint within the current transaction.
     Save(String) = 9,
+}
+
+impl TransactionManagementType {
+    pub(crate) fn validate_name_lengths(&self) -> TdsResult<(u8, u8)> {
+        match self {
+            Self::Begin(params) => Ok((name_byte_length(params.name.as_deref())?, 0)),
+            Self::Commit {
+                name,
+                create_txn_params,
+            }
+            | Self::Rollback {
+                name,
+                create_txn_params,
+            } => Ok((
+                name_byte_length(name.as_deref())?,
+                name_byte_length(
+                    create_txn_params
+                        .as_ref()
+                        .and_then(|params| params.name.as_deref()),
+                )?,
+            )),
+            Self::Save(name) => {
+                if name.is_empty() {
+                    return Err(UsageError("Savepoint name must be non-empty.".to_string()));
+                }
+                Ok((name_byte_length(Some(name))?, 0))
+            }
+            Self::GetDtcAddress | Self::Propagate(_) | Self::Promote => Ok((0, 0)),
+        }
+    }
 }
 
 /// SQL Server transaction isolation level.
@@ -146,6 +196,7 @@ impl Request for TransactionManagementRequest {
     where
         'b: 'a,
     {
+        let (name_length, new_name_length) = self.transaction_params.validate_name_lengths()?;
         write_headers(&self.headers, packet_writer).await?;
         packet_writer
             .write_u16_async(u16::from(&self.transaction_params))
@@ -161,7 +212,7 @@ impl Request for TransactionManagementRequest {
                 packet_writer.write_string_unicode_async(payload).await?;
             }
             TransactionManagementType::Begin(payload) => {
-                payload.serialize(packet_writer).await?;
+                payload.serialize(packet_writer, name_length).await?;
             }
             TransactionManagementType::Promote => (),
             TransactionManagementType::Commit {
@@ -172,20 +223,13 @@ impl Request for TransactionManagementRequest {
                 name,
                 create_txn_params: new_transaction_metadata,
             } => {
-                if let Some(transaction_name) = &name {
-                    packet_writer
-                        .write_byte_async((transaction_name.len() * 2) as u8)
-                        .await?;
-                    packet_writer
-                        .write_string_unicode_async(transaction_name)
-                        .await?;
-                } else {
-                    packet_writer.write_byte_async(0).await?;
-                }
+                write_name(packet_writer, name.as_deref(), name_length).await?;
                 match new_transaction_metadata {
                     Some(new_transaction_metadata) => {
                         packet_writer.write_byte_async(TM_BEGIN_NEW_XACT).await?;
-                        new_transaction_metadata.serialize(packet_writer).await?;
+                        new_transaction_metadata
+                            .serialize(packet_writer, new_name_length)
+                            .await?;
                     }
                     None => {
                         packet_writer.write_byte_async(0).await?;
@@ -193,17 +237,7 @@ impl Request for TransactionManagementRequest {
                 }
             }
             TransactionManagementType::Save(payload) => {
-                // Savepoint must be non-empty.
-                if payload.is_empty() {
-                    Err(crate::error::Error::from(Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Saving a transaction without a savepoint name. Savepoint name must be non-empty.",
-                    )))?
-                }
-                packet_writer
-                    .write_byte_async((payload.len() * 2) as u8)
-                    .await?;
-                packet_writer.write_string_unicode_async(payload).await?;
+                write_name(packet_writer, Some(payload), name_length).await?;
             }
         }
         packet_writer.finalize().await?;
@@ -238,6 +272,71 @@ mod tests {
             level: TransactionIsolationLevel::ReadCommitted,
             name: name.map(str::to_string),
         })
+    }
+
+    // MS-TDS 2.2.6.9: the B_VARBYTE names carry a byte count.
+    #[test]
+    fn transaction_names_use_utf16_byte_lengths() {
+        use TransactionManagementType::{Begin, Commit, Rollback, Save};
+
+        let name = "\u{00e9}\u{1f600}";
+        let cases: [(TransactionManagementType, &[u8]); 4] = [
+            (
+                Begin(begin_new(Some(name)).unwrap()),
+                &[5, 0, 2, 6, 0xe9, 0, 0x3d, 0xd8, 0, 0xde],
+            ),
+            (
+                Commit {
+                    name: Some(name.into()),
+                    create_txn_params: begin_new(Some("\u{4e2d}")),
+                },
+                &[7, 0, 6, 0xe9, 0, 0x3d, 0xd8, 0, 0xde, 1, 2, 2, 0x2d, 0x4e],
+            ),
+            (
+                Rollback {
+                    name: Some(name.into()),
+                    create_txn_params: begin_new(Some("\u{4e2d}")),
+                },
+                &[8, 0, 6, 0xe9, 0, 0x3d, 0xd8, 0, 0xde, 1, 2, 2, 0x2d, 0x4e],
+            ),
+            (Save(name.into()), &[9, 0, 6, 0xe9, 0, 0x3d, 0xd8, 0, 0xde]),
+        ];
+
+        for (request, expected) in cases {
+            assert_eq!(request_body(request), expected);
+        }
+    }
+
+    #[test]
+    fn transaction_name_utf16_limit() {
+        use TransactionManagementType::Save;
+
+        for (name, unit_bytes, repeats) in [
+            ("\u{4e2d}".repeat(32), &[0x2d, 0x4e][..], 32),
+            ("\u{1f600}".repeat(16), &[0x3d, 0xd8, 0, 0xde][..], 16),
+        ] {
+            let mut expected = vec![9, 0, 64];
+            expected.extend(unit_bytes.repeat(repeats));
+            assert_eq!(request_body(Save(name)), expected);
+        }
+
+        for name in [
+            "a".repeat(33),
+            format!("{}a", "\u{1f600}".repeat(16)),
+            "a".repeat(128),
+        ] {
+            let mut mock = MockNetworkWriter::new(4096);
+            let mut writer =
+                PacketWriter::new(PacketType::TransactionManager, &mut mock, None, None);
+            let request = TransactionManagementRequest::new(Save(name), &ExecutionContext::new());
+            let err = block_on(request.serialize(&mut writer)).unwrap_err();
+            assert!(
+                matches!(err, crate::error::Error::UsageError(message) if message.contains("32 UTF-16 code units"))
+            );
+            assert_eq!(writer.position(), 0);
+            drop(writer);
+            assert!(mock.data.is_empty());
+        }
     }
 
     #[test]

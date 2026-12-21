@@ -62,6 +62,10 @@ before connecting; certificate validation remains enabled.
 cancellation, and other per-command settings. Use `advance()` for subsequent
 results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 
+Transaction and savepoint names are limited to 32 UTF-16 code units. A
+supplementary character counts as two units. Overlong names and empty
+savepoint names return a usage error before a request is sent.
+
 For a streaming PLP column, `read_active_plp_chunk` and
 `try_read_active_plp_chunk` take an initialized byte slice. Their `_into`
 variants append to a `tokio::io::ReadBuf`, which can wrap uninitialized

@@ -1520,6 +1520,40 @@ async fn bulk_transaction_requests_use_subsecond_response_deadline() {
 }
 
 #[tokio::test]
+async fn rejected_transaction_names_leave_connection_usable() {
+    let name = "x".repeat(33);
+    let new_transaction = || CreateTxnParams {
+        level: TransactionIsolationLevel::ReadCommitted,
+        name: Some(name.clone()),
+    };
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    client.last_rows_affected = 7;
+    let errors = [
+        client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, Some(name.clone()))
+            .await,
+        client.commit_transaction(Some(name.clone()), None).await,
+        client.rollback_transaction(Some(name.clone()), None).await,
+        client.commit_transaction(None, Some(new_transaction())).await,
+        client.rollback_transaction(None, Some(new_transaction())).await,
+        client.save_transaction(name).await,
+    ];
+    for error in errors {
+        assert!(matches!(error, Err(UsageError(message)) if message.contains("32 UTF-16 code units")));
+    }
+    assert!(matches!(
+        client.save_transaction(String::new()).await,
+        Err(UsageError(message)) if message.contains("non-empty")
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(client.last_rows_affected, 7);
+
+    let result = client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    assert_eq!(result, StatementResult::End);
+    assert_eq!(sent.lock().unwrap()[0], 0x01);
+}
+
+#[tokio::test]
 async fn transaction_options_bound_reads_without_leaking_into_later_requests() {
     let transport =
         TestTransport::with_tokens(vec![done_no_more(), done_no_more(), done_no_more()]);

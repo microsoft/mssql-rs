@@ -575,12 +575,12 @@ mod transactions {
     async fn test_req_savepoint() {
         let expected = [ExpectedQueryResultType::Update(0)];
         let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let savepoint = "\u{00e9}\u{1f600}".repeat(10) + "\u{4e2d}\u{4e2d}";
 
-        // Begin transaction with name "test13"
         connection
             .begin_transaction(
                 TransactionIsolationLevel::ReadCommitted,
-                Some("test13".to_string()),
+                Some("\u{00e9}\u{1f600}".into()),
             )
             .await
             .unwrap();
@@ -594,7 +594,7 @@ mod transactions {
 
         // Create a savepoint where this table exists
         connection
-            .save_transaction("test14".to_string())
+            .save_transaction(savepoint.clone())
             .await
             .unwrap();
 
@@ -606,9 +606,9 @@ mod transactions {
         )
         .await;
 
-        // Rollback to the savepoint "test14"
+        // Rollback to the savepoint.
         connection
-            .rollback_transaction(Some("test14".to_string()), None)
+            .rollback_transaction(Some(savepoint), None)
             .await
             .unwrap();
 
@@ -619,5 +619,7 @@ mod transactions {
             &[ExpectedQueryResultType::Result(0)],
         )
         .await;
+        assert!(connection.has_active_transaction());
+        connection.rollback_transaction(None, None).await.unwrap();
     }
 }

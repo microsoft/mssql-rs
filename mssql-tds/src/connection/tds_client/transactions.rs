@@ -48,6 +48,7 @@ impl TdsClient {
     /// to check whether a transaction is already open. Runs unbounded — see
     /// [`begin_transaction_with_options`](Self::begin_transaction_with_options)
     /// to bound the wait (e.g. with a statement's `SQL_ATTR_QUERY_TIMEOUT`).
+    /// Names longer than 32 UTF-16 code units are rejected before starting a command.
     #[instrument(skip(self), level = "info")]
     pub async fn begin_transaction(
         &mut self,
@@ -91,6 +92,7 @@ impl TdsClient {
     ///
     /// The savepoint `name` can later be passed to
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
+    /// The name must be nonempty and at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
         if self.command_is_busy() {
@@ -98,11 +100,10 @@ impl TdsClient {
                 "Cannot save transaction while another batch is executing.".to_string(),
             ));
         }
+        let params = TransactionManagementType::Save(name);
+        params.validate_name_lengths()?;
         self.begin_command();
-        let transaction = TransactionManagementRequest::new(
-            TransactionManagementType::Save(name),
-            &self.execution_context,
-        );
+        let transaction = TransactionManagementRequest::new(params, &self.execution_context);
         let mut packet_writer =
             transaction.create_packet_writer(self.transport.as_writer(), None, None);
         transaction.serialize(&mut packet_writer).await?;
@@ -118,6 +119,7 @@ impl TdsClient {
     /// after the commit (atomic commit-and-begin).
     /// Runs unbounded; use [`commit_transaction_with_options`](Self::commit_transaction_with_options)
     /// to supply a timeout or cancellation handle.
+    /// Both names must be at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn commit_transaction(
         &mut self,
@@ -158,6 +160,7 @@ impl TdsClient {
     /// after the rollback.
     /// Runs unbounded; use [`rollback_transaction_with_options`](Self::rollback_transaction_with_options)
     /// to supply a timeout or cancellation handle.
+    /// Both names must be at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn rollback_transaction(
         &mut self,
@@ -204,6 +207,7 @@ impl TdsClient {
                     .to_string(),
             ));
         }
+        transaction_params.validate_name_lengths()?;
         Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
