@@ -4,6 +4,7 @@
 #include "odbc_test_fixture.h"
 #include "odbc_sql_server_types.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -241,6 +242,145 @@ TEST_F(VectorTest, VariantColumnsDeferVectorConversionUntilFetchValues) {
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
     }
+}
+
+// The bound-column checks msodbcsql runs before reading a row (sqlccurs.cpp:1453)
+// reject these targets with 07006 and leave the row for the next fetch.
+TEST_F(VectorTest, CharacterTargetsOnABoundVectorColumnAreRestrictedBeforeTheRowIsRead) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 2>{SQL_C_CHAR, SQL_C_WCHAR}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT CAST('[1,-2,3.5]' AS VECTOR(3))"), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, 64> output;
+        output.fill(0xCD);
+        SQLLEN indicator = -99;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, output.data(), output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_ERROR(SQLFetch(stmt_));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        EXPECT_EQ(-99, indicator);
+        EXPECT_TRUE(std::all_of(output.begin(), output.end(),
+                                [](unsigned char byte) { return byte == 0xCD; }));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// The result has no vector column, so only the binding can reveal this 07006.
+TEST_F(VectorTest, VectorTargetOnABoundNonVectorColumnIsRestrictedBeforeTheRowIsRead) {
+    ASSERT_SQL_OK(Exec("SELECT CAST(7 AS INT)"), SQL_HANDLE_STMT, stmt_);
+    std::array<float, 3> elements;
+    elements.fill(99.0f);
+    SQL_SS_VECTOR_STRUCT header = {};
+    header.dimension = 77;
+    header.data.f32 = elements.data();
+    SQLLEN indicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SS_VECTOR, &header,
+                             sizeof(header) + sizeof(elements), &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_ERROR(SQLFetch(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+    EXPECT_EQ(-99, indicator);
+    EXPECT_EQ(77, header.dimension);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER value = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(7, value);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+TEST_F(VectorTest, NumericAndDateTargetsOnABoundVectorColumnFailTheFetch) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 3>{SQL_C_SLONG, SQL_C_FLOAT,
+                                                         SQL_C_TYPE_TIMESTAMP}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT CAST('[1]' AS VECTOR(1))"), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, 64> output = {};
+        SQLLEN indicator = 0;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, output.data(), output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_ERROR(SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+TEST_F(VectorTest, BoundVectorBufferOneElementShortFailsWith22027AndAFittingOneDelivers) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::array<float, 3> expected = {1.0f, -2.0f, 3.5f};
+    constexpr SQLLEN fits = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    constexpr SQLLEN short_by_one = fits - sizeof(float);
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 2>{SQL_C_SS_VECTOR, SQL_C_BINARY}) {
+        for (SQLLEN length : {short_by_one, fits}) {
+            SCOPED_TRACE(::testing::Message() << "C type=" << target << " length=" << length);
+            ASSERT_SQL_OK(Exec("SELECT CAST('[1,-2,3.5]' AS VECTOR(3))"), SQL_HANDLE_STMT, stmt_);
+            std::array<float, 3> elements = {};
+            SQL_SS_VECTOR_STRUCT header = {};
+            header.data.f32 = elements.data();
+            std::array<unsigned char, fits> bytes = {};
+            SQLPOINTER buffer = target == SQL_C_SS_VECTOR ? static_cast<SQLPOINTER>(&header)
+                                                          : static_cast<SQLPOINTER>(bytes.data());
+            SQLLEN indicator = -99;
+            ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, buffer, length, &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            if (length == short_by_one) {
+                EXPECT_SQL_ERROR(SQLFetch(stmt_));
+                EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
+            } else {
+                ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(fits, indicator);
+                if (target == SQL_C_BINARY) {
+                    std::memcpy(&header, bytes.data(), sizeof(header));
+                    std::memcpy(elements.data(), bytes.data() + sizeof(header), sizeof(elements));
+                }
+                EXPECT_EQ(3, header.dimension);
+                EXPECT_EQ(expected, elements);
+            }
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        }
+    }
+}
+
+// One binding across results: the vector buffer check applies to the vector
+// result only, and leaves no error behind for the result after it.
+TEST_F(VectorTest, BindingSpanningPlainAndVectorResultsChecksOnlyTheVectorResult) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    ASSERT_SQL_OK(Exec("SELECT CAST(7 AS INT); SELECT CAST('[1,-2,3.5]' AS VECTOR(3)); "
+                       "SELECT CAST(8 AS INT)"),
+                  SQL_HANDLE_STMT, stmt_);
+    // Room for two elements: enough for an INT, one short of the vector.
+    std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT) + 2 * sizeof(float)> bytes = {};
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_BINARY, bytes.data(), bytes.size(), &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    const auto expectInt = [&](SQLINTEGER expected) {
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(static_cast<SQLLEN>(sizeof(SQLINTEGER)), indicator);
+        SQLINTEGER value = 0;
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        EXPECT_EQ(expected, value);
+    };
+    expectInt(7);
+    ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_ERROR(SQLFetch(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
+    ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+    expectInt(8);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
 }
 
 TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {

@@ -1016,22 +1016,15 @@ fn fetch_scroll_operation(
         release_fetch_claim(stmt, Some("Internal error reading column bindings"));
         return SQL_ERROR;
     };
-    let mut has_default_binding = false;
+    let mut default_columns: Vec<SqlUSmallInt> = Vec::new();
     let mut has_vector_target = false;
     for binding in bindings.iter() {
-        has_default_binding |= binding.target_type == SQL_C_DEFAULT;
+        if binding.target_type == SQL_C_DEFAULT {
+            default_columns.push(binding.column_number);
+        }
         has_vector_target |= binding.target_type == SQL_C_SS_VECTOR;
     }
-    let default_columns: Vec<SqlUSmallInt> = if has_default_binding {
-        bindings
-            .iter()
-            .filter(|binding| binding.target_type == SQL_C_DEFAULT)
-            .map(|binding| binding.column_number)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if has_default_binding {
+    if !default_columns.is_empty() {
         let Ok(stmt_state) = stmt.inner.lock() else {
             // Clearing the fetch flag or posting a diagnostic requires this poisoned lock.
             error!("SQLFetchScroll: stmt mutex poisoned resolving default bindings");
@@ -1083,6 +1076,43 @@ fn fetch_scroll_operation(
     rc
 }
 
+/// The binding checks msodbcsql runs before reading a row (`sqlccurs.cpp:1453`,
+/// `:1643-1653`): JSON 07006, vector 07006 and 22027. `Ok(Some(column))` is the
+/// first undersized vector column.
+///
+/// Neither check can fail unless the result has a JSON or vector column or a
+/// binding targets `SQL_C_SS_VECTOR` (07006 on any other column type), so
+/// both are skipped otherwise.
+fn check_restricted_bindings(
+    stmt_state: &StmtState,
+    bindings: &[ColumnBinding],
+    default_columns: &[SqlUSmallInt],
+    has_vector_target: bool,
+) -> Result<Option<usize>, DiagMsg> {
+    debug_assert_eq!(
+        stmt_state.result_has_json_or_vector,
+        crate::handles::stmt::has_json_or_vector(&stmt_state.column_metadata),
+        "column_metadata replaced without refresh_metadata_caches"
+    );
+    if !stmt_state.result_has_json_or_vector && !has_vector_target {
+        return Ok(None);
+    }
+    if bindings.iter().any(|binding| {
+        !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+            && stmt_state
+                .column_metadata
+                .get(usize::from(binding.column_number).saturating_sub(1))
+                .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    }) {
+        return Err(ERR_RESTRICTED_DATA_TYPE);
+    }
+    crate::conversion::vector::first_undersized_column(
+        &stmt_state.column_metadata,
+        bindings,
+        default_columns,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rowset(
     statement_handle: SqlHandle,
@@ -1122,39 +1152,17 @@ fn fill_rowset(
             debug!("SQLFetchScroll: SQL_ATTR_MAX_ROWS reached; returning SQL_NO_DATA");
             return SQL_NO_DATA;
         }
-        debug_assert_eq!(
-            stmt_state.result_has_json_or_vector,
-            crate::handles::stmt::has_json_or_vector(&stmt_state.column_metadata),
-            "column_metadata replaced without refresh_metadata_caches"
-        );
-        // Neither check can fail unless the result has a JSON or vector column
-        // or a binding targets SQL_C_SS_VECTOR, which is 07006 on any other
-        // column type. Skipping them otherwise keeps a one-row rowset from
-        // paying a per-binding metadata walk on every row.
-        let first_undersized_vector = if stmt_state.result_has_json_or_vector || has_vector_target {
-            if bindings.iter().any(|binding| {
-                !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
-                    && stmt_state
-                        .column_metadata
-                        .get(usize::from(binding.column_number).saturating_sub(1))
-                        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
-            }) {
-                post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
+        let first_undersized_vector = match check_restricted_bindings(
+            &stmt_state,
+            bindings,
+            default_columns,
+            has_vector_target,
+        ) {
+            Ok(column) => column,
+            Err(diagnostic) => {
+                post_diag(&mut stmt_state, diagnostic);
                 return SQL_ERROR;
             }
-            match crate::conversion::vector::first_undersized_column(
-                &stmt_state.column_metadata,
-                bindings,
-                default_columns,
-            ) {
-                Ok(column) => column,
-                Err(diagnostic) => {
-                    post_diag(&mut stmt_state, diagnostic);
-                    return SQL_ERROR;
-                }
-            }
-        } else {
-            None
         };
         (
             row_budget(

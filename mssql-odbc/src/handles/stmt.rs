@@ -492,10 +492,7 @@ pub(crate) struct StmtState {
     pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
-    /// Whether the result has a JSON or vector column, built with
-    /// `column_names_utf16`. Fetch reads it instead of checking every binding
-    /// against `column_metadata` on each call, which at a one-row rowset is a
-    /// per-row cost.
+    /// Whether the result has a JSON or vector column; derived in `refresh_metadata_caches`.
     pub(crate) result_has_json_or_vector: bool,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
