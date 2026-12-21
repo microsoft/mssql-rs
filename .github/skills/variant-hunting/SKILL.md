@@ -116,6 +116,23 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      (including unwrapped login errors) and after dispatch. Count logins and commands
      and check which diagnostic and handle survive. Check recovery triggered by the call itself or by a sibling in between,
      and state captured under the old connection generation reused afterwards.
+   - **Mode switch inside the call:** a call that itself flips a process-wide mode, such as lazy
+     initialization installing a sink, runs its remainder under the branch picked before the
+     switch. Test the call that performs the switch, from the off state in a fresh process, not
+     only calls before and after it.
+   - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
+     handler, under each cleanup order a host uses there (explicit child-first frees, handles left
+     for the parent's free, and each state whose release needs a round trip through a dependency's
+     runtime, such as unread results and server-side prepared handles), and a guard or entered
+     span held in a thread-local across teardown.
+     Follow it with a fresh thread: dependency thread-local storage can pass to the next thread
+     that reuses the id. Destructors run in reverse registration order, so register the holder at
+     each position between the teardown sentinels or guards and assert that position from inside
+     the holder: each one decides which state is already gone when it drops. Also cover a thread
+     whose first use comes after teardown, with state other code registered there before it
+     (std's thread handle), and host callbacks that run after the runtime's own cleanup:
+     pthread-key destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys
+     thread-locals first.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. For TLS I/O wrappers, probe installation at both immediate
