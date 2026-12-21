@@ -1000,7 +1000,12 @@ impl SmpDriver {
                 }
                 Poll::Pending => {
                     // Out of cooperative budget, tokio has already woken this task.
-                    read_would_block(&self.shared, epoch);
+                    // Only acknowledge catch-up at a clean frame boundary (`rx` empty)
+                    // so a half-received frame (e.g., an incomplete `FIN`) never
+                    // certifies cached sessions as safe to reuse.
+                    if io.rx().is_empty() {
+                        read_would_block(&self.shared, epoch);
+                    }
                     return LoopStep::Pending;
                 }
             }
@@ -2136,7 +2141,15 @@ mod tests {
         assert!(driver.poll_loop(&mut cx).is_pending());
 
         let driver_waker = Waker::from(Arc::clone(&shared));
-        let handed = write_inline(&cell, &shared, &driver_waker, &entry, b"inline-msg", None);
+        let handed = write_inline(
+            &cell,
+            &shared,
+            &driver_waker,
+            &entry,
+            b"inline-msg",
+            None,
+            None,
+        );
         let mut rx = match handed {
             InlineWrite::HandedOver(rx) => rx,
             _ => panic!("expected HandedOver"),
@@ -2163,7 +2176,15 @@ mod tests {
         assert!(driver2.poll_loop(&mut cx).is_pending());
 
         let driver_waker2 = Waker::from(Arc::clone(&shared2));
-        let handed2 = write_inline(&cell2, &shared2, &driver_waker2, &entry2, b"fail", None);
+        let handed2 = write_inline(
+            &cell2,
+            &shared2,
+            &driver_waker2,
+            &entry2,
+            b"fail",
+            None,
+            None,
+        );
         let rx2 = match handed2 {
             InlineWrite::HandedOver(rx) => rx,
             _ => panic!("expected HandedOver on inline failure"),
@@ -5367,5 +5388,45 @@ mod tests {
         ));
         assert!(drv3.poll_loop(&mut cx).is_ready());
         shut3_rx.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn poll_reads_does_not_mark_caught_up_while_partial_frame_buffered() {
+        let fin = raw_frame(SmpFlags::Fin as u8, 0, 0, INITIAL_SMP_WINDOW, &[]);
+        let (mut stream, _) = ScriptedStream::new(false);
+        stream.reads.push_back(ReadAction::Bytes(fin[..8].to_vec()));
+        stream.reads.push_back(ReadAction::Pending);
+        stream.reads.push_back(ReadAction::Bytes(fin[8..].to_vec()));
+        stream.reads.push_back(ReadAction::Pending);
+
+        let shared = Arc::new(SmpShared::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let entry = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        let mut driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+        let epoch = shared.request_catch_up();
+        let wake = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+
+        // First poll reads 8 of 16 FIN bytes and hits Pending: rx is non-empty,
+        // so caught_up must NOT advance.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(
+            !shared.caught_up_to(epoch),
+            "partial FIN in rx must not acknowledge catch-up"
+        );
+        assert_eq!(
+            entry.core.lock().unwrap().state(),
+            SmpSessionState::Established
+        );
+
+        // Second poll reads remaining 8 bytes, dispatches FIN, drains rx, and
+        // acknowledges catch-up on Pending.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(shared.caught_up_to(epoch));
+        assert_eq!(
+            entry.core.lock().unwrap().state(),
+            SmpSessionState::FinReceived
+        );
     }
 }
