@@ -2543,7 +2543,8 @@ mod tests {
     /// would; in `stmt` mode the handler also frees that statement itself,
     /// first, as a host releasing its handles child-first would. `inflight`
     /// does the same with only the first of three rows fetched, so the free
-    /// must drain the rest through the async runtime. In `worker`
+    /// must drain the rest through the async runtime; its `SQL_ERROR` on glibc
+    /// and macOS is a tracked gap (AB#52257). In `worker`
     /// mode another thread does all of that work, so the late free is the
     /// exiting thread's first driver call; std's thread handle on the exiting
     /// thread, which other code has used, is destroyed by then.

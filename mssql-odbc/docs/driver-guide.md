@@ -525,7 +525,7 @@ Freeing a statement there whose result has not been fully read returns
 driver's async runtime, whose per-thread context is already destroyed, and the
 runtime prints a panic message to stderr. Nothing aborts, and `SQLDisconnect`
 and the DBC and ENV frees that follow succeed. Close or fully read cursors
-before exit to avoid it.
+before exit to avoid it. AB#52257 tracks making this free succeed.
 
 ### Correlation
 
