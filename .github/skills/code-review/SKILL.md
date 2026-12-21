@@ -758,6 +758,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   shared connection, ask whether every socket-free cached liveness predicate on an untouched handle
   still reads only a local flag; require peer-EOF and sibling-retirement tests asserting every
   cached and live liveness predicate reports dead before the untouched handle attempts I/O.
+- **Guards or cleanup steps added for a dark-launched mode can leak onto the existing live path,
+  and shared-helper teardown changes can stale caller comments outside the diff.** When a PR adds
+  a dark-launched backend or mode branch while claiming the existing path is unchanged, check
+  every new early return, error check, and post-read drain for a mode gate (and test both modes
+  by mutating the gate in each direction); whenever a shared teardown helper changes its ordering
+  or failure contract, grep callers outside the diff for rationale comments citing the old
+  behavior.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
   CLI calls bypass scripted teardown** (full pipeline rules in
   [`pipelines.instructions.md`](../../instructions/pipelines.instructions.md); timing

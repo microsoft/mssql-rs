@@ -1865,19 +1865,19 @@ impl NetworkReader for NetworkTransport {
 #[async_trait]
 impl NetworkWriter for NetworkTransport {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
-        if self.known_dead {
-            return Err(crate::error::Error::ConnectionClosed(
-                "Cannot send: connection or session is closed or broken".to_string(),
-            ));
-        }
-        if self.attention_outstanding() {
-            self.set_known_dead();
-            return Err(crate::error::Error::ConnectionClosed(
-                "Cannot send: an earlier ATTENTION is still unacknowledged on this SMP session"
-                    .to_string(),
-            ));
-        }
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            if self.known_dead {
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Cannot send: connection or session is closed or broken".to_string(),
+                ));
+            }
+            if self.attention_outstanding() {
+                self.set_known_dead();
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Cannot send: an earlier ATTENTION is still unacknowledged on this SMP session"
+                        .to_string(),
+                ));
+            }
             // A FIN the server sent while another session's response streamed may
             // still be unread. A request then reaches a session the server closed,
             // which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and its response read
@@ -3591,10 +3591,12 @@ impl NetworkTransport {
         .await
         {
             Ok(Ok(settlement)) => {
-                // The acknowledgement ends its message, but packets may still
-                // frame it; left unread, their end of message would be taken for
-                // the next request's.
-                if !self.tds_read_buffer.end_of_message {
+                // On an `[MC-SMP]` session, the acknowledgement ends its
+                // message, but packets may still frame it; left unread, their
+                // end of message would be taken for the next request's.
+                if matches!(self.stream, Some(TransportIo::Smp(_)))
+                    && !self.tds_read_buffer.end_of_message
+                {
                     self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
                         .await?;
                 }

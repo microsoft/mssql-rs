@@ -274,9 +274,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the trait, and falsify it by dropping each bit from the classifier mask. Do not let a no-op
   default trait body leave the dispatch path unexercised until a later PR.
 - When a refactor introduces a new transport or mode branch alongside an existing live path (such
-  as atomic packet sends alongside byte-stream sends), pin every live-path mutation in unit tests
-  too — including buffer/cursor restoration on pre-send early returns and committed-state
-  advancement before post-send error returns — and verify each with a targeted mutant.
+  as atomic packet sends alongside byte-stream sends, or a dark-launched multiplexed backend
+  alongside direct I/O), pin every live-path mutation in unit tests too — including buffer/cursor
+  restoration on pre-send early returns and committed-state advancement before post-send error
+  returns — and gate every new-mode-only guard or post-step cleanup to the new mode rather than
+  letting it silently alter the live path. *Audit question:* does any guard, early return, or
+  post-read drain added for a dark-launched mode also execute on the existing live mode without a
+  live-mode test and description note, and does any caller doc comment still cite the old failure
+  contract of a shared teardown helper whose ordering changed? *Required test shape:* pair each
+  mode-gated guard with twin tests covering both the new mode (guard fires) and the existing live
+  mode (prior behavior preserved), falsify both directions of the mode gate independently, and
+  grep callers for doc comments referencing any changed teardown helper.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
 - When tightening a shared authentication fixture, enumerate its existing consumers, including

@@ -3586,3 +3586,91 @@ async fn read_peer_frame_rejects_truncated_header_and_payload() {
         );
     }
 }
+
+/// The `known_dead` early return in `NetworkWriter::send` is scoped strictly to
+/// `[MC-SMP]`: a known-dead SMP transport fails fast with `ConnectionClosed`
+/// and writes zero bytes to the peer, while a non-MARS `Direct` transport whose
+/// stream is still open preserves `main`'s write-through behavior.
+#[tokio::test(start_paused = true)]
+async fn known_dead_send_early_return_is_scoped_to_smp_not_direct() {
+    let payload = tabular_packet(b"probe", true);
+
+    // 1. SMP: rejects with `ConnectionClosed` and emits zero peer bytes.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        TdsTransport::mark_known_dead(&mut transport);
+        let err = transport.send(&payload).await.unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "known-dead SMP send must fail fast: {err:?}"
+        );
+        // Drop the transport (queuing FIN on the idle session) and confirm only
+        // FIN — never the rejected DATA payload — reaches the peer.
+        let mut saw_data = false;
+        drop(transport);
+        while let Some((hdr, _)) = read_peer_frame(&mut server).await {
+            if hdr.flags == SmpFlags::Data {
+                saw_data = true;
+            }
+            if hdr.flags == SmpFlags::Fin {
+                break;
+            }
+        }
+        assert!(!saw_data, "known-dead SMP send must write zero DATA frames");
+    }
+
+    // 2. Direct: preserves `origin/main` behavior when stream is still open.
+    {
+        let (mut transport, mut server) =
+            create_readable_network_transport(&ClientContext::default());
+        TdsTransport::mark_known_dead(&mut transport);
+        transport
+            .send(&payload)
+            .await
+            .expect("known-dead Direct transport with open stream preserves main send path");
+        let mut received = vec![0u8; payload.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+    }
+}
+
+/// The framing-tail drain in `wait_for_attention_ack` runs only on `[MC-SMP]`:
+/// on a non-MARS `Direct` transport, a `DONE(ATTN)` arriving in a non-EOM
+/// packet completes `send_attention_with_timeout` immediately without waiting
+/// for a trailing empty EOM packet (preserving `origin/main` behavior).
+#[tokio::test(start_paused = true)]
+async fn direct_attention_ack_does_not_wait_for_smp_framing_tail() {
+    let context = ClientContext {
+        packet_size: 512,
+        ..Default::default()
+    };
+    let (mut transport, mut server) = create_readable_network_transport(&context);
+    let peer = tokio::spawn(async move {
+        let mut attention = [0u8; PacketWriter::PACKET_HEADER_SIZE];
+        server.read_exact(&mut attention).await.unwrap();
+        assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+        // Send DONE(ATTN) in a non-EOM packet and intentionally send NO
+        // trailing empty EOM packet while keeping the stream open.
+        let ack = tabular_packet(&done_token(0x0020), false);
+        server.write_all(&ack).await.unwrap();
+        server
+    });
+
+    let started = Instant::now();
+    let acked = TdsTransport::send_attention_with_timeout(
+        &mut transport,
+        &ParserContext::None(()),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("Direct DONE(ATTN) without EOM must not fail");
+    assert!(acked, "Direct DONE(ATTN) must be acknowledged");
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "Direct attention ACK must not block waiting for an SMP framing tail"
+    );
+    assert!(!TdsTransport::response_fully_received(&transport));
+    assert!(!TdsTransport::connection_known_dead(&transport));
+    let _server = peer.await.unwrap();
+}
