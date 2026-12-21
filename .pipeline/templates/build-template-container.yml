@@ -135,13 +135,11 @@ steps:
 - ${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       set -euo pipefail
+      ${{ iif(eq(parameters.architecture, 'ARM64'), format('export SQL_IMAGE={0}', parameters.armSqlImage), '') }}
       bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/linux-sql-pull" \
         bash .pipeline/scripts/start-sql-server-linux.sh pull
     displayName: Start SQL Server image pull in background
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-    ${{ if eq(parameters.architecture, 'ARM64') }}:
-      env:
-        SQL_IMAGE: ${{ parameters.armSqlImage }}
 
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -218,26 +216,27 @@ steps:
 
   - script: |
       set -euo pipefail
+      ${{ iif(eq(parameters.architecture, 'ARM64'), format('export SQL_IMAGE={0}', parameters.armSqlImage), '') }}
       bash .pipeline/scripts/start-sql-server-linux.sh start
     displayName: Start SQL Server in Docker
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     timeoutInMinutes: 10
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
-      ${{ if eq(parameters.architecture, 'ARM64') }}:
-        SQL_IMAGE: ${{ parameters.armSqlImage }}
 
-  # Sets DB_CAPABILITIES (the missing features) from the live server. x64 jobs
-  # run a full SQL Server, never set it, and so never skip.
-  - ${{ if eq(parameters.architecture, 'ARM64') }}:
-    - script: |
-        set -euo pipefail
-        mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
-        bash .pipeline/scripts/probe-sql-capabilities.sh
-      displayName: Probe SQL Server capabilities
-      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-      env:
-        SQL_PASSWORD: $(SQL_PASSWORD)
+# Sets DB_CAPABILITIES (the missing features) from the live server. x64 jobs run
+# a full SQL Server, never set it, and so never skip.
+- ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
+  - script: |
+      set -euo pipefail
+      mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
+      bash .pipeline/scripts/probe-sql-capabilities.sh
+    displayName: Probe SQL Server capabilities
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    env:
+      SQL_PASSWORD: $(SQL_PASSWORD)
+
+- ${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
 
   - script: |
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
