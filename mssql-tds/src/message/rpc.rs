@@ -17,7 +17,7 @@ use crate::{
 use super::{
     headers::{TdsHeaders, TransactionDescriptorHeader},
     messages::Request,
-    parameters::rpc_parameters::RpcParameter,
+    parameters::rpc_parameters::{ParameterName, RpcParameter},
 };
 use crate::message::headers::write_headers;
 
@@ -75,7 +75,7 @@ pub(crate) enum ValueBinding {
 pub(crate) fn output_names_by_ordinal<'p>(
     first_ordinal: usize,
     values: impl IntoIterator<Item = &'p RpcParameter>,
-) -> Vec<(u16, String)> {
+) -> Vec<(u16, ParameterName)> {
     values
         .into_iter()
         .enumerate()
@@ -83,7 +83,7 @@ pub(crate) fn output_names_by_ordinal<'p>(
         .filter_map(|(index, value)| {
             Some((
                 u16::try_from(first_ordinal + index).ok()?,
-                value.name.as_ref()?.to_string(),
+                value.name.clone()?,
             ))
         })
         .collect()
@@ -154,7 +154,7 @@ impl<'a> SqlRpc<'a> {
     pub(crate) fn output_names_by_ordinal<'p>(
         &'p self,
         trailing: impl IntoIterator<Item = &'p RpcParameter>,
-    ) -> Vec<(u16, String)> {
+    ) -> Vec<(u16, ParameterName)> {
         if self.value_binding == ValueBinding::ByName {
             return Vec::new();
         }
@@ -755,7 +755,10 @@ mod tests {
         );
         assert_eq!(
             build(ValueBinding::ByOrdinal).output_names_by_ordinal(&trailing),
-            vec![(2, "@P2".to_string()), (3, "@P3".to_string())]
+            vec![
+                (2, ParameterName::Text("@P2".into())),
+                (3, ParameterName::Text("@P3".into()))
+            ]
         );
     }
 

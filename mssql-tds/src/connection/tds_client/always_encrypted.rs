@@ -54,7 +54,7 @@ impl TdsClient {
             .position(|p| {
                 p.name
                     .as_ref()
-                    .map(|n| n.as_str().eq_ignore_ascii_case(&info.parameter_name))
+                    .map(|n| n.eq_ignore_ascii_case(&info.parameter_name))
                     .unwrap_or(false)
             })
             .or_else(|| {
@@ -238,8 +238,7 @@ impl TdsClient {
         use std::fmt::Write as _;
 
         for named in named_params.iter().filter_map(|param| param.name.as_ref()) {
-            let named = named.as_str();
-            let named: &str = &named;
+            let named = named.render();
             for ordinal in 0..positional_params.len() {
                 let synthetic = format!("@{SYNTHETIC_POSITIONAL_PARAM_PREFIX}{ordinal}");
                 if named.eq_ignore_ascii_case(&synthetic) {
@@ -281,8 +280,7 @@ impl TdsClient {
             let Some(name) = param.name.as_ref() else {
                 continue;
             };
-            let name = name.as_str();
-            let name: &str = &name;
+            let name = name.render();
             let output = if param.is_output() { " OUTPUT" } else { "" };
 
             if first {
@@ -295,7 +293,7 @@ impl TdsClient {
 
             // `write!` into a String is infallible.
             let _ = write!(tsql, "{name}={name}{output}");
-            param.write_declaration_entry(name, &mut params_decl)?;
+            param.write_declaration_entry(&name, &mut params_decl)?;
         }
 
         Ok((tsql, params_decl))

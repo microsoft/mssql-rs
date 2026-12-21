@@ -798,7 +798,7 @@ pub struct TdsClient {
     /// bound by ordinal. SQL Server returns such a value with an empty name;
     /// the name is restored so callers, and the CEK lookup above, see what a
     /// named send returns. msodbcsql pairs them by ordinal (`GetReturnValue`).
-    output_names_by_ordinal: Vec<(u16, String)>,
+    output_names_by_ordinal: Vec<(u16, ParameterName)>,
     /// State of the most recent `ReturnStatus` token, captured while draining a
     /// cursor RPC response and interpreted as a [`CursorStatus`](crate::cursor::CursorStatus).
     pub(in crate::connection) last_return_status: ReturnStatus,

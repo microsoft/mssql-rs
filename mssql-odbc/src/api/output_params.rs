@@ -87,12 +87,12 @@ pub(crate) unsafe fn write_back_output_params(
             };
             &ColumnValues::Int(status)
         } else {
-            let name = format!("@P{}", index + 1);
+            let name = super::exec_common::parameter_name(index);
             let matched = outputs.iter().find(|v| {
                 if v.param_name.is_empty() {
                     usize::from(v.param_ordinal) == index - usize::from(returns_status)
                 } else {
-                    v.param_name.eq_ignore_ascii_case(&name)
+                    name.eq_ignore_ascii_case(&v.param_name)
                 }
             });
             let Some(value) = matched else {

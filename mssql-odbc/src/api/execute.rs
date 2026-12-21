@@ -2120,7 +2120,7 @@ mod tests {
                             let dae = &execution.dae_params[0];
                             let template = unsafe {
                                 crate::conversion::param_convert::buffered_dae_template(
-                                    Some(mssql_tds::message::parameters::rpc_parameters::ParameterName::positional(1)),
+                                    Some(super::super::exec_common::parameter_name(0)),
                                     &dae.binding,
                                     dae.udt_names.as_deref(),
                                     dae.long_as_max,
