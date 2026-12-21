@@ -34,7 +34,7 @@ use tracing::trace;
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
 use crate::connection::transport::smp::shared::{FatalSmpError, SmpSessionEntry, SmpShared};
-use crate::core::TdsResult;
+use crate::core::{CancelHandle, TdsResult};
 use crate::error::Error;
 
 /// Maximum frames processed per direction per driver poll tick before self-waking.
@@ -206,6 +206,23 @@ impl SmpReadCell {
             .rx
             .as_ptr()
     }
+
+    /// Blocking lock of the stream cell for tests that simulate a held stream
+    /// or inspect mid-write/fatal state.
+    #[cfg(test)]
+    pub(crate) fn lock_io(&self) -> MutexGuard<'_, SmpIo> {
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_task_wanted(&self, wanted: bool) {
+        self.task_wanted.store(wanted, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_task_wanted(&self) -> bool {
+        self.task_wanted.load(Ordering::SeqCst)
+    }
 }
 
 /// A session reader's or writer's acquisition: none while the driver task wants
@@ -244,9 +261,14 @@ struct InlineIo<'a> {
 pub(crate) enum InlineRead {
     /// A `DATA` payload or `FIN` for the reader's session was dispatched.
     OwnData,
-    /// The stream has nothing more for now; the driver task is registered for it,
-    /// and everything that arrived before the read was dispatched.
+    /// The stream has nothing more for now and `rx` is at a clean frame
+    /// boundary; the driver task is registered for more, and everything that
+    /// arrived before the read was dispatched.
     WouldBlock,
+    /// The stream would block with a partial frame still buffered in `rx`; the
+    /// driver task is registered for the remaining bytes, and catch-up was not
+    /// acknowledged.
+    Incomplete,
     /// Another reader or the driver task holds the stream, or the task wants it.
     Busy,
     /// The transport failed, ended, or is shutting down; the driver task publishes
@@ -275,6 +297,31 @@ pub(crate) fn read_inline(
     own: Option<u16>,
     budget: &mut usize,
 ) -> InlineRead {
+    read_inline_inner(cell, shared, driver, own, budget, false)
+}
+
+/// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
+/// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
+/// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
+/// dead sockets immediately even on a `current_thread` runtime whose I/O
+/// driver has not turned since peer EOF/RST.
+pub(crate) fn read_inline_for_reuse(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    budget: &mut usize,
+) -> InlineRead {
+    read_inline_inner(cell, shared, driver, None, budget, true)
+}
+
+fn read_inline_inner(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    own: Option<u16>,
+    budget: &mut usize,
+    check_dead: bool,
+) -> InlineRead {
     let Some(cell) = cell.upgrade() else {
         return InlineRead::Stopped;
     };
@@ -288,7 +335,7 @@ pub(crate) fn read_inline(
             shared,
         },
     };
-    let outcome = read_held(&mut held.io, shared, driver, own, budget);
+    let outcome = read_held(&mut held.io, shared, driver, own, budget, check_dead);
     let backlog = matches!(
         next_buffered_frame(&held.io.rx),
         Ok(BufferedFrame::Complete(_))
@@ -306,6 +353,7 @@ fn read_held(
     driver: &Waker,
     own: Option<u16>,
     budget: &mut usize,
+    check_dead: bool,
 ) -> InlineRead {
     if io.stopped || io.fatal.is_some() || shared.is_dead() {
         return InlineRead::Stopped;
@@ -313,7 +361,12 @@ fn read_held(
     let epoch = shared.catch_up_epoch();
     let mut cx = Context::from_waker(driver);
     let mut own_ready = false;
+    // Charge partial reads that do not complete a frame and `Interrupted`
+    // retries to `budget` so a slow-drip or repeatedly interrupted stream
+    // cannot hold the stream lock unboundedly across one poll.
+    let mut read_pending_charge = false;
     loop {
+        let mut dispatched_any = false;
         let needed = loop {
             match next_buffered_frame(&io.rx) {
                 Ok(BufferedFrame::Complete(header)) => {
@@ -325,6 +378,7 @@ fn read_held(
                         };
                     }
                     *budget -= 1;
+                    dispatched_any = true;
                     let frame_len = SMP_HEADER_SIZE + header.payload_len();
                     // A DATA payload for this reader's own session is split off `rx`
                     // instead of copied into the session's arena: the reader takes
@@ -362,6 +416,10 @@ fn read_held(
                 }
             }
         };
+        if read_pending_charge && !dispatched_any {
+            *budget = budget.saturating_sub(1);
+        }
+        read_pending_charge = false;
         if own_ready {
             return InlineRead::OwnData;
         }
@@ -374,13 +432,28 @@ fn read_held(
                 io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }
-            Poll::Ready(Ok(_)) => {}
-            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+            Poll::Ready(Ok(_)) => {
+                read_pending_charge = true;
+            }
+            Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
+                *budget = budget.saturating_sub(1);
+            }
             Poll::Ready(Err(err)) => {
                 io.fatal = Some(FatalSmpError::io("SMP read failed", err));
                 return InlineRead::Stopped;
             }
             Poll::Pending => {
+                if !io.rx.is_empty() {
+                    return if tokio::task::coop::has_budget_remaining() {
+                        InlineRead::Incomplete
+                    } else {
+                        InlineRead::Budget
+                    };
+                }
+                if check_dead && io.stream.is_connection_dead() {
+                    io.fatal = Some(closed_while_reading(&io.rx));
+                    return InlineRead::Stopped;
+                }
                 return if read_would_block(shared, epoch) {
                     InlineRead::WouldBlock
                 } else {
@@ -493,8 +566,11 @@ pub(crate) fn write_inline(
     entry: &SmpSessionEntry,
     payload: &[u8],
     deadline: Option<Instant>,
+    cancel: Option<&CancelHandle>,
 ) -> InlineWrite {
-    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+    if cancel.is_some_and(|c| c.cancel_token.is_cancelled())
+        || deadline.is_some_and(|dl| Instant::now() >= dl)
+    {
         return InlineWrite::NotNow;
     }
     let Some(cell) = cell.upgrade() else {
@@ -514,8 +590,17 @@ pub(crate) fn write_inline(
     if !writer_idle(io, shared) {
         return InlineWrite::NotNow;
     }
+    #[cfg(test)]
+    tests::run_before_write_inline_core_lock();
     let header = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_dead()
+            || shared.has_queued_cmds()
+            || cancel.is_some_and(|c| c.cancel_token.is_cancelled())
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return InlineWrite::NotNow;
+        }
         if !core.is_syn_stamped() || core.reserved_sends() != 0 || !core.try_reserve_send() {
             return InlineWrite::NotNow;
         }
@@ -575,8 +660,13 @@ pub(crate) fn write_ack_inline(
     if !writer_idle(io, shared) {
         return false;
     }
+    #[cfg(test)]
+    tests::run_before_write_ack_inline_core_lock();
     let stamped = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_dead() || shared.has_queued_cmds() {
+            return false;
+        }
         core.stamp_ack_if_needed()
     };
     let Some(header) = stamped else {
@@ -628,13 +718,24 @@ fn write_frame_held(
 ) -> FrameWrite {
     let mut cx = Context::from_waker(driver);
     let mut cursor = 0;
+    let mut write_ops = 0;
     while cursor < buf.len() {
+        if write_ops >= MAX_INLINE_FRAMES {
+            io.write = WriteState::Writing {
+                buf,
+                cursor,
+                deadline,
+                reusable: true,
+            };
+            return FrameWrite::HandedOver;
+        }
         let failure = match Pin::new(&mut *io.stream).poll_write(&mut cx, &buf[cursor..]) {
             Poll::Ready(Ok(0)) => FatalSmpError::Closed(
                 "Physical stream accepted zero bytes during SMP write".to_string(),
             ),
             Poll::Ready(Ok(n)) => {
                 cursor += n;
+                write_ops += 1;
                 continue;
             }
             Poll::Ready(Err(err)) => FatalSmpError::io("SMP write failed", err),
@@ -824,6 +925,8 @@ mod tests {
 
     std::thread_local! {
         static BEFORE_DRIVER_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_WRITE_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_WRITE_ACK_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     fn set_before_driver_retry(hook: impl FnOnce() + 'static) {
@@ -832,6 +935,28 @@ mod tests {
 
     pub(super) fn run_before_driver_retry() {
         let hook = BEFORE_DRIVER_RETRY.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn set_before_write_inline_core_lock(hook: impl FnOnce() + 'static) {
+        BEFORE_WRITE_INLINE_CORE_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_write_inline_core_lock() {
+        let hook = BEFORE_WRITE_INLINE_CORE_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn set_before_write_ack_inline_core_lock(hook: impl FnOnce() + 'static) {
+        BEFORE_WRITE_ACK_INLINE_CORE_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_write_ack_inline_core_lock() {
+        let hook = BEFORE_WRITE_ACK_INLINE_CORE_LOCK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }
@@ -1119,7 +1244,7 @@ mod tests {
         let entry = open_session(&shared);
         let _ = entry.core.lock().unwrap().stamp_syn();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver_waker, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver_waker, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         assert!(!write_ack_inline(&weak, &shared, &driver_waker, &entry));
@@ -1570,7 +1695,8 @@ mod tests {
             read_inline(&weak, &shared, &driver, Some(0), &mut budget),
             InlineRead::OwnData
         );
-        assert_eq!(budget, MAX_INLINE_FRAMES - 2);
+        // 1 Interrupted retry + 1 incomplete 7-byte read + 2 completed frames = 4 ops.
+        assert_eq!(budget, MAX_INLINE_FRAMES - 4);
         assert_eq!(s0_wake.count(), 0, "own reader is running, not woken");
         assert_eq!(s1_wake.count(), 1, "sibling reader was woken");
         assert_eq!(driver_wake.count(), 0);
@@ -1957,13 +2083,13 @@ mod tests {
 
         // Guard 1: dropped cell Weak -> NotNow.
         assert!(matches!(
-            write_inline(&Weak::new(), &shared, &driver, &entry, b"x", None),
+            write_inline(&Weak::new(), &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
 
         // Guard 2: !syn_stamped -> NotNow.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         assert!(log.lock().unwrap().written.is_empty());
@@ -1975,7 +2101,7 @@ mod tests {
         {
             let _guard = cell.try_lock_io().unwrap();
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, b"x", None),
+                write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
                 InlineWrite::NotNow
             ));
         }
@@ -1983,7 +2109,7 @@ mod tests {
         // Guard 4: queued commands -> NotNow.
         shared.cmd_queued();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         shared.cmd_taken();
@@ -1993,7 +2119,7 @@ mod tests {
             cell.try_lock_io().unwrap().write = WriteState::Flushing { deadline: None };
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         {
@@ -2005,7 +2131,7 @@ mod tests {
             cell.try_lock_io().unwrap().stopped = true;
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         {
@@ -2014,7 +2140,7 @@ mod tests {
             io.fatal = Some(FatalSmpError::Closed("err".to_string()));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         {
@@ -2024,7 +2150,7 @@ mod tests {
         // Guard 7: reserved_sends != 0 -> NotNow (does not overtake queued DATA).
         assert!(entry.core.lock().unwrap().try_reserve_send());
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 1);
@@ -2032,7 +2158,7 @@ mod tests {
 
         // Happy path: writes exact fixed-bytes MC-SMP DATA frame (SEQNUM=1, WNDW=4, LENGTH=21).
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"hello", None),
+            write_inline(&weak, &shared, &driver, &entry, b"hello", None, None),
             InlineWrite::Written
         ));
         let expected: [u8; 21] = [
@@ -2054,7 +2180,7 @@ mod tests {
 
         // Second inline write reuses coalesce_buf and stamps SEQNUM = 2.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"world", None),
+            write_inline(&weak, &shared, &driver, &entry, b"world", None, None),
             InlineWrite::Written
         ));
         assert_eq!(cell.try_lock_io().unwrap().coalesce_buf.as_ptr(), buf_ptr);
@@ -2062,12 +2188,12 @@ mod tests {
         // Exhaust remaining 2 credits of INITIAL_SMP_WINDOW (4), then 5th write returns NotNow.
         for payload in [b"333", b"444"] {
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, payload, None),
+                write_inline(&weak, &shared, &driver, &entry, payload, None, None),
                 InlineWrite::Written
             ));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"555", None),
+            write_inline(&weak, &shared, &driver, &entry, b"555", None, None),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
@@ -2080,7 +2206,7 @@ mod tests {
             assert!(core.mark_closing());
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &closing_entry, b"c", None),
+            write_inline(&weak, &shared, &driver, &closing_entry, b"c", None, None),
             InlineWrite::NotNow
         ));
 
@@ -2098,7 +2224,7 @@ mod tests {
         }
         shared.request_abort();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &live_entry, b"z", None),
+            write_inline(&weak, &shared, &driver, &live_entry, b"z", None, None),
             InlineWrite::NotNow
         ));
         assert!(!write_ack_inline(&weak, &shared, &driver, &live_entry));
@@ -2122,7 +2248,15 @@ mod tests {
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"late", Some(expired)),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &entry,
+                b"late",
+                Some(expired),
+                None
+            ),
             InlineWrite::NotNow
         ));
         {
@@ -2137,7 +2271,7 @@ mod tests {
         // Next valid send emits SEQNUM = 1 (sequence accounting remained untouched).
         let valid_dl = Instant::now() + Duration::from_secs(30);
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"ok", Some(valid_dl)),
+            write_inline(&weak, &shared, &driver, &entry, b"ok", Some(valid_dl), None),
             InlineWrite::Written
         ));
         let expected: [u8; 18] = [
@@ -2178,6 +2312,7 @@ mod tests {
                 &entry,
                 b"payload",
                 Some(dl),
+                None,
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2226,6 +2361,7 @@ mod tests {
                 &entry,
                 b"hello",
                 Some(dl),
+                None,
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2283,6 +2419,7 @@ mod tests {
                     &Waker::from(Arc::clone(&shared)),
                     &entry,
                     b"err",
+                    None,
                     None,
                 ),
                 InlineWrite::HandedOver(_)
@@ -2399,5 +2536,451 @@ mod tests {
                 .to_tds_error(),
             Error::Io(e) if e.kind() == ErrorKind::BrokenPipe
         ));
+    }
+
+    #[tokio::test]
+    async fn read_inline_bounds_partial_reads_and_interrupted_retries_without_marking_caught_up() {
+        // 1. Immediately-ready 1-byte partial reads stop after `MAX_INLINE_FRAMES`
+        // read ops without marking `caught_up`, and subsequent bounded polls finish
+        // reassembling the full frame intact.
+        let payload = vec![0x5Au8; 64];
+        let frame = encode_frame(SmpHeader::data(0, payload.len(), 1, 4).unwrap(), &payload);
+        let (mut stream, log) = MockStream::new(false);
+        for &byte in &frame {
+            stream.reads.push_back(ReadStep::Bytes(vec![byte]));
+        }
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        let epoch = shared.request_catch_up();
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let mut budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(&weak, &shared, &driver, Some(0), &mut budget),
+            InlineRead::Budget
+        );
+        assert_eq!(budget, 0);
+        assert_eq!(log.lock().unwrap().reads.len(), MAX_INLINE_FRAMES);
+        assert_eq!(cell.try_lock_io().unwrap().rx().len(), MAX_INLINE_FRAMES);
+        assert!(
+            !shared.caught_up_to(epoch),
+            "budget exhaustion on partial reads must not mark caught_up"
+        );
+
+        // Drain the rest across bounded polls until the 80-byte frame completes.
+        let mut polls = 1usize;
+        loop {
+            let mut b = MAX_INLINE_FRAMES;
+            match read_inline(&weak, &shared, &driver, Some(0), &mut b) {
+                InlineRead::OwnData => break,
+                InlineRead::Budget => {
+                    assert_eq!(b, 0);
+                    polls += 1;
+                    assert!(polls <= frame.len(), "must make bounded progress");
+                }
+                other => panic!("unexpected outcome while reassembling partial frame: {other:?}"),
+            }
+        }
+        assert_eq!(log.lock().unwrap().reads.len(), frame.len());
+        let (got, _) = entry
+            .core
+            .lock()
+            .unwrap()
+            .consume_recv_packet(Instant::now)
+            .expect("reassembled payload delivered");
+        assert_eq!(got.as_ref(), payload.as_slice());
+
+        // 2. Repeated ErrorKind::Interrupted retries charge the shared budget and
+        // yield `InlineRead::Budget` instead of spinning indefinitely.
+        let (mut int_stream, int_log) = MockStream::new(false);
+        for _ in 0..(MAX_INLINE_FRAMES * 3) {
+            int_stream
+                .reads
+                .push_back(ReadStep::Err(ErrorKind::Interrupted));
+        }
+        let int_cell = Arc::new(SmpReadCell::new(Box::new(int_stream)));
+        let int_shared = Arc::new(SmpShared::new());
+        let _int_entry = open_session(&int_shared);
+        let int_epoch = int_shared.request_catch_up();
+        let mut int_budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(
+                &Arc::downgrade(&int_cell),
+                &int_shared,
+                &Waker::from(Arc::clone(&int_shared)),
+                Some(0),
+                &mut int_budget,
+            ),
+            InlineRead::Budget
+        );
+        assert_eq!(int_budget, 0);
+        assert_eq!(int_log.lock().unwrap().reads.len(), MAX_INLINE_FRAMES);
+        assert!(
+            !int_shared.caught_up_to(int_epoch),
+            "budget exhaustion on Interrupted must not mark caught_up"
+        );
+
+        // 3. Partial reads followed by frame completion share one operation budget
+        // (3 incomplete 1-byte reads + 1 completing read = 4 units charged out of 8).
+        let small = encode_frame(SmpHeader::data(0, 4, 1, 4).unwrap(), b"abcd");
+        let (mut mix_stream, mix_log) = MockStream::new(false);
+        for &byte in &small[..3] {
+            mix_stream.reads.push_back(ReadStep::Bytes(vec![byte]));
+        }
+        mix_stream
+            .reads
+            .push_back(ReadStep::Bytes(small[3..].to_vec()));
+        let mix_cell = Arc::new(SmpReadCell::new(Box::new(mix_stream)));
+        let mix_shared = Arc::new(SmpShared::new());
+        let _mix_entry = open_session(&mix_shared);
+        let mut mix_budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(
+                &Arc::downgrade(&mix_cell),
+                &mix_shared,
+                &Waker::from(Arc::clone(&mix_shared)),
+                Some(0),
+                &mut mix_budget,
+            ),
+            InlineRead::OwnData
+        );
+        assert_eq!(mix_log.lock().unwrap().reads.len(), 4);
+        assert_eq!(
+            mix_budget,
+            MAX_INLINE_FRAMES - 4,
+            "3 incomplete reads + 1 completed frame share one budget"
+        );
+    }
+
+    #[test]
+    fn write_inline_and_ack_bound_partial_writes_and_hand_over_to_driver() {
+        // 1. write_inline on an immediately-ready 1-byte-per-write stream stops
+        // after MAX_INLINE_FRAMES writes, leaves WriteState::Writing with cursor == 8,
+        // never flushes mid-write, and wakes the driver task.
+        let (mut stream, log) = MockStream::new(false);
+        for _ in 0..64 {
+            stream.writes.push_back(WriteStep::Accept(1));
+        }
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        entry.core.lock().unwrap().stamp_syn();
+        let wake = WakeCounter::new();
+        let wake_handle = Waker::from(Arc::clone(&wake));
+        assert!(!shared.poll_abort_requested(&Context::from_waker(&wake_handle)));
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let payload = [0x33u8; 32];
+        let outcome = write_inline(&weak, &shared, &driver, &entry, &payload, None, None);
+        assert!(
+            matches!(outcome, InlineWrite::HandedOver(_)),
+            "1-byte partial writes must hand over after MAX_INLINE_FRAMES"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.write_calls, MAX_INLINE_FRAMES);
+            assert_eq!(log.written.len(), MAX_INLINE_FRAMES);
+            assert_eq!(log.flush_calls, 0, "must never flush mid-write");
+        }
+        assert_eq!(wake.count(), 1, "driver woken to finish remaining bytes");
+        assert!(matches!(
+            cell.try_lock_io().unwrap().write,
+            WriteState::Writing {
+                cursor: MAX_INLINE_FRAMES,
+                ..
+            }
+        ));
+
+        // 2. write_ack_inline obeys the exact same partial-write operation cap.
+        let (mut ack_stream, ack_log) = MockStream::new(false);
+        for _ in 0..32 {
+            ack_stream.writes.push_back(WriteStep::Accept(1));
+        }
+        let ack_cell = Arc::new(SmpReadCell::new(Box::new(ack_stream)));
+        let ack_shared = Arc::new(SmpShared::new());
+        let ack_entry = open_session(&ack_shared);
+        let ack_wake = WakeCounter::new();
+        let ack_wake_handle = Waker::from(Arc::clone(&ack_wake));
+        assert!(!ack_shared.poll_abort_requested(&Context::from_waker(&ack_wake_handle)));
+        {
+            let mut core = ack_entry.core.lock().unwrap();
+            core.on_recv_data(&SmpHeader::data(0, 1, 1, 4).unwrap(), b"a")
+                .unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+        }
+        assert!(write_ack_inline(
+            &Arc::downgrade(&ack_cell),
+            &ack_shared,
+            &Waker::from(Arc::clone(&ack_shared)),
+            &ack_entry,
+        ));
+        {
+            let log = ack_log.lock().unwrap();
+            assert_eq!(log.write_calls, MAX_INLINE_FRAMES);
+            assert_eq!(log.written.len(), MAX_INLINE_FRAMES);
+            assert_eq!(log.flush_calls, 0, "must never flush ACK mid-write");
+        }
+        assert_eq!(ack_wake.count(), 1);
+        assert!(matches!(
+            ack_cell.try_lock_io().unwrap().write,
+            WriteState::Writing {
+                cursor: MAX_INLINE_FRAMES,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_inline_rechecks_deadline_under_core_lock_after_contention() {
+        let (stream, log) = MockStream::new(false);
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        entry.core.lock().unwrap().stamp_syn();
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        // Hold `entry.core` on a helper thread across the deadline after
+        // `write_inline` passes its entry check, proving lock contention cannot
+        // stamp or write DATA past expiry.
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let lock_holder = std::thread::spawn({
+            let entry = Arc::clone(&entry);
+            move || {
+                let _core_guard = entry.core.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let handle = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn({
+            let weak = weak.clone();
+            let shared = Arc::clone(&shared);
+            let driver = driver.clone();
+            let entry = Arc::clone(&entry);
+            move || {
+                let _rt = handle.enter();
+                set_before_write_inline_core_lock(move || {
+                    entered_tx.send(()).unwrap();
+                });
+                write_inline(
+                    &weak,
+                    &shared,
+                    &driver,
+                    &entry,
+                    b"late",
+                    Some(deadline),
+                    None,
+                )
+            }
+        });
+
+        entered_rx.recv().unwrap();
+        tokio::time::advance(Duration::from_millis(15)).await;
+        unlock_tx.send(()).unwrap();
+        lock_holder.join().unwrap();
+
+        let outcome = worker.join().unwrap();
+        assert!(
+            matches!(outcome, InlineWrite::NotNow),
+            "expired deadline under core lock must return NotNow"
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.write_calls, 0);
+            assert!(log.written.is_empty());
+        }
+        assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
+
+        // Follow-up valid inline write emits unskipped SEQNUM = 1.
+        let valid = write_inline(&weak, &shared, &driver, &entry, b"ok", None, None);
+        assert!(matches!(valid, InlineWrite::Written));
+        let raw = log.lock().unwrap().written.clone();
+        let hdr = SmpHeader::decode(raw[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+        assert_eq!(hdr, SmpHeader::data(0, 2, 1, 4).unwrap());
+        assert_eq!(&raw[SMP_HEADER_SIZE..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn read_inline_returns_incomplete_without_marking_caught_up_on_partial_frame() {
+        let fin = encode_frame(SmpHeader::fin(0, 0, 4), &[]);
+        let (mut stream, _) = MockStream::new(false);
+        stream.reads.push_back(ReadStep::Bytes(fin[..8].to_vec()));
+        stream.reads.push_back(ReadStep::Pending);
+        stream.reads.push_back(ReadStep::Bytes(fin[8..].to_vec()));
+        stream.reads.push_back(ReadStep::Pending);
+
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        let epoch = shared.request_catch_up();
+        let weak = Arc::downgrade(&cell);
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let mut budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(&weak, &shared, &driver, None, &mut budget),
+            InlineRead::Incomplete
+        );
+        assert!(!shared.caught_up_to(epoch));
+        assert_eq!(cell.try_lock_io().unwrap().rx().len(), 8);
+        assert_eq!(
+            entry.core.lock().unwrap().state(),
+            SmpSessionState::Established
+        );
+
+        // Once the second half arrives and drains rx cleanly, WouldBlock marks caught_up.
+        let mut budget = MAX_INLINE_FRAMES;
+        assert_eq!(
+            read_inline(&weak, &shared, &driver, None, &mut budget),
+            InlineRead::WouldBlock
+        );
+        assert!(shared.caught_up_to(epoch));
+        assert!(cell.try_lock_io().unwrap().rx().is_empty());
+        assert_eq!(
+            entry.core.lock().unwrap().state(),
+            SmpSessionState::FinReceived
+        );
+    }
+
+    #[test]
+    fn write_inline_and_ack_recheck_is_dead_under_core_lock_after_contention() {
+        // 1. write_inline: abort, retire, mark_dead, or cancel arriving while blocked on
+        // entry.core.lock() must return NotNow with zero wire bytes and zero
+        // reserved sends.
+        for kind in ["abort", "retire", "mark_dead", "cancel"] {
+            let (stream, log) = MockStream::new(false);
+            let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+            let shared = Arc::new(SmpShared::new());
+            let entry = open_session(&shared);
+            entry.core.lock().unwrap().stamp_syn();
+            let weak = Arc::downgrade(&cell);
+            let driver = Waker::from(Arc::clone(&shared));
+            let cancel = Arc::new(CancelHandle::new());
+
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+            let lock_holder = std::thread::spawn({
+                let entry = Arc::clone(&entry);
+                move || {
+                    let _core_guard = entry.core.lock().unwrap();
+                    locked_tx.send(()).unwrap();
+                    unlock_rx.recv().unwrap();
+                }
+            });
+            locked_rx.recv().unwrap();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn({
+                let weak = weak.clone();
+                let shared = Arc::clone(&shared);
+                let driver = driver.clone();
+                let entry = Arc::clone(&entry);
+                let cancel = Arc::clone(&cancel);
+                move || {
+                    set_before_write_inline_core_lock(move || {
+                        entered_tx.send(()).unwrap();
+                    });
+                    write_inline(
+                        &weak,
+                        &shared,
+                        &driver,
+                        &entry,
+                        b"after-abort",
+                        None,
+                        Some(cancel.as_ref()),
+                    )
+                }
+            });
+
+            entered_rx.recv().unwrap();
+            match kind {
+                "abort" => shared.request_abort(),
+                "retire" => shared.request_retire(),
+                "mark_dead" => {
+                    shared.mark_dead(FatalSmpError::Closed("transport died".to_string()))
+                }
+                "cancel" => cancel.cancel(),
+                _ => unreachable!(),
+            }
+            unlock_tx.send(()).unwrap();
+            lock_holder.join().unwrap();
+
+            let outcome = worker.join().unwrap();
+            assert!(
+                matches!(outcome, InlineWrite::NotNow),
+                "{kind}: interruption during core-lock contention must return NotNow, not transmit DATA"
+            );
+            {
+                let log = log.lock().unwrap();
+                assert_eq!(log.write_calls, 0, "{kind}");
+                assert!(log.written.is_empty(), "{kind}");
+            }
+            assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0, "{kind}");
+        }
+
+        // 2. write_ack_inline: abort arriving while blocked on entry.core.lock()
+        // must return false with zero wire bytes written.
+        let (ack_stream, ack_log) = MockStream::new(false);
+        let ack_cell = Arc::new(SmpReadCell::new(Box::new(ack_stream)));
+        let ack_shared = Arc::new(SmpShared::new());
+        let ack_entry = open_session(&ack_shared);
+        {
+            let mut core = ack_entry.core.lock().unwrap();
+            core.on_recv_data(&SmpHeader::data(0, 1, 1, 4).unwrap(), b"a")
+                .unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+        }
+        let ack_weak = Arc::downgrade(&ack_cell);
+        let ack_driver = Waker::from(Arc::clone(&ack_shared));
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel::<()>();
+        let ack_holder = std::thread::spawn({
+            let ack_entry = Arc::clone(&ack_entry);
+            move || {
+                let _core_guard = ack_entry.core.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let ack_worker = std::thread::spawn({
+            let ack_weak = ack_weak.clone();
+            let ack_shared = Arc::clone(&ack_shared);
+            let ack_driver = ack_driver.clone();
+            let ack_entry = Arc::clone(&ack_entry);
+            move || {
+                set_before_write_ack_inline_core_lock(move || {
+                    entered_tx.send(()).unwrap();
+                });
+                write_ack_inline(&ack_weak, &ack_shared, &ack_driver, &ack_entry)
+            }
+        });
+
+        entered_rx.recv().unwrap();
+        ack_shared.request_abort();
+        unlock_tx.send(()).unwrap();
+        ack_holder.join().unwrap();
+
+        assert!(
+            !ack_worker.join().unwrap(),
+            "abort during core-lock contention must prevent inline ACK write"
+        );
+        {
+            let log = ack_log.lock().unwrap();
+            assert_eq!(log.write_calls, 0);
+            assert!(log.written.is_empty());
+        }
     }
 }
