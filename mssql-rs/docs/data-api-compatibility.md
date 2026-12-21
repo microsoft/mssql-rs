@@ -54,15 +54,46 @@ separate from the data API scenarios above.
 | `Client::begin_transaction()` | Same method; uses the current session isolation. |
 | `Client::begin_transaction_with_isolation(level)` | Same method; takes the crate's `IsolationLevel` (`Unspecified`, `ReadUncommitted`, `ReadCommitted`, `RepeatableRead`, `Serializable`, `Snapshot`). |
 | `Client::commit_transaction()` / `rollback_transaction()` | Same methods; finish the current transaction without opening another one. |
-| `Client::save_transaction(name)` | Not part of the explicit begin/commit/rollback API. |
+| `Client::save_transaction(name)` | Same call shape (`impl Into<Cow<str>>`); rejects an empty name or one over 32 UTF-16 code units before any I/O. |
+| T-SQL `ROLLBACK TRANSACTION <name>` | Intentional improvement: `Client::rollback_to_savepoint(name)` sends the name in a Transaction Manager request instead of interpolated SQL. |
 
-All four methods drain unread results before sending the transaction request.
+All six methods drain unread results before sending the transaction request.
 If draining fails, the method returns that error and does not send the request.
 A level set by `begin_transaction_with_isolation` remains in effect on the
 SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
 Server and native errors keep their existing liveness classification. Dropping
 an in-flight call retires the connection without retrying; the transaction outcome
 may be unknown. The API does not add transaction guards or nesting abstractions.
+
+### Savepoints
+
+Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
+need no escaping. SQL Server matches names with its own rules, such as
+collation. Reusing a name creates another savepoint, and a rollback reaches the
+latest one first. A partial rollback keeps the transaction open for more work,
+commit, or full rollback.
+
+SQL Server also accepts the enclosing transaction's name (from
+`BEGIN TRANSACTION name`) in a rollback request and then rolls back the whole
+transaction. MS-TDS 2.2.6.9 has no savepoint-only flag that would prevent this.
+`rollback_to_savepoint` reports it as an
+`Error::Tds(UsageError)` when a transaction was active before the call and
+none is active after it. The rollback has already happened at that point, and
+the connection remains usable. An empty name, which SQL Server treats as a full
+rollback, is rejected without being sent. Outside a transaction, SQL Server
+returns error 628 for a save and 3903 for a rollback; an unknown savepoint
+returns 6401 and leaves the transaction active.
+
+```rust
+async fn keep_first(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
+    client.begin_transaction().await?;
+    client.execute("INSERT INTO items (id) VALUES (1)", &[]).await?;
+    client.save_transaction("before_second").await?;
+    client.execute("INSERT INTO items (id) VALUES (2)", &[]).await?;
+    client.rollback_to_savepoint("before_second").await?;
+    client.commit_transaction().await // only id 1 is committed
+}
+```
 
 ## Conversions and rows
 

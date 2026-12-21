@@ -12,6 +12,7 @@
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use futures_core::Stream;
@@ -50,6 +51,27 @@ impl IsolationLevel {
             Self::Snapshot => TransactionIsolationLevel::Snapshot,
         }
     }
+}
+
+/// SQL Server's identifier limit for savepoint names (error 103 beyond it).
+const MAX_SAVEPOINT_NAME_UTF16_UNITS: usize = 32;
+
+/// Rejects names before any I/O. An empty `XACT_NAME` on `TM_ROLLBACK_XACT`
+/// rolls back the whole transaction, and `TM_SAVE_XACT` requires a nonempty
+/// name (MS-TDS 2.2.6.9).
+fn validate_savepoint_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::Tds(mssql_tds::error::Error::UsageError(
+            "Savepoint name must not be empty".into(),
+        )));
+    }
+    let units = name.encode_utf16().count();
+    if units > MAX_SAVEPOINT_NAME_UTF16_UNITS {
+        return Err(Error::Tds(mssql_tds::error::Error::UsageError(format!(
+            "Savepoint name is {units} UTF-16 code units; the maximum is {MAX_SAVEPOINT_NAME_UTF16_UNITS}"
+        ))));
+    }
+    Ok(())
 }
 
 /// An async SQL Server client with tiberius-style query methods.
@@ -396,6 +418,96 @@ impl Client {
         }
         .await;
         operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Create a named savepoint in the current transaction.
+    ///
+    /// Undo work done after it with [`Self::rollback_to_savepoint`]; the
+    /// transaction stays open. The name is sent in a Transaction Manager
+    /// request, never interpolated into SQL, so quotes and brackets are kept
+    /// as written. Names must be nonempty and at most 32 UTF-16 code units;
+    /// other names are rejected before unread results are drained. SQL Server
+    /// matches names using its own rules (for example, collation), and reusing
+    /// a name creates another savepoint that a rollback reaches first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] with
+    /// [`UsageError`](mssql_tds::error::Error::UsageError) for an invalid
+    /// name, any drain error, or the server's error. Saving outside a
+    /// transaction fails with SQL Server error 628 and leaves the connection
+    /// usable.
+    pub async fn save_transaction<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
+        let name = name.into();
+        validate_savepoint_name(&name)?;
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.save_transaction(name.into_owned()).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Roll back work done after the named savepoint, keeping the transaction open.
+    ///
+    /// Uses a Transaction Manager rollback request that carries the name. The
+    /// transaction can still be committed or fully rolled back afterwards.
+    /// Unread results are drained first. Name rules match
+    /// [`Self::save_transaction`], and an empty name is rejected rather than
+    /// sent, because SQL Server treats it as a full rollback.
+    ///
+    /// **SQL Server also accepts the name of the enclosing transaction** (for
+    /// example, from `BEGIN TRANSACTION name`) and then rolls back the
+    /// *entire* transaction. The protocol has no way to prevent this. When a
+    /// transaction was active before the call and none is active after it,
+    /// this method returns an error rather than `Ok`. That error means the
+    /// rollback already happened: all of the transaction's work was undone and
+    /// no transaction remains. Do not retry it as a savepoint rollback.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
+    /// client.begin_transaction().await?;
+    /// client.execute("INSERT INTO items (id) VALUES (1)", &[]).await?;
+    /// client.save_transaction("before_second").await?;
+    /// client.execute("INSERT INTO items (id) VALUES (2)", &[]).await?;
+    /// client.rollback_to_savepoint("before_second").await?;
+    /// client.commit_transaction().await?; // only id 1 is committed
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tds`] with
+    /// [`UsageError`](mssql_tds::error::Error::UsageError) for an invalid name
+    /// or when the server ended the entire transaction, as described above. It
+    /// also returns any drain error or the server's error: 3903 outside a
+    /// transaction, or 6401 for an unknown savepoint, after which the
+    /// transaction is still active. These errors leave the connection usable.
+    pub async fn rollback_to_savepoint<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
+        let name = name.into();
+        validate_savepoint_name(&name)?;
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await.map_err(Error::Tds)?;
+            // Snapshot after draining: unread results can begin or end a transaction.
+            let was_active = operation.has_active_transaction();
+            operation
+                .rollback_transaction(Some(name.into_owned()), None)
+                .await
+                .map_err(Error::Tds)?;
+            if was_active && !operation.has_active_transaction() {
+                return Err(Error::Tds(mssql_tds::error::Error::UsageError(
+                    "SQL Server rolled back the entire transaction instead of rolling back to a \
+                     savepoint; the name matched the transaction. No transaction is active."
+                        .into(),
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        operation.complete(result)
     }
 
     /// Execute a parameterized query and return rows as a true wire-level
@@ -862,6 +974,294 @@ mod tests {
             inner,
             send_string_parameters_as_unicode: true,
             prepared_session: Arc::new(()),
+        }
+    }
+
+    mod savepoints {
+        use super::*;
+        use mssql_tds::error::Error as TdsError;
+        use mssql_tds::test_client_support::{
+            ScriptedToken, col_metadata, done_no_more, done_select_no_more,
+            env_change_begin_transaction, env_change_rollback_transaction, int_columns, sql_error,
+            tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        // MS-TDS 2.2.6.9 RequestType values.
+        const TM_ROLLBACK_XACT: u16 = 8;
+        const TM_SAVE_XACT: u16 = 9;
+        const TRANSACTION_MANAGER_PACKET: u8 = 0x0E;
+
+        fn is_usage_error(result: &Result<()>) -> bool {
+            matches!(result, Err(Error::Tds(TdsError::UsageError(_))))
+        }
+
+        /// A client positioned on an unread result whose remaining tokens are
+        /// `unread`, followed by `tm_response` for the next request.
+        async fn client_with_unread_result(
+            unread: Vec<ScriptedToken>,
+            tm_response: Vec<ScriptedToken>,
+        ) -> (Client, Arc<Mutex<Vec<u8>>>) {
+            let mut tokens = vec![col_metadata(int_columns(1))];
+            tokens.extend(unread);
+            tokens.extend(tm_response);
+            let (inner, sent) = tds_client_from_tokens_capturing(tokens);
+            let mut client = client_for_test(inner);
+            client
+                .inner
+                .execute("SELECT 1".into(), ())
+                .await
+                .expect("scripted batch should start");
+            (client, sent)
+        }
+
+        /// The payloads of captured Transaction Manager packets, after ALL_HEADERS.
+        fn transaction_manager_requests(sent: &Mutex<Vec<u8>>) -> Vec<Vec<u8>> {
+            let sent = sent.lock().expect("capture lock");
+            let mut requests = Vec::new();
+            let mut rest = sent.as_slice();
+            while let [packet_type, _, hi, lo, ..] = rest {
+                let length = usize::from(u16::from_be_bytes([*hi, *lo]));
+                let (packet, tail) = rest.split_at(length);
+                if *packet_type == TRANSACTION_MANAGER_PACKET {
+                    let body = packet.get(8..).expect("TDS header");
+                    let headers = u32::from_le_bytes(
+                        body.get(..4)
+                            .expect("ALL_HEADERS length")
+                            .try_into()
+                            .expect("four bytes"),
+                    );
+                    let payload = body.get(headers as usize..).expect("request after headers");
+                    requests.push(payload.to_vec());
+                }
+                rest = tail;
+            }
+            requests
+        }
+
+        fn b_varbyte_name(name: &str) -> Vec<u8> {
+            let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut out = vec![u8::try_from(bytes.len()).expect("short name")];
+            out.extend(bytes);
+            out
+        }
+
+        #[test]
+        fn savepoint_names_are_limited_by_utf16_code_units() {
+            for valid in [
+                "a",
+                "a]b'c\"[d ;--",
+                &"x".repeat(32),
+                // Sixteen surrogate pairs: 16 chars, 32 UTF-16 code units.
+                &"\u{1F600}".repeat(16),
+            ] {
+                assert!(validate_savepoint_name(valid).is_ok(), "{valid}");
+            }
+            for invalid in ["", &"x".repeat(33), &"\u{1F600}".repeat(17)] {
+                assert!(
+                    is_usage_error(&validate_savepoint_name(invalid)),
+                    "{invalid}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_names_are_rejected_before_draining_or_sending() {
+            let mut client = client_for_test(tds_client_from_int_rows(vec![vec![7]]));
+            client
+                .inner
+                .execute("SELECT 7".into(), ())
+                .await
+                .expect("scripted query should start");
+
+            assert!(is_usage_error(&client.save_transaction("").await));
+            assert!(is_usage_error(&client.rollback_to_savepoint("").await));
+            assert!(is_usage_error(
+                &client.save_transaction("x".repeat(33)).await
+            ));
+            assert!(is_usage_error(
+                &client.rollback_to_savepoint("x".repeat(33)).await
+            ));
+
+            assert!(!client.is_connection_dead());
+            let results = Client::collect_results(&mut client.inner)
+                .await
+                .expect("unread rows should still be readable")
+                .into_results();
+            let values: Vec<_> = results
+                .iter()
+                .flatten()
+                .map(|row| row.get::<i32, _>(0))
+                .collect();
+            assert_eq!(values, [Some(7)]);
+        }
+
+        #[tokio::test]
+        async fn save_transaction_drains_then_sends_the_name_unquoted() {
+            let name = "a]b'c\"[d";
+            let (mut client, sent) =
+                client_with_unread_result(vec![done_select_no_more()], vec![done_no_more()]).await;
+
+            client
+                .save_transaction(name)
+                .await
+                .expect("savepoint should be created");
+
+            let mut expected = TM_SAVE_XACT.to_le_bytes().to_vec();
+            expected.extend(b_varbyte_name(name));
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn partial_rollback_keeps_a_transaction_begun_in_drained_results() {
+            let name = "before_b";
+            let (mut client, sent) = client_with_unread_result(
+                vec![env_change_begin_transaction(7), done_select_no_more()],
+                vec![done_no_more()],
+            )
+            .await;
+            assert!(!client.inner.has_active_transaction());
+
+            client
+                .rollback_to_savepoint(name)
+                .await
+                .expect("partial rollback should succeed");
+
+            let mut expected = TM_ROLLBACK_XACT.to_le_bytes().to_vec();
+            expected.extend(b_varbyte_name(name));
+            expected.push(0); // XACT_FLAGS: no new transaction.
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
+            assert!(client.inner.has_active_transaction());
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn rollback_that_ends_the_transaction_is_reported() {
+            let (mut client, _) = client_with_unread_result(
+                vec![env_change_begin_transaction(7), done_select_no_more()],
+                vec![env_change_rollback_transaction(), done_no_more()],
+            )
+            .await;
+
+            let result = client.rollback_to_savepoint("outer").await;
+
+            assert!(is_usage_error(&result), "{result:?}");
+            assert!(!client.inner.has_active_transaction());
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn rollback_outside_a_transaction_returns_the_server_error() {
+            let (mut client, _) = client_with_unread_result(
+                vec![done_select_no_more()],
+                vec![
+                    sql_error(3903, 16, "no corresponding BEGIN TRANSACTION"),
+                    done_no_more(),
+                ],
+            )
+            .await;
+
+            let result = client.rollback_to_savepoint("sp").await;
+
+            assert!(
+                matches!(&result, Err(Error::Tds(TdsError::SqlServerError { diagnostics }))
+                    if diagnostics.errors.first().map(|e| e.number) == Some(3903)),
+                "{result:?}"
+            );
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn unknown_savepoint_error_keeps_the_transaction_active() {
+            let (mut client, _) = client_with_unread_result(
+                vec![env_change_begin_transaction(7), done_select_no_more()],
+                vec![sql_error(6401, 16, "Cannot roll back nope"), done_no_more()],
+            )
+            .await;
+
+            let result = client.rollback_to_savepoint("nope").await;
+
+            assert!(
+                matches!(&result, Err(Error::Tds(TdsError::SqlServerError { diagnostics }))
+                    if diagnostics.errors.first().map(|e| e.number) == Some(6401)),
+                "{result:?}"
+            );
+            assert!(client.inner.has_active_transaction());
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn drain_errors_are_returned_without_sending_the_request() {
+            for rollback in [false, true] {
+                let (mut client, sent) = client_with_unread_result(
+                    vec![sql_error(50001, 16, "unread error"), done_select_no_more()],
+                    Vec::new(),
+                )
+                .await;
+
+                let result = if rollback {
+                    client.rollback_to_savepoint("sp").await
+                } else {
+                    client.save_transaction("sp").await
+                };
+
+                assert!(
+                    matches!(&result, Err(Error::Tds(TdsError::SqlServerError { diagnostics }))
+                        if diagnostics.errors.first().map(|e| e.number) == Some(50001)),
+                    "{result:?}"
+                );
+                assert!(transaction_manager_requests(&sent).is_empty());
+                assert!(!client.is_connection_dead());
+            }
+        }
+
+        #[tokio::test]
+        async fn known_dead_connections_are_rejected() {
+            let (inner, sent) = tds_client_from_tokens_capturing(Vec::new());
+            let mut client = client_for_test(inner);
+            client.inner.mark_connection_dead();
+
+            for result in [
+                client.save_transaction("sp").await,
+                client.rollback_to_savepoint("sp").await,
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Tds(TdsError::ConnectionClosed(_)))),
+                    "{result:?}"
+                );
+            }
+            assert!(sent.lock().expect("capture lock").is_empty());
+        }
+
+        #[tokio::test]
+        async fn dropping_an_in_flight_request_retires_the_connection() {
+            use futures_util::poll;
+
+            for rollback in [false, true] {
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                let dropped = Arc::new(AtomicUsize::new(0));
+                let mut client = client_for_test(tds_client_from_tokens_gated(
+                    vec![done_no_more()],
+                    gate,
+                    dropped,
+                ));
+                {
+                    let mut request: std::pin::Pin<Box<dyn Future<Output = Result<()>>>> =
+                        if rollback {
+                            Box::pin(client.rollback_to_savepoint("sp"))
+                        } else {
+                            Box::pin(client.save_transaction("sp"))
+                        };
+                    assert!(poll!(request.as_mut()).is_pending());
+                }
+                assert!(client.is_connection_dead(), "rollback: {rollback}");
+                assert!(matches!(
+                    client.save_transaction("sp").await,
+                    Err(Error::Tds(TdsError::ConnectionClosed(_)))
+                ));
+            }
         }
     }
 

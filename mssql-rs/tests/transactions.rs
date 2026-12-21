@@ -258,3 +258,137 @@ async fn dropping_in_flight_transaction_requests_retires_the_session() {
         assert_eq!(conn.transaction_manager_requests, expected);
     }
 }
+
+async fn count(client: &mut Client) -> i32 {
+    scalar(client, "SELECT COUNT(*) FROM #savepoints").await
+}
+
+async fn savepoint_client() -> Client {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #savepoints (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table");
+    client
+}
+
+fn assert_usage_error(result: Result<()>) {
+    assert!(
+        matches!(result, Err(Error::Tds(TdsError::UsageError(_)))),
+        "expected usage error, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_partial_rollback_keeps_the_transaction_open() {
+    for finish_with_commit in [true, false] {
+        let mut client = savepoint_client().await;
+        let name = "a]b'c\"[d ;--";
+        client.begin_transaction().await.expect("begin");
+        client
+            .execute("INSERT #savepoints VALUES (1)", &[])
+            .await
+            .expect("insert A");
+        leave_unread_rows(&mut client).await;
+        client.save_transaction(name).await.expect("save");
+        client
+            .execute("INSERT #savepoints VALUES (2)", &[])
+            .await
+            .expect("insert B");
+        leave_unread_rows(&mut client).await;
+        client
+            .rollback_to_savepoint(name)
+            .await
+            .expect("rollback to savepoint");
+        assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+        assert_eq!(
+            scalar(&mut client, "SELECT SUM(n) FROM #savepoints").await,
+            1
+        );
+
+        client
+            .execute("INSERT #savepoints VALUES (3)", &[])
+            .await
+            .expect("insert after partial rollback");
+        if finish_with_commit {
+            client.commit_transaction().await.expect("commit");
+            assert_eq!(
+                scalar(&mut client, "SELECT SUM(n) FROM #savepoints").await,
+                4
+            );
+        } else {
+            client.rollback_transaction().await.expect("full rollback");
+            assert_eq!(count(&mut client).await, 0);
+        }
+        assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn live_duplicate_savepoint_names_roll_back_to_the_latest() {
+    let mut client = savepoint_client().await;
+    client.begin_transaction().await.expect("begin");
+    client.save_transaction("sp").await.expect("first save");
+    client
+        .execute("INSERT #savepoints VALUES (1)", &[])
+        .await
+        .expect("insert between savepoints");
+    client.save_transaction("sp").await.expect("second save");
+    client
+        .execute("INSERT #savepoints VALUES (2)", &[])
+        .await
+        .expect("insert after second savepoint");
+    client.rollback_to_savepoint("sp").await.expect("rollback");
+    assert_eq!(
+        scalar(&mut client, "SELECT SUM(n) FROM #savepoints").await,
+        1
+    );
+    client.rollback_transaction().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn live_invalid_savepoint_requests_keep_the_session_usable() {
+    let mut client = savepoint_client().await;
+    let session = scalar(&mut client, "SELECT CAST(@@SPID AS int)").await;
+    assert_sql_error(client.save_transaction("sp").await, 628);
+    assert_sql_error(client.rollback_to_savepoint("sp").await, 3903);
+    assert!(!client.is_connection_dead());
+
+    client.begin_transaction().await.expect("begin");
+    client
+        .execute("INSERT #savepoints VALUES (1)", &[])
+        .await
+        .expect("insert");
+    assert_sql_error(client.rollback_to_savepoint("unknown").await, 6401);
+    assert_usage_error(client.rollback_to_savepoint("").await);
+    assert_usage_error(client.save_transaction("x".repeat(33)).await);
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(count(&mut client).await, 1);
+    assert_eq!(
+        scalar(&mut client, "SELECT CAST(@@SPID AS int)").await,
+        session
+    );
+}
+
+#[tokio::test]
+async fn live_rollback_to_transaction_name_is_reported_as_full_rollback() {
+    let mut client = savepoint_client().await;
+    client
+        .execute("BEGIN TRANSACTION outer_tx", &[])
+        .await
+        .expect("named begin");
+    client
+        .execute("INSERT #savepoints VALUES (1)", &[])
+        .await
+        .expect("insert");
+    client.save_transaction("inner").await.expect("save");
+
+    assert_usage_error(client.rollback_to_savepoint("outer_tx").await);
+
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(count(&mut client).await, 0);
+}
