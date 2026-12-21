@@ -491,6 +491,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   sibling; before- and after-commit poll-then-drop tests across every framing variant,
   including direct drop without detaching; and a reset-on-entry test crossing each way
   the previous request ended with the next request's entry.
+- **Teardown can lose access to shared state.** Does every close, abort, drop and failure path
+  make its retirement decision before detaching? Remove each guard independently and check
+  shared state for active and idle work before a caller or destructor can mask the omission.
 - **Split per-entity atomic flags and shared aggregate counters can race into missed exits.**
   When a helper updates a per-entity `AtomicBool` and a shared counter (or packed count+epoch
   word) in separate unsynchronized steps, ask whether a concurrent clear or opposing toggle can

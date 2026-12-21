@@ -95,6 +95,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      acknowledgement, cross poll-then-drop after commit with re-entry into every cancellation and
      outbound send path (same-path and cross-path) while the first acknowledgement is queued,
      asserting rejection, zero duplicate wire bytes, and connection retirement.
+   - **Teardown entry point:** cross graceful close, abort, owner drop and failure with active
+     and idle work. Can detachment make later cleanup ineffective, or a caller mask a missing
+     cleanup? Assert shared state at each boundary before the fallback runs, even after I/O
+     failure, and remove each guard independently.
    - **Shared-transport death propagation:** when multiple logical handles share one background I/O
      driver, cross both peer EOF and sibling retirement against an untouched handle across every
      cached (non-probing) and live liveness predicate before that handle attempts I/O.

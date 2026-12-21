@@ -299,8 +299,8 @@ mid-send (8 MiB batch), then issuing `SELECT DB_NAME()` on a sibling session 2 m
 `smp_settlement`, `settle_smp_session`, `retire_if_request_may_be_active`) +
 `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,
-`dropping_a_smp_session_after_its_connection_failed_still_retires_it`,
-`abort_transport_retires_smp_connection_only_when_request_may_be_active`,
+`smp_retirement_after_eof_depends_on_active_work_at_drop_read_or_send`,
+`close_and_abort_retire_smp_connection_only_when_request_may_be_active`,
 `a_smp_session_owed_a_response_is_settled_with_attention`,
 `a_smp_session_holding_part_of_a_message_is_withdrawn`,
 `a_smp_session_awaiting_bulk_data_is_settled_with_attention`,

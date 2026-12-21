@@ -2085,31 +2085,51 @@ async fn dropping_a_smp_session_whose_request_may_run_retires_the_connection() {
     }
 }
 
-/// A session whose request may still run marks its connection retired even
-/// once the connection failed: the failure hook may not have decided yet
-/// whether the connection recovers, and the request releases its admission
-/// once the session is gone.
+/// The failure hook can still consider recovery after EOF. A failed I/O must
+/// retire an active request's connection immediately, not wait for owner drop.
 #[tokio::test(start_paused = true)]
-async fn dropping_a_smp_session_after_its_connection_failed_still_retires_it() {
-    let (mut transport, server) = create_smp_network_transport(512).await;
-    transport
-        .send(&tabular_packet(b"request", true))
-        .await
-        .unwrap();
-    let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
-        panic!("an SMP transport");
-    };
-    drop(server);
-    timeout(Duration::from_secs(5), async {
-        while !session.is_dead() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+async fn smp_retirement_after_eof_depends_on_active_work_at_drop_read_or_send() {
+    for entry in ["drop", "read", "send"] {
+        for active in [false, true] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            if active {
+                // Leave the message open for a continuation send after EOF.
+                let request = tabular_packet(b"request", entry != "send");
+                transport.send(&request).await.unwrap();
+                assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+            }
+            let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+                panic!("an SMP transport");
+            };
+            drop(server);
+            timeout(Duration::from_secs(5), async {
+                while !session.is_dead() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the end of stream fails the connection");
+            assert!(transport.connection_known_dead());
+            assert!(!session.connection_retired());
+            match entry {
+                "drop" => drop(transport),
+                "read" => assert!(matches!(
+                    transport.read_tds_packet().await,
+                    Err(crate::error::Error::ConnectionClosed(_))
+                )),
+                "send" => assert!(matches!(
+                    transport.send(&tabular_packet(b"rest", true)).await,
+                    Err(crate::error::Error::ConnectionClosed(_))
+                )),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                session.connection_retired(),
+                active,
+                "{entry}, active={active}"
+            );
         }
-    })
-    .await
-    .expect("the end of stream fails the connection");
-    assert!(!session.connection_retired());
-    drop(transport);
-    assert!(session.connection_retired());
+    }
 }
 
 /// Only a DONE or DONEPROC with neither MORE nor DONE_RPCINBATCH, which marks
@@ -2811,11 +2831,15 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
         assert_eq!(transport.smp_settlement(), SmpSettlement::Ended);
     }
 
-    // `!active && known_dead` -> `Close`; `active && known_dead` -> `Unsettleable`
-    // and retires connection immediately via `mark_known_dead`.
+    // Both sessions become unusable, but only an active request retires the connection.
     {
         let (mut transport, _server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
         TdsTransport::mark_known_dead(&mut transport);
+        assert!(
+            !mux.is_dead(),
+            "marking an idle session must spare siblings"
+        );
         assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
         assert!(TdsTransport::is_connection_dead(&transport));
         assert!(matches!(
@@ -2942,22 +2966,44 @@ async fn smp_transport_helpers_and_error_guards() {
     ));
 }
 
-/// `abort_transport` on an SMP session retires the connection when a request
-/// may still be active, and does not retire it when the session is idle.
+/// Both paths must decide whether to retire before detaching the session:
+/// marking the transport dead afterwards can no longer reach the multiplexer.
 #[tokio::test(start_paused = true)]
-async fn abort_transport_retires_smp_connection_only_when_request_may_be_active() {
-    for active in [false, true] {
-        let (mut transport, _server) = create_smp_network_transport(512).await;
-        if active {
-            transport
-                .send(&tabular_packet(b"request", true))
-                .await
-                .unwrap();
+async fn close_and_abort_retire_smp_connection_only_when_request_may_be_active() {
+    for abort in [false, true] {
+        for state in ["idle", "active", "peer_closed"] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            if state != "idle" {
+                let request = tabular_packet(b"request", true);
+                transport.send(&request).await.unwrap();
+                assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+            }
+            if state == "peer_closed" {
+                write_smp_frame(&mut server, SmpHeader::fin(0, 0, 4), &[]).await;
+                let session = transport.smp_session_for_test();
+                let end = timeout(Duration::from_secs(5), session.recv_data())
+                    .await
+                    .expect("peer FIN observed")
+                    .unwrap();
+                assert!(end.is_none());
+                assert!(transport.smp_closed_by_server());
+            }
+            let mux = transport.smp_session_for_test().multiplexer();
+            assert!(!mux.is_dead());
+            if abort {
+                transport.abort_transport();
+            } else {
+                transport.close_transport().await.unwrap();
+            }
+            assert!(transport.connection_known_dead());
+            assert_eq!(mux.is_dead(), state == "active", "abort={abort}, {state}");
+            let next = read_peer_frame(&mut server).await;
+            if state == "active" {
+                assert!(next.is_none(), "abort={abort}: expected EOF, got {next:?}");
+            } else {
+                assert_eq!(next.unwrap().0.flags, SmpFlags::Fin, "abort={abort}");
+            }
         }
-        let mux = transport.smp_session_for_test().multiplexer();
-        transport.abort_transport();
-        assert!(transport.connection_known_dead());
-        assert_eq!(mux.is_dead(), active, "active={active}");
     }
 }
 
@@ -3084,6 +3130,7 @@ async fn reentering_cancellation_after_dropped_attention_rejects_and_retires() {
     for first_path in ["interruptible_read", "send_attention_with_timeout"] {
         for reentry in [
             "interruptible_read",
+            "attention_sender",
             "send_attention_with_timeout",
             "direct_send",
             "settle_smp_session",
@@ -3167,6 +3214,19 @@ async fn reentering_cancellation_after_dropped_attention_rejects_and_retires() {
             // 2. Re-enter the second path and assert immediate rejection,
             // known-dead state, connection retirement, and ZERO second wire frame.
             match reentry {
+                "attention_sender" => {
+                    // Isolate the cloned sender from the interrupted reader's
+                    // fallback, which would also retire on a send error.
+                    let res = send_attention_packet(
+                        transport.attention_sender().unwrap(),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{first_path} -> {reentry}: {res:?}"
+                    );
+                }
                 "interruptible_read" => {
                     let cancel = cancelled_handle();
                     let res = transport

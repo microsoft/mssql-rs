@@ -331,6 +331,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   budget or ACK threshold alongside a grown window), exercise it at maximum frame size across the
   full new limit — not only small payloads that stay under the base limit — and falsify by
   dropping each derived-field update.
+- Can teardown detach a session before deciding whether to retire its shared connection?
+  Exercise close, abort, owner drop and failure independently with active and idle sessions.
+  Check shared retirement before fallback cleanup, not just cached liveness: a failed connection
+  can still be eligible for recovery. Check what the peer receives on a live connection and
+  remove each pre-detach guard separately to prove its test fails.
 - Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
   lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
   wait/park predicate that omits those guards lets a caller wake once on close or peer
