@@ -76,14 +76,7 @@ unsafe fn alloc_env(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
         return SQL_INVALID_HANDLE;
     }
 
-    let env = match EnvHandle::new() {
-        Ok(e) => Box::new(e),
-        Err(e) => {
-            error!(%e, "SQLAllocHandle(ENV): environment initialization failed");
-            return SQL_ERROR;
-        }
-    };
-    let raw = handle_to_raw(env);
+    let raw = handle_to_raw(Box::new(EnvHandle::new()));
 
     unsafe { output_handle.write(raw) };
 

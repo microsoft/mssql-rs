@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use mssql_tds::token::data_classification::DataClassificationVersion;
 use tracing::error;
 
-use super::env::SharedRuntime;
+use super::runtime::ConnectionRuntime;
 use super::wire::{ConnectionWire, LeaseReturn, WireLease};
 use super::{HandleType, HasObjectType, OdbcVersion};
 use crate::api::odbc_types::{
@@ -45,6 +45,8 @@ pub(crate) struct DbcHandle {
     /// Back-pointer to the parent ENV handle. Stored as opaque pointer because
     /// the ENV owns the DBC's lifetime, not the other way around.
     pub(crate) parent_env: *mut c_void,
+    /// This connection's own `current_thread` runtime.
+    pub(crate) runtime: ConnectionRuntime,
     /// `SQL_ATTR_CONNECTION_TIMEOUT`, shared by internal metadata queries and
     /// cancellation. Zero means unlimited for queries and 120 seconds for cancel.
     /// Native: GetNetIOTimeOut/GetCancelTimeoutValue (sqlcprot.h:1605,1625);
@@ -66,9 +68,6 @@ pub(crate) struct DbcHandle {
     /// Atomic so `SQLBindParameter` can validate without the DBC lock.
     vector_version: AtomicU8,
     pub(crate) inner: Mutex<DbcState>,
-    /// This connection's own `current_thread` runtime. Declared after `inner`
-    /// so the client's socket deregisters before its reactor is dropped.
-    pub(crate) runtime: Arc<SharedRuntime>,
 }
 
 // SAFETY: The raw pointer `parent_env` prevents auto-impl of Send/Sync.
@@ -497,7 +496,7 @@ impl DbcHandle {
 
     pub(crate) fn new(
         parent_env: *mut c_void,
-        runtime: Arc<SharedRuntime>,
+        runtime: ConnectionRuntime,
         client_encoding: ClientEncoding,
         odbc_version: OdbcVersion,
     ) -> Self {

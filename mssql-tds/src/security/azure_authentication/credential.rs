@@ -116,19 +116,10 @@ impl AzureTokenFactory {
     /// principal the server-provided STS URL selects the authority host; managed
     /// identity resolves via IMDS and ignores it.
     fn build_credential(&self, sts_url: &str) -> TdsResult<Arc<dyn TokenCredential>> {
+        let client_options = self.client_options(sts_url)?;
         match &self.config {
             CredentialConfig::ServicePrincipalSecret { client_id, secret } => {
-                let (authority_host, tenant_id) = split_sts_url(sts_url)?;
-                // `CustomConfiguration` is `#[non_exhaustive]`, so it must be
-                // built by mutating a default (a struct literal cannot name a
-                // non_exhaustive foreign type); the field-reassign lint does not
-                // fire on it.
-                let mut custom = CustomConfiguration::default();
-                custom.authority_host = authority_host;
-                let client_options = ClientOptions {
-                    cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
-                    ..token_client_options()?
-                };
+                let (_, tenant_id) = split_sts_url(sts_url)?;
                 let credential: Arc<dyn TokenCredential> = ClientSecretCredential::new(
                     &tenant_id,
                     client_id.clone(),
@@ -151,7 +142,7 @@ impl AzureTokenFactory {
                 let credential: Arc<dyn TokenCredential> =
                     ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions {
                         user_assigned_id,
-                        client_options: token_client_options()?,
+                        client_options,
                     }))
                     .map_err(|e| {
                         Error::ConnectionError(format!(
@@ -160,6 +151,31 @@ impl AzureTokenFactory {
                     })?;
                 Ok(credential)
             }
+        }
+    }
+
+    /// Every method sends token requests through [`token_http_client`]; a
+    /// service principal also takes its authority host from the STS URL.
+    fn client_options(&self, sts_url: &str) -> TdsResult<ClientOptions> {
+        let options = ClientOptions {
+            transport: Some(Transport::new(Arc::new(token_http_client()?))),
+            ..Default::default()
+        };
+        match &self.config {
+            CredentialConfig::ServicePrincipalSecret { .. } => {
+                let (authority_host, _) = split_sts_url(sts_url)?;
+                // `CustomConfiguration` is `#[non_exhaustive]`, so it must be
+                // built by mutating a default (a struct literal cannot name a
+                // non_exhaustive foreign type); the field-reassign lint does not
+                // fire on it.
+                let mut custom = CustomConfiguration::default();
+                custom.authority_host = authority_host;
+                Ok(ClientOptions {
+                    cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
+                    ..options
+                })
+            }
+            CredentialConfig::ManagedIdentity { .. } => Ok(options),
         }
     }
 }
@@ -234,17 +250,9 @@ fn digest(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
-/// The HTTP client a cached credential sends its token requests through.
-///
-/// Settings match the Azure SDK's default reqwest client, except that idle
-/// connections are never pooled. A pooled HTTP/1 connection is driven by a task
-/// on the runtime that opened it, but a cached credential outlives that
-/// connection's login and is next used from whatever runtime the next login
-/// runs on. A consumer with one `current_thread` runtime per connection
-/// (mssql-odbc) would then send a token request through a connection that only
-/// an idle runtime can drive, and the request stalls until the login times
-/// out. Token requests are rare, since the credential caches the token, so
-/// pooling saves little.
+/// The SDK's default reqwest client without idle-connection pooling. A pooled
+/// connection is driven by the runtime that opened it, and a cached credential
+/// is reused from other runtimes, such as mssql-odbc's per-connection ones.
 fn token_http_client() -> TdsResult<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
@@ -253,13 +261,6 @@ fn token_http_client() -> TdsResult<reqwest::Client> {
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| Error::ConnectionError(format!("failed to build the Entra HTTP client: {e}")))
-}
-
-fn token_client_options() -> TdsResult<ClientOptions> {
-    Ok(ClientOptions {
-        transport: Some(Transport::new(Arc::new(token_http_client()?))),
-        ..Default::default()
-    })
 }
 
 /// Entra ID credentials, shared process-wide so a burst of new connections for
@@ -640,5 +641,30 @@ mod tests {
             .expect("a token request stalled behind a connection driven by another, idle runtime");
         assert_eq!(reply.unwrap(), "ok");
         drop(first);
+    }
+
+    /// The SDK's default transport (`None`) pools, so a credential built
+    /// without [`token_http_client`] reintroduces the stall pinned above.
+    #[test]
+    fn every_credential_sends_through_the_unpooled_token_client() {
+        let sts = "https://login.microsoftonline.com/tenant-a";
+        let factories = [
+            AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+                client_id: "transport-client".to_string(),
+                secret: Secret::from("transport-secret".to_string()),
+            }),
+            AzureTokenFactory::new(CredentialConfig::ManagedIdentity { client_id: None }),
+        ];
+        for factory in &factories {
+            let options = factory.client_options(sts).unwrap();
+            assert!(
+                options.transport.is_some(),
+                "a credential fell back to the SDK's pooling transport"
+            );
+        }
+        assert!(
+            factories[0].client_options(sts).unwrap().cloud.is_some(),
+            "a service principal must keep the authority host from the STS URL"
+        );
     }
 }
