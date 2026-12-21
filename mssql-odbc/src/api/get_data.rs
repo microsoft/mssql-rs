@@ -170,6 +170,15 @@ fn sql_get_data_safe(
     super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
 }
 
+fn requires_metadata_target_check(stmt_state: &StmtState, requested_type: SqlSmallInt) -> bool {
+    debug_assert_eq!(
+        stmt_state.result_has_json_or_vector,
+        crate::handles::stmt::has_json_or_vector(&stmt_state.column_metadata),
+        "column_metadata replaced without refresh_metadata_caches"
+    );
+    stmt_state.result_has_json_or_vector || requested_type == SQL_C_SS_VECTOR
+}
+
 fn sql_get_data_operation(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
@@ -248,30 +257,27 @@ fn sql_get_data_operation(
         None => target_type,
     };
 
-    if stmt_state
-        .column_metadata
-        .get(col_index - 1)
-        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
-        && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+    if requires_metadata_target_check(&stmt_state, requested_type)
+        && let Some(meta) = stmt_state.column_metadata.get(col_index - 1)
     {
-        post_diag(
-            &mut stmt_state,
-            crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
-        );
-        return SQL_ERROR;
-    }
-    // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
-    // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
-    // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
-    if let Some(diagnostic) = stmt_state
-        .column_metadata
-        .get(col_index - 1)
-        .and_then(|meta| {
+        if meta.data_type == TdsDataType::Json
+            && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+        {
+            post_diag(
+                &mut stmt_state,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            return SQL_ERROR;
+        }
+        // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
+        // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
+        // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
+        if let Some(diagnostic) =
             crate::conversion::vector::column_target_error(meta, requested_type, buffer_length)
-        })
-    {
-        post_diag(&mut stmt_state, diagnostic);
-        return SQL_ERROR;
+        {
+            post_diag(&mut stmt_state, diagnostic);
+            return SQL_ERROR;
+        }
     }
 
     // Continuation: app is calling SQLGetData again on the same PLP column to
@@ -5984,7 +5990,7 @@ mod tests {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = columns;
+        s.begin_result_set(columns);
         s.row_positioned = true;
         s.last_captured = Some((1, value));
         s.captured_narrow_copy = None;
@@ -6124,6 +6130,57 @@ mod tests {
             SQL_SUCCESS
         );
         assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(buffer, [0xcc; 32]);
+    }
+
+    #[test]
+    fn metadata_target_check_gate_covers_result_types_and_vector_targets() {
+        use crate::conversion::vector::vector_column;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut state = stmt.inner.lock().unwrap();
+
+        state.begin_result_set(int_columns(1));
+        assert!(!requires_metadata_target_check(&state, SQL_C_SLONG));
+        assert!(requires_metadata_target_check(&state, SQL_C_SS_VECTOR));
+
+        let mut json = int_columns(1);
+        json[0].data_type = TdsDataType::Json;
+        state.begin_result_set(json);
+        assert!(requires_metadata_target_check(&state, SQL_C_SLONG));
+
+        state.begin_result_set(vec![vector_column(1, VectorBaseType::Float32)]);
+        assert!(requires_metadata_target_check(&state, SQL_C_SLONG));
+    }
+
+    #[test]
+    fn vector_target_on_an_ordinary_column_still_fails_from_metadata() {
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_with_captured_columns(&h, int_columns(1), ColumnValues::Null);
+        let mut buffer = [0xccu8; 32];
+        let mut indicator: SqlLen = -7;
+
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as SqlLen,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        assert_eq!(indicator, -7);
         assert_eq!(buffer, [0xcc; 32]);
     }
 
@@ -8929,7 +8986,7 @@ mod tests {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = metadata;
+        s.begin_result_set(metadata);
         s.row_positioned = true;
         s.last_captured = Some((1, value));
     }

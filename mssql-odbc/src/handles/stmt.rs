@@ -470,6 +470,14 @@ pub(crate) struct StmtHandle {
     pub(crate) inner: Mutex<StmtState>,
 }
 
+/// Whether `columns` has a JSON or vector column, the types whose ODBC target
+/// validation depends on result metadata.
+pub(crate) fn has_json_or_vector(columns: &[ColumnMetadata]) -> bool {
+    columns
+        .iter()
+        .any(|column| matches!(column.data_type, TdsDataType::Json | TdsDataType::Vector))
+}
+
 /// Mutable state within a statement handle, protected by `inner`.
 #[derive(Debug)]
 pub(crate) struct StmtState {
@@ -484,6 +492,8 @@ pub(crate) struct StmtState {
     pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
+    /// Whether the result has a JSON or vector column; derived in `refresh_metadata_caches`.
+    pub(crate) result_has_json_or_vector: bool,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
     pub(crate) plp_prefetch_scratch: Vec<u8>,
@@ -2059,6 +2069,7 @@ impl StmtState {
                 .iter()
                 .map(|column| column.column_name.encode_utf16().collect()),
         );
+        self.result_has_json_or_vector = has_json_or_vector(&self.column_metadata);
     }
 
     /// Clears result metadata and every cache derived from it.
@@ -2066,6 +2077,7 @@ impl StmtState {
         self.column_metadata.clear();
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
+        self.result_has_json_or_vector = false;
     }
 
     /// Makes `metadata` the first result set of a new execution.
@@ -2569,6 +2581,7 @@ impl StmtHandle {
                 column_metadata: Vec::new(),
                 result_generation: 0,
                 column_names_utf16: Vec::new(),
+                result_has_json_or_vector: false,
                 plp_prefetch_scratch: Vec::new(),
                 result_set_exhausted: false,
                 batch_exhausted: false,
@@ -3482,6 +3495,29 @@ mod tests {
                     "beta\u{1f642}".encode_utf16().collect::<Vec<_>>(),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn result_json_or_vector_flag_follows_metadata_transitions() {
+        use crate::conversion::vector::vector_column;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+
+        with_state(|s| {
+            let mut json = int_columns(1);
+            json[0].data_type = TdsDataType::Json;
+
+            s.begin_batch(json);
+            assert!(s.result_has_json_or_vector);
+
+            s.begin_result_set(int_columns(2));
+            assert!(!s.result_has_json_or_vector);
+
+            s.begin_result_set(vec![vector_column(2, VectorBaseType::Float32)]);
+            assert!(s.result_has_json_or_vector);
+
+            s.clear_result_metadata();
+            assert!(!s.result_has_json_or_vector);
         });
     }
 
