@@ -381,11 +381,13 @@ fails the run.
 
 ### `escape` — ODBC escape sequences in a re-executed statement
 
-The same cursor model as `params`, so the statement is prepared on the first
-operation and every later one is a bare `SQLExecute` of the existing plan. No
-`mssql-python` suite workload uses escapes; these measure the per-execute cost
-of statement text that contains `{`, which a driver may translate once at
-prepare or again on every execute.
+The same cursor model as `params`: the statement is prepared on the first
+operation only, and every operation is the full `execute` + `fetchone` cycle
+listed there (cursor close, rebinding, `SQLExecute` of the retained plan,
+row-count and column metadata, fetch and check). No `mssql-python` suite
+workload uses escapes; these measure the per-execute cost of statement text
+that contains `{`, which a driver may translate once at prepare or again on
+every execute.
 
 | Benchmark | One operation |
 |---|---|
