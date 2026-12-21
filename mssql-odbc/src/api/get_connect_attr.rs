@@ -24,9 +24,9 @@ use crate::api::odbc_types::{
     SQL_COPT_SS_CONNECT_RETRY_INTERVAL, SQL_COPT_SS_DATACLASSIFICATION_VERSION,
     SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY, SQL_COPT_SS_LONGASMAX,
     SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
-    SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR,
-    SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn, SqlSmallInt,
+    SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_USER_DATA, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS,
+    SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn, SqlSmallInt,
 };
 use crate::api::util::write_if_some;
 use crate::error::{free_errors, post_sql_error};
@@ -233,6 +233,20 @@ fn sql_get_connect_attr_w_safe(
                     value_ptr.cast::<u32>(),
                     u32::from(state.data_classification_version),
                 );
+                write_if_some(string_length_ptr, 4);
+            }
+            SQL_SUCCESS
+        }
+        // msodbcsql answers through its shared numeric tail,
+        // `*(UDWORD*)pvParam = (UDWORD)dwOptions[...]` (`sqlcmisc.cpp`): only
+        // the low 32 bits of the stored pointer, StringLength 4, in any
+        // connection state. A wider write could overrun a caller that sized
+        // its buffer for msodbcsql, so the truncation is kept.
+        SQL_COPT_SS_USER_DATA => {
+            // Deliberate truncation, as msodbcsql's (UDWORD) cast.
+            let value = state.user_data as u32;
+            unsafe {
+                write_if_some(value_ptr.cast::<u32>(), value);
                 write_if_some(string_length_ptr, 4);
             }
             SQL_SUCCESS
@@ -1139,6 +1153,7 @@ mod tests {
             (SQL_COPT_SS_INTEGRATED_SECURITY, true),
             (SQL_COPT_SS_MULTISUBNET_FAILOVER, true),
             (SQL_COPT_SS_TNIR, true),
+            (SQL_COPT_SS_USER_DATA, true),
             (SQL_ATTR_CONNECTION_DEAD, true),
         ];
 
@@ -1174,6 +1189,76 @@ mod tests {
                 assert_eq!(rc, SQL_SUCCESS, "both outputs null for {attribute}");
             }
         }
+    }
+
+    /// msodbcsql stores the pointer unchecked in any state and reads it back
+    /// through `*(UDWORD*)pvParam = (UDWORD)dwOptions[...]`: four bytes, the
+    /// low half of the pointer, StringLength 4. The full value is kept, and
+    /// is not reset when the connection drops.
+    #[test]
+    fn user_data_round_trips_its_low_32_bits_in_any_state() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_USER_DATA), 0, "SQL_UD_NOTSET");
+
+        let wide = 0x1234_5678_9ABC_DEF0_u64 as usize;
+        for connected in [false, true] {
+            dbc.inner.lock().unwrap().connection_state = if connected {
+                ConnectionState::Connected
+            } else {
+                ConnectionState::Disconnected
+            };
+            for raw in [0xDEAD_BEEF_usize, usize::MAX, wide, 0] {
+                let rc = unsafe {
+                    crate::api::exports::SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_USER_DATA,
+                        raw as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS, "set {raw:#x}, connected={connected}");
+                assert_eq!(dbc.inner.lock().unwrap().user_data, raw);
+
+                // A pointer-sized buffer: only its first four bytes change.
+                let mut out = [0xA5_u8; size_of::<usize>()];
+                let mut length: SqlInteger = -1;
+                let rc = unsafe {
+                    crate::api::exports::SQLGetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_USER_DATA,
+                        out.as_mut_ptr().cast(),
+                        size_of::<usize>() as SqlInteger,
+                        &mut length,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(length, 4);
+                assert_eq!(out[..4], (raw as u32).to_ne_bytes());
+                assert!(out[4..].iter().all(|&b| b == 0xA5), "wrote past 4 bytes");
+            }
+        }
+
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_USER_DATA,
+                    wide as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::exports::SQLDisconnect(h.dbc) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            dbc.inner.lock().unwrap().connection_state,
+            ConnectionState::Disconnected
+        );
+        assert_eq!(get_u32(h.dbc, SQL_COPT_SS_USER_DATA), wide as u32);
     }
 
     #[test]
@@ -1280,6 +1365,7 @@ mod tests {
             SQL_COPT_SS_INTEGRATED_SECURITY,
             SQL_COPT_SS_MULTISUBNET_FAILOVER,
             SQL_COPT_SS_TNIR,
+            SQL_COPT_SS_USER_DATA,
         ] {
             let mut value: u32 = 0;
             let mut length: SqlInteger = -777;
@@ -1404,16 +1490,27 @@ mod tests {
     #[test]
     fn connect_retry_attributes_are_not_settable() {
         let h = TestHandles::with_env_dbc();
-        connect_with_retry(h.dbc, 1, 10, true);
-        for attribute in [
-            SQL_COPT_SS_CONNECT_RETRY_COUNT,
-            SQL_COPT_SS_CONNECT_RETRY_INTERVAL,
-        ] {
-            let set = unsafe { sql_set_connect_attr_w(h.dbc, attribute, 5usize as SqlPointer, 0) };
-            assert_eq!(set, SQL_ERROR, "{attribute}");
-            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-            let state = dbc.inner.lock().unwrap();
-            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY092);
+        for connected in [false, true] {
+            if connected {
+                connect_with_retry(h.dbc, 1, 10, true);
+            }
+            for attribute in [
+                SQL_COPT_SS_CONNECT_RETRY_COUNT,
+                SQL_COPT_SS_CONNECT_RETRY_INTERVAL,
+            ] {
+                let set =
+                    unsafe { sql_set_connect_attr_w(h.dbc, attribute, 5usize as SqlPointer, 0) };
+                assert_eq!(
+                    set, SQL_ERROR,
+                    "attribute {attribute}, connected: {connected}"
+                );
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(
+                    state.diag_records[0].sql_state, SQLSTATE_HY092,
+                    "attribute {attribute}, connected: {connected}"
+                );
+            }
         }
     }
 }

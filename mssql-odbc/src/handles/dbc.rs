@@ -242,6 +242,11 @@ pub(crate) struct DbcState {
     /// `SQL_COPT_SS_AUTOBEGINTXN`: `SQLEndTran` also begins the next
     /// transaction. On by default; survives disconnect, as on msodbcsql.
     pub(crate) auto_begin_txn: bool,
+    /// `SQL_COPT_SS_USER_DATA`: the application's opaque pointer, stored at
+    /// full width and never dereferenced. Defaults to null (`SQL_UD_NOTSET`)
+    /// and survives disconnect: msodbcsql's `ResetOptions` only restores
+    /// options the application never set (`sqlcconn.cpp:5679`).
+    pub(crate) user_data: usize,
     /// `SQL_ATTR_CURRENT_CATALOG`. Before connecting this holds the requested
     /// initial database (the connection string's `Database=` keyword wins if
     /// both are given, matching msodbcsql); afterwards the live name comes from
@@ -451,6 +456,7 @@ impl std::fmt::Debug for DbcState {
             .field("txn_isolation", &self.txn_isolation)
             .field("local_tran_started", &self.local_tran_started)
             .field("auto_begin_txn", &self.auto_begin_txn)
+            .field("user_data", &format_args!("{:#x}", self.user_data))
             .field("current_catalog", &self.current_catalog)
             .field("stmt_query_timeout", &self.stmt_query_timeout)
             .field("identity", &self.identity)
@@ -552,6 +558,7 @@ impl DbcHandle {
                 txn_isolation: SQL_TXN_READ_COMMITTED,
                 local_tran_started: false,
                 auto_begin_txn: true,
+                user_data: 0,
                 server_isolation_unknown: false,
                 reset_generation: 0,
                 current_catalog: None,

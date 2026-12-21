@@ -149,6 +149,8 @@ docker exec "$CONTAINER_NAME" klist
 
 echo "✓ Kerberos ticket acquired"
 
+bash "$SCRIPT_DIR/test-port-mismatch.sh" "$CONTAINER_NAME"
+
 # Create workspace directory
 docker exec "$CONTAINER_NAME" mkdir -p /workspace
 

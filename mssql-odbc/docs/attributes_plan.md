@@ -74,6 +74,7 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
 | `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
 | `SQL_COPT_SS_AUTOBEGINTXN` | ✅ unchecked | ✗ `HY092` | low 32 bits nonzero = on (default); survives disconnect. See [transactions plan §4.2](transactions_plan.md) |
+| `SQL_COPT_SS_USER_DATA` | ✅ unchecked | ✅ low 32 bits, `StringLength` 4 | opaque cookie; any state; default null (`SQL_UD_NOTSET`); survives disconnect (AB#52142) |
 
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
@@ -632,7 +633,8 @@ values, so they shipped as getters under AB#52141 (§2).
   `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
   is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
   no-op and on returning `HYC00`.
-- **Read-only/diagnostic:** `SQL_COPT_SS_SPID`, `SQL_COPT_SS_USER_DATA`.
+- **Read-only/diagnostic:** `SQL_COPT_SS_SPID`. `SQL_COPT_SS_USER_DATA` is
+  implemented (AB#52142).
   `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID
   string; see the [tracing guide](driver-guide.md#tracing).
 - **Standard leftovers:** `SQL_ATTR_METADATA_ID = SQL_TRUE` (currently `HYC00`

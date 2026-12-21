@@ -16,7 +16,6 @@ parameters:
 - name: pythonVersions
   type: object
   default:
-  - '3.10'
   - '3.11'
   - '3.12'
   - '3.13'
@@ -29,6 +28,12 @@ parameters:
   type: string
   default: ''
   displayName: 'PEP 440 version to stamp into [project].version (empty = do not stamp)'
+# ACES macOS agents have no tool cache for UsePythonVersion@0; there
+# prepare-macos-aces.sh puts a Homebrew Python venv on PATH instead. The wheel
+# is abi3-py311, so the interpreter version does not change its tag.
+- name: usePythonVersionTask
+  type: boolean
+  default: true
 
 steps:
 # Stamp the run's resolved version into [project].version before building so the
@@ -92,7 +97,18 @@ steps:
 
 # Native builds for MacOS (no Windows support)
 # Native builds for MacOS (universal2 = x86_64 + ARM64 in single binary)
-- ${{ if eq(parameters.osType, 'MacOS') }}:
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, false)) }}:
+  # ACES: prepare-macos-aces.sh put a venv first on PATH, where pip --user
+  # (and so pipx) is refused.
+  - script: |
+      set -euo pipefail
+      "${ACES_PYTHON:?ACES prep must set the Python interpreter}" -m pip install --quiet maturin
+      "$ACES_PYTHON" -m maturin --version
+      rustup target add x86_64-apple-darwin
+      rustup target add aarch64-apple-darwin
+    displayName: Install maturin and Rust targets
+
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, true)) }}:
   - script: |
       echo "Installing maturin via pipx..."
       python3 -m pip install --user pipx
@@ -109,28 +125,47 @@ steps:
     displayName: 'Use Python ${{ parameters.pythonVersions[0] }} to build abi3 wheel'
     inputs:
       versionSpec: '${{ parameters.pythonVersions[0] }}'
+      # The task defaults to x64, which an Apple silicon agent cannot run
+      # without Rosetta. universal2 callers run on Intel and keep that default.
+      ${{ if in(parameters.architecture, 'x64', 'arm64') }}:
+        architecture: '${{ parameters.architecture }}'
       addToPath: true
 
+- ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
+      set -euo pipefail
       echo "Building universal2 abi3 wheel..."
-      export PATH="$HOME/.local/bin:$PATH"
+      python_bin=python
+      maturin_cmd=(maturin)
+      if [ '${{ lower(parameters.usePythonVersionTask) }}' = true ]; then
+        export PATH="$HOME/.local/bin:$PATH"
+      else
+        python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
+        maturin_cmd=("$python_bin" -m maturin)
+      fi
       export MACOSX_DEPLOYMENT_TARGET=15.0
-      python --version
+      "$python_bin" --version
       cd mssql-py-core
-      maturin build --release --target universal2-apple-darwin --interpreter python --out $(ob_outputDirectory)/wheels
+      "${maturin_cmd[@]}" build --release --target universal2-apple-darwin --interpreter "$python_bin" --out "$(ob_outputDirectory)/wheels"
       echo "Universal2 abi3 wheel built successfully"
     displayName: 'Build universal2 abi3 wheel (MacOS)'
   
   - script: |
+      set -euo pipefail
       echo "Re-tagging macOS wheels to use single universal2 platform tag..."
-      export PATH="$HOME/.local/bin:$PATH"
-      pip install wheel
-      for whl in $(ob_outputDirectory)/wheels/*.whl; do
+      python_bin=python
+      if [ '${{ lower(parameters.usePythonVersionTask) }}' = true ]; then
+        export PATH="$HOME/.local/bin:$PATH"
+      else
+        python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
+      fi
+      "$python_bin" -m pip install wheel
+      for whl in "$(ob_outputDirectory)"/wheels/*.whl; do
         echo "Re-tagging: $(basename $whl)"
-        wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"
+        "$python_bin" -m wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"
       done
       echo "All wheels re-tagged:"
-      ls -lh $(ob_outputDirectory)/wheels
+      ls -lh "$(ob_outputDirectory)/wheels"
     displayName: 'Re-tag macOS wheels to uniform platform tag'
 
 # Container-based builds for Alpine (musl - musllinux)
