@@ -305,6 +305,18 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
+        let errors = self
+            .drain_transaction_response()
+            .await
+            .inspect_err(|error| self.retire_after_failed_drain(error))?;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::error::Error::from_sql_errors(errors))
+        }
+    }
+
+    async fn drain_transaction_response(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
         loop {
             let token = self.next_response_token(&ParserContext::None(())).await?;
@@ -324,13 +336,11 @@ impl TdsClient {
                     // Use saturating_add to prevent integer overflow from malicious/corrupted TDS responses
                     *count = count.saturating_add(done.row_count);
 
+                    // MS-TDS 2.2.7.6-2.2.7.8: DONE_MORE leaves response tokens unread.
                     if !done.has_more() {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
-                        if !collected_errors.is_empty() {
-                            return Err(crate::error::Error::from_sql_errors(collected_errors));
-                        }
+                        return Ok(collected_errors);
                     }
-                    break;
                 }
                 Tokens::Error(error_token) => {
                     info!(?error_token);
@@ -363,7 +373,5 @@ impl TdsClient {
                 }
             }
         }
-
-        Ok(())
     }
 }
