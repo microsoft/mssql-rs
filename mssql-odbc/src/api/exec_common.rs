@@ -1560,24 +1560,17 @@ pub(super) unsafe fn build_named_params_for_row(
                 // A collected table keeps a placeholder until
                 // `rebuild_deferred_params` materializes it.
                 let param = match streamed {
-                    Some((type_name, definitions)) => RpcParameter::data_at_exec_table(
-                        name.map(ParameterName::into_string),
-                        status,
-                        type_name,
-                        definitions,
-                    ),
-                    None => RpcParameter::data_at_exec(
-                        name.map(ParameterName::into_string),
-                        status,
-                        StreamedSqlType::VarBinaryMax,
-                    ),
+                    Some((type_name, definitions)) => {
+                        RpcParameter::data_at_exec_table(name, status, type_name, definitions)
+                    }
+                    None => RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax),
                 };
                 params.push(param.with_odbc_ordinal(ordinal));
             } else {
                 let rpc = unsafe {
                     // The parent binding already includes the outer bind offset.
                     crate::conversion::param_convert::build_tvp_param(
-                        name.map(ParameterName::into_string),
+                        name,
                         &tvp_binding,
                         snapshot.udt_names.as_deref(),
                         columns,
@@ -1656,11 +1649,7 @@ pub(super) unsafe fn build_named_params_for_row(
             };
             let rpc = match plan {
                 DaePlan::Stream(streamed) => {
-                    let param = RpcParameter::data_at_exec(
-                        name.map(ParameterName::into_string),
-                        status,
-                        streamed,
-                    );
+                    let param = RpcParameter::data_at_exec(name, status, streamed);
                     // The body is PLP whatever `ColumnSize` says, but the
                     // variable it lands in is declared from `ParameterType`,
                     // matching the materialized path and msodbcsql (AB#47590).
@@ -1700,11 +1689,9 @@ pub(super) unsafe fn build_named_params_for_row(
                         }
                     }
                 }
-                DaePlan::Buffer => RpcParameter::data_at_exec(
-                    name.map(ParameterName::into_string),
-                    status,
-                    StreamedSqlType::VarBinaryMax,
-                ),
+                DaePlan::Buffer => {
+                    RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax)
+                }
             };
             params.push(rpc);
             let mut dae_param = DaeParam::new(
@@ -1955,7 +1942,7 @@ pub(super) fn build_tvp_dae_params(
 /// Every execute names every bound parameter. The name stays a number until
 /// it is written, so building it allocates nothing (see [`ParameterName`]).
 pub(super) fn parameter_name(index: usize) -> ParameterName {
-    ParameterName::positional(index.saturating_add(1))
+    ParameterName::ordinal(index.saturating_add(1))
 }
 
 pub(super) fn finish_execute_with_param_warning(
@@ -2107,7 +2094,7 @@ pub(super) fn rebuild_deferred_params(
             return Err(SQL_ERROR);
         };
         match crate::conversion::param_convert::build_tvp_param_from_dae(
-            Some(name.into_string()),
+            Some(name),
             dae.udt_names.as_deref(),
             &columns,
             tvp_index,
@@ -5018,7 +5005,7 @@ mod tests {
         use mssql_tds::message::parameters::rpc_parameters::StatusFlags;
 
         RpcParameter::data_at_exec(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             StreamedSqlType::VarBinaryMax,
         )

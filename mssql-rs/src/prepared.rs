@@ -87,7 +87,7 @@ use mssql_tds::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqldatatypes::{TdsDataType, VectorBaseType};
 use mssql_tds::datatypes::sqltypes::SqlType;
-use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+use mssql_tds::message::parameters::rpc_parameters::{ParameterName, RpcParameter, StatusFlags};
 use std::sync::Arc;
 
 use crate::Client;
@@ -204,8 +204,8 @@ impl PreparedStatement {
             .map(|(index, param)| {
                 let value = encode_string_parameters(param.to_sql()?, unicode);
                 Ok(format!(
-                    "@P{} {}",
-                    index + 1,
+                    "{} {}",
+                    ParameterName::ordinal(index + 1),
                     Self::sql_declaration(&value)?
                 ))
             })

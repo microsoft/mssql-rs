@@ -391,15 +391,15 @@ mod tests {
     fn describe_entries_match_ordinal_named_parameters_by_text() {
         let mut values: Vec<RpcParameter> = (1..=12)
             .map(|ordinal| {
-                RpcParameter::new_with_name(
-                    Some(ParameterName::positional(ordinal)),
+                RpcParameter::new(
+                    Some(ParameterName::ordinal(ordinal)),
                     StatusFlags::NONE,
                     SqlType::Int(None),
                 )
             })
             .collect();
         values.push(RpcParameter::new(
-            Some("@P13".to_string()),
+            Some("@P13".into()),
             StatusFlags::NONE,
             SqlType::Int(None),
         ));

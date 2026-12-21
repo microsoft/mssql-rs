@@ -305,7 +305,7 @@ unsafe fn bound_param_to_rpc_inner(
     } else {
         value
     };
-    let parameter = RpcParameter::new_with_name(name, status, value);
+    let parameter = RpcParameter::new(name, status, value);
     let mut parameter = match type_metadata {
         Some(metadata) => parameter.with_type_metadata(metadata),
         None => parameter,
@@ -2610,7 +2610,7 @@ fn udt_type_name(names: Option<&UdtNames>) -> Result<UdtTypeName, ParamBuildErro
 /// `column_bind_offset` and `column_bind_type` describe its independent child layout.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_tvp_param(
-    name: Option<String>,
+    name: Option<ParameterName>,
     tvp: &BoundParam,
     udt_names: Option<&UdtNames>,
     columns: &[Option<BoundParam>],
@@ -2691,7 +2691,7 @@ pub(crate) unsafe fn build_tvp_param(
 }
 
 pub(crate) fn build_tvp_param_from_dae(
-    name: Option<String>,
+    name: Option<ParameterName>,
     udt_names: Option<&UdtNames>,
     columns: &[Option<BoundParam>],
     tvp_index: usize,
@@ -9245,7 +9245,7 @@ mod tests {
                 buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
             assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
             let template = unsafe {
-                buffered_dae_template(Some(ParameterName::positional(1)), &binding, None, false)
+                buffered_dae_template(Some(ParameterName::ordinal(1)), &binding, None, false)
             }
             .unwrap();
             assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
@@ -9308,10 +9308,8 @@ mod tests {
             octet_length_ptr: &raw mut indicator,
         };
         assert!(
-            unsafe {
-                buffered_dae_template(Some(ParameterName::positional(1)), &param, None, false)
-            }
-            .is_ok()
+            unsafe { buffered_dae_template(Some(ParameterName::ordinal(1)), &param, None, false) }
+                .is_ok()
         );
     }
 

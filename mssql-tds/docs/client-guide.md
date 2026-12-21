@@ -127,7 +127,7 @@ use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 // CREATE TYPE dbo.Items AS TABLE (id int, note nvarchar(max))
 async fn send_items(client: &mut TdsClient, notes: &[&str]) -> TdsResult<StreamedParamStatus> {
     let items = RpcParameter::data_at_exec_table(
-        Some("@items".to_string()),
+        Some("@items".into()),
         StatusFlags::NONE,
         TvpTypeName::new(Some("dbo".to_string()), "Items".to_string()),
         vec![

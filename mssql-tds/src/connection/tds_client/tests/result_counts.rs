@@ -287,7 +287,7 @@ async fn prepared_batch_serializes_two_rpc_commands_in_one_message() {
         Ok((
             3,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(10)),
             )],
@@ -295,7 +295,7 @@ async fn prepared_batch_serializes_two_rpc_commands_in_one_message() {
         Ok((
             7,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(20)),
             )],
@@ -356,7 +356,7 @@ async fn prepared_batch_skips_a_row_that_fails_to_build() {
         Ok((
             index,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(value)),
             )],
@@ -568,7 +568,7 @@ async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());
     let statement_id = client.register_prepared_handle_for_test(42);
     let forced = RpcParameter::new(
-        Some("@P1".to_string()),
+        Some("@P1".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(1)),
     )
@@ -588,7 +588,7 @@ async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
 
     let float16 = || {
         RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 2, VectorBaseType::Float16),
         )
@@ -1079,7 +1079,7 @@ async fn prepared_batch_deducts_send_time_from_response_budget() {
     let row = Ok((
         0,
         vec![RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         )],
@@ -1155,7 +1155,7 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// exact wire bytes they streamed.
 fn streamed_varbinary(name: &str) -> RpcParameter {
     RpcParameter::data_at_exec(
-        Some(name.to_string()),
+        Some(name.into()),
         StatusFlags::NONE,
         StreamedSqlType::VarBinaryMax,
     )
@@ -1163,7 +1163,7 @@ fn streamed_varbinary(name: &str) -> RpcParameter {
 
 fn streamed_xml(name: &str) -> RpcParameter {
     RpcParameter::data_at_exec(
-        Some(name.to_string()),
+        Some(name.into()),
         StatusFlags::NONE,
         StreamedSqlType::Xml,
     )
@@ -1174,7 +1174,7 @@ fn streamed_udt_metadata_is_validated_before_the_rpc_opens() {
     use crate::datatypes::sql_udt::UdtTypeName;
 
     let param = RpcParameter::data_at_exec(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::NONE,
         StreamedSqlType::Udt(UdtTypeName::new(None, None, "x".repeat(256))),
     );
