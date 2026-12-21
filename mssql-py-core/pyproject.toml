@@ -7,7 +7,7 @@ name = "mssql-python-rs"
 version = "0.6.0"
 description = "Rust-based native runtime (TDS core and ODBC driver) consumed by the mssql-python driver."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Microsoft Corporation" }]
 keywords = ["sqlserver", "azure-sql", "tds", "odbc", "mssql"]

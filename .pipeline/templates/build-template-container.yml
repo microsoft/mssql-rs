@@ -47,7 +47,7 @@ parameters:
   default: false
 
 - name: runRecoveryAuthTests
-  displayName: Run Python recovery authentication tests
+  displayName: Require Python recovery authentication tests
   type: boolean
   default: false
 
@@ -174,6 +174,7 @@ steps:
       -v $HOME/.cargo/git:/root/.cargo/git \
       -w /workspace \
       $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
       /workspace/.pipeline/scripts/containerized-clippy.sh
   displayName: Run Clippy
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -386,7 +387,7 @@ steps:
 
 # Coverage is not published to the ADO coverage tab from this job. The Linux
 # Rust workspace Cobertura report is published as a per-OS artifact; the
-# Coverage stage merges the Windows/Linux/macOS Rust reports with the
+# Coverage stage merges the Windows and Linux Rust reports with the
 # mssql-py-core Python report and publishes the single combined report to the
 # ADO coverage tab, because ADO does not merge coverage across stages/jobs.
 - ${{ if eq(parameters.collectRustCoverage, true) }}:
@@ -482,6 +483,7 @@ steps:
       -e TRUST_SERVER_CERTIFICATE="true" \
       -w /workspace \
       $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
       /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh
   displayName: Run Rust unit tests (mssql-py-core)
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
@@ -498,6 +500,7 @@ steps:
       -v $HOME/.cargo/git:/root/.cargo/git \
       -w /workspace \
       $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
       /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh --pool-key-only
   displayName: Run SQL-auth pool-key contracts (mssql-py-core)
   condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
@@ -530,6 +533,7 @@ steps:
     publishRunAttachments: true
 
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  # On PRs the regular Python suite already runs these tests.
   - script: |
       set -euo pipefail
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -540,15 +544,17 @@ steps:
         -v "$HOME/.cargo/git:/root/.cargo/git" \
         -w /workspace \
         $BUILD_IMAGE \
-        bash /workspace/.pipeline/scripts/run_recovery_auth_tests.sh
+        bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
+        bash -c 'source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py'
     displayName: Build extensions and verify Python recovery authentication
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
     env:
         ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
           CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
           CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
   - task: PublishTestResults@2
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish Python recovery-authentication results
     inputs:
       testResultsFormat: JUnit
@@ -577,6 +583,7 @@ steps:
       -v $PWD:/workspace \
       -v $PWD/ca.crt:/usr/local/share/ca-certificates/mssql-ca.crt:ro \
       -e SQL_PASSWORD \
+      -e REQUIRE_PYTHON_RECOVERY_AUTH \
       -e DB_HOST="sql1" \
       -e DB_USERNAME="sa" \
       -e SQL_SERVER="sql1" \
@@ -584,11 +591,14 @@ steps:
       -e TRUST_SERVER_CERTIFICATE="true" \
       -w /workspace \
       $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
       /workspace/.pipeline/scripts/containerized-python-test.sh ${{ parameters.additionalPythonTestArgs }}
   displayName: Test Python bindings (mssql-py-core)
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
+    ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+      REQUIRE_PYTHON_RECOVERY_AUTH: 'true'
 
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))

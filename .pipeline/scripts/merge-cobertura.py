@@ -7,7 +7,7 @@
 Azure DevOps does not merge coverage produced by different pipeline stages or
 jobs, so the mssql-tds Rust coverage (Windows) and the mssql-py-core coverage
 (Python tests on Linux) are combined here into one Cobertura file that the ADO
-coverage tab and the GitHub diff-cover workflow can consume.
+coverage tab and the PR coverage comment can consume.
 
 Merge semantics: line hits are unioned across inputs (a line covered by either
 report is covered in the result), keyed by (filename, line number). This is the

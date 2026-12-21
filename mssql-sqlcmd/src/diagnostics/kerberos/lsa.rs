@@ -51,6 +51,7 @@ fn logon_session() -> Option<Logon> {
     // SAFETY: the LSA returned a SECURITY_LOGON_SESSION_DATA, freed below.
     let session = unsafe { &*data };
     let (domain, user) = (text(&session.LogonDomain), text(&session.UserName));
+    let dns_domain = text(&session.DnsDomainName);
     let logon = Logon {
         kind: session.LogonType,
         package: text(&session.AuthenticationPackage),
@@ -58,6 +59,14 @@ fn logon_session() -> Option<Logon> {
             (_, true) => String::new(),
             (true, false) => user,
             (false, false) => format!(r"{domain}\{user}"),
+        },
+        domain: if dns_domain.is_empty() {
+            text(&session.Upn)
+                .rsplit_once('@')
+                .map(|(_, suffix)| suffix.to_string())
+                .unwrap_or_default()
+        } else {
+            dns_domain
         },
     };
     // SAFETY: `data` came from LsaGetLogonSessionData.
@@ -245,6 +254,8 @@ fn text(string: &LSA_UNICODE_STRING) -> String {
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::Security::{SECURITY_IMPERSONATION_LEVEL, TokenImpersonationLevel};
+
     use super::*;
 
     fn string(units: &mut [u16]) -> LSA_UNICODE_STRING {
@@ -368,5 +379,88 @@ mod tests {
         );
         let as_process = std::thread::spawn(logon_id).join().unwrap();
         assert!(!anonymous(as_process));
+    }
+
+    /// The level at which this thread impersonates its token.
+    fn impersonation_level() -> SECURITY_IMPERSONATION_LEVEL {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the current thread's pseudo-handle; `token` receives a
+        // handle, closed below. Opened as the process: a thread that only
+        // identifies as its token cannot open objects with it.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+        assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+        let mut level: SECURITY_IMPERSONATION_LEVEL = 0;
+        let mut length = 0u32;
+        // SAFETY: `level` is as large as the size given.
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenImpersonationLevel,
+                (&raw mut level).cast(),
+                size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                &mut length,
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        // SAFETY: the handle OpenThreadToken gave.
+        unsafe { CloseHandle(token) };
+        assert_ne!(read, 0, "{error}");
+        level
+    }
+
+    /// A network-only logon session (`runas /netonly`) for another domain's
+    /// account, as Windows starts it: no ticket yet, and Windows reports
+    /// the account that started it, not the one its credentials are, so the
+    /// realm whose forest the SPN lookup would search is not known. No
+    /// domain is needed: Windows checks such credentials only on use.
+    /// Skipped where the test may only identify as that logon (a caller
+    /// without `SeImpersonatePrivilege`, on some machines): the LSA then reads
+    /// no session for it. `runas /netonly` itself starts the process with
+    /// that logon, without impersonating.
+    #[test]
+    fn a_fresh_network_only_session_has_no_realm_to_search() {
+        use windows_sys::Win32::Security::{
+            ImpersonateLoggedOnUser, LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50,
+            LogonUserW, RevertToSelf, SecurityImpersonation,
+        };
+
+        use super::super::credentials::NEW_CREDENTIALS_LOGON;
+
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (user, domain, password) = (wide("bob"), wide("FABRIKAM.COM"), wide("not-checked"));
+        let mut token: HANDLE = null_mut();
+        // SAFETY: NUL-terminated strings; `token` receives a handle, closed
+        // below.
+        let logged_on = unsafe {
+            LogonUserW(
+                user.as_ptr(),
+                domain.as_ptr(),
+                password.as_ptr(),
+                LOGON32_LOGON_NEW_CREDENTIALS,
+                LOGON32_PROVIDER_WINNT50,
+                &mut token,
+            )
+        };
+        assert_ne!(logged_on, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a token LogonUserW gave; this thread reverts below.
+        assert_ne!(unsafe { ImpersonateLoggedOnUser(token) }, 0);
+        let credentials = (impersonation_level() >= SecurityImpersonation)
+            .then(|| read(Some("MSSQLSvc/sql.fabrikam.com:1433".to_string())));
+        // SAFETY: this thread impersonates, and the handle is LogonUserW's.
+        unsafe {
+            RevertToSelf();
+            CloseHandle(token);
+        }
+        let Some(credentials) = credentials else {
+            eprintln!("skipped: impersonating the logon needs SeImpersonatePrivilege here");
+            return;
+        };
+        let Store::LogonSession(Some(logon)) = &credentials.store else {
+            panic!("{credentials:#?}");
+        };
+        assert_eq!(logon.kind, NEW_CREDENTIALS_LOGON);
+        assert!(credentials.principal.is_none(), "{credentials:#?}");
+        assert_eq!(credentials.bindable_realm(), None);
+        assert!(credentials.realm_unknown());
     }
 }

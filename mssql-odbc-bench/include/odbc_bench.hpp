@@ -89,6 +89,10 @@ enum class TableShape {
     /// `sql_variant` columns, which require the zero-length `SQL_C_BINARY` probe
     /// plus `SQLColAttribute(SQL_CA_SS_VARIANT_TYPE)` before any value is read.
     sql_variant,
+    /// `NVARCHAR(MAX)` and `VARBINARY(MAX)` bound into buffers that hold the
+    /// longest value. Most values are a few KB and a few span packets, so this
+    /// measures bound PLP delivery, not truncation.
+    bound_lob,
 };
 
 /// How a workload consumes its result set.
@@ -141,10 +145,10 @@ struct WorkloadSpec {
 };
 
 /// Number of distinct tables the admin executable creates.
-inline constexpr std::size_t kTableCount = 8;
+inline constexpr std::size_t kTableCount = 9;
 
 /// Number of measured workloads in the catalog.
-inline constexpr std::size_t kWorkloadCount = 13;
+inline constexpr std::size_t kWorkloadCount = 14;
 
 /// Return the fixed table catalog used by setup, cleanup, and validation.
 const std::array<TableSpec, kTableCount>& tables();

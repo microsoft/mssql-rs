@@ -1,22 +1,60 @@
-# Template for running mssql-python tests on macOS
-# Builds mssql-py-core + ddbc_bindings while SQL Server starts via Colima
-# (no TLS certs), then runs pytest with TrustServerCertificate=yes.
+# Template for building mssql-python on macOS and, on CI, running its tests.
+# Builds mssql-py-core + ddbc_bindings, installs them and verifies the runtime.
+#
+# remoteSql: true runs on an ACES agent and then runs pytest against the
+# sql-host-template instance `macos_py` over the P2S VPN (see
+# macos-vpn-template.yml); the job must map SQL_CREDENTIAL_GENERATION and a
+# vpn-signer-template for `py_macos` must run in the same stage.
+# remoteSql: false is the PR path on a hosted agent: build and verify only.
+# CI runs the suite on ACES.
+
+parameters:
+- name: remoteSql
+  type: boolean
+  default: false
+# Interpreter architecture for the hosted path; must match the job's vmImage.
+- name: pythonArchitecture
+  type: string
+  default: x64
+  values:
+  - x64
+  - arm64
 
 steps:
-- script: bash .pipeline/scripts/configure-macos-dns.sh
-  displayName: 'Configure macOS fallback DNS'
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-aces-prep-template.yml
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: request
+      clientId: py_macos
+      sentinelName: py_macos
+  # The hosted image ships rustup; ACES does not.
+  - template: install-dependencies.yml
+    parameters:
+      osType: MacOS
+      enableJsDeps: false
+- ${{ else }}:
+  - script: bash .pipeline/scripts/configure-macos-dns.sh
+    displayName: 'Configure macOS fallback DNS'
 
-# Start infrastructure before the native builds; join before running tests.
-- template: sql-setup-template.yml
-  parameters:
-    buildTarget: MacOS
+  # ── 1. Python & Cargo setup ────────────────────────────────────────────────
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.13'
+      architecture: ${{ parameters.pythonArchitecture }}
+      addToPath: true
+    displayName: 'Use Python 3.13 on macOS'
 
-# ── 1. Python & Cargo setup ──────────────────────────────────────────────────
-- task: UsePythonVersion@0
-  inputs:
-    versionSpec: '3.13'
-    addToPath: true
-  displayName: 'Use Python 3.13 on macOS'
+  # Intel images ship unixODBC; Apple silicon images do not, and ddbc_bindings
+  # needs its headers. ACES gets it from prepare-macos-aces.sh.
+  - script: bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
+    displayName: 'Install unixODBC'
+
+  # On the Apple silicon image rustup's lazy install of the pinned channel came
+  # up without rustc and maturin failed (build 201755). ACES does this in
+  # install-dependencies.yml.
+  - script: bash .pipeline/scripts/ensure-rust-toolchain.sh "$PWD"
+    displayName: 'Ensure pinned Rust toolchain'
 
 - template: cargo-authenticate-template.yml
   parameters:
@@ -37,36 +75,41 @@ steps:
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-10.15}"
 
     MSSQL_PYTHON_DIR="$(Build.SourcesDirectory)/../mssql-python"
-
-    python -m pip install --upgrade pip
-    python -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
-    python -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
+    "$MSSQL_PYTHON_BIN" -m pip install --upgrade pip
+    "$MSSQL_PYTHON_BIN" -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
+    "$MSSQL_PYTHON_BIN" -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
 
     # Build ddbc_bindings (C++ pybind11 .so)
     echo "=== Building ddbc_bindings ==="
     cd "$MSSQL_PYTHON_DIR/mssql_python/pybind"
     chmod +x build.sh
-    ./build.sh
+    native_path="$PATH"
+    if [[ "$MSSQL_PYTHON_BIN" == /* ]]; then
+      # The upstream shell and CMake scripts both invoke python by name.
+      native_path="${MSSQL_PYTHON_BIN%/*}:$native_path"
+    fi
+    PATH="$native_path" ./build.sh
 
     # Build and install the local Rust wheel before upstream package setup.
     echo "=== Building mssql-py-core ==="
     cd "$(Build.SourcesDirectory)/mssql-py-core"
     rm -rf dist/
-    maturin build --release -o dist/
+    "$MSSQL_PYTHON_BIN" -m maturin build --release -o dist/
 
     WHEEL_FILE=$(ls dist/*.whl | head -1)
     echo "Installing mssql-py-core wheel: $WHEEL_FILE"
-    python -m pip install "$WHEEL_FILE"
+    "$MSSQL_PYTHON_BIN" -m pip install "$WHEEL_FILE"
 
     echo "=== Verifying mssql_py_core is importable ==="
-    python -c "import mssql_py_core; print('mssql_py_core OK')"
+    "$MSSQL_PYTHON_BIN" -c "import mssql_py_core; print('mssql_py_core OK')"
 
     # Package the ODBC dylibs prepared by build.sh from the same checkout.
     cd "$MSSQL_PYTHON_DIR"
     rm -rf odbc-dist/
-    python setup_odbc.py bdist_wheel --dist-dir odbc-dist
+    "$MSSQL_PYTHON_BIN" setup_odbc.py bdist_wheel --dist-dir odbc-dist
   displayName: 'Build ddbc_bindings and mssql-py-core'
   env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
     CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
     CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
@@ -79,19 +122,23 @@ steps:
       echo "##[error]Expected exactly one mssql-python-odbc wheel, found ${#ODBC_WHEELS[@]}"
       exit 1
     fi
-    python -m pip install --no-deps "${ODBC_WHEELS[0]}"
+    "$MSSQL_PYTHON_BIN" -m pip install --no-deps "${ODBC_WHEELS[0]}"
 
     # PR/local runs use the pinned SHA; non-PR runs follow upstream main.
     # Preserve both job-owned native wheels instead of resolving release pins.
-    python -m pip install --no-deps -e "$MSSQL_PYTHON_DIR"
+    "$MSSQL_PYTHON_BIN" -m pip install --no-deps -e "$MSSQL_PYTHON_DIR"
   displayName: 'Install mssql-python packages'
+  env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
 
 - script: |
     set -euo pipefail
     echo "##vso[task.setvariable variable=mssqlPythonReady]false"
-    python -m pytest .pipeline/scripts/verify-mssql-python.py -v -s \
+    "$MSSQL_PYTHON_BIN" -m pytest .pipeline/scripts/verify-mssql-python.py -v -s \
       --junitxml="$(Build.SourcesDirectory)/mssql-python-macos-setup-results.xml"
   displayName: 'Verify installed mssql-python runtime'
+  env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
 
 - task: PublishTestResults@2
   condition: succeededOrFailed()
@@ -102,53 +149,67 @@ steps:
     failTaskOnFailedTests: false
     failTaskOnMissingResultsFile: true
 
-# Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
-- script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
-  displayName: 'Wait for Colima and SQL Server'
-  condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
-  timeoutInMinutes: 60
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: connect
+      connectCondition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
+      clientId: py_macos
+      sqlInstanceId: macos_py
+      sentinelName: py_macos
 
-# ── 6. Run tests ─────────────────────────────────────────────────────────────
-- script: |
-    set -euo pipefail
-    rc=0
-    pytest $(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/ -v --tb=short --junitxml=$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml || rc=$?
-    if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
-      echo "##vso[task.logissue type=warning]mssql-python macOS tests did not fully pass"
-      echo "##vso[task.complete result=SucceededWithIssues;]"
-      exit 0
-    fi
-    exit "$rc"
-  displayName: 'Run mssql-python tests'
-  condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
-  env:
-    SQL_PASSWORD: $(SQL_PASSWORD)
-    DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
-    DB_HOST: '127.0.0.1'
-    DB_USERNAME: 'sa'
-    SQL_SERVER: '127.0.0.1'
-    SQL_DATABASE: 'master'
-    TRUST_SERVER_CERTIFICATE: 'true'
+  # ── 6. Run tests ───────────────────────────────────────────────────────────
+  - script: |
+      set -euo pipefail
+      if [ -n "${REMOTE_SQL_HOST:-}" ]; then
+        # Exported here rather than through env: because DB_HOST is also a
+        # pipeline variable (bare IP from poll-for-endpoint.sh); build 200119
+        # ran the tests against that bare IP on port 1433 despite the override.
+        export DB_HOST="${REMOTE_SQL_HOST},${REMOTE_SQL_PORT}"
+        export SQL_SERVER="${DB_HOST}"
+        export DB_CONNECTION_STRING="Server=tcp:${DB_HOST};Database=master;Uid=sa;Pwd=${SQL_PASSWORD};TrustServerCertificate=yes"
+      fi
+      echo "Tests target DB_HOST=${DB_HOST:-} SQL_SERVER=${SQL_SERVER:-}"
+      rc=0
+      "$MSSQL_PYTHON_BIN" -m pytest "$(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/" \
+        -v --tb=short --junitxml="$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml" || rc=$?
+      if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
+        echo "##vso[task.logissue type=warning]mssql-python macOS tests did not fully pass"
+        echo "##vso[task.complete result=SucceededWithIssues;]"
+        exit 0
+      fi
+      exit "$rc"
+    displayName: 'Run mssql-python tests'
+    condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
+    env:
+      MSSQL_PYTHON_BIN: $(ACES_PYTHON)
+      SQL_PASSWORD: $(SQL_PASSWORD)
+      # The tests build Server=<DB_HOST> with no port, so the script carries
+      # the port in the host.
+      REMOTE_SQL_HOST: $(DB_HOST)
+      REMOTE_SQL_PORT: $(DB_PORT)
+      DB_USERNAME: 'sa'
+      SQL_DATABASE: 'master'
+      TRUST_SERVER_CERTIFICATE: 'true'
 
-- task: PublishTestResults@2
-  condition: and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))
-  displayName: Publish mssql-python macOS test results
-  inputs:
-    testResultsFiles: '**/pytest-mssql-python-macos-results.xml'
-    testRunTitle: 'mssql-python macOS tests'
-    failTaskOnFailedTests: false
-    failTaskOnMissingResultsFile: true
+  - task: PublishTestResults@2
+    condition: and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))
+    displayName: Publish mssql-python macOS test results
+    inputs:
+      testResultsFiles: '**/pytest-mssql-python-macos-results.xml'
+      testRunTitle: 'mssql-python macOS tests'
+      failTaskOnFailedTests: false
+      failTaskOnMissingResultsFile: true
 
-- script: |
-    set -euo pipefail
-    bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/macos-sql"
-    export PATH="$TOOLCHAIN_DIR/bin:$PATH"
-    docker rm --force sqlserver || true
-  displayName: Cleanup SQL Server
-  condition: and(always(), eq(variables['macosSqlStarted'], 'true'))
-  env:
-    TOOLCHAIN_DIR: '$(Agent.TempDirectory)/docker-toolchain'
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: teardown
+      clientId: py_macos
+      sentinelName: py_macos
 
 - script: rm -rf $(Build.SourcesDirectory)/../mssql-python || true
   displayName: Cleanup
   condition: always()
+
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-aces-cleanup-template.yml

@@ -2,9 +2,9 @@
 set -e
 
 # SANDBOX / TEST-ONLY build script.
-# Builds a single abi3 (Python >= 3.9) wheel for the mssql-mock-tds-py crate
+# Builds a single abi3 (Python >= 3.11) wheel for the mssql-mock-tds-py crate
 # inside a manylinux container. Unlike scripts/build-python-wheels-in-container.sh
-# (mssql-py-core), there is NO per-Python-version loop: pyo3's abi3-py39 feature
+# (mssql-py-core), there is NO per-Python-version loop: pyo3's abi3-py311 feature
 # produces one forward-compatible wheel per (OS, arch).
 #
 # NOTE: the produced distribution is named "mssql-mock-tds" (pyproject [project].name
