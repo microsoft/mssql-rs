@@ -520,12 +520,14 @@ behave normally but may emit no trace events. This includes calls from
 where `exit` destroys the calling thread's thread-locals first. A trace can
 therefore end before the application's final `SQLFreeHandle` calls.
 
-Freeing a statement there whose result has not been fully read returns
-`SQL_ERROR`, with or without tracing. Draining the rest of the result needs the
-driver's async runtime, whose per-thread context is already destroyed, and the
-runtime prints a panic message to stderr. Nothing aborts, and `SQLDisconnect`
-and the DBC and ENV frees that follow succeed. Close or fully read cursors
-before exit to avoid it. AB#52257 tracks making this free succeed.
+Freeing a statement there returns `SQL_ERROR`, with or without tracing, when
+the free must talk to the server: its result has not been fully read, or it was
+prepared and executed, so the free releases the server's prepared statement.
+That needs the driver's async runtime, whose per-thread context is already
+destroyed, and the runtime prints a panic message to stderr. Nothing aborts,
+and `SQLDisconnect` and the DBC and ENV frees that follow succeed. Free
+statement handles before exit to avoid it; closing the cursor is not enough for
+a prepared statement. AB#52257 tracks making this free succeed.
 
 ### Correlation
 

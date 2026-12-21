@@ -593,8 +593,10 @@ on; these guarantees were verified against msodbcsql's behavior.
   `atexit` handler with each trace sink and each host cleanup order (every
   handle closed early; the connection and open cursor left for the handler;
   the handler freeing them child-first, statement then connection then
-  environment, including a result not yet fully read so the free must enter
-  the async runtime), including a thread whose first driver call is that one; a
+  environment, including each state whose free needs a server round trip
+  through the async runtime: a result not yet fully read, and an executed
+  prepared statement with its cursor closed), including a thread whose first
+  driver call is that one; a
   thread-local destructor that calls the driver during thread teardown; a
   pthread-key destructor that runs after std's cleanup key, on a thread that
   never traced; a span held in a thread-local registered at each position

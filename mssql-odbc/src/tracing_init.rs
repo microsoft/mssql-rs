@@ -2543,8 +2543,10 @@ mod tests {
     /// would; in `stmt` mode the handler also frees that statement itself,
     /// first, as a host releasing its handles child-first would. `inflight`
     /// does the same with only the first of three rows fetched, so the free
-    /// must drain the rest through the async runtime; its `SQL_ERROR` on glibc
-    /// and macOS is a tracked gap (AB#52257). In `worker`
+    /// must drain the rest through the async runtime; `prepared` leaves a
+    /// prepared statement with its cursor closed, so the free must send
+    /// `sp_unprepare` through it. Both return `SQL_ERROR` on glibc and macOS,
+    /// a tracked gap (AB#52257). In `worker`
     /// mode another thread does all of that work, so the late free is the
     /// exiting thread's first driver call; std's thread handle on the exiting
     /// thread, which other code has used, is destroyed by then.
@@ -2564,7 +2566,7 @@ mod tests {
     }
 
     /// Leaves the ENV for the exit handler, plus the DBC in `open` mode and
-    /// the DBC and its open-cursor STMT in `stmt` and `inflight` modes.
+    /// the DBC and its STMT in `stmt`, `inflight` and `prepared` modes.
     #[cfg(unix)]
     fn connect_and_query(mode: &str) {
         use crate::api::odbc_types::{
@@ -2573,8 +2575,8 @@ mod tests {
             SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
         };
         use crate::api::{
-            SQLAllocHandle, SQLDisconnect, SQLDriverConnectW, SQLExecDirectW, SQLFetch,
-            SQLFreeHandle, SQLGetData, SQLSetEnvAttr,
+            SQLAllocHandle, SQLCloseCursor, SQLDisconnect, SQLDriverConnectW, SQLExecDirectW,
+            SQLExecute, SQLFetch, SQLFreeHandle, SQLGetData, SQLPrepareW, SQLSetEnvAttr,
         };
 
         let server_runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2644,10 +2646,18 @@ mod tests {
             );
             assert!(matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{rc}");
             assert_eq!(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &mut stmt), SQL_SUCCESS);
-            assert_eq!(
-                SQLExecDirectW(stmt, query.as_ptr(), SQL_NTS.into()),
-                SQL_SUCCESS
-            );
+            if mode == "prepared" {
+                assert_eq!(
+                    SQLPrepareW(stmt, query.as_ptr(), SQL_NTS.into()),
+                    SQL_SUCCESS
+                );
+                assert_eq!(SQLExecute(stmt), SQL_SUCCESS);
+            } else {
+                assert_eq!(
+                    SQLExecDirectW(stmt, query.as_ptr(), SQL_NTS.into()),
+                    SQL_SUCCESS
+                );
+            }
             assert_eq!(SQLFetch(stmt), SQL_SUCCESS);
             assert_eq!(
                 SQLGetData(
@@ -2665,7 +2675,10 @@ mod tests {
                 assert_eq!(SQLDisconnect(dbc), SQL_SUCCESS);
                 assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc), SQL_SUCCESS);
             } else {
-                if matches!(mode, "stmt" | "inflight") {
+                if mode == "prepared" {
+                    assert_eq!(SQLCloseCursor(stmt), SQL_SUCCESS);
+                }
+                if matches!(mode, "stmt" | "inflight" | "prepared") {
                     EXIT_STMT.store(stmt, Ordering::SeqCst);
                 }
                 EXIT_DBC.store(dbc, Ordering::SeqCst);
@@ -2687,7 +2700,12 @@ mod tests {
             exit_with_env_freed_by_atexit_handler(mode.to_str().unwrap());
         }
 
-        for mode in ["closed", "open", "stmt", "inflight", "worker"] {
+        for mode in ["closed", "open", "stmt", "inflight", "prepared", "worker"] {
+            let executed = if mode == "prepared" {
+                "SQLExecute called"
+            } else {
+                "SQLExecDirectW called"
+            };
             let dir = test_directory(&format!("exit-free-{mode}"));
             for sink in ["off", "stderr", "file"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2720,11 +2738,12 @@ mod tests {
                     all(target_os = "linux", target_env = "gnu"),
                     target_os = "macos"
                 ));
-                // Draining a still-open result needs Tokio, whose context
-                // thread-local is gone by then: `Handle::enter` panics and the
-                // free reports SQL_ERROR, with or without tracing. Nothing
-                // aborts, and the frees after it still succeed.
-                let drain_fails = mode == "inflight" && tls_destroyed;
+                // Draining a still-open result, or releasing a prepared plan,
+                // needs Tokio, whose context thread-local is gone by then:
+                // `Handle::enter` panics and the free reports SQL_ERROR, with or
+                // without tracing. Nothing aborts, and the frees after it still
+                // succeed.
+                let drain_fails = matches!(mode, "inflight" | "prepared") && tls_destroyed;
                 assert_eq!(
                     stderr.matches("panicked").count(),
                     usize::from(drain_fails),
@@ -2746,12 +2765,12 @@ mod tests {
                 );
                 assert_eq!(
                     stdout.contains("exit handler: SQLDisconnect=0 SQLFreeHandle(DBC)=0"),
-                    matches!(mode, "open" | "stmt" | "inflight"),
+                    matches!(mode, "open" | "stmt" | "inflight" | "prepared"),
                     "{leg}: {stdout}"
                 );
                 let stmt_free = match mode {
-                    "inflight" if drain_fails => "-1",
-                    "stmt" | "inflight" => "0",
+                    "inflight" | "prepared" if drain_fails => "-1",
+                    "stmt" | "inflight" | "prepared" => "0",
                     _ => "none",
                 };
                 assert_eq!(
@@ -2763,14 +2782,14 @@ mod tests {
                     "{leg}: {stdout}"
                 );
                 if sink == "stderr" {
-                    assert!(stderr.contains("SQLExecDirectW called"), "{leg}: {stderr}");
+                    assert!(stderr.contains(executed), "{leg}: {stderr}");
                 }
             }
             let trace = std::fs::read_dir(&dir)
                 .unwrap()
                 .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
                 .collect::<String>();
-            assert!(trace.contains("SQLExecDirectW called"), "{mode}: {trace}");
+            assert!(trace.contains(executed), "{mode}: {trace}");
             remove_dir_all(dir).unwrap();
         }
     }
