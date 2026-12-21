@@ -184,7 +184,7 @@ impl Drop for ConnectionRuntime {
 
 /// Builds the runtime a DBC owns. `current_thread` lets the thread inside
 /// `block_on` drive the reactor itself, so a round trip that has to wait
-/// costs one wakeup instead of a worker hop (ADO 50014 prototype).
+/// costs one wakeup instead of a worker hop (ADO 50014).
 pub(crate) fn new_connection_runtime(reaper: Weak<RuntimeReaper>) -> io::Result<ConnectionRuntime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

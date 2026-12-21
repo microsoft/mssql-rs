@@ -33,6 +33,22 @@ To answer it we need to understand, in order (click to jump):
 
 ## TL;DR - the decision
 
+> **Each ODBC connection (DBC) owns a `current_thread` runtime**
+> (`ConnectionRuntime`, `handles/runtime.rs`; [#939](https://github.com/microsoft/mssql-rs/pull/939), ADO 50014).
+>
+> - The calling thread drives the socket inside `block_on`, as msodbcsql does,
+>   so a round trip costs one wakeup instead of a worker hop.
+> - Reactor affinity holds: a connection is pinned to its DBC's runtime, which
+>   any thread can drive.
+> - It gives up the background-progress async design below, which the driver
+>   does not implement: `SQL_ATTR_ASYNC_ENABLE` is only stored, and no function
+>   returns `SQL_STILL_EXECUTING`. Revisit this choice if that design is built.
+> - Costs: a reactor per connection (extra file descriptors on Linux) and a
+>   reaper thread per freed connection.
+
+**Original decision, superseded by the above.** Kept for its reasoning, which
+still applies if async ODBC is implemented:
+
 > **Use a single `multi_thread` Tokio runtime per ODBC environment (ENV), with a
 > small fixed `worker_threads` count (start at 1, tune to 2–4). Share it with all
 > child connections and statements via `Arc<Runtime>`.**
@@ -53,17 +69,6 @@ To answer it we need to understand, in order (click to jump):
 >   pick a value up front.
 >
 > The rest of this document is the *why* behind that one box.
->
-> **Prototype ([#939](https://github.com/microsoft/mssql-rs/pull/939), ADO
-> 50014):** each DBC owns a `current_thread` runtime instead
-> (`ConnectionRuntime`, `handles/runtime.rs`). The calling thread drives the
-> socket inside `block_on`, as msodbcsql does, so a round trip costs one wakeup
-> instead of a worker hop. It gives up the background-progress async design,
-> which the driver does not implement: `SQL_ATTR_ASYNC_ENABLE` is only stored,
-> and no function returns `SQL_STILL_EXECUTING`. Reactor affinity still holds,
-> because a connection is pinned to its DBC's runtime, which any thread can
-> drive. Costs: a reactor per connection (extra file descriptors on Linux) and a
-> reaper thread per freed connection.
 
 ## Key terms
 
@@ -410,7 +415,7 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
   (AB#47509) and merely signalling them still deadlocks on the scheduler locks
   they died holding (AB#47510). So `ConnectionRuntime` (`handles/runtime.rs`)
   joins while `RtlDllShutdownInProgress` reports the process is alive, and
-  leaks the runtime outright once it does not. The per-DBC prototype keeps that
+  leaks the runtime outright once it does not. The per-DBC runtime keeps that
   guarantee by retiring each connection's runtime to its ENV, whose free joins
   them all.
 - **Per-thread `current_thread`** is attractive for a *sync-only* driver because
@@ -436,7 +441,7 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
   viable *only* for a sync-only driver where every connection stays on its
   creating thread — not a general answer.
 
-  > Contrast with **per-ENV** (the recommendation): there is a *single* runtime
+  > Contrast with **per-ENV** (the original recommendation): there is a *single* runtime
   > shared by all threads, so every connection is pinned to that one runtime
   > and can be driven from any app thread — reactor affinity is satisfied for
   > free. The per-thread model loses this precisely because it has many runtimes.
@@ -447,6 +452,9 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
 ---
 
 ## 8. Conclusion & recommendation
+
+> Superseded by the per-DBC `current_thread` decision in the [TL;DR](#tldr---the-decision);
+> this section records the original per-ENV reasoning.
 
 ### Decision drivers
 
