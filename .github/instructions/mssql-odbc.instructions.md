@@ -756,6 +756,13 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
+  scope each call enters) runs on every API call, so anything added there,
+  including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.
+  Before and after the change, time a trivial entry point such as
+  `SQLGetEnvAttr` through a directly loaded release DLL, with tracing off and
+  with tracing on at the default level, and state both deltas in the PR. The
+  perf-lab pipelines run with tracing off, so they cannot show the traced cost.
 - Treat these as data-path contracts. Preserve them when changing the owning
   path, or update this section and its tests or parity entry in the same change:
   - `SQLExecDirect`, `SQLExecute`, and `SQLMoreResults` wait for the first row,
