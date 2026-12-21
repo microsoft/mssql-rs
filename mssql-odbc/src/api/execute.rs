@@ -5229,6 +5229,47 @@ mod tests {
             Some(1),
             "a rejected execute keeps the ended batch's description"
         );
+        drop(state);
+
+        // An admitted execute that the server fails keeps it too: msodbcsql
+        // 18.07.0001 still answers SQLNumResultCols from the prepared row set
+        // after a re-execute fails with 42000.
+        use crate::api::more_results::sql_more_results;
+        use crate::api::num_result_cols::sql_num_result_cols;
+        use crate::api::odbc_types::SQL_NO_DATA;
+        use crate::api::prepare::sql_prepare_w;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_no_more, int_columns, sql_error, tds_client_from_tokens,
+        };
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let sql: Vec<u16> = "SELECT 1 AS a, 2 AS b".encode_utf16().collect();
+        assert_eq!(
+            unsafe { sql_prepare_w(h.stmt, sql.as_ptr(), sql.len() as SqlInteger) },
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+        let put = |tokens| {
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(tokens))
+        };
+        put(vec![col_metadata(int_columns(2)), done_no_more()]);
+        assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        put(vec![sql_error(50000, 16, "boom"), done_no_more()]);
+        assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_ERROR);
+        let mut columns = -1;
+        assert_eq!(
+            unsafe { sql_num_result_cols(h.stmt, &mut columns) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            columns, 2,
+            "an admitted, failed execute keeps the description"
+        );
     }
 
     #[test]
