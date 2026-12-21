@@ -262,7 +262,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `send()` / tail-read, and typed cancellation entry point with same-frame and separate-queued
   trailing payload frames (plus peer-termination and zero-byte-frame controls), assert rejection
   and known-dead marking with zero subsequent request bytes written and without retiring a healthy
-  shared connection, and falsify every exit-path guard and inbound buffer-tier check independently.
+  shared connection, and falsify every exit-path guard, every individual disjunct of a multi-clause
+  guard, and each inbound buffer-tier check independently. Never `||` a catch-all state check (such
+  as `Close`) into a specific `ProtocolError` branch where it can mislabel a clean transport close
+  or peer EOF as a server protocol violation; test peer EOF immediately after acknowledgement to
+  confirm it does not fabricate a `ProtocolError`.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

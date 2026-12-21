@@ -4377,9 +4377,12 @@ async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
     }
 
     // Controls: clean peer `FIN` after `DONE(ATTN)` and 0-byte `DATA` frame
-    // after `DONE(ATTN)` both still acknowledge and publish `attention_settlement`.
-    for control in ["clean_fin", "zero_byte_data"] {
+    // Controls: clean peer `FIN`, 0-byte `DATA` frame, and peer socket EOF
+    // right after `DONE(ATTN)` all acknowledge and publish `attention_settlement`
+    // rather than fabricating a `ProtocolError` for missing trailing data.
+    for control in ["clean_fin", "zero_byte_data", "peer_eof_after_ack"] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
         transport
             .send(&tabular_packet(b"request", true))
             .await
@@ -4390,13 +4393,26 @@ async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
             assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET);
             let ack = tabular_packet(&done_token(0x0020), true);
             let mut wire = encode_frame(SmpHeader::data(0, ack.len(), 1, 4).unwrap(), &ack);
-            if control == "clean_fin" {
-                wire.extend(encode_frame(SmpHeader::fin(0, 1, 4), &[]));
-            } else {
-                wire.extend(encode_frame(SmpHeader::data(0, 0, 2, 4).unwrap(), &[]));
+            match control {
+                "clean_fin" => {
+                    wire.extend(encode_frame(SmpHeader::fin(0, 1, 4), &[]));
+                    server.write_all(&wire).await.unwrap();
+                    Some(server)
+                }
+                "zero_byte_data" => {
+                    wire.extend(encode_frame(SmpHeader::data(0, 0, 2, 4).unwrap(), &[]));
+                    server.write_all(&wire).await.unwrap();
+                    Some(server)
+                }
+                _ => {
+                    // Close the physical stream right after `DONE(ATTN)` so the
+                    // SMP driver observes EOF and marks the multiplexer dead
+                    // before `wait_for_attention_ack` finishes.
+                    server.write_all(&wire).await.unwrap();
+                    drop(server);
+                    None
+                }
             }
-            server.write_all(&wire).await.unwrap();
-            server
         });
         assert!(
             TdsTransport::send_attention_with_timeout(
@@ -4406,23 +4422,36 @@ async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
             )
             .await
             .unwrap(),
-            "{control}: must acknowledge"
+            "{control}: must acknowledge without fabricating ProtocolError"
         );
         let _server = peer.await.unwrap();
-        assert!(
-            !TdsTransport::connection_known_dead(&transport),
-            "{control}"
-        );
         assert!(transport.has_unapplied_attention_settlement(), "{control}");
         let _ = transport.take_attention_settlement().unwrap();
-        assert_eq!(
-            transport.smp_settlement(),
-            if control == "clean_fin" {
-                SmpSettlement::Ended
-            } else {
-                SmpSettlement::Clean
-            },
-            "{control}"
-        );
+        if control == "peer_eof_after_ack" {
+            assert!(mux.is_dead(), "{control}: driver must have observed EOF");
+            assert!(
+                TdsTransport::connection_known_dead(&transport),
+                "{control}: shared multiplexer EOF surfaces via connection_known_dead"
+            );
+            assert_eq!(
+                transport.smp_settlement(),
+                SmpSettlement::Close,
+                "{control}"
+            );
+        } else {
+            assert!(
+                !TdsTransport::connection_known_dead(&transport),
+                "{control}"
+            );
+            assert_eq!(
+                transport.smp_settlement(),
+                if control == "clean_fin" {
+                    SmpSettlement::Ended
+                } else {
+                    SmpSettlement::Clean
+                },
+                "{control}"
+            );
+        }
     }
 }

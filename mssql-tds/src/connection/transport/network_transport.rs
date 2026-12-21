@@ -3643,12 +3643,11 @@ impl NetworkTransport {
                     }
                     self.note_attention_acknowledged();
                     // Reject any trailing bytes in the current packet or any
-                    // of the three SMP unframed inbound layers (and any `Close`
-                    // state) before publishing success so stale bytes cannot
-                    // survive `reset_reader()` and contaminate the next reply.
+                    // of the three SMP unframed inbound layers before
+                    // publishing success so stale bytes cannot survive
+                    // `reset_reader()` and contaminate the next reply.
                     if self.tds_read_buffer.get_remaining_byte_count() > 0
                         || self.has_unframed_smp_bytes()
-                        || self.smp_settlement() == SmpSettlement::Close
                     {
                         self.set_known_dead();
                         return Err(crate::error::Error::ProtocolError(
