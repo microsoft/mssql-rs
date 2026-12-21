@@ -570,32 +570,58 @@ mod tests {
         );
     }
 
-    /// Answers every HTTP/1.1 request on a connection with `200 ok`, keeping
-    /// the connection open, so a pooling client would reuse it.
-    async fn serve_keep_alive(listener: tokio::net::TcpListener) {
+    /// Serves `body` with `200 OK` to every HTTP/1.1 request on a connection,
+    /// keeping the connection open, so a pooling client would reuse it.
+    fn serve_keep_alive(
+        listener: std::net::TcpListener,
+        body: &'static str,
+    ) -> tokio::runtime::Runtime {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut pending = Vec::new();
-                let mut chunk = [0u8; 1024];
-                loop {
-                    let Ok(read) = socket.read(&mut chunk).await else {
-                        return;
-                    };
-                    if read == 0 {
-                        return;
-                    }
-                    pending.extend_from_slice(&chunk[..read]);
-                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
-                        pending.drain(..end + 4);
-                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-                        if socket.write_all(reply).await.is_err() {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        server.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
                             return;
                         }
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            if socket.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+        });
+        server
+    }
+
+    fn connection_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime")
     }
 
     /// A cached credential is used from whichever runtime the next login runs
@@ -605,16 +631,9 @@ mod tests {
     /// it, so a second runtime reusing it stalls while the first sits idle.
     #[test]
     fn a_token_request_never_waits_on_the_runtime_of_an_earlier_one() {
-        let server = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("server runtime");
-        let listener = server
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .expect("bind a local listener");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
         let url = format!("http://{}/token", listener.local_addr().unwrap());
-        server.spawn(serve_keep_alive(listener));
+        let _server = serve_keep_alive(listener, "ok");
 
         let client = token_http_client().expect("build the token HTTP client");
         let fetch = |runtime: &tokio::runtime::Runtime| {
@@ -625,12 +644,6 @@ mod tests {
                 .await
             })
         };
-        let connection_runtime = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a current-thread runtime")
-        };
 
         let first = connection_runtime();
         assert_eq!(fetch(&first).expect("first request").unwrap(), "ok");
@@ -640,6 +653,51 @@ mod tests {
         let reply = fetch(&second)
             .expect("a token request stalled behind a connection driven by another, idle runtime");
         assert_eq!(reply.unwrap(), "ok");
+        drop(first);
+    }
+
+    /// The same stall end to end, through the credential `create_token` builds
+    /// and caches. Managed identity is the reachable source: its App Service
+    /// endpoint comes from the environment and accepts plain HTTP, while a
+    /// service principal's authority must be HTTPS.
+    #[test]
+    fn a_cached_credential_never_waits_on_the_runtime_of_an_earlier_login() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let endpoint = format!("http://{}/msi/token", listener.local_addr().unwrap());
+        // SAFETY: set before this test starts any thread, and nextest runs each
+        // test in its own process, so nothing reads the environment concurrently.
+        unsafe {
+            std::env::set_var("IDENTITY_ENDPOINT", &endpoint);
+            std::env::set_var("IDENTITY_HEADER", "wiring-test");
+        }
+        let _server = serve_keep_alive(
+            listener,
+            r#"{"access_token":"t","expires_on":"4102444800","token_type":"Bearer","resource":"r"}"#,
+        );
+        let factory = AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
+            client_id: Some("wiring-test-identity".to_string()),
+        });
+        // A different resource each time, so the credential's token cache misses.
+        let login = |runtime: &tokio::runtime::Runtime, spn: &str| {
+            let token = factory.create_token(
+                spn.to_string(),
+                String::new(),
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            );
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), token).await
+            })
+        };
+
+        let first = connection_runtime();
+        login(&first, "https://first.example/")
+            .expect("first login")
+            .expect("first token");
+
+        let second = connection_runtime();
+        login(&second, "https://second.example/")
+            .expect("a token request stalled behind a connection driven by another, idle runtime")
+            .expect("second token");
         drop(first);
     }
 

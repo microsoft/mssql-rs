@@ -33,7 +33,7 @@ Do not flag legitimate patterns: explicit negative-case rejection checks (`is_er
 error-variant/SQLSTATE assertions), clearly commented smoke tests, or intentional opt-in
 integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in `mssql-tds/tests/`).
 
-## The fourteen cheating-smell patterns
+## The cheating-smell patterns
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
    function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
