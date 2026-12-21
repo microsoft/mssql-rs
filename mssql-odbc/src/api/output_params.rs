@@ -407,6 +407,49 @@ mod tests {
     }
 
     #[test]
+    fn pending_output_snapshot_failure_reports_internal_error_without_writing() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut output = -1_i32;
+        let mut indicator = -1;
+        bind(
+            &h,
+            output_param(
+                SQL_C_SLONG,
+                SQL_INTEGER,
+                (&raw mut output).cast(),
+                4,
+                &raw mut indicator,
+            ),
+        );
+        stmt.inner.lock().unwrap().pending_output_params =
+            Some((vec![returned("@P1", 0, ColumnValues::Int(73))], None));
+
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = dbc.inner.lock().unwrap();
+                panic!("poison the dbc lock");
+            }))
+            .is_err()
+        );
+        assert_eq!(deliver_pending_output_params(stmt), SQL_ERROR);
+        dbc.inner.clear_poison();
+
+        assert_eq!(output, -1);
+        assert_eq!(indicator, -1);
+        let state = stmt.inner.lock().unwrap();
+        assert!(state.pending_output_params.is_none());
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+        assert!(
+            state.diag_records[0]
+                .message
+                .ends_with("Internal error snapshotting output parameter bindings")
+        );
+    }
+
+    #[test]
     fn pending_output_diagnostics_preserve_severity_and_fractional_sqlstate() {
         for (value, c_type, expected_rc, expected_state) in [
             (

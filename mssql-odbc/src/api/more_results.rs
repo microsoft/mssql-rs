@@ -563,7 +563,7 @@ mod tests {
 
     use super::*;
     use crate::api::odbc_types::{SQL_NO_DATA, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO};
-    use crate::api::sqlstate::{ERR_NO_ACTIVE_TDS_CLIENT, SQLSTATE_08S01};
+    use crate::api::sqlstate::{ERR_NO_ACTIVE_TDS_CLIENT, SQLSTATE_08S01, SQLSTATE_HY000};
     use crate::handles::dbc::DbcHandle;
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
@@ -1271,6 +1271,38 @@ mod tests {
         assert_eq!(ret, SQL_NO_DATA);
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+    }
+
+    #[test]
+    fn more_results_errors_when_batch_end_ird_refresh_fails() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let first = position_first_and_inject(
+            &h,
+            vec![
+                col_metadata_empty(),
+                done_more(),
+                info(50000, 10, "raise me"),
+                done_no_more(),
+            ],
+        );
+        assert_eq!(first, StatementResult::Rows);
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_SUCCESS_WITH_INFO);
+
+        let ird = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ird()) };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = ird.inner.lock().unwrap();
+                panic!("poison the ird lock");
+            }))
+            .is_err()
+        );
+
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_ERROR);
+        ird.inner.clear_poison();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
     }
 
     /// Same re-claim requirement as

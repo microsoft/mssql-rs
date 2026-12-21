@@ -7152,6 +7152,78 @@ mod tests {
     }
 
     #[test]
+    fn zero_row_fetch_fails_when_pending_output_conversion_fails() {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{done_in_proc_more, done_proc_no_more, return_value};
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let mut value = -1_i32;
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_OUTPUT,
+                    SQL_C_SLONG,
+                    SQL_VARCHAR,
+                    8,
+                    0,
+                    std::ptr::from_mut(&mut value).cast(),
+                    4,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.column_metadata = int_columns(1);
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_tokens(vec![
+            col_metadata_empty(),
+            done_in_proc_more(),
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: "@P1".to_owned(),
+                value: ColumnValues::String(SqlString::new(
+                    b"invalid".to_vec(),
+                    EncodingType::Utf8,
+                )),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_proc_no_more(),
+        ]);
+        dbc.runtime
+            .block_on(client.execute("SELECT 1 WHERE 1=0;".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        assert_eq!(indicator, 0);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, *b"22018");
+        assert!(state.pending_output_params.is_none());
+    }
+
+    #[test]
     fn zero_row_fetch_surfaces_terminal_info_once_on_no_data() {
         use mssql_tds::test_client_support::info;
 
