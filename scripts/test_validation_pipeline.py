@@ -1920,7 +1920,7 @@ def test_aces_macos_producers_cover_queue_and_job_budgets(stage_name):
     consumer = next(job for job in jobs if job.get("job") == signer["consumerJob"].split(".")[0])
     host = next(job["parameters"] for job in jobs
                 if job.get("template") == "sql-host-template.yml"
-                and any(peer["job"] == signer["consumerJob"] for peer in job["parameters"]["expectedConsumers"]))
+                and any(peer.get("job") == signer["consumerJob"] for peer in job["parameters"]["expectedConsumers"]))
     def job_timeout(template, passed_parameters):
         [job] = template["jobs"]
         timeout = job["timeoutInMinutes"]
@@ -3048,8 +3048,11 @@ def test_linux_compilation_and_pr_tests_remain_enabled(architecture):
     steps = load_template("build-template-container.yml")["steps"]
     build = next(step for step in steps if step.get("displayName") == "Build in Container")
     assert build.get("condition", "succeeded()") == "succeeded()"
-    operator = "eq" if architecture == "ARM64" else "ne"
-    branch = f"${{{{ if {operator}(parameters.architecture, 'ARM64') }}}}"
+    branch = (
+        "${{ if and(eq(parameters.architecture, 'ARM64'), ne(parameters.armSql, 'local-sqldb')) }}"
+        if architecture == "ARM64"
+        else "${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}"
+    )
     tests = next(
         step for group in steps for step in group.get(branch, [])
         if step.get("displayName") == "Run Tests and Coverage"

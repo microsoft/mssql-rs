@@ -229,7 +229,7 @@ steps:
 - ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       set -euo pipefail
-      mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
+      mkdir -p "$(Build.SourcesDirectory)/capability-skips"
       bash .pipeline/scripts/probe-sql-capabilities.sh
     displayName: Probe SQL Server capabilities
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -265,7 +265,7 @@ steps:
       ${{ if eq(parameters.architecture, 'ARM64') }}:
         DB_USERNAME: sa
         TRUST_SERVER_CERTIFICATE: 'true'
-        DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/rust.txt
+        DB_CAPABILITY_SKIP_LOG: /workspace/capability-skips/rust.txt
         DB_CAPABILITIES: $(DB_CAPABILITIES)
 
   # ODBC C++ gtest e2e suite against the same in-network SQL Server (sql1) this
@@ -309,7 +309,7 @@ steps:
       ODBC_E2E_COMPARE: ${{ iif(eq(parameters.architecture, 'ARM64'), '0', '1') }}
       ${{ if eq(parameters.architecture, 'ARM64') }}:
         ODBC_TEST_DATABASE: master
-        DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/odbc.txt
+        DB_CAPABILITY_SKIP_LOG: /workspace/capability-skips/odbc.txt
         DB_CAPABILITIES: $(DB_CAPABILITIES)
 
 # ARM64 runs the same test pass against the cross-pool SQL host resolved by
@@ -650,7 +650,7 @@ steps:
       REQUIRE_PYTHON_RECOVERY_AUTH: 'true'
     ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
       DB_CAPABILITIES: $(DB_CAPABILITIES)
-      DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/python.txt
+      DB_CAPABILITY_SKIP_LOG: /workspace/capability-skips/python.txt
 
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -677,15 +677,15 @@ steps:
 - ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       set -euo pipefail
-      mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
-      args=(--summary "$(Build.SourcesDirectory)/target/capability-skips/summary.txt")
+      mkdir -p "$(Build.SourcesDirectory)/capability-skips"
+      args=(--summary "$(Build.SourcesDirectory)/capability-skips/summary.txt")
       if [ -n "${DB_CAPABILITIES:-}" ]; then
         args+=(--allow-list .pipeline/arm-capability-skips.txt)
       else
         args+=(--expect-none)
       fi
       python3 .pipeline/scripts/check-capability-skips.py "${args[@]}" \
-        "$(Build.SourcesDirectory)"/target/capability-skips/{rust,odbc,python}.txt
+        "$(Build.SourcesDirectory)"/capability-skips/{rust,odbc,python}.txt
     displayName: Check capability skips against the allow-list
     condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
@@ -696,7 +696,7 @@ steps:
     condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     continueOnError: true
     inputs:
-      targetPath: $(Build.SourcesDirectory)/target/capability-skips
+      targetPath: $(Build.SourcesDirectory)/capability-skips
       artifact: 'capability-skips-$(System.JobName)-$(System.StageAttempt)'
       publishLocation: 'pipeline'
 
