@@ -416,6 +416,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   removed target. Check installer output, READMEs, instructions, skills and prompts against
   the actual scope. When installer output lists targets, derive the expected list from the
   target set the behavior tests exercise rather than a literal.
+- **Partial comment edits can leave stale or duplicated lines.** Reread the entire edited
+  block, including unchanged lines. Does it describe each case in the code exactly once?
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,

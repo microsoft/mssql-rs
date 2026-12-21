@@ -4376,7 +4376,6 @@ async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
         }
     }
 
-    // Controls: clean peer `FIN` after `DONE(ATTN)` and 0-byte `DATA` frame
     // Controls: clean peer `FIN`, 0-byte `DATA` frame, and peer socket EOF
     // right after `DONE(ATTN)` all acknowledge and publish `attention_settlement`
     // rather than fabricating a `ProtocolError` for missing trailing data.
