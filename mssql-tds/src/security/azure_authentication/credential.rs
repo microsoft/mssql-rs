@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use azure_core::cloud::{CloudConfiguration, CustomConfiguration};
 use azure_core::credentials::{Secret, TokenCredential};
-use azure_core::http::ClientOptions;
+use azure_core::http::{ClientOptions, Transport};
 use azure_identity::{
     ClientSecretCredential, ClientSecretCredentialOptions, ManagedIdentityCredential,
     ManagedIdentityCredentialOptions, UserAssignedId,
@@ -127,7 +127,7 @@ impl AzureTokenFactory {
                 custom.authority_host = authority_host;
                 let client_options = ClientOptions {
                     cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
-                    ..Default::default()
+                    ..token_client_options()?
                 };
                 let credential: Arc<dyn TokenCredential> = ClientSecretCredential::new(
                     &tenant_id,
@@ -151,7 +151,7 @@ impl AzureTokenFactory {
                 let credential: Arc<dyn TokenCredential> =
                     ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions {
                         user_assigned_id,
-                        ..Default::default()
+                        client_options: token_client_options()?,
                     }))
                     .map_err(|e| {
                         Error::ConnectionError(format!(
@@ -232,6 +232,34 @@ impl CredentialCacheKey {
 /// — or bad luck — being able to alias a new secret onto a stale credential.
 fn digest(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
+}
+
+/// The HTTP client a cached credential sends its token requests through.
+///
+/// Settings match the Azure SDK's default reqwest client, except that idle
+/// connections are never pooled. A pooled HTTP/1 connection is driven by a task
+/// on the runtime that opened it, but a cached credential outlives that
+/// connection's login and is next used from whatever runtime the next login
+/// runs on. A consumer with one `current_thread` runtime per connection
+/// (mssql-odbc) would then send a token request through a connection that only
+/// an idle runtime can drive, and the request stalls until the login times
+/// out. Token requests are rare, since the credential caches the token, so
+/// pooling saves little.
+fn token_http_client() -> TdsResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| Error::ConnectionError(format!("failed to build the Entra HTTP client: {e}")))
+}
+
+fn token_client_options() -> TdsResult<ClientOptions> {
+    Ok(ClientOptions {
+        transport: Some(Transport::new(Arc::new(token_http_client()?))),
+        ..Default::default()
+    })
 }
 
 /// Entra ID credentials, shared process-wide so a burst of new connections for
@@ -539,5 +567,78 @@ mod tests {
             token2.token.secret(),
             "each call must reach the shared credential rather than a frozen cached token"
         );
+    }
+
+    /// Answers every HTTP/1.1 request on a connection with `200 ok`, keeping
+    /// the connection open, so a pooling client would reuse it.
+    async fn serve_keep_alive(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    pending.extend_from_slice(&chunk[..read]);
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if socket.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// A cached credential is used from whichever runtime the next login runs
+    /// on, and mssql-odbc gives each connection its own `current_thread`
+    /// runtime, which only makes progress inside its own `block_on`. A pooled
+    /// HTTP/1 connection is driven by a task spawned on the runtime that opened
+    /// it, so a second runtime reusing it stalls while the first sits idle.
+    #[test]
+    fn a_token_request_never_waits_on_the_runtime_of_an_earlier_one() {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        let listener = server
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind a local listener");
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        server.spawn(serve_keep_alive(listener));
+
+        let client = token_http_client().expect("build the token HTTP client");
+        let fetch = |runtime: &tokio::runtime::Runtime| {
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    client.get(&url).send().await?.text().await
+                })
+                .await
+            })
+        };
+        let connection_runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread runtime")
+        };
+
+        let first = connection_runtime();
+        assert_eq!(fetch(&first).expect("first request").unwrap(), "ok");
+
+        // `first` stays alive but idle, as an open connection between calls does.
+        let second = connection_runtime();
+        let reply = fetch(&second)
+            .expect("a token request stalled behind a connection driven by another, idle runtime");
+        assert_eq!(reply.unwrap(), "ok");
+        drop(first);
     }
 }

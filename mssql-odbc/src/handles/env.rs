@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use tokio::runtime::Runtime;
@@ -175,8 +175,8 @@ fn release(runtime: Runtime, policy: ReleasePolicy) {
 /// still running on it — a `getaddrinfo` or Kerberos call abandoned by a login
 /// timeout, or hyper's resolver under Entra token acquisition, which mssql-tds
 /// cannot redirect. A live DBC runtime is therefore handed to its ENV's
-/// [`RuntimeReaper`], which drops it on its own thread; `SQLFreeHandle(ENV)`
-/// joins the reaper, so the unload guarantee above still holds when the ENV
+/// [`RuntimeReaper`], which drops it on a thread of its own; `SQLFreeHandle(ENV)`
+/// joins those threads, so the unload guarantee above still holds when the ENV
 /// goes. Without a live ENV (a non-conformant caller freed it first; the free
 /// only `debug_assert!`s that the connection list is empty) the runtime is
 /// joined inline.
@@ -227,52 +227,59 @@ impl Drop for SharedRuntime {
     }
 }
 
-/// Drops retired DBC runtimes on a thread of its own, so freeing a connection
-/// never waits for blocking work, and joins that thread when the ENV is freed.
+/// Drops each retired DBC runtime on a thread of its own, so freeing a
+/// connection never waits for blocking work, and joins those threads when the
+/// ENV is freed.
 ///
-/// The thread starts with the first retirement. Dropping the reaper closes the
-/// channel and joins the thread after it has dropped — and so joined — every
-/// runtime queued before it, which is what lets `SQLFreeHandle(ENV)` keep the
-/// [`ReleasePolicy::Join`] guarantee for every connection it owned.
+/// One thread per runtime rather than one serial thread: a runtime whose
+/// blocking work is stuck (a `getaddrinfo` the login timeout abandoned) would
+/// otherwise hold every runtime retired after it, and their reactors' file
+/// descriptors, until it finished. Threads that have finished are joined on the
+/// next retirement, so the list stays as long as the number still dropping.
+/// Dropping the reaper joins the rest, which is what lets `SQLFreeHandle(ENV)`
+/// keep the [`ReleasePolicy::Join`] guarantee for every connection it owned.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeReaper {
-    state: Mutex<ReaperState>,
-}
-
-#[derive(Debug, Default)]
-struct ReaperState {
-    sender: Option<mpsc::Sender<Runtime>>,
-    thread: Option<thread::JoinHandle<()>>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl RuntimeReaper {
     /// Gives the runtime back when it cannot be retired, for the caller to join.
     fn retire(&self, runtime: Runtime) -> Result<(), Runtime> {
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut threads) = self.threads.lock() else {
             error!("RuntimeReaper: mutex poisoned; joining the runtime inline");
             return Err(runtime);
         };
-        if state.sender.is_none() {
-            let (sender, receiver) = mpsc::channel::<Runtime>();
-            let spawned = thread::Builder::new()
-                .name("mssql-odbc-runtime-reaper".to_owned())
-                .spawn(move || receiver.into_iter().for_each(drop));
-            match spawned {
-                Ok(thread) => {
-                    state.sender = Some(sender);
-                    state.thread = Some(thread);
-                }
-                Err(e) => {
-                    error!(%e, "RuntimeReaper: failed to start; joining the runtime inline");
-                    return Err(runtime);
+        // Joined, not just dropped: a finished thread may still be running
+        // thread-local destructors from this module.
+        let (done, running): (Vec<_>, Vec<_>) =
+            threads.drain(..).partition(|thread| thread.is_finished());
+        *threads = running;
+        for thread in done {
+            let _ = thread.join();
+        }
+        // The runtime goes back to the caller if the spawn fails, so it is
+        // held in a slot the closure takes from rather than moved into it.
+        let slot = Arc::new(Mutex::new(Some(runtime)));
+        let taken = Arc::clone(&slot);
+        let spawned = thread::Builder::new()
+            .name("mssql-odbc-runtime-reaper".to_owned())
+            .spawn(move || {
+                let runtime = taken.lock().ok().and_then(|mut slot| slot.take());
+                drop(runtime);
+            });
+        match spawned {
+            Ok(thread) => {
+                threads.push(thread);
+                Ok(())
+            }
+            Err(e) => {
+                error!(%e, "RuntimeReaper: failed to start; joining the runtime inline");
+                match slot.lock().ok().and_then(|mut slot| slot.take()) {
+                    Some(runtime) => Err(runtime),
+                    None => Ok(()),
                 }
             }
-        }
-        match state.sender.as_ref() {
-            Some(sender) => sender
-                .send(runtime)
-                .map_err(|mpsc::SendError(runtime)| runtime),
-            None => Err(runtime),
         }
     }
 }
@@ -281,22 +288,26 @@ impl Drop for RuntimeReaper {
     fn drop(&mut self) {
         // `get_mut` rather than `lock`: `&mut self` already rules out other
         // users, and the `Leak` arm must not take a lock.
-        let state = std::mem::take(
-            self.state
+        let threads = std::mem::take(
+            self.threads
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         match release_policy(process_is_shutting_down()) {
             ReleasePolicy::Join => {
-                drop(state.sender);
-                if let Some(thread) = state.thread {
-                    debug!("RuntimeReaper: joining retired connection runtimes");
+                if !threads.is_empty() {
+                    debug!(
+                        count = threads.len(),
+                        "RuntimeReaper: joining retired connection runtimes"
+                    );
+                }
+                for thread in threads {
                     let _ = thread.join();
                 }
             }
-            // Closing the channel would wake the reaper thread; the loader may
-            // already have terminated it, so nothing is signalled.
-            ReleasePolicy::Leak => std::mem::forget(state),
+            // The loader may already have terminated these threads, so
+            // nothing is waited on.
+            ReleasePolicy::Leak => std::mem::forget(threads),
         }
     }
 }
@@ -385,8 +396,11 @@ mod tests {
     use super::*;
 
     const SETTLE: Duration = Duration::from_secs(5);
-    /// Long enough that a release which does not wait will observably return
-    /// while the task is still running, short enough not to stall the suite.
+    /// Bounds how long a parked task waits for its release, so a teardown that
+    /// wrongly waits for it fails an assertion instead of hanging the suite.
+    const HOLD: Duration = Duration::from_secs(10);
+    /// How long a released task keeps running, so a release that does not wait
+    /// for it observably returns first.
     const WORK: Duration = Duration::from_millis(300);
 
     /// A runtime with a worker, so a leaked one visibly keeps running tasks.
@@ -398,19 +412,40 @@ mod tests {
             .expect("failed to build runtime for test")
     }
 
-    /// Parks a blocking task that flips `finished` on its way out, and returns
-    /// once the task is confirmed running so a later release has genuine
-    /// in-flight blocking work to wait for.
-    fn park_blocking_task(runtime: &Runtime, finished: Arc<AtomicBool>) {
+    /// Blocking work held until [`Self::release`], which then runs for
+    /// [`WORK`] and flips `finished`.
+    struct ParkedTask {
+        release: mpsc::Sender<()>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl ParkedTask {
+        fn release(&self) {
+            let _ = self.release.send(());
+        }
+
+        fn finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Parks a blocking task and returns once it is confirmed running, so a
+    /// later release has genuine in-flight blocking work to wait for.
+    fn park_blocking_task(runtime: &Runtime) -> ParkedTask {
         let (started_tx, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
         runtime.spawn_blocking(move || {
             let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(HOLD);
             thread::sleep(WORK);
-            finished.store(true, Ordering::SeqCst);
+            flag.store(true, Ordering::SeqCst);
         });
         started_rx
             .recv_timeout(SETTLE)
             .expect("blocking task should have started");
+        ParkedTask { release, finished }
     }
 
     /// Guards the gate that `SQL_CA_SS_VARIANT_TYPE` metadata and default
@@ -446,13 +481,13 @@ mod tests {
     #[test]
     fn the_join_policy_waits_for_blocking_work_to_finish() {
         let runtime = multi_thread_runtime();
-        let finished = Arc::new(AtomicBool::new(false));
-        park_blocking_task(&runtime, Arc::clone(&finished));
+        let task = park_blocking_task(&runtime);
+        task.release();
 
         release(runtime, ReleasePolicy::Join);
 
         assert!(
-            finished.load(Ordering::SeqCst),
+            task.finished(),
             "Join returned while a blocking task was still running; the host may \
              unload this DLL as soon as SQLFreeHandle(ENV) returns (AB#47831)"
         );
@@ -467,19 +502,67 @@ mod tests {
         let env = EnvHandle::new().expect("failed to create EnvHandle for test");
         let runtime = new_connection_runtime(Arc::downgrade(&env.reaper))
             .expect("failed to create connection runtime for test");
-        let finished = Arc::new(AtomicBool::new(false));
-        park_blocking_task(&runtime, Arc::clone(&finished));
+        let task = park_blocking_task(&runtime);
 
         drop(runtime);
         assert!(
-            !finished.load(Ordering::SeqCst),
+            !task.finished(),
             "freeing a connection waited for its blocking work"
         );
 
+        task.release();
         drop(env);
         assert!(
-            finished.load(Ordering::SeqCst),
+            task.finished(),
             "freeing the ENV returned while a retired connection's blocking work was running"
+        );
+    }
+
+    /// One retired runtime stuck on blocking work (a `getaddrinfo` the login
+    /// timeout abandoned) must not hold back the runtimes retired after it, or
+    /// a long-lived ENV that keeps opening and freeing connections accumulates
+    /// their reactors until it runs out of descriptors.
+    #[test]
+    fn a_stuck_retired_runtime_does_not_hold_back_later_ones() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let env = EnvHandle::new().expect("failed to create EnvHandle for test");
+        let stuck = new_connection_runtime(Arc::downgrade(&env.reaper))
+            .expect("failed to create connection runtime for test");
+        let task = park_blocking_task(&stuck);
+        drop(stuck);
+
+        // A current_thread runtime drops its never-polled tasks when it is
+        // dropped, so this flag flips exactly when the reaper reclaims it.
+        let idle = new_connection_runtime(Arc::downgrade(&env.reaper))
+            .expect("failed to create connection runtime for test");
+        let reclaimed = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(Arc::clone(&reclaimed));
+        idle.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        drop(idle);
+
+        let deadline = std::time::Instant::now() + SETTLE;
+        while !reclaimed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let reclaimed_while_stuck = reclaimed.load(Ordering::SeqCst) && !task.finished();
+        task.release();
+        drop(env);
+        assert!(
+            reclaimed_while_stuck,
+            "a runtime retired after a stuck one was not reclaimed until the stuck one finished"
+        );
+        assert!(
+            task.finished(),
+            "freeing the ENV did not join the stuck runtime"
         );
     }
 
@@ -491,18 +574,18 @@ mod tests {
         let env = EnvHandle::new().expect("failed to create EnvHandle for test");
         let runtime = new_connection_runtime(Arc::downgrade(&env.reaper))
             .expect("failed to create connection runtime for test");
-        let finished = Arc::new(AtomicBool::new(false));
-        park_blocking_task(&runtime, Arc::clone(&finished));
+        let task = park_blocking_task(&runtime);
 
         drop(env);
         assert!(
-            !finished.load(Ordering::SeqCst),
+            !task.finished(),
             "freeing the ENV released a runtime it did not own yet"
         );
 
+        task.release();
         drop(runtime);
         assert!(
-            finished.load(Ordering::SeqCst),
+            task.finished(),
             "a connection freed after its ENV returned while its blocking work was running"
         );
     }
