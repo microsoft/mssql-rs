@@ -122,7 +122,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      only calls before and after it.
    - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
      handler, under each cleanup order a host uses there (explicit child-first frees, handles left
-     for the parent's free), and a guard or entered span held in a thread-local across teardown.
+     for the parent's free, and a result not yet fully read, so the call must enter a dependency's
+     runtime), and a guard or entered span held in a thread-local across teardown.
      Follow it with a fresh thread: dependency thread-local storage can pass to the next thread
      that reuses the id. Destructors run in reverse registration order, so register the holder at
      each position between the teardown sentinels or guards and assert that position from inside

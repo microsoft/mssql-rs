@@ -520,6 +520,13 @@ behave normally but may emit no trace events. This includes calls from
 where `exit` destroys the calling thread's thread-locals first. A trace can
 therefore end before the application's final `SQLFreeHandle` calls.
 
+Freeing a statement there whose result has not been fully read returns
+`SQL_ERROR`, with or without tracing. Draining the rest of the result needs the
+driver's async runtime, whose per-thread context is already destroyed, and the
+runtime prints a panic message to stderr. Nothing aborts, and `SQLDisconnect`
+and the DBC and ENV frees that follow succeed. Close or fully read cursors
+before exit to avoid it.
+
 ### Correlation
 
 Connection-scoped events include `dbc` (process-local connection handle ID) and

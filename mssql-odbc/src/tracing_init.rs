@@ -2541,7 +2541,9 @@ mod tests {
     /// mssql-python does on Linux. In `open` mode the connection and its open
     /// cursor are left for the exit handler, as a host that never closes them
     /// would; in `stmt` mode the handler also frees that statement itself,
-    /// first, as a host releasing its handles child-first would. In `worker`
+    /// first, as a host releasing its handles child-first would. `inflight`
+    /// does the same with only the first of three rows fetched, so the free
+    /// must drain the rest through the async runtime. In `worker`
     /// mode another thread does all of that work, so the late free is the
     /// exiting thread's first driver call; std's thread handle on the exiting
     /// thread, which other code has used, is destroyed by then.
@@ -2561,7 +2563,7 @@ mod tests {
     }
 
     /// Leaves the ENV for the exit handler, plus the DBC in `open` mode and
-    /// the DBC and its open-cursor STMT in `stmt` mode.
+    /// the DBC and its open-cursor STMT in `stmt` and `inflight` modes.
     #[cfg(unix)]
     fn connect_and_query(mode: &str) {
         use crate::api::odbc_types::{
@@ -2580,6 +2582,20 @@ mod tests {
                 .await
                 .unwrap();
             let address = server.local_addr();
+            server.query_registry().lock().await.register(
+                "SELECT rows",
+                mssql_mock_tds::QueryResponse::new(
+                    vec![mssql_mock_tds::ColumnDefinition::new(
+                        "",
+                        mssql_mock_tds::SqlDataType::Int,
+                    )],
+                    (1..=3)
+                        .map(|v| {
+                            mssql_mock_tds::Row::new(vec![mssql_mock_tds::ColumnValue::Int(v)])
+                        })
+                        .collect(),
+                ),
+            );
             tokio::spawn(server.run());
             address
         });
@@ -2594,7 +2610,11 @@ mod tests {
             address.ip(),
             address.port()
         )));
-        let query = wide("SELECT 1");
+        let query = wide(if mode == "inflight" {
+            "SELECT rows"
+        } else {
+            "SELECT 1"
+        });
         let mut value = 0_i32;
         unsafe {
             assert_eq!(
@@ -2644,7 +2664,7 @@ mod tests {
                 assert_eq!(SQLDisconnect(dbc), SQL_SUCCESS);
                 assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc), SQL_SUCCESS);
             } else {
-                if mode == "stmt" {
+                if matches!(mode, "stmt" | "inflight") {
                     EXIT_STMT.store(stmt, Ordering::SeqCst);
                 }
                 EXIT_DBC.store(dbc, Ordering::SeqCst);
@@ -2666,7 +2686,7 @@ mod tests {
             exit_with_env_freed_by_atexit_handler(mode.to_str().unwrap());
         }
 
-        for mode in ["closed", "open", "stmt", "worker"] {
+        for mode in ["closed", "open", "stmt", "inflight", "worker"] {
             let dir = test_directory(&format!("exit-free-{mode}"));
             for sink in ["off", "stderr", "file"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2692,18 +2712,31 @@ mod tests {
                     "{leg}: {:?}\n{stdout}\n{stderr}",
                     output.status
                 );
-                assert!(!stderr.contains("panicked"), "{leg}: {stderr}");
                 // glibc and macOS destroy the exiting thread's thread-locals
                 // before the handler; other C runtimes may not, so only they pin
                 // the order.
-                let destroyed = if cfg!(any(
+                let tls_destroyed = cfg!(any(
                     all(target_os = "linux", target_env = "gnu"),
                     target_os = "macos"
-                )) {
-                    "true"
-                } else {
-                    ""
-                };
+                ));
+                // Draining a still-open result needs Tokio, whose context
+                // thread-local is gone by then: `Handle::enter` panics and the
+                // free reports SQL_ERROR, with or without tracing. Nothing
+                // aborts, and the frees after it still succeed.
+                let drain_fails = mode == "inflight" && tls_destroyed;
+                assert_eq!(
+                    stderr.matches("panicked").count(),
+                    usize::from(drain_fails),
+                    "{leg}: {stderr}"
+                );
+                if drain_fails {
+                    assert!(
+                        stderr
+                            .contains("The Tokio context thread-local variable has been destroyed"),
+                        "{leg}: {stderr}"
+                    );
+                }
+                let destroyed = if tls_destroyed { "true" } else { "" };
                 assert!(
                     stdout.contains(&format!(
                         "exit handler: thread-locals destroyed={destroyed}"
@@ -2712,12 +2745,20 @@ mod tests {
                 );
                 assert_eq!(
                     stdout.contains("exit handler: SQLDisconnect=0 SQLFreeHandle(DBC)=0"),
-                    matches!(mode, "open" | "stmt"),
+                    matches!(mode, "open" | "stmt" | "inflight"),
                     "{leg}: {stdout}"
                 );
+                let stmt_free = match mode {
+                    "inflight" if drain_fails => "-1",
+                    "stmt" | "inflight" => "0",
+                    _ => "none",
+                };
                 assert_eq!(
-                    stdout.contains("exit handler: SQLFreeHandle(STMT)=0"),
-                    mode == "stmt",
+                    stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("exit handler: SQLFreeHandle(STMT)="))
+                        .unwrap_or("none"),
+                    stmt_free,
                     "{leg}: {stdout}"
                 );
                 if sink == "stderr" {
