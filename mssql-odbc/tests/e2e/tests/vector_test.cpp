@@ -356,27 +356,26 @@ TEST_F(VectorTest, BoundVectorBufferOneElementShortFailsWith22027AndAFittingOneD
 TEST_F(VectorTest, BindingSpanningPlainAndVectorResultsChecksOnlyTheVectorResult) {
     RequireVectorType();
     if (IsSkipped()) return;
-    ASSERT_SQL_OK(Exec("SELECT CAST(7 AS INT); SELECT CAST('[1,-2,3.5]' AS VECTOR(3)); "
-                       "SELECT CAST(8 AS INT)"),
+    ASSERT_SQL_OK(Exec("SELECT CAST(0x01020304 AS VARBINARY(8)); "
+                       "SELECT CAST('[1,-2,3.5]' AS VECTOR(3)); "
+                       "SELECT CAST(0x05060708 AS VARBINARY(8))"),
                   SQL_HANDLE_STMT, stmt_);
-    // Room for two elements: enough for an INT, one short of the vector.
+    // Room for two elements: enough for the binary values, one short of the vector.
     std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT) + 2 * sizeof(float)> bytes = {};
     SQLLEN indicator = 0;
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_BINARY, bytes.data(), bytes.size(), &indicator),
                   SQL_HANDLE_STMT, stmt_);
-    const auto expectInt = [&](SQLINTEGER expected) {
+    const auto expectBinary = [&](std::array<unsigned char, 4> expected) {
         ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-        ASSERT_EQ(static_cast<SQLLEN>(sizeof(SQLINTEGER)), indicator);
-        SQLINTEGER value = 0;
-        std::memcpy(&value, bytes.data(), sizeof(value));
-        EXPECT_EQ(expected, value);
+        ASSERT_EQ(static_cast<SQLLEN>(expected.size()), indicator);
+        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
     };
-    expectInt(7);
+    expectBinary({1, 2, 3, 4});
     ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_SQL_ERROR(SQLFetch(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
     ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
-    expectInt(8);
+    expectBinary({5, 6, 7, 8});
     EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
     EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
     ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
