@@ -162,22 +162,22 @@ inline void LogSkip(const std::string& capability) {
 // Skips the current test when the server declared `capability` missing through
 // DB_CAPABILITIES. Skips only on a declared capability, never on an error code;
 // an unknown name fails the test.
-#define REQUIRE_CAPABILITY(capability)                                         \
-    do {                                                                       \
-        const std::string _cap = (capability);                                 \
-        if (!odbc_capability::IsKnown(_cap)) {                                 \
-            FAIL() << "unknown capability " << _cap;                           \
-        }                                                                      \
-        for (const std::string& _missing : odbc_capability::Declared()) {      \
-            if (!odbc_capability::IsKnown(_missing)) {                         \
-                FAIL() << "DB_CAPABILITIES names unknown capability "          \
-                       << _missing;                                            \
-            }                                                                  \
-            if (_missing == _cap) {                                            \
-                odbc_capability::LogSkip(_cap);                                \
-                GTEST_SKIP() << "server lacks capability " << _cap;           \
-            }                                                                  \
-        }                                                                      \
+#define REQUIRE_CAPABILITY(capability)                                     \
+    do {                                                                   \
+        const std::string _cap = (capability);                             \
+        if (!odbc_capability::IsKnown(_cap)) {                             \
+            GTEST_FAIL() << "unknown capability " << _cap;                 \
+        }                                                                  \
+        for (const std::string& _missing : odbc_capability::Declared()) {  \
+            if (!odbc_capability::IsKnown(_missing)) {                     \
+                GTEST_FAIL() << "DB_CAPABILITIES names unknown capability "\
+                       << _missing;                                        \
+            }                                                              \
+            if (_missing == _cap) {                                        \
+                odbc_capability::LogSkip(_cap);                            \
+                GTEST_SKIP() << "server lacks capability " << _cap;        \
+            }                                                              \
+        }                                                                  \
     } while (0)
 
 // ---------------------------------------------------------------------------
