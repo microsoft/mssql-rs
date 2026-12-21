@@ -3363,6 +3363,50 @@ mod tests {
         }
     }
 
+    /// FLOAT16 is 2 bytes per element on the wire but a 4-byte float in the
+    /// client buffer. The pre-row check uses the wire size, as msodbcsql's
+    /// `VerifyUserVectorBufferSize` does (`sqlcfunc.cpp:4005-4012`), so a buffer
+    /// between the two passes it and delivery reports 22027 without writing.
+    #[test]
+    fn bound_float16_buffer_between_wire_and_client_size_fails_in_delivery() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::{VectorError, buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let wire_sized = (size_of::<SqlSsVectorLayout>() + 3 * 2) as SqlLen;
+        assert!(wire_sized < buffer_size(3) as SqlLen);
+        let mut elements = [99.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut length: SqlLen = -99;
+        let binding = binding(
+            1,
+            SQL_C_SS_VECTOR,
+            (&raw mut header).cast(),
+            wire_sized,
+            &raw mut length,
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.begin_result_set(vec![vector_column(3, VectorBaseType::Float16)]);
+            assert_eq!(
+                check_restricted_bindings(&state, std::slice::from_ref(&binding), &[], true),
+                Ok(None)
+            );
+        }
+        let value = ColumnValues::Vector(SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap());
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &value, client_output(1252, false)) },
+            RowOutcome::Error(RowIssue::Vector(VectorError::BufferSize))
+        );
+        assert_eq!((header.dimensions, length, elements), (-1, -99, [99.0; 3]));
+    }
+
     #[test]
     fn bound_binary_vector_supports_offset_and_output_parameter_delivery() {
         let value = ColumnValues::Vector(
