@@ -2629,7 +2629,9 @@ impl NetworkTransport {
 
     /// Settles this `[MC-SMP]` session by its [`SmpSettlement`] using transport
     /// facts alone, all within `deadline`, so it is clean afterwards. Fails, and
-    /// marks the transport known-dead, when it cannot be settled.
+    /// marks the transport known-dead, when it cannot be settled (including when
+    /// a peer `FIN` or trailing unframed bytes observed during the drain leave
+    /// the session non-reusable).
     #[allow(dead_code)]
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
         // Kept for a client that is gone; settling discards them unread.
@@ -2652,6 +2654,15 @@ impl NetworkTransport {
                 ))
             }
         };
+        // Reclassify after draining: a peer FIN queued behind the final packet
+        // (or unsolicited trailing bytes) can leave the session `Ended` or
+        // `Close` instead of `Clean`.
+        let result = result.and_then(|()| match self.smp_settlement() {
+            SmpSettlement::Clean => Ok(()),
+            _ => Err(crate::error::Error::ConnectionClosed(
+                "The MARS session cannot be settled".to_string(),
+            )),
+        });
         if result.is_err() {
             self.set_known_dead();
         }
@@ -2694,7 +2705,9 @@ impl NetworkTransport {
 
     /// Reads the packets still framing a response whose final DONE was read
     /// (`SmpSettlement::Tail`); a no-op for any other session state. Until they
-    /// arrive the server counts the request as pending.
+    /// arrive the server counts the request as pending. Unlike
+    /// [`Self::settle_smp_session`], a peer `FIN` queued behind the framing
+    /// leaves the session `SmpSettlement::Ended` without failing the tail read.
     #[allow(dead_code)]
     pub(crate) async fn read_response_tail(&mut self) -> TdsResult<()> {
         if self.smp_settlement() != SmpSettlement::Tail {

@@ -3674,3 +3674,193 @@ async fn direct_attention_ack_does_not_wait_for_smp_framing_tail() {
     assert!(!TdsTransport::connection_known_dead(&transport));
     let _server = peer.await.unwrap();
 }
+
+/// `settle_smp_session` must reclassify `smp_settlement()` after every async
+/// drain (`Tail`, `Withdrawal`, `Attention`) and return `Ok(())` strictly when
+/// the post-drain state is `SmpSettlement::Clean`. When a peer `FIN` is queued
+/// behind the final response packet (transitioning the session to `Ended`), or
+/// when unsolicited trailing bytes remain unframed in the same SMP frame
+/// (`Close`), `settle_smp_session` must return `Err(ConnectionClosed)` and mark
+/// the transport known-dead without retiring a healthy physical multiplexer.
+#[tokio::test(start_paused = true)]
+async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() {
+    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        header.encode(&mut hdr);
+        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(payload);
+        raw
+    }
+
+    // 1. `Tail` + queued peer `FIN`: draining the empty EOM transitions the
+    // session from `Tail` to `Ended`, so `settle_smp_session` must fail and
+    // mark the transport known-dead (matching pre-drain `Ended`) without
+    // retiring the shared multiplexer.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let done_pkt = tabular_packet(&done_token(0x0000), false);
+        let tail_pkt = tabular_packet(&[], true);
+        let mut wire = encode_frame(SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(), &done_pkt);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, tail_pkt.len(), 2, 4).unwrap(),
+            &tail_pkt,
+        ));
+        wire.extend(encode_frame(SmpHeader::fin(0, 2, 4), &[]));
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "Tail + peer FIN must not return Ok(()): {err:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert!(transport.smp_session_for_test().ended_by_peer());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(
+            !mux.is_dead(),
+            "clean peer FIN after Tail must not retire the physical connection"
+        );
+    }
+
+    // 2. `Withdrawal` + peer `FIN` bundled right behind `DONE_ERROR`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+        let settle = settle_in_background(transport).await;
+
+        let _partial = read_peer_frame(&mut server).await.unwrap();
+        let (_, terminator) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(terminator, [0x03, 0x03, 0x00, 0x08, 0x00, 0x00, 0x06, 0x00]);
+        let answer = tabular_packet(&done_token(0x0002), true);
+        let mut wire = encode_frame(SmpHeader::data(0, answer.len(), 1, 4).unwrap(), &answer);
+        wire.extend(encode_frame(SmpHeader::fin(0, 1, 4), &[]));
+        server.write_all(&wire).await.unwrap();
+
+        let (transport, result) = settle.await.unwrap();
+        assert!(
+            matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
+            "Withdrawal + peer FIN must not return Ok(()): {result:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert!(transport.smp_session_for_test().ended_by_peer());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(
+            !mux.is_dead(),
+            "clean peer FIN after Withdrawal must not retire the physical connection"
+        );
+    }
+
+    // 3. `Attention` + peer `FIN` bundled right behind `DONE(ATTN)`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Attention);
+        let settle = settle_in_background(transport).await;
+
+        let _req = read_peer_frame(&mut server).await.unwrap();
+        let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+        let ack = tabular_packet(&done_token(0x0020), true);
+        let mut wire = encode_frame(SmpHeader::data(0, ack.len(), 1, 4).unwrap(), &ack);
+        wire.extend(encode_frame(SmpHeader::fin(0, 1, 4), &[]));
+        server.write_all(&wire).await.unwrap();
+
+        let (transport, result) = settle.await.unwrap();
+        assert!(
+            matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
+            "Attention + peer FIN must not return Ok(()): {result:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert!(transport.smp_session_for_test().ended_by_peer());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(
+            !mux.is_dead(),
+            "clean peer FIN after Attention must not retire the physical connection"
+        );
+    }
+
+    // 4. `Tail` + unsolicited trailing packet in the same SMP DATA frame:
+    // draining the empty EOM leaves unframed bytes (`Close`), not `Clean`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let done_pkt = tabular_packet(&done_token(0x0000), false);
+        let tail_with_extra = [tabular_packet(&[], true), tabular_packet(b"extra", true)].concat();
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(),
+            &done_pkt,
+        )
+        .await;
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, tail_with_extra.len(), 2, 4).unwrap(),
+            &tail_with_extra,
+        )
+        .await;
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "Tail with trailing unframed packet must not return Ok(()): {err:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!transport.is_smp_clean());
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+    }
+}
