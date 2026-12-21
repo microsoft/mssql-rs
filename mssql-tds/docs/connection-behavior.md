@@ -123,7 +123,10 @@ Cancellation is terminal for the current recovery operation, regardless of the
 remaining connection retry count. Recovery returns `Error::OperationCancelledError`
 or `Error::TokenAcquisitionCancelled` unchanged rather than retrying or wrapping
 it in `Error::SessionRecoveryFailed`. The request waiting for recovery is not
-submitted.
+submitted. This also holds when a reconnect completes in the same poll that
+observes cancellation: the recovered session is kept and stays usable, and the
+request returns `Error::OperationCancelledError` without being sent or counted
+by `requests_admitted`.
 
 An `EntraIdTokenFactory` whose provider cancels token acquisition independently of
 the request's `CancelHandle` should return `Error::TokenAcquisitionCancelled`.

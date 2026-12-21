@@ -1905,6 +1905,13 @@ impl TdsClient {
 
         let start = Instant::now();
         self.reconnect(reconnect_timeout, cancel_handle).await?;
+        // A reconnect can finish in the same poll that observes cancellation;
+        // the recovered session stays usable, but this request is not sent.
+        if cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            return Err(crate::error::Error::OperationCancelledError(
+                "Request was cancelled before it was sent".to_string(),
+            ));
+        }
         Ok(self.admit(start.elapsed()))
     }
 

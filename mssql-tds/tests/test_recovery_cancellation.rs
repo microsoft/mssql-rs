@@ -302,3 +302,89 @@ async fn request_snapshots_do_not_signal_transport_closure() {
         }
     }
 }
+
+#[tokio::test]
+async fn recovery_finishing_after_cancellation_sends_no_request() {
+    use std::task::{Context, Waker};
+
+    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr();
+    let connections = server.connection_store();
+    {
+        let registry = server.query_registry();
+        let mut registry = registry.lock().await;
+        registry.set_session_recovery(true);
+    }
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+    let mut context = ClientContext::default();
+    context.user_name = "mock-user".into();
+    context.password = "mock-password".into();
+    context.connect_retry_count = 1;
+    context.encryption_options.mode = EncryptionSetting::PreferOff;
+    let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+    let mut client = TdsConnectionProvider {}
+        .create_client(context, &datasource, None)
+        .await
+        .unwrap();
+    client.mark_connection_dead();
+    let admitted = client.requests_admitted();
+    let cancel = CancelHandle::new();
+    {
+        let mut request =
+            Box::pin(client.execute("SELECT 1".into(), ExecuteOptions::new().cancel(&cancel)));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Drive recovery until its login reaches the server, then stop polling.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let store = connections.lock().await;
+                if store.all().keys().any(|id| {
+                    store
+                        .login_details(*id)
+                        .is_some_and(|login| login.recovery_login)
+                }) {
+                    break;
+                }
+                drop(store);
+            }
+        })
+        .await
+        .unwrap();
+        // Cancel while the login acknowledgement waits unread, so the next poll
+        // finds recovery complete and cancellation set together.
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(matches!(
+            request.await,
+            Err(Error::OperationCancelledError(_))
+        ));
+    }
+    assert_eq!(client.requests_admitted(), admitted);
+    assert_eq!(client.connection_recovery_count(), 1);
+    assert!(!client.is_connection_dead());
+    {
+        let store = connections.lock().await;
+        let (_, recovered) = store
+            .all()
+            .iter()
+            .find(|(id, _)| {
+                store
+                    .login_details(**id)
+                    .is_some_and(|login| login.recovery_login)
+            })
+            .unwrap();
+        assert!(
+            recovered.transaction_descriptor_headers.is_empty(),
+            "the cancelled request reached the server"
+        );
+    }
+    // The recovered session still serves the next request.
+    client.execute("SELECT 1".into(), ()).await.unwrap();
+    while client.next_row().await.unwrap().is_some() {}
+    client.close_query().await.unwrap();
+    client.close_connection().await.unwrap();
+    shutdown.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

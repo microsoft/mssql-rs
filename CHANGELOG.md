@@ -445,6 +445,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- `mssql-tds`: a request whose session recovery finishes as its `CancelHandle`
+  is cancelled now returns `OperationCancelledError` without being sent. Before,
+  a reconnect completing in the same poll that observed cancellation still
+  wrote the request, which the server could run before the cancellation's
+  ATTENTION arrived. The recovered session is kept (AB#50757).
+
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can
   be retried. Before, `execute_prepared` dropped the orphan and its cached

@@ -354,8 +354,9 @@ fn step_timeout(
 
 /// Cancels instead of dropping the work at the deadline: TDS then stops a
 /// reconnect or settles the sent request with ATTENTION before returning.
-/// Work that finishes after the deadline, including work found ready only
-/// when a delayed worker resumes past it, is reported as timed out; a
+/// The clock is checked before every poll of `work`, so a worker resuming past
+/// the deadline cancels first and cannot let ready recovery send the statement.
+/// Work that only finishes after the deadline is reported as timed out; its
 /// cancelled handle must not reach a later read or row.
 async fn with_operation_deadline<T>(
     deadline: tokio::time::Instant,
@@ -363,20 +364,21 @@ async fn with_operation_deadline<T>(
     work: impl Future<Output = Result<T, ExecuteFailure>>,
 ) -> Result<T, ExecuteFailure> {
     tokio::pin!(work);
-    let ready = tokio::select! {
-        biased;
-        result = &mut work => Some(result),
-        () = tokio::time::sleep_until(deadline) => None,
-    };
-    let result = match ready {
-        Some(result) if tokio::time::Instant::now() < deadline => return result,
-        Some(result) => result,
-        None => {
-            cancel.cancel();
-            work.await
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    let finished = std::future::poll_fn(|cx| {
+        // The timer wakes this task; the clock decides, even before the timer fires.
+        if timer.as_mut().poll(cx).is_ready() || tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(None);
         }
-    };
-    match result {
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await;
+    if let Some(result) = finished {
+        return result;
+    }
+    cancel.cancel();
+    match work.await {
         Ok(_) => Err(operation_timeout_error().into()),
         Err(mut failure) => {
             if matches!(failure.error, Error::OperationCancelledError(_)) {
@@ -1764,6 +1766,253 @@ def rows(snapshot):
             Some(5)
         );
         assert!(!cancel.child_token().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_deadline_cancels_before_polling_ready_work() {
+        use mssql_tds::core::CancelHandle;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        // Stands in for TDS: a reconnect may still finish once cancelled, but the
+        // request is written only if its handle is not cancelled by then.
+        let cancel = CancelHandle::new();
+        let token = cancel.child_token();
+        let sent = Arc::new(AtomicBool::new(false));
+        let statement = sent.clone();
+        let (ready, recovered) = tokio::sync::oneshot::channel::<()>();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut work = Box::pin(super::with_operation_deadline(
+            deadline,
+            &cancel,
+            async move {
+                let _ = recovered.await;
+                if token.is_cancelled() {
+                    return Err(Error::OperationCancelledError("cancelled".into()).into());
+                }
+                statement.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+        // The worker is not polled while the deadline passes and recovery completes.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        ready.send(()).unwrap();
+        let Poll::Ready(result) = work.as_mut().poll(&mut cx) else {
+            panic!("an expired operation must settle without waiting");
+        };
+        let failure = result.expect_err("expired work must time out");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        assert!(
+            !sent.load(Ordering::SeqCst),
+            "the statement was sent after the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_resumed_recovery_sends_no_statement_and_discards_the_lease() {
+        use crate::async_handle::{ConnHandle, LogicalConnection};
+        use crate::pool::config::PoolConfig;
+        use crate::pool::connection::{AuthBinding, ConnectSpec, PoolKey, SqlConnectionFactory};
+        use crate::pool::control::AcquireControl;
+        use crate::pool::manager::AsyncPoolManager;
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                registry.set_session_recovery(true);
+                registry.set_reset_connection_ack(true);
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::with_data_source(&format!(
+                "tcp:{},{}",
+                address.ip(),
+                address.port()
+            ));
+            context.user_name = "test-user".into();
+            context.password = "test-password".into();
+            context.connect_retry_count = 1;
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                ..Default::default()
+            };
+            let spec = ConnectSpec::new(
+                context,
+                AuthBinding::new(vec![1].into_boxed_slice()).unwrap(),
+            );
+            let budget = Duration::from_secs(5);
+            let config = PoolConfig::new(budget, budget, budget)
+                .unwrap()
+                .with_max_size(1)
+                .unwrap();
+            let manager = AsyncPoolManager::new(config.clone()).unwrap();
+            manager.enable(config).unwrap();
+            let acquire = || {
+                manager.acquire(
+                    PoolKey::new(vec![9].into_boxed_slice()).unwrap(),
+                    &spec,
+                    &SqlConnectionFactory,
+                    mssql_tds::message::transaction_management::TransactionIsolationLevel::ReadCommitted
+                        .try_into()
+                        .unwrap(),
+                    AcquireControl::from_timeout(
+                        tokio::time::Instant::now(),
+                        budget,
+                        CancellationToken::new(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let lease = acquire().await.unwrap().unwrap();
+            let logical = Arc::new(LogicalConnection::from_handle(
+                ConnHandle::Pooled(Box::new(lease)),
+                budget,
+            ));
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                // The borrowed session was lost while idle; the next request recovers.
+                access.mark_connection_dead();
+                let admitted = access.requests_admitted();
+                let prepared = tokio::sync::Mutex::new(PreparedState::default());
+                let claim = &claim;
+                let client = &mut *access;
+                let mut work = Box::pin(async move {
+                    if many {
+                        execute_many_on_client(
+                            client,
+                            &prepared,
+                            claim,
+                            ExecuteManyRequest {
+                                operation: "SELECT 1".into(),
+                                parameter_sets: vec![(Vec::new(), Vec::new())],
+                                use_prepare: false,
+                                timeout: 1,
+                                autocommit: true,
+                                shared_deadline: true,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|failure| failure.failure)
+                    } else {
+                        execute_on_client(
+                            client,
+                            &prepared,
+                            claim,
+                            ExecuteRequest {
+                                operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                                rpc_parameters: Vec::new(),
+                                parameter_signature: Vec::new(),
+                                use_prepare: false,
+                                reset_cursor: true,
+                                timeout: 1,
+                                autocommit: true,
+                                drain_previous: false,
+                                streaming: None,
+                                shared_deadline: true,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                });
+                // Drive recovery until its login reaches the server, then stop polling.
+                let mut cx = Context::from_waker(Waker::noop());
+                tokio::time::timeout(budget, async {
+                    loop {
+                        assert!(work.as_mut().poll(&mut cx).is_pending());
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        let store = connections.lock().await;
+                        if store.all().keys().any(|id| {
+                            store
+                                .login_details(*id)
+                                .is_some_and(|login| login.recovery_login)
+                        }) {
+                            break;
+                        }
+                        drop(store);
+                    }
+                })
+                .await
+                .unwrap();
+                // The deadline passes while the login acknowledgement waits unread.
+                tokio::time::sleep(Duration::from_millis(1_300)).await;
+                let failure = work.await.expect_err("late recovery must time out");
+                assert!(
+                    matches!(failure.error, Error::TimeoutError(_)),
+                    "many={many}: {}",
+                    failure.error
+                );
+                // Recovery completed, so the session is synchronized, but nothing was sent.
+                assert!(!access.is_connection_dead(), "many={many}");
+                assert_eq!(access.connection_recovery_count(), 1, "many={many}");
+                assert_eq!(access.requests_admitted(), admitted, "many={many}");
+                // As the execute worker does for every non-server error.
+                logical.discard_on_error(&failure.error);
+            }
+            assert!(logical.state.must_discard(), "many={many}");
+            {
+                let store = connections.lock().await;
+                let recovered = store
+                    .all()
+                    .iter()
+                    .filter(|(id, _)| {
+                        store
+                            .login_details(**id)
+                            .is_some_and(|login| login.recovery_login)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(recovered.len(), 1, "many={many}");
+                assert!(
+                    recovered
+                        .iter()
+                        .all(|(_, info)| info.transaction_descriptor_headers.is_empty()),
+                    "many={many}: an application request reached the server"
+                );
+            }
+            logical.state.release_operation(claim.operation_id);
+            // Close's return path on this test's runtime, which owns the lease.
+            let Some(ConnHandle::Pooled(mut lease)) = logical.take_for_close().await else {
+                panic!("the pooled handle is still owned by its logical connection");
+            };
+            if logical.state.must_discard() {
+                lease.mark_discard();
+            }
+            lease.release().await.unwrap();
+            // max_size=1: the timed-out lease was destroyed, its slot released and
+            // the next borrow opens a new physical connection.
+            let logins = connections.lock().await.count();
+            drop(
+                tokio::time::timeout(Duration::from_secs(2), acquire())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(connections.lock().await.count(), logins + 1, "many={many}");
+            manager.shutdown().await.unwrap();
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
