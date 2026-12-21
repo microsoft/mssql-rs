@@ -12,6 +12,8 @@ use std::borrow::Cow;
 use crate::core::TdsResult;
 use crate::datatypes::column_values::{ColumnValues, SqlTime};
 use crate::datatypes::sql_json::SqlJson;
+#[cfg(doc)]
+use crate::datatypes::sql_string::NarrowEncoded;
 use crate::datatypes::sql_string::{
     EncodingType, NARROW_SUBSTITUTE_BYTE, SqlString, encode_narrow, encode_narrow_cow,
     try_resolve_collation,
@@ -201,16 +203,13 @@ impl TdsValueSerializer {
     }
 
     /// The bytes a narrow string column sends, fitted to its limit. Borrows
-    /// from `value` whenever encoding leaves the bytes unchanged.
+    /// from `value` whenever encoding leaves the bytes unchanged. `ctx` must be
+    /// a `VARCHAR`, `CHAR` or `TEXT` context.
     pub(crate) fn narrow_string_bytes<'a>(
         value: &'a SqlString,
         ctx: &TdsTypeContext,
         narrow_string_byte_limit: Option<usize>,
-    ) -> TdsResult<Option<(Cow<'a, [u8]>, bool)>> {
-        if !matches!(ctx.tds_type, VARCHAR | CHAR | TEXT) {
-            return Ok(None);
-        }
-
+    ) -> TdsResult<(Cow<'a, [u8]>, bool)> {
         let narrow_string_byte_limit =
             Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
         let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
@@ -226,7 +225,7 @@ impl TdsValueSerializer {
                 Cow::Owned(bytes)
             }
         };
-        Ok(Some((bytes, had_loss)))
+        Ok((bytes, had_loss))
     }
 
     /// Shared by the async string serializer and the batched RPC fast path so
@@ -1708,7 +1707,7 @@ impl TdsValueSerializer {
     /// `mssql-odbc/docs/parity-deviations.md`.
     ///
     /// A character the resolved encoding cannot represent becomes
-    /// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`](crate::datatypes::sql_string::NarrowEncoded::had_loss), matching
+    /// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`], matching
     /// msodbcsql. That must not be left to `encoding_rs`, which emits a numeric
     /// character reference (`U+65E5` as the eight ASCII bytes `&#26085;`)
     /// rather than substituting a single byte (AB#47598); [`encode_narrow`]
@@ -1792,7 +1791,7 @@ impl TdsValueSerializer {
     ///
     /// # Loss
     ///
-    /// Reports [`NarrowEncoded::had_loss`](crate::datatypes::sql_string::NarrowEncoded::had_loss) from [`encode_narrow`] alongside the
+    /// Reports [`NarrowEncoded::had_loss`] from [`encode_narrow`] alongside the
     /// bytes. Raw wire bytes are passed through, so they never report loss:
     /// whatever encoding produced them already happened elsewhere.
     fn resolve_narrow_wire_bytes(
@@ -4991,8 +4990,8 @@ mod tests {
     }
 
     /// Fitting a borrowed value slices it: trailing blanks beyond the limit
-    /// are dropped without a copy, anything else is still `22001`'s error. A
-    /// non-ASCII value keeps the owned, truncated path.
+    /// are dropped without a copy, anything else is still
+    /// `EncodedValueTooLong`. A non-ASCII value keeps the owned, truncated path.
     #[test]
     fn narrow_string_bytes_fits_borrowed_and_owned_values_alike() {
         use crate::datatypes::sql_string::{EncodingType, SqlString};
@@ -5011,17 +5010,15 @@ mod tests {
         let utf8 = |text: &str| SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8);
 
         let blanks = utf8("ab   ");
-        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(&blanks, &ctx, None)
-            .unwrap()
-            .unwrap();
+        let (bytes, had_loss) =
+            TdsValueSerializer::narrow_string_bytes(&blanks, &ctx, None).unwrap();
         assert_eq!(bytes.as_ref(), b"ab ");
         assert!(!had_loss);
         assert!(matches!(bytes, Cow::Borrowed(b) if b.as_ptr() == blanks.bytes.as_ptr()));
 
         let accented = utf8("\u{e9}   ");
-        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(&accented, &ctx, None)
-            .unwrap()
-            .unwrap();
+        let (bytes, had_loss) =
+            TdsValueSerializer::narrow_string_bytes(&accented, &ctx, None).unwrap();
         assert_eq!(bytes.as_ref(), b"\xe9  ");
         assert!(!had_loss);
         assert!(matches!(bytes, Cow::Owned(_)));

@@ -955,15 +955,18 @@ mod tests {
             col_flags: 0,
             sort_id: 52,
         };
-        for name in ["char", "varchar", "text", "varchar(max)"] {
+        for (name, build, limit) in [
+            (
+                "char",
+                (|v| SqlType::Char(v, 3)) as fn(Option<SqlString>) -> SqlType,
+                None,
+            ),
+            ("varchar", |v| SqlType::Varchar(v, 3), None),
+            ("text", SqlType::Text, Some(3)),
+            ("varchar(max)", SqlType::VarcharMax, Some(3)),
+        ] {
             for (text, rejected) in [("abcd", true), ("abc  ", false)] {
-                let (value, limit) = match name {
-                    "char" => (SqlType::Char(utf8(text), 3), None),
-                    "varchar" => (SqlType::Varchar(utf8(text), 3), None),
-                    "text" => (SqlType::Text(utf8(text)), Some(3)),
-                    _ => (SqlType::VarcharMax(utf8(text)), Some(3)),
-                };
-                let mut last = RpcParameter::new(None, StatusFlags::NONE, value);
+                let mut last = RpcParameter::new(None, StatusFlags::NONE, build(utf8(text)));
                 if let Some(limit) = limit {
                     last = last.with_narrow_string_byte_limit(limit);
                 }

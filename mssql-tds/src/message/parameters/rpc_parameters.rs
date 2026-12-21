@@ -1175,35 +1175,19 @@ impl RpcParameter {
         db_collation: &SqlCollation,
     ) -> TdsResult<(Cow<'_, SqlType>, bool)> {
         let value = self.value()?;
-        if !matches!(
-            value,
-            SqlType::Char(_, _)
-                | SqlType::Varchar(_, _)
-                | SqlType::VarcharMax(_)
-                | SqlType::Text(_)
-        ) {
-            return Ok((Cow::Borrowed(value), false));
-        }
         let Some((Some(original), context)) = value.narrow_string_parts(db_collation) else {
             return Ok((Cow::Borrowed(value), false));
         };
-        let Some((bytes, had_loss)) = TdsValueSerializer::narrow_string_bytes(
+        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(
             original,
             &context,
             self.narrow_string_byte_limit,
-        )?
-        else {
-            return Ok((Cow::Borrowed(value), false));
-        };
+        )?;
 
-        // Only bytes already in wire form may stand in for the value as-is; a
-        // borrowed encode of a `Utf8` value must still be re-tagged with the
-        // collation it was encoded for.
+        // Every borrow is a prefix of the value's own bytes, so an unchanged
+        // length means the value already is its plaintext.
         let bytes = match bytes {
-            Cow::Borrowed(bytes)
-                if original.as_raw_wire_bytes().is_some()
-                    && bytes.len() == original.bytes.len() =>
-            {
+            Cow::Borrowed(bytes) if bytes.len() == original.bytes.len() => {
                 return Ok((Cow::Borrowed(value), had_loss));
             }
             Cow::Borrowed(bytes) => bytes.to_vec(),
@@ -1555,6 +1539,39 @@ mod tests {
         let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
         assert!(matches!(value, Cow::Borrowed(_)));
         assert!(!had_loss);
+    }
+
+    /// ASCII text is its own code-page plaintext, so it is encrypted from the
+    /// application's bytes without a copy (AB#47576); fitting still copies.
+    #[test]
+    fn encrypted_ascii_utf8_value_stays_borrowed_unless_fitted() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        let utf8 = |text: &str| {
+            SqlType::Varchar(
+                Some(SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8)),
+                3,
+            )
+        };
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("abc"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Borrowed(SqlType::Varchar(Some(borrowed), 3)) = value else {
+            panic!("expected the value itself");
+        };
+        assert_eq!(borrowed.bytes, b"abc");
+        assert!(!had_loss);
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("ab  "));
+        let (value, _) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Owned(SqlType::Varchar(Some(fitted), 3)) = value else {
+            panic!("expected a fitted copy");
+        };
+        assert_eq!(fitted.bytes, b"ab ");
     }
 
     #[test]

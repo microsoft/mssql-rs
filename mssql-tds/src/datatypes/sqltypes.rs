@@ -355,11 +355,7 @@ impl SqlType {
     ) -> Option<(Option<&SqlString>, TdsTypeContext)> {
         let (value, tds_type, max_size, is_plp) = match self {
             SqlType::Varchar(value, param_len) => {
-                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
-                    MAX_U16_LENGTH
-                } else {
-                    *param_len
-                };
+                let param_len = Self::narrow_wire_length(*param_len);
                 let is_plp = param_len == MAX_U16_LENGTH;
                 let max_size = if is_plp {
                     usize::MAX
@@ -369,14 +365,12 @@ impl SqlType {
                 (value, TdsDataType::BigVarChar, max_size, is_plp)
             }
             SqlType::VarcharMax(value) => (value, TdsDataType::BigVarChar, usize::MAX, true),
-            SqlType::Char(value, param_len) => {
-                let param_len = if *param_len > VAR_TDS_MAX_LENGTH {
-                    MAX_U16_LENGTH
-                } else {
-                    *param_len
-                };
-                (value, TdsDataType::BigChar, param_len as usize, false)
-            }
+            SqlType::Char(value, param_len) => (
+                value,
+                TdsDataType::BigChar,
+                Self::narrow_wire_length(*param_len) as usize,
+                false,
+            ),
             SqlType::Text(value) => (value, TdsDataType::Text, usize::MAX, false),
             _ => return None,
         };
@@ -393,6 +387,16 @@ impl SqlType {
                 is_nullable: true,
             },
         ))
+    }
+
+    /// A `varchar`/`char` declared length as sent: past the non-`max` limit it
+    /// becomes the `max` marker.
+    fn narrow_wire_length(param_len: u16) -> u16 {
+        if param_len > VAR_TDS_MAX_LENGTH {
+            MAX_U16_LENGTH
+        } else {
+            param_len
+        }
     }
 
     /// Convert this SqlType to a ColumnValues (for value serialization) and a TdsTypeContext.
@@ -644,15 +648,16 @@ impl SqlType {
                 (cv, ctx)
             }
 
-            // String types - Varchar, Char and Text share their context with
-            // validation, which reads the value without cloning it.
             SqlType::Varchar(..)
             | SqlType::VarcharMax(_)
             | SqlType::Char(..)
             | SqlType::Text(_) => {
-                let (value, ctx) = self
-                    .narrow_string_parts(db_collation)
-                    .unwrap_or((None, base_ctx));
+                let Some((value, ctx)) = self.narrow_string_parts(db_collation) else {
+                    // Both lists name the same four variants; a drift must not
+                    // quietly send a value as NULL.
+                    debug_assert!(false, "narrow_string_parts misses {self:?}");
+                    return (ColumnValues::Null, base_ctx);
+                };
                 let cv = match value {
                     Some(v) => ColumnValues::String(v.clone()),
                     None => ColumnValues::Null,
