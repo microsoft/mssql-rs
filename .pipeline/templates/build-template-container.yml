@@ -250,7 +250,10 @@ steps:
         -e SQL_PASSWORD \
         -e DB_HOST="sql1" \
         -e CERT_HOST_NAME="sql1" \
-        ${{ iif(eq(parameters.architecture, 'ARM64'), '-e DB_USERNAME=sa -e TRUST_SERVER_CERTIFICATE=true -e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/rust.txt', '') }} \
+        -e DB_USERNAME \
+        -e TRUST_SERVER_CERTIFICATE \
+        -e DB_CAPABILITIES \
+        -e DB_CAPABILITY_SKIP_LOG \
         -e RUST_BACKTRACE=full \
         -w /workspace \
         $BUILD_IMAGE \
@@ -259,6 +262,11 @@ steps:
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
+      ${{ if eq(parameters.architecture, 'ARM64') }}:
+        DB_USERNAME: sa
+        TRUST_SERVER_CERTIFICATE: 'true'
+        DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/rust.txt
+        DB_CAPABILITIES: $(DB_CAPABILITIES)
 
   # ODBC C++ gtest e2e suite against the same in-network SQL Server (sql1) this
   # job already uses. Runs inside the build container; the containerized script
@@ -282,11 +290,13 @@ steps:
         -e ODBC_TEST_UID="sa" \
         -e ODBC_TEST_PWD="$SQL_PASSWORD" \
         -e ODBC_TEST_TRUST_CERT="Yes" \
-        ${{ iif(eq(parameters.architecture, 'ARM64'), '-e ODBC_TEST_DATABASE=master -e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/odbc.txt', '') }} \
+        -e ODBC_TEST_DATABASE \
+        -e DB_CAPABILITIES \
+        -e DB_CAPABILITY_SKIP_LOG \
         -e ODBC_E2E_RETRIES="3" \
         -e ODBC_E2E_TEST_JOBS="$(( $(nproc) < 4 ? $(nproc) : 4 ))" \
         -e ODBC_E2E_COVERAGE="${{ lower(parameters.collectRustCoverage) }}" \
-        -e ODBC_E2E_COMPARE="${{ iif(eq(parameters.architecture, 'ARM64'), '0', '1') }}" \
+        -e ODBC_E2E_COMPARE \
         -e ODBC_E2E_MSODBCSQL_VERSION="$(msodbcsqlVersion)" \
         -e RUST_BACKTRACE=full \
         -w /workspace \
@@ -296,6 +306,11 @@ steps:
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
+      ODBC_E2E_COMPARE: ${{ iif(eq(parameters.architecture, 'ARM64'), '0', '1') }}
+      ${{ if eq(parameters.architecture, 'ARM64') }}:
+        ODBC_TEST_DATABASE: master
+        DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/odbc.txt
+        DB_CAPABILITIES: $(DB_CAPABILITIES)
 
 # ARM64 runs the same test pass against the cross-pool SQL host resolved by
 # poll-for-endpoint.sh (DB_HOST/DB_PORT). Waiting here overlaps the SQL host's
@@ -621,7 +636,8 @@ steps:
       -e SQL_SERVER="sql1" \
       -e SQL_DATABASE="master" \
       -e TRUST_SERVER_CERTIFICATE="true" \
-      ${{ iif(and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')), '-e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/python.txt', '') }} \
+      -e DB_CAPABILITIES \
+      -e DB_CAPABILITY_SKIP_LOG \
       -w /workspace \
       $BUILD_IMAGE \
       bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
@@ -632,6 +648,9 @@ steps:
     SQL_PASSWORD: $(SQL_PASSWORD)
     ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
       REQUIRE_PYTHON_RECOVERY_AUTH: 'true'
+    ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
+      DB_CAPABILITIES: $(DB_CAPABILITIES)
+      DB_CAPABILITY_SKIP_LOG: /workspace/target/capability-skips/python.txt
 
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
