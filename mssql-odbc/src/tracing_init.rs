@@ -1310,6 +1310,7 @@ mod tests {
             dbc.trace.establish(id);
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
             stmt.inner.lock().unwrap().prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: "SELECT ?".to_string(),

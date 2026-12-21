@@ -1910,6 +1910,25 @@ pub(crate) struct PreparedPlan {
     /// `{? = call proc(?)}` would already have become `{@P1 = call proc(@P2)}`,
     /// where the canonical return marker is no longer recognisable.
     pub(crate) original_sql: String,
+    /// Inputs of the execution-time escape translation that produced `stmt`'s
+    /// text, so re-executing escape SQL with the same inputs skips the scan.
+    ///
+    /// Only `SQLExecute` sets it, after it has installed that translation as
+    /// `stmt`; a new plan starts without it, and `stmt`'s text never changes in
+    /// place, so a present key always describes the current text.
+    pub(crate) escape_translation: Option<EscapeTranslation>,
+}
+
+/// The inputs [`crate::api::escape::translate_for_execution`] is a pure
+/// function of, besides the plan's fixed `original_sql`, and the one property
+/// of its result that `SQLExecute` re-checks against each execute's bindings.
+#[derive(Debug)]
+pub(crate) struct EscapeTranslation {
+    pub(crate) noscan: bool,
+    /// Output direction of each bound parameter, by ordinal.
+    pub(crate) output_flags: Vec<bool>,
+    /// The statement is `{? = call ...}`.
+    pub(crate) returns_status: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
