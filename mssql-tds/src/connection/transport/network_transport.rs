@@ -2349,16 +2349,25 @@ impl NetworkTransport {
         }
     }
 
+    /// True when any of the three `[MC-SMP]` inbound byte layers still holds
+    /// unframed payload bytes: `tds_read_buffer.pending_bytes`, the unconsumed
+    /// tail of the current SMP `DATA` payload (`smp.pending`), or a separate
+    /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`.
+    fn has_unframed_smp_bytes(&self) -> bool {
+        self.tds_read_buffer.pending_bytes > 0
+            || matches!(
+                self.stream.as_ref(),
+                Some(TransportIo::Smp(smp))
+                    if smp.pending_offset < smp.pending.len()
+                        || smp.session.has_queued_recv_bytes()
+            )
+    }
+
     /// [`Self::smp_settlement`] of a session both sides keep open.
     fn open_session_settlement(&self, session: &SmpSession) -> SmpSettlement {
         let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
             || self.attention_settlement.is_some();
-        let unframed = self.tds_read_buffer.pending_bytes > 0
-            || matches!(
-                self.stream.as_ref(),
-                Some(TransportIo::Smp(smp)) if smp.pending_offset < smp.pending.len()
-            )
-            || session.has_queued_recv_bytes();
+        let unframed = self.has_unframed_smp_bytes();
         if !self.smp_request_may_be_active() {
             // Owed with nothing active means the response's final DONE was read:
             // whatever is unframed is its framing, which the tail read checks.
@@ -2688,20 +2697,29 @@ impl NetworkTransport {
     /// Before a message starts on an `[MC-SMP]` session, reads the packets
     /// still framing the previous response, whose final DONE was read: the end
     /// of message they carry would otherwise be taken for the new message's
-    /// response. An ATTENTION, which may cut into a response, is exempt.
+    /// response. Also rejects stale unframed bytes left behind the previous
+    /// response's EOM so the next request cannot consume them. An ATTENTION,
+    /// which may cut into a response, is exempt.
     async fn frame_previous_response(&mut self, data: &[u8]) -> TdsResult<()> {
-        if self.smp_mid_message
-            || !self.smp_response_owed
-            || data.first() == Some(&(PacketType::Attention as u8))
-        {
+        if self.smp_mid_message || data.first() == Some(&(PacketType::Attention as u8)) {
             return Ok(());
         }
-        if !self.smp_request.response_done {
-            return Err(crate::error::Error::ImplementationError(
-                "A request was sent on a MARS session still owed the previous response".to_string(),
+        if self.smp_response_owed {
+            if !self.smp_request.response_done {
+                return Err(crate::error::Error::ImplementationError(
+                    "A request was sent on a MARS session still owed the previous response"
+                        .to_string(),
+                ));
+            }
+            self.read_framing_tail().await?;
+        }
+        if self.has_unframed_smp_bytes() {
+            self.set_known_dead();
+            return Err(crate::error::Error::ProtocolError(
+                "Response data followed the previous response's end of message".to_string(),
             ));
         }
-        self.read_framing_tail().await
+        Ok(())
     }
 
     /// Reads the packets still framing a response whose final DONE was read
@@ -2723,7 +2741,16 @@ impl NetworkTransport {
         let deadline = Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
         let framed = self
             .drain_unparsed(deadline, UnparsedEnd::FramingTail)
-            .await;
+            .await
+            .and_then(|()| {
+                if self.has_unframed_smp_bytes() {
+                    Err(crate::error::Error::ProtocolError(
+                        "Response data followed a response's final DONE".to_string(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
         if framed.is_err() {
             self.set_known_dead();
         }
@@ -3605,17 +3632,34 @@ impl NetworkTransport {
         .await
         {
             Ok(Ok(settlement)) => {
-                // On an `[MC-SMP]` session, the acknowledgement ends its
-                // message, but packets may still frame it; left unread, their
-                // end of message would be taken for the next request's.
-                if matches!(self.stream, Some(TransportIo::Smp(_)))
-                    && !self.tds_read_buffer.end_of_message
-                {
-                    self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
-                        .await?;
+                if matches!(self.stream, Some(TransportIo::Smp(_))) {
+                    // On an `[MC-SMP]` session, the acknowledgement ends its
+                    // message, but packets may still frame it; left unread,
+                    // their end of message would be taken for the next
+                    // request's.
+                    if !self.tds_read_buffer.end_of_message {
+                        self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
+                            .await?;
+                    }
+                    self.note_attention_acknowledged();
+                    // Reject any trailing bytes in the current packet or any
+                    // of the three SMP unframed inbound layers (and any `Close`
+                    // state) before publishing success so stale bytes cannot
+                    // survive `reset_reader()` and contaminate the next reply.
+                    if self.tds_read_buffer.get_remaining_byte_count() > 0
+                        || self.has_unframed_smp_bytes()
+                        || self.smp_settlement() == SmpSettlement::Close
+                    {
+                        self.set_known_dead();
+                        return Err(crate::error::Error::ProtocolError(
+                            "Response data followed an ATTENTION acknowledgement".to_string(),
+                        ));
+                    }
+                    self.attention_settlement = Some(Box::new(settlement));
+                } else {
+                    self.attention_settlement = Some(Box::new(settlement));
+                    self.note_attention_acknowledged();
                 }
-                self.attention_settlement = Some(Box::new(settlement));
-                self.note_attention_acknowledged();
                 debug!("Attention ACK received after {:?}", start.elapsed());
                 Ok(true)
             }

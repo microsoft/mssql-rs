@@ -758,14 +758,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   shared connection, ask whether every socket-free cached liveness predicate on an untouched handle
   still reads only a local flag; require peer-EOF and sibling-retirement tests asserting every
   cached and live liveness predicate reports dead before the untouched handle attempts I/O.
-- **Async settlement routines must re-verify cleanliness across every inbound buffer tier after
-  draining, not trust the drain's `Ok(())`.** When a settlement helper promises a clean, reusable
-  handle on `Ok(())` and rejects peer-ended or non-reusable states on entry, ask whether a peer
-  termination frame or trailing unframed bytes — coalesced in the same frame or queued in a
-  separate frame in the underlying session receive queue — can leave the handle non-clean while
-  settlement returns `Ok(())`; require regressions bundling peer termination and separate queued
-  payload frames behind the final packet of every async settlement arm, falsified by removing both
-  the post-drain classifier check and the session-queue check.
+- **Every async settlement, tail-drain, pre-send framing, and typed cancellation-acknowledgement
+  exit must re-verify cleanliness across every inbound buffer tier, not trust the inner drain's
+  `Ok`.** When a multiplexed transport drains a framing tail, withdrawal, or cancellation
+  acknowledgement (or starts a new send), ask whether trailing bytes — in the same packet,
+  coalesced in the same frame, or queued in a separate frame in the underlying session receive
+  queue — can survive `reset_reader()` and contaminate the next request; require regressions
+  through every exit path (`settle_*`, `send()`, tail reads, and typed cancellation) with
+  same-frame and separate-queued trailing frames plus clean-close and zero-byte controls, falsified
+  by removing each exit-path guard and each buffer-tier check independently.
 - **Guards or cleanup steps added for a dark-launched mode can leak onto the existing live path,
   and shared-helper teardown changes can stale caller comments outside the diff.** When a PR adds
   a dark-launched backend or mode branch while claiming the existing path is unchanged, check

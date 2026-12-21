@@ -247,20 +247,22 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   acknowledgement, re-enter every cancellation and send path (same-path and cross-path), assert
   rejection, zero duplicate wire bytes, known-dead state, and connection retirement, and falsify
   each guard independently.
-- Re-evaluate the state classifier after every async settlement or drain that promises a clean,
-  reusable handle on `Ok(())`, and inspect every inbound buffer tier (transport read buffer,
-  partial-frame slice, and underlying session receive queue) in that classifier. A peer close frame
-  or unsolicited trailing bytes arriving behind the expected terminator — whether coalesced into
-  the same frame or queued in a separate inbound frame — can leave the handle non-reusable, so
-  returning the inner drain's `Ok(())` without re-checking every buffer tier lets a caller treat a
-  peer-ended or dirty handle as clean. *Audit question:* if peer termination or trailing unframed
-  bytes arrive queued behind the final packet of any async settlement arm (in the same frame or in
-  a separate queued session frame), can settlement return `Ok(())` while stale payload remains?
-  *Required test shape:* drive every async settlement arm with a peer termination frame and with a
-  separate already-queued payload frame bundled behind the final response frame (plus a same-frame
-  trailing-bytes case and a zero-byte-frame control), assert settlement returns `Err` and marks the
-  handle known-dead without retiring a healthy shared connection, and falsify both the post-drain
-  recheck and each inbound buffer-tier check independently.
+- Re-evaluate the state classifier after every async settlement, framing-tail drain, pre-send
+  framing check, and typed cancellation-acknowledgement drain that promises a clean, reusable
+  handle on `Ok`, and inspect every inbound buffer tier (unread bytes in the current packet,
+  transport read buffer pending bytes, partial-frame slice, and underlying session receive queue)
+  in that check. A peer close frame or unsolicited trailing bytes arriving behind the expected
+  terminator — whether coalesced into the same frame or queued in a separate inbound frame — can
+  survive `reset_reader()` and contaminate the next response, so returning `Ok` from any drain or
+  cancellation path without checking every buffer tier lets stale bytes leak into the next request.
+  *Audit question:* if peer termination or trailing unframed bytes arrive behind the final packet
+  of any settlement, framing-tail, pre-send, or typed cancellation-acknowledgement path (in the
+  same packet, same frame, or a separate queued session frame), can that path return `Ok` or commit
+  the next send while stale payload remains? *Required test shape:* drive every settlement,
+  `send()` / tail-read, and typed cancellation entry point with same-frame and separate-queued
+  trailing payload frames (plus peer-termination and zero-byte-frame controls), assert rejection
+  and known-dead marking with zero subsequent request bytes written and without retiring a healthy
+  shared connection, and falsify every exit-path guard and inbound buffer-tier check independently.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

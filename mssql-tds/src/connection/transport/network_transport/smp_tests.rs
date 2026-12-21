@@ -4082,3 +4082,347 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
         assert!(transport.is_smp_clean());
     }
 }
+
+/// `read_framing_tail` and `frame_previous_response` (reached via
+/// `NetworkWriter::send` and `read_response_tail`) must reject stale unframed
+/// bytes remaining after an EOM across all three SMP inbound tiers —
+/// coalesced in the same SMP frame (`pending_bytes` / `smp.pending`) or queued
+/// in a separate SMP `DATA` frame (`SmpSessionCore.recv_queue`) — marking the
+/// transport dead and writing zero bytes of the next request.
+#[tokio::test(start_paused = true)]
+async fn send_and_read_response_tail_reject_trailing_unframed_smp_bytes() {
+    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        header.encode(&mut hdr);
+        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(payload);
+        raw
+    }
+
+    // 1. `Tail` + trailing packet in same SMP frame (`pending_bytes`) or in a
+    // separate queued `DATA` frame (`recv_queue`), tested through BOTH `send()`
+    // and `read_response_tail()`.
+    for caller in ["send", "read_response_tail"] {
+        for separate_frame in [false, true] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            let first_req = tabular_packet(b"first", true);
+            transport.send(&first_req).await.unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+
+            let done_pkt = tabular_packet(&done_token(0x0000), false);
+            let tail_pkt = tabular_packet(&[], true);
+            let extra_pkt = tabular_packet(b"stale", true);
+            let mut wire =
+                encode_frame(SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(), &done_pkt);
+            let expected_frames = if separate_frame {
+                wire.extend(encode_frame(
+                    SmpHeader::data(0, tail_pkt.len(), 2, 4).unwrap(),
+                    &tail_pkt,
+                ));
+                wire.extend(encode_frame(
+                    SmpHeader::data(0, extra_pkt.len(), 3, 4).unwrap(),
+                    &extra_pkt,
+                ));
+                3
+            } else {
+                let coalesced = [tail_pkt, extra_pkt].concat();
+                wire.extend(encode_frame(
+                    SmpHeader::data(0, coalesced.len(), 2, 4).unwrap(),
+                    &coalesced,
+                ));
+                2
+            };
+            server.write_all(&wire).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while transport.smp_session_for_test().recv_queue_len() < expected_frames {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("driver queues DONE, EOM, and trailing packet");
+
+            transport.read_tds_packet().await.unwrap();
+            assert!(matches!(
+                transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap(),
+                Tokens::Done(_)
+            ));
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+            let err = if caller == "send" {
+                transport
+                    .send(&tabular_packet(b"second", true))
+                    .await
+                    .unwrap_err()
+            } else {
+                transport.read_response_tail().await.unwrap_err()
+            };
+            assert!(
+                matches!(err, crate::error::Error::ProtocolError(_)),
+                "{caller} separate_frame={separate_frame}: expected ProtocolError, got {err:?}"
+            );
+            assert!(TdsTransport::connection_known_dead(&transport));
+            assert!(!transport.is_smp_clean());
+            assert!(!mux.is_dead());
+
+            // Dropping the transport queues only FIN, proving `send()` never
+            // committed the second request onto the wire.
+            drop(transport);
+            let mut saw_data = false;
+            while let Some((hdr, _)) = read_peer_frame(&mut server).await {
+                if hdr.flags == SmpFlags::Data {
+                    saw_data = true;
+                }
+                if hdr.flags == SmpFlags::Fin {
+                    break;
+                }
+            }
+            assert!(
+                !saw_data,
+                "{caller} separate_frame={separate_frame}: must not write next request"
+            );
+        }
+    }
+
+    // 2. Non-`Tail` (single-packet EOM already framed, `smp_response_owed ==
+    // false`) + unsolicited extra packet in a separate queued `DATA` frame:
+    // `send()` must reject before writing the next request.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"first", true))
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let done_pkt = tabular_packet(&done_token(0x0000), true);
+        let extra_pkt = tabular_packet(b"unsolicited", true);
+        let mut wire = encode_frame(SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(), &done_pkt);
+        wire.extend(encode_frame(
+            SmpHeader::data(0, extra_pkt.len(), 2, 4).unwrap(),
+            &extra_pkt,
+        ));
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues EOM and unsolicited frame");
+
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert!(!transport.smp_response_owed());
+
+        let err = transport
+            .send(&tabular_packet(b"second", true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ProtocolError(_)));
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(!mux.is_dead());
+        drop(transport);
+        let mut saw_data = false;
+        while let Some((hdr, _)) = read_peer_frame(&mut server).await {
+            if hdr.flags == SmpFlags::Data {
+                saw_data = true;
+            }
+            if hdr.flags == SmpFlags::Fin {
+                break;
+            }
+        }
+        assert!(
+            !saw_data,
+            "send must not emit second request over stale bytes"
+        );
+    }
+}
+
+/// Typed SMP cancellation (`wait_for_attention_ack`, reached via both
+/// `send_attention_with_timeout` and interruptible reads like `receive_token`)
+/// must reject trailing bytes after `DONE(ATTN)` — whether in the same EOM
+/// packet, coalesced into the same SMP frame (`pending_bytes` / `smp.pending`),
+/// or queued in a separate SMP `DATA` frame (`SmpSessionCore.recv_queue`) —
+/// marking the transport dead without publishing `attention_settlement` or
+/// retiring a healthy physical multiplexer. Clean `FIN` and 0-byte `DATA`
+/// controls still succeed.
+#[tokio::test(start_paused = true)]
+async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
+    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        header.encode(&mut hdr);
+        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(payload);
+        raw
+    }
+
+    for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
+        for layout in [
+            "same_eom_frame_coalesced",
+            "separate_queued_data_frame",
+            "non_eom_plus_tail_and_separate_data",
+            "same_packet_trailing_bytes",
+        ] {
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            transport
+                .send(&tabular_packet(b"request", true))
+                .await
+                .unwrap();
+
+            let peer = tokio::spawn(async move {
+                let _req = read_peer_frame(&mut server).await.unwrap();
+                let (_, attn) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET);
+                let extra = tabular_packet(b"stale", true);
+                let wire = match layout {
+                    "same_eom_frame_coalesced" => {
+                        let coalesced = [tabular_packet(&done_token(0x0020), true), extra].concat();
+                        encode_frame(
+                            SmpHeader::data(0, coalesced.len(), 1, 4).unwrap(),
+                            &coalesced,
+                        )
+                    }
+                    "separate_queued_data_frame" => {
+                        let ack = tabular_packet(&done_token(0x0020), true);
+                        let mut w =
+                            encode_frame(SmpHeader::data(0, ack.len(), 1, 4).unwrap(), &ack);
+                        w.extend(encode_frame(
+                            SmpHeader::data(0, extra.len(), 2, 4).unwrap(),
+                            &extra,
+                        ));
+                        w
+                    }
+                    "non_eom_plus_tail_and_separate_data" => {
+                        let ack = tabular_packet(&done_token(0x0020), false);
+                        let tail = tabular_packet(&[], true);
+                        let mut w =
+                            encode_frame(SmpHeader::data(0, ack.len(), 1, 4).unwrap(), &ack);
+                        w.extend(encode_frame(
+                            SmpHeader::data(0, tail.len(), 2, 4).unwrap(),
+                            &tail,
+                        ));
+                        w.extend(encode_frame(
+                            SmpHeader::data(0, extra.len(), 3, 4).unwrap(),
+                            &extra,
+                        ));
+                        w
+                    }
+                    _ => {
+                        let mut payload = done_token(0x0020).to_vec();
+                        payload.extend_from_slice(&done_token(0x0000));
+                        let pkt = tabular_packet(&payload, true);
+                        encode_frame(SmpHeader::data(0, pkt.len(), 1, 4).unwrap(), &pkt)
+                    }
+                };
+                server.write_all(&wire).await.unwrap();
+                server
+            });
+
+            if entry == "send_attention_with_timeout" {
+                let err = TdsTransport::send_attention_with_timeout(
+                    &mut transport,
+                    &ParserContext::None(()),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(err, crate::error::Error::ProtocolError(_)),
+                    "{entry} ({layout}): expected ProtocolError, got {err:?}"
+                );
+            } else {
+                let cancel = cancelled_handle();
+                let err = transport
+                    .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, OperationCancelledError(_)),
+                    "{entry} ({layout}): expected OperationCancelledError, got {err:?}"
+                );
+            }
+
+            let _server = peer.await.unwrap();
+            assert!(
+                TdsTransport::connection_known_dead(&transport),
+                "{entry} ({layout}): transport must be marked dead"
+            );
+            assert!(
+                !transport.has_unapplied_attention_settlement(),
+                "{entry} ({layout}): rejected ACK must not publish attention_settlement"
+            );
+            assert!(
+                !transport.attention_outstanding(),
+                "{entry} ({layout}): ACK was observed so physical mux stays alive"
+            );
+            assert!(
+                !mux.is_dead(),
+                "{entry} ({layout}): sibling sessions on healthy mux must not be retired"
+            );
+        }
+    }
+
+    // Controls: clean peer `FIN` after `DONE(ATTN)` and 0-byte `DATA` frame
+    // after `DONE(ATTN)` both still acknowledge and publish `attention_settlement`.
+    for control in ["clean_fin", "zero_byte_data"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let peer = tokio::spawn(async move {
+            let _req = read_peer_frame(&mut server).await.unwrap();
+            let (_, attn) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET);
+            let ack = tabular_packet(&done_token(0x0020), true);
+            let mut wire = encode_frame(SmpHeader::data(0, ack.len(), 1, 4).unwrap(), &ack);
+            if control == "clean_fin" {
+                wire.extend(encode_frame(SmpHeader::fin(0, 1, 4), &[]));
+            } else {
+                wire.extend(encode_frame(SmpHeader::data(0, 0, 2, 4).unwrap(), &[]));
+            }
+            server.write_all(&wire).await.unwrap();
+            server
+        });
+        assert!(
+            TdsTransport::send_attention_with_timeout(
+                &mut transport,
+                &ParserContext::None(()),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+            "{control}: must acknowledge"
+        );
+        let _server = peer.await.unwrap();
+        assert!(
+            !TdsTransport::connection_known_dead(&transport),
+            "{control}"
+        );
+        assert!(transport.has_unapplied_attention_settlement(), "{control}");
+        let _ = transport.take_attention_settlement().unwrap();
+        assert_eq!(
+            transport.smp_settlement(),
+            if control == "clean_fin" {
+                SmpSettlement::Ended
+            } else {
+                SmpSettlement::Clean
+            },
+            "{control}"
+        );
+    }
+}
