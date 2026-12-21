@@ -4455,3 +4455,234 @@ async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
         }
     }
 }
+
+/// Dropping `drain_unparsed` after it consumes a complete non-EOM packet
+/// discards its local validation state (`answer`, `message_len`, `last`), so
+/// `DrainUnparsedGuard` must invalidate the transport (and retire the
+/// connection while a request may still run) instead of letting a retry accept
+/// a subsequent valid EOM packet without the disallowed prefix.
+#[tokio::test(start_paused = true)]
+async fn dropping_unparsed_drain_after_consuming_packet_invalidates_transport_and_blocks_retry() {
+    // 1. `Withdrawal` (both ENVCHANGE and ERROR disallowed prefixes): consume
+    // packet 1 (non-EOM), park waiting for packet 2, drop the future, then
+    // deliver a plain DONE_ERROR EOM and retry `settle_smp_session`.
+    let envchange_prefix: &[u8] = &[0xE3, 0x03, 0x00, 0x01, 0x00, 0x00];
+    let error_prefix: &[u8] = &[0xAA, 0x02, 0x00, 0x00, 0x00];
+    for (label, disallowed_prefix) in [("envchange", envchange_prefix), ("error", error_prefix)] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        // Send an already-withdrawn message (`EOM | IGNORE`) so `Withdrawal`
+        // enters `drain_unparsed` directly without another write.
+        let mut ignored = tabular_packet(b"ignored", true);
+        ignored[1] |= PacketStatusFlags::Ignore as u8;
+        transport.send(&ignored).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+
+        // Deliver ONLY packet 1 (non-EOM carrying the disallowed token) and wait
+        // for the driver to queue it.
+        let pkt1 = tabular_packet(disallowed_prefix, false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, pkt1.len(), 1, 4).unwrap(),
+            &pkt1,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues disallowed non-EOM packet");
+
+        // Poll `settle_smp_session` once so `drain_unparsed` consumes packet 1
+        // and yields `Pending` awaiting packet 2, then drop the future.
+        {
+            let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+            tokio::pin!(settle);
+            assert!(
+                futures::poll!(&mut settle).is_pending(),
+                "{label}: drain must suspend awaiting packet 2"
+            );
+        }
+
+        // Guard must have invalidated the transport and retired the connection
+        // immediately on drop.
+        assert_eq!(
+            transport.smp_session_for_test().recv_queue_len(),
+            0,
+            "{label}: packet 1 was consumed before drop"
+        );
+        assert!(
+            TdsTransport::connection_known_dead(&transport),
+            "{label}: dropped drain after consuming packet must mark transport dead"
+        );
+        assert!(
+            mux.is_dead(),
+            "{label}: dropped active Withdrawal drain must retire physical connection"
+        );
+        assert!(!transport.is_smp_clean(), "{label}");
+
+        // Deliver packet 2 (a plain DONE_ERROR EOM that would alone pass
+        // `answers_withdrawal`) and verify retrying `settle_smp_session` rejects.
+        let pkt2 = tabular_packet(&done_token(0x0002), true);
+        let _ = write_smp_frame_if_open(
+            &mut server,
+            SmpHeader::data(0, pkt2.len(), 2, 4).unwrap(),
+            &pkt2,
+        )
+        .await;
+        let retry = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await;
+        assert!(
+            matches!(retry, Err(crate::error::Error::ConnectionClosed(_))),
+            "{label}: retry after dropped withdrawal drain must fail, got {retry:?}"
+        );
+        assert!(!transport.is_smp_clean(), "{label}");
+    }
+
+    // 2. Sibling `FramingTail` (`settle_smp_session` and `send()`): consume a
+    // non-empty non-EOM packet (illegal payload after final DONE), drop the
+    // future, deliver an empty EOM, and verify retry fails without accepting
+    // the session as clean or committing a new request.
+    for retry_via in ["settle_smp_session", "send"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"first", true))
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let done_pkt = tabular_packet(&done_token(0x0000), false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, done_pkt.len(), 1, 4).unwrap(),
+            &done_pkt,
+        )
+        .await;
+        transport.read_tds_packet().await.unwrap();
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::Done(_)
+        ));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        let illegal_non_eom = tabular_packet(b"illegal", false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, illegal_non_eom.len(), 2, 4).unwrap(),
+            &illegal_non_eom,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues non-empty non-EOM tail packet");
+
+        {
+            let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+            tokio::pin!(settle);
+            assert!(futures::poll!(&mut settle).is_pending());
+        }
+
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(
+            !mux.is_dead(),
+            "{retry_via}: FramingTail drop does not retire sibling sessions"
+        );
+
+        let empty_eom = tabular_packet(&[], true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, empty_eom.len(), 3, 4).unwrap(),
+            &empty_eom,
+        )
+        .await;
+
+        let retry = if retry_via == "settle_smp_session" {
+            transport
+                .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                .await
+        } else {
+            transport.send(&tabular_packet(b"second", true)).await
+        };
+        assert!(
+            matches!(retry, Err(crate::error::Error::ConnectionClosed(_))),
+            "{retry_via}: retry after dropped FramingTail drain must fail, got {retry:?}"
+        );
+        assert!(!transport.is_smp_clean(), "{retry_via}");
+    }
+
+    // 3. Control: dropping `drain_unparsed` BEFORE any complete packet is
+    // consumed (only 4 bytes of packet 1 arrived and stayed parked in
+    // `pending_bytes`) does NOT falsely kill the transport, and retrying once
+    // the rest arrives still sees the full valid withdrawal answer and succeeds.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mut ignored = tabular_packet(b"ignored", true);
+        ignored[1] |= PacketStatusFlags::Ignore as u8;
+        transport.send(&ignored).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let valid_ack = tabular_packet(&done_token(0x0002), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, 4, 1, 4).unwrap(),
+            &valid_ack[..4],
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver queues partial first packet");
+
+        {
+            let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+            tokio::pin!(settle);
+            assert!(futures::poll!(&mut settle).is_pending());
+        }
+
+        assert!(
+            !TdsTransport::connection_known_dead(&transport),
+            "dropping before any complete packet was consumed must not kill transport"
+        );
+        assert_eq!(transport.tds_read_buffer.pending_bytes, 4);
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, valid_ack.len() - 4, 2, 4).unwrap(),
+            &valid_ack[4..],
+        )
+        .await;
+        transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(transport.is_smp_clean());
+    }
+}
+
+async fn write_smp_frame_if_open(
+    peer: &mut DuplexStream,
+    header: SmpHeader,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    header.encode(&mut raw);
+    peer.write_all(&raw).await?;
+    peer.write_all(payload).await
+}

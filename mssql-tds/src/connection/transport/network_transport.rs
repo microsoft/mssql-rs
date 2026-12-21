@@ -2819,6 +2819,23 @@ impl NetworkTransport {
     /// message (`MS-TDS 2.2.1.7`); all of its bytes arrive after the ATTENTION was
     /// sent, which no earlier ATTENTION preceded, so it is never partly read.
     async fn drain_unparsed(&mut self, deadline: Instant, end: UnparsedEnd) -> TdsResult<()> {
+        /// Invalidates the transport if this drain future is dropped after
+        /// consuming a complete packet into local validation state (`answer`,
+        /// `message_len`, or `last`), so a retry cannot accept a later EOM
+        /// packet without the discarded prefix.
+        struct DrainUnparsedGuard<'a> {
+            transport: &'a mut NetworkTransport,
+            consumed_packet: bool,
+            completed: bool,
+        }
+        impl Drop for DrainUnparsedGuard<'_> {
+            fn drop(&mut self) {
+                if self.consumed_packet && !self.completed {
+                    self.transport.set_known_dead();
+                }
+            }
+        }
+
         // A withdrawal's answer is checked whole; INFO tokens and a DONE stay far
         // below this.
         const MAX_WITHDRAWAL_ANSWER: usize = 8 * 1024;
@@ -2827,6 +2844,11 @@ impl NetworkTransport {
                 "A MARS session holds response data where none can be".to_string(),
             ));
         }
+        let mut guard = DrainUnparsedGuard {
+            transport: self,
+            consumed_packet: false,
+            completed: false,
+        };
         let mut last = [0u8; DONE_TOKEN_LEN];
         let mut last_len = 0usize;
         let mut message_len = 0usize;
@@ -2842,12 +2864,13 @@ impl NetworkTransport {
             if packets.is_multiple_of(16) {
                 tokio::task::yield_now().await;
             }
-            self.tds_read_buffer.reset_to_length(0);
-            let size = timeout_at(deadline, self.get_new_tds_packet())
+            guard.transport.tds_read_buffer.reset_to_length(0);
+            let size = timeout_at(deadline, guard.transport.get_new_tds_packet())
                 .await
                 .map_err(|_| Self::unparsed_timeout("reading the response"))??;
-            let payload =
-                &self.tds_read_buffer.working_buffer[PacketWriter::PACKET_HEADER_SIZE..size];
+            guard.consumed_packet = true;
+            let payload = &guard.transport.tds_read_buffer.working_buffer
+                [PacketWriter::PACKET_HEADER_SIZE..size];
             message_len += payload.len();
             if end == UnparsedEnd::Withdrawal {
                 if message_len > MAX_WITHDRAWAL_ANSWER {
@@ -2867,7 +2890,7 @@ impl NetworkTransport {
                 last[keep..keep + payload.len()].copy_from_slice(payload);
                 last_len = keep + payload.len();
             }
-            if !self.tds_read_buffer.end_of_message {
+            if !guard.transport.tds_read_buffer.end_of_message {
                 continue;
             }
             let done = (last_len == DONE_TOKEN_LEN
@@ -2903,9 +2926,10 @@ impl NetworkTransport {
             };
             if settled {
                 if end == UnparsedEnd::AttentionAck {
-                    self.note_attention_acknowledged();
+                    guard.transport.note_attention_acknowledged();
                 }
-                self.tds_read_buffer.reset_to_length(0);
+                guard.transport.tds_read_buffer.reset_to_length(0);
+                guard.completed = true;
                 return Ok(());
             }
             last_len = 0;

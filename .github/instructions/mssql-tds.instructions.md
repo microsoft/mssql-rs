@@ -266,7 +266,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   guard, and each inbound buffer-tier check independently. Never `||` a catch-all state check (such
   as `Close`) into a specific `ProtocolError` branch where it can mislabel a clean transport close
   or peer EOF as a server protocol violation; test peer EOF immediately after acknowledgement to
-  confirm it does not fabricate a `ProtocolError`.
+  confirm it does not fabricate a `ProtocolError`. When an async drain accumulates multi-packet
+  validation state in future-local variables (`answer`, byte counts, or rolling trailers) across
+  `.await`s, arm an RAII drop guard as soon as a complete packet is consumed so dropping the future
+  mid-drain invalidates the transport (retiring the connection if a request may still run) instead
+  of letting a retry accept a valid trailing packet without the discarded disallowed prefix; test
+  consume-packet/drop/re-enter with disallowed prefixes plus a partial-first-packet control, and
+  falsify by disarming the drop guard.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local
