@@ -73,6 +73,18 @@ impl TdsClient {
         CursorPoll::Ready(())
     }
 
+    /// [`close_query`](Self::close_query) without entering an async runtime when
+    /// no batch is open, so there is nothing to drain. [`CursorPoll::Pending`]
+    /// while a batch is open. Unlike [`try_abandon_query`](Self::try_abandon_query)
+    /// it keeps the parameter-array results for the caller to collect.
+    pub fn try_close_query(&mut self) -> CursorPoll<()> {
+        if self.has_open_batch() {
+            return CursorPoll::Pending;
+        }
+        self.close_finished_query();
+        CursorPoll::Ready(())
+    }
+
     /// The part of [`close_query`](Self::close_query) that runs when no batch is
     /// open: the request is over even when the walk already reached its end.
     fn close_finished_query(&mut self) {

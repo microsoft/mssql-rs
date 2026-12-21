@@ -13,9 +13,8 @@ impl TdsClient {
     /// ends, after this call is still recovered, and the statement then
     /// re-declares.
     ///
-    /// `false` while a command is busy, which `execute_prepared` refuses
-    /// anyway: the liveness poll may consume a byte, so it runs only on an idle
-    /// connection, as in the pre-send check.
+    /// `false` while a command is busy, since `execute_prepared` refuses to
+    /// start another command in that state.
     pub fn reuses_prepared(&self, statement: &PreparedStatement) -> bool {
         !self.command_is_busy()
             && statement

@@ -12,8 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   every call, regardless of the liveness interval, as msodbcsql does. A dead
   verdict sends the next request through session recovery; without recovery
   that request fails with 08S01. `SQL_ATTR_CONNECTION_DEAD` still reports the
-  cached state. `mssql-tds`: `TdsClient::probe_connection_dead`, and the TCP
-  liveness probe now peeks instead of consuming a byte (AB#52138).
+  cached state. `mssql-tds`: `TdsClient::probe_connection_dead` (AB#52138).
+
+- `mssql-tds`: `TdsClient::try_close_query`, the no-I/O form of `close_query`
+  (AB#52153).
 
 - `mssql-tds`: `ClientContext::liveness_check_interval`, zero by default
   (probe the socket before every request, unchanged). A nonzero interval
@@ -435,6 +437,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   rather than replacing the old one.
 
 ### Removed
+
+- `mssql-py-core`: CPython 3.10 support. New `mssql-python-rs` wheels are tagged
+  `cp311-abi3` and require CPython 3.11 or later.
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
   `connection::odbc_authentication_validator`, and

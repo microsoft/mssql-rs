@@ -47,8 +47,9 @@ tests/e2e/
 
 ### Linux / macOS
 
-macOS PR validation runs this suite natively in `Test_MacOS`, using unixODBC
-and the SQL Server container already running under Colima. The job builds the
+macOS CI validation runs this suite natively in `Test_MacOS` on an ACES Mac,
+using unixODBC and a remote SQL Server reached over the P2S VPN. PR validation
+only builds macOS and does not run this suite. The job builds the
 Rust `.dylib` and C++ tests, retries failing test executables up to three times,
 and publishes JUnit results even when tests fail. Failed tests or missing results
 fail the job. This leg tests the Rust driver only, without msodbcsql comparison
@@ -297,7 +298,7 @@ through `cargo llvm-cov` (`show-env` to instrument the build, `report` to emit
 the report), so the LLVM version that reads the `.profraw` always matches the
 rustc that produced the instrumented `.so`. In CI, the Linux x64 PR build sets
 `ODBC_E2E_COVERAGE=1`, publishes the report as `CoberturaCoverageOdbcE2E_Linux`,
-and the Merge Coverage stage unions it into the diff-coverage report.
+and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 ### Cancellation PR coverage
 
@@ -402,7 +403,7 @@ This uses the same mechanism as `run_e2e.sh --coverage`: everything runs through
 report), so the LLVM version that reads the `.profraw` always matches the rustc
 that produced the instrumented DLL. In CI, the Windows x64 PR build runs the
 suite with `-Coverage`, publishes the report as `CoberturaCoverageOdbcE2E_Windows`,
-and the Merge Coverage stage unions it into the diff-coverage report.
+and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 Both scripts:
 1. Build the Rust cdylib (`cargo build` from `mssql-odbc/`)

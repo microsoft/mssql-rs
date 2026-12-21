@@ -544,6 +544,10 @@ class _IsolatedBashTestCase(unittest.TestCase):
             self.workspace / ".pipeline" / "scripts" / "install-rustup.sh",
             FAKE_INSTALL_RUSTUP,
         )
+        _write_exec(
+            self.workspace / ".pipeline" / "scripts" / "ensure-rust-toolchain.sh",
+            '#!/bin/bash\nprintf "ensure-rust-toolchain\\n" >> "${FAKE_CALL_LOG:?}"\n',
+        )
 
     def _mark_installed(self, pkg: str) -> None:
         (self.installed_dir / pkg).write_text("preinstalled\n", encoding="utf-8")
@@ -564,6 +568,7 @@ class _IsolatedBashTestCase(unittest.TestCase):
         bash = _require_bash(self)
         env = {
             "PATH": str(self.fake_bin),
+            "HOME": self.root.as_posix(),
             "FAKE_BIN": self.fake_bin.as_posix(),
             "FAKE_HOST_PYTHON": Path(sys.executable).as_posix(),
             "FAKE_BREW_LOG": self.brew_log.as_posix(),
@@ -602,6 +607,233 @@ class _IsolatedBashTestCase(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=20,
+        )
+
+
+@unittest.skipIf(os.name == "nt", "requires POSIX symlinks")
+class AcesJobCleanupTests(_IsolatedBashTestCase):
+    def _stage_disconnect(self) -> None:
+        for name in ("disconnect.sh", "process-lib.sh"):
+            shutil.copyfile(HERE / "vpn" / name, self.workspace / name)
+
+    def test_restores_only_the_job_openssl_change_after_failed_prep(self) -> None:
+        scripts = self.workspace / ".pipeline" / "scripts"
+        shutil.copyfile(HERE / "prepare-macos-aces.sh", scripts / "prepare-macos-aces.sh")
+        for tool in ("dirname", "ls", "ln", "readlink", "rm", "uname"):
+            (self.fake_bin / tool).symlink_to(shutil.which(tool))
+        for tool in ("sw_vers", "xcode-select"):
+            _write_exec(self.fake_bin / tool, "#!/bin/bash\nexit 0\n")
+        _write_exec(
+            self.fake_bin / "brew",
+            '#!/bin/bash\nif [[ "$*" == "--prefix openssl@3" ]]; then\n'
+            '  printf "%s\\n" "$FAKE_SSL3"\n'
+            'elif [[ "$*" != "list --versions "* ]]; then\n'
+            '  exit 1\n'
+            'fi\n',
+        )
+        opt = self.root / "opt"
+        opt.mkdir()
+        ssl3 = opt / "openssl@3"
+        (ssl3 / "lib").mkdir(parents=True)
+        (ssl3 / "lib" / "libssl.dylib").touch()
+        alias = opt / "openssl"
+        (opt / "openssl@4").mkdir()
+        command = "bash .pipeline/scripts/prepare-macos-aces.sh"
+        restore = f"{command} --restore-openssl"
+        for original, intervening, expected in (
+            ("openssl@4", None, "openssl@4"),
+            (None, None, None),
+            ("openssl@3", None, "openssl@3"),
+            ("openssl@4", "other", "other"),
+        ):
+            with self.subTest(original=original, intervening=intervening):
+                alias.unlink(missing_ok=True)
+                if original is not None:
+                    alias.symlink_to(original)
+                prep = self._run_bash(command, extra_env={"FAKE_SSL3": ssl3.as_posix()})
+                self.assertEqual(prep.returncode, 127, prep.stdout + prep.stderr)
+                self.assertIn("python3.13", prep.stderr)
+                self.assertEqual(alias.resolve(), ssl3)
+                if intervening:
+                    alias.unlink()
+                    alias.symlink_to(intervening)
+                for _ in range(2):
+                    cleanup = self._run_bash(restore)
+                    self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+                    self.assertEqual(os.readlink(alias) if alias.is_symlink() else None, expected)
+                    self.assertFalse((self.agent_temp / "aces-openssl-link").exists())
+
+    def test_disconnect_reports_failed_client_directory_removal(self) -> None:
+        self._stage_disconnect()
+        key_dir = self.agent_temp / "vpn-client"
+        _write_exec(
+            self.fake_bin / "sudo",
+            '#!/bin/bash\ncase "$1" in\n'
+            '  find) exit 0 ;;\n'
+            '  rm) [[ "${DENY_REMOVE:-}" != 1 ]] && exec /bin/rm "${@:2}" ;;\n'
+            '  *) exit 2 ;;\nesac\n',
+        )
+        env = {"VPN_KEY_DIR": key_dir.as_posix()}
+        no_state = self._run_bash("bash ./disconnect.sh", extra_env=env)
+        self.assertEqual(no_state.returncode, 0, no_state.stdout + no_state.stderr)
+        key_dir.mkdir()
+        denied = self._run_bash("bash ./disconnect.sh", extra_env={**env, "DENY_REMOVE": "1"})
+        self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+        self.assertIn("Could not remove the VPN client directory", denied.stderr)
+        self.assertNotIn("key material removed", denied.stdout)
+        self.assertTrue(key_dir.is_dir())
+        cleanup = self._run_bash("bash ./disconnect.sh", extra_env=env)
+        self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+        self.assertFalse(key_dir.exists())
+
+    def test_disconnect_checks_that_openvpn_stopped_before_reporting_success(self) -> None:
+        self._stage_disconnect()
+        key_dir = self.agent_temp / "vpn-client"
+        _write_exec(self.fake_bin / "cat", "#!/bin/bash\nexit 1\n")
+        (self.fake_bin / "python3").symlink_to(sys.executable)
+        _write_exec(
+            self.fake_bin / "sleep",
+            '#!/bin/bash\nprintf "sleep %s\\n" "$*" >> "${FAKE_CALL_LOG:?}"\n',
+        )
+        _write_exec(
+            self.fake_bin / "ps",
+            '#!/bin/bash\n[[ "$*" == "-ww -p 4321 -o stat= -o uid= -o lstart= -o command=" ]] || exit 2\n'
+            'case "${DAEMON:?}" in\n'
+            '  gone) exit 1 ;;\n'
+            '  zombie) printf "Z 0 Thu Dec 17 10:00:00 2026 openvpn\\n"; exit 0 ;;\n'
+            '  probe-error) echo "cannot inspect processes" >&2; exit 1 ;;\n'
+            '  probe-error-zero) echo "Failure calling sysctl" >&2; exit 0 ;;\n'
+            '  probe-hung) exec /bin/sleep 30 ;;\n'
+            'esac\n'
+            'last=""\n'
+            'if [[ -f "${FAKE_CALL_LOG}" ]]; then\n'
+            '  while IFS= read -r line; do\n'
+            '    case "$line" in kill*|sleep*) last="$line" ;; esac\n'
+            '    case "$line" in "kill -KILL 4321") forced=1 ;; esac\n'
+            '  done < "${FAKE_CALL_LOG}"\n'
+            'fi\n'
+            '[[ "$DAEMON" == term && "$last" == "kill -TERM 4321" ]] && exit 1\n'
+            '[[ "$DAEMON" == delayed-kill && "${forced:-}" == 1 && "$last" == "sleep 1" ]] && exit 1\n'
+            'if [[ "$DAEMON" == reused ]]; then\n'
+            '  printf "S 0 Thu Dec 17 10:01:00 2026 /usr/bin/other\\n"; exit 0\n'
+            'fi\n'
+            'uid=0; start="10:00:00"; dir="$VPN_KEY_DIR"; log="$dir/openvpn.log"\n'
+            '[[ "$DAEMON" == reused-after-term && -n "$last" ]] && start="10:01:00"\n'
+            '[[ "$DAEMON" == nonroot ]] && uid=501\n'
+            '[[ "$DAEMON" == other-job ]] && dir="$dir-other"\n'
+            '[[ "$DAEMON" == other-log ]] && log="$dir/other.log"\n'
+            'printf "S %s Thu Dec 17 %s 2026 /bin/openvpn --config %s/mssql-rs.ovpn --daemon mssql-rs-vpn --writepid %s/openvpn.pid --log %s\\n" "$uid" "$start" "$dir" "$dir" "$log"\n',
+        )
+        _write_exec(
+            self.fake_bin / "sudo",
+            '#!/bin/bash\n[[ "$1" != -n ]] || shift\ncase "$1" in\n'
+            '  cat) [[ "${DENY_PID_READ:-}" != 1 ]] && exec /bin/cat "$2" ;;\n'
+            '  kill) printf "%s\\n" "$*" >> "${FAKE_CALL_LOG:?}"\n'
+            '        [[ "${DAEMON:?}" != denied ]] ;;\n'
+            '  find) exit 0 ;;\n'
+            '  rm) exec /bin/rm "${@:2}" ;;\n'
+            '  *) exit 2 ;;\nesac\n',
+        )
+        term = "kill -TERM 4321"
+        force = "kill -KILL 4321"
+        term_wait = ["sleep 1"] * 10
+        kill_wait = ["sleep 1"] * 5
+        still_running = "OpenVPN is still running"
+        mismatch = "PID no longer matches the recorded OpenVPN process"
+        key_dir.mkdir()
+        (key_dir / "openvpn.pid").write_text("4321\n", encoding="utf-8")
+        record = '. ./process-lib.sh; vpn_record_identity "$VPN_KEY_DIR"'
+        env = {"VPN_KEY_DIR": key_dir.as_posix()}
+        unrelated = self._run_bash(record, extra_env={**env, "DAEMON": "reused"})
+        self.assertEqual(unrelated.returncode, 1, unrelated.stdout + unrelated.stderr)
+        identity_path = key_dir / "openvpn.identity"
+        self.assertFalse(identity_path.exists())
+        launch = self._run_bash(record, extra_env={**env, "DAEMON": "survives"})
+        self.assertEqual(launch.returncode, 0, launch.stdout + launch.stderr)
+        identity = identity_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            identity,
+            f"4321 0 Thu Dec 17 10:00:00 2026 /bin/openvpn --config {key_dir.as_posix()}/mssql-rs.ovpn "
+            f"--daemon mssql-rs-vpn --writepid {key_dir.as_posix()}/openvpn.pid "
+            f"--log {key_dir.as_posix()}/openvpn.log\n",
+        )
+        shutil.rmtree(key_dir)
+        for contents, deny_read, daemon, diagnostic, expected_calls in (
+            ("4321\n", "0", "gone", "", []),
+            ("4321\n", "0", "zombie", "", []),
+            ("4321\n", "0", "term", "", [term]),
+            ("4321\n", "0", "delayed-kill", "", [term, *term_wait, force, "sleep 1"]),
+            ("4321\n", "0", "survives", still_running, [term, *term_wait, force, *kill_wait]),
+            ("4321\n", "0", "denied", still_running, [term, *term_wait, force, *kill_wait]),
+            ("4321\n", "0", "probe-error", "Could not check the OpenVPN process", []),
+            ("4321\n", "0", "probe-error-zero", "Could not check the OpenVPN process", []),
+            ("4321\n", "0", "probe-hung", "Could not check the OpenVPN process", []),
+            ("4321\n", "0", "reused", mismatch, []),
+            ("4321\n", "0", "reused-after-term", mismatch, [term]),
+            ("4321\n", "0", "missing:term", "", [term]),
+            ("4321\n", "0", "missing:delayed-kill", "", [term, *term_wait, force, "sleep 1"]),
+            ("4321\n", "0", "missing:gone", "", []),
+            ("4321\n", "0", "missing:reused", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:nonroot", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:other-job", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:other-log", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:reused-after-term", mismatch, [term]),
+            ("4321\n", "0", "missing:probe-error", "Could not check the OpenVPN process", []),
+            ("4321\n", "1", "term", "OpenVPN may still be running", []),
+            ("", "0", "term", "OpenVPN may still be running", []),
+            ("0\n", "0", "term", "OpenVPN may still be running", []),
+        ):
+            with self.subTest(contents=contents, deny_read=deny_read, daemon=daemon):
+                self.call_log.unlink(missing_ok=True)
+                key_dir.mkdir()
+                (key_dir / "openvpn.pid").write_text(contents, encoding="utf-8")
+                if not daemon.startswith("missing:"):
+                    identity_path.write_text(identity, encoding="utf-8")
+                result = self._run_bash(
+                    "bash ./disconnect.sh",
+                    extra_env={
+                        "VPN_KEY_DIR": key_dir.as_posix(),
+                        "DENY_PID_READ": deny_read,
+                        "DAEMON": daemon.removeprefix("missing:"),
+                    },
+                )
+                self.assertFalse(key_dir.exists())
+                self.assertEqual(result.returncode, 1 if diagnostic else 0, result.stdout + result.stderr)
+                self.assertEqual(self._read_call_log(), expected_calls)
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertNotIn("key material removed", result.stdout)
+                else:
+                    self.assertIn("key material removed", result.stdout)
+
+    def test_tunnelblick_digest_mismatch_stops_before_mount(self) -> None:
+        script = (HERE / "vpn" / "connect.sh").read_text(encoding="utf-8")
+        fallback = script.split('if [ -z "${openvpn_bin}" ]', 1)[1].split(
+            '"${openvpn_bin}" --version', 1
+        )[0]
+        _write_exec(self.fake_bin / "curl", "#!/bin/bash\nexit 0\n")
+        _write_exec(
+            self.fake_bin / "shasum",
+            '#!/bin/bash\n[[ "$*" == "-a 256 -c -" ]] || exit 2\n'
+            'IFS= read -r line\nprintf "checked %s\\n" "$line" >> "${FAKE_CALL_LOG:?}"\n'
+            'exit 1\n',
+        )
+        _write_exec(
+            self.fake_bin / "hdiutil",
+            '#!/bin/bash\nprintf "mounted\\n" >> "${FAKE_CALL_LOG:?}"\n',
+        )
+        result = self._run_bash(
+            'set -euo pipefail\nopenvpn_bin=""\nif [ -z "${openvpn_bin}" ]' + fallback,
+            extra_env={
+                "VPN_KEY_DIR": self.agent_temp.as_posix(),
+                "TUNNELBLICK_URL": "https://example.invalid/Tunnelblick.dmg",
+            },
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("disk image failed SHA-256 verification", result.stderr)
+        self.assertEqual(
+            self._read_call_log(),
+            ["checked 403b0e9bb110dd9ce3251d8921cb81751e195623e6b579847b1db6fbb2e44031  Tunnelblick.dmg"],
         )
 
 
@@ -724,7 +956,8 @@ class InstallDependenciesMacosFallbackTests(_IsolatedBashTestCase):
         self.assertEqual(len(parts), 2, path_lines[0])
         self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
         self.assertTrue(parts[1].endswith(f"/{self.fake_bin.name}"), path_lines[0])
-        self.assertIn("install-rustup", self._read_call_log())
+        calls = self._read_call_log()
+        self.assertLess(calls.index("install-rustup"), calls.index("ensure-rust-toolchain"))
 
     def test_preserves_existing_python_home(self) -> None:
         _write_exec(self.fake_bin / "python", FAKE_SYSTEM_PYTHON)

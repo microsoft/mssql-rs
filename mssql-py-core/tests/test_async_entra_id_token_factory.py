@@ -18,6 +18,9 @@ import pytest
 invoke = mssql_py_core._invoke_async_entra_id_token_factory
 SPN = "https://database.windows.net/"
 STS = "https://login.microsoftonline.com/tenant/"
+# Upper bound for native references to settle, not a performance target; shared CI
+# agents have missed a 2 s bound by under a millisecond.
+SETTLE_TIMEOUT_SECONDS = 10
 
 
 @pytest.fixture
@@ -60,7 +63,7 @@ def test_recovery_scope_uses_each_operations_loop_context_and_releases_provider(
 
     for label in ["first", "second"]:
         asyncio.run(run(label))
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
         # future_into_py publishes before its wrapper captures are destroyed.
         # Reattachment drains PyO3's off-thread deferred decrefs; GC then collects
         # the closed loop's cycles. A retained callback owner cannot pass this.
@@ -209,7 +212,7 @@ def test_recovery_cancellation_cancels_task_and_ignores_late_token(recovery_auth
         with pytest.raises(asyncio.CancelledError):
             await future
         await asyncio.wait_for(settled.wait(), 2)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + SETTLE_TIMEOUT_SECONDS
         while credential_ref() is not None:
             retained.collect_python_references()
             gc.collect()
