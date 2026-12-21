@@ -43,8 +43,9 @@ To answer it we need to understand, in order (click to jump):
 > - It gives up the background-progress async design below, which the driver
 >   does not implement: `SQL_ATTR_ASYNC_ENABLE` is only stored, and no function
 >   returns `SQL_STILL_EXECUTING`. Revisit this choice if that design is built.
-> - Costs: a reactor per connection (extra file descriptors on Linux) and a
->   reaper thread per freed connection.
+> - Costs: a reactor per connection (extra file descriptors on Linux), a
+>   blocking-pool thread on each connection's first DNS lookup, and a reaper
+>   thread per freed connection.
 
 **Original decision, superseded by the above.** Kept for its reasoning, which
 still applies if async ODBC is implemented:
@@ -57,8 +58,8 @@ still applies if async ODBC is implemented:
 >
 > - **`multi_thread`, not `current_thread`** — it's the only flavor that can drive
 >   a spawned async query *between* the app's polls (the background-progress design
->   for `SQL_STILL_EXECUTING`), and it lets multiple app threads call in without
->   contending on one scheduler.
+>   for `SQL_STILL_EXECUTING`), and its workers turn the reactor no matter which
+>   app threads are inside `block_on`.
 > - **Per-ENV, one shared runtime** — a connection is pinned to the runtime that
 >   created it (reactor affinity); one shared runtime means any app thread can
 >   drive any connection. Per-DBC/per-STMT wastes thread pools; per-thread and
@@ -79,11 +80,11 @@ still applies if async ODBC is implemented:
 > | --- | --- |
 > | **Runtime** | A Tokio executor instance. Owns a scheduler + an I/O **reactor**. Built via `Builder::new_multi_thread()` or `new_current_thread()`. |
 > | **`block_on(fut)`** | Drives `fut` to completion on the **calling** thread, blocking it. The bridge from sync ODBC to async `mssql-tds`. |
-> | **Worker thread** | A runtime-owned thread that runs `tokio::spawn`'d tasks. `multi_thread` has N; `current_thread` has 0. |
+> | **Worker thread** | A runtime-owned thread that runs `tokio::spawn`'d tasks. `multi_thread` has N; `current_thread` has 0. Both flavors also start blocking-pool threads on demand for `spawn_blocking` (up to 512, each kept 10 s after going idle). |
 > | **`tokio::spawn`** | Hands a future to the runtime's scheduler (→ a worker). Returns a `JoinHandle`. |
 > | **Reactor (I/O driver)** | The per-runtime epoll/kqueue/IOCP loop that watches sockets and fires **wakers** when they're ready. |
 > | **Waker** | The callback a future registers so the reactor can re-poll it when its socket is ready. Re-registered on every poll. |
-> | **Reactor affinity** | A socket (hence a `TdsClient`) is bound to the **runtime** that created it; it can only be `.await`ed on that same runtime. Affinity is to the *runtime*, never to a thread. |
+> | **Reactor affinity** | A socket (hence a `TdsClient`) stays registered with the reactor of the **runtime** that created it. Any thread can poll it, but it makes progress only while that runtime's driver is turned: always on `multi_thread` (its workers turn it), and on `current_thread` only while some thread is inside its `block_on`. If that runtime has shut down, I/O fails with an error. Affinity is to the *runtime*, never to a thread. |
 
 ## Reading paths
 
@@ -112,17 +113,17 @@ Key facts that matter for the runtime decision:
 
 | Property | Detail |
 | --- | --- |
-| **Tokio-coupled** | Uses `tokio::net::TcpStream`, `tokio_native_tls`, `tokio::time::timeout`, `tokio_util::sync::CancellationToken`, and `tokio::spawn`. It needs Tokio specifically, not just any executor. |
-| **Never builds a runtime** | The crate calls `tokio::spawn` / `.await` and assumes an ambient runtime exists. The *consumer* owns the runtime. |
-| **Half-duplex per connection** | TDS is request → full response → next request. One `TdsClient` does one thing at a time. No parallelism *within* a connection. |
+| **Tokio-coupled** | Uses `tokio::net::TcpStream`, `tokio_native_tls`, `tokio::time::timeout`, `tokio_util::sync::CancellationToken`, and `spawn_blocking`. It needs Tokio specifically, not just any executor. |
+| **Never builds a runtime** | The crate `.await`s and calls `spawn_blocking`, assuming an ambient runtime exists. The *consumer* owns the runtime. |
+| **Half-duplex per connection** | TDS is request → full response → next request. One `TdsClient` does one thing at a time. No parallelism *within* a connection. (The MARS/MC-SMP driver, not yet reachable from ODBC, is a background full-duplex task; revisit the runtime choice when it is.) |
 | **Concurrency scales across connections** | Multiple `TdsClient`s on separate connections can progress concurrently on the runtime. The one-at-a-time rule is per connection, not process-wide. |
-| **Real concurrency only at connect** | `parallel_connect` uses `tokio::spawn` to race up to 64 IPs (MultiSubnetFailover); SSRP uses `tokio::spawn` for a UDP listener; Windows named-pipe open uses `spawn_blocking`. The steady-state query path is a single linear chain of `.await`s. |
+| **No spawned tasks on the ODBC path** | `parallel_connect` races up to 64 IPs (MultiSubnetFailover) with `FuturesUnordered` on the calling task, and SSRP awaits `recv_from` on the calling task. DNS resolution (`tokio::net::lookup_host`) and the Windows named-pipe open use `spawn_blocking`. The only `tokio::spawn` is in the diagnostic connect path (sqlcmd), which awaits its tasks before returning. The steady-state query path is a single linear chain of `.await`s. |
 
 **Implication:** the runtime's job for `mssql-odbc` is overwhelmingly
 *non-blocking I/O + cancellation + timeouts for one operation at a time per
 connection*; throughput scales by having multiple active connections, not by
-trying to pipeline a single connection. The only place a worker pool earns
-extra keep *within one connection* today is `parallel_connect`.
+trying to pipeline a single connection. No path ODBC reaches today needs a
+worker thread: even `parallel_connect` is concurrent on the calling task.
 
 ---
 
@@ -228,7 +229,7 @@ So every sequential `.await` inside the block runs on the calling thread:
 ```rust
 // Called from thread A:
 runtime.block_on(async {
-    sleep(1).await;      // polled on A (the timer fires elsewhere, but only wakes A)
+    sleep(1).await;      // polled on A
     print(x);            // plain sync code — runs on A
     read_file(Y).await;  // polled on A
 });
@@ -237,8 +238,10 @@ runtime.block_on(async {
 All three run on thread A, one after another — even on a `multi_thread`
 runtime. A worker thread only gets involved if you explicitly `tokio::spawn`
 inside the block; that spawned task is a *separate* future and may run on a
-worker. The reactor (timers, epoll) may live on a runtime thread, but it only
-*wakes* thread A — it never runs your block's code.
+worker. Who turns the reactor (the I/O and timer drivers) does differ by
+flavor: on `multi_thread` a worker turns it and wakes thread A, so every wait
+costs a cross-thread wakeup; on `current_thread` thread A turns it itself
+inside `block_on`. Either way, the block's code runs only on thread A.
 
 Consequence: if 4 application threads each call `runtime.block_on(...)`, each
 root future is driven on its own calling thread. You do **not** need 4 workers
@@ -312,32 +315,31 @@ With these two facts, the comparisons below are almost mechanical.
 ## 5. Sync ODBC — `multi_thread` vs `current_thread`
 
 Recall the sync path is `runtime.block_on(one_operation)`. By Fact 1 the work
-runs on the calling thread regardless of flavor. The only difference is what
-happens to `tokio::spawn`'d sub-tasks (i.e. `parallel_connect`, SSRP) and how
-many threads the process pays for.
+runs on the calling thread regardless of flavor. The differences are who turns
+the reactor, what happens to `tokio::spawn`'d sub-tasks (none on the ODBC path
+today, §2), and how many threads the process pays for.
 
 | Aspect | `multi_thread` | `current_thread` |
 | --- | --- | --- |
 | Root future (the query) runs on | Calling thread (Fact 1) | Calling thread (Fact 1) |
-| `parallel_connect` IP race | True parallel — spawned connects run on workers | Concurrent only — connects interleave on the calling thread at `.await` points |
-| OS threads added by driver | N workers (idle most of the time for ODBC) | 0 |
-| Multiple app threads calling `block_on` | Each drives its own future; workers shared (mostly idle) | Each `block_on` spins its own scheduler instance only if each thread has its **own** runtime; sharing one `current_thread` runtime across threads makes them contend |
+| Reactor turned by | A worker, which then wakes the calling thread | The calling thread itself, inside `block_on` |
+| `parallel_connect` IP race | Concurrent on the calling task (`FuturesUnordered`); workers do not change it | Same |
+| OS threads added by driver | N workers, plus on-demand blocking-pool threads | 0 workers, plus on-demand blocking-pool threads (DNS lookups, the named-pipe open) |
+| Multiple app threads calling `block_on` | Each drives its own future; workers shared (mostly idle) | Supported: the first caller turns the drivers, the others hook into it and take over when it returns ([`Runtime::block_on`](https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.block_on)) |
 | Footprint | Heavier (worker pool per runtime) | Minimal |
-| Behavior correctness | Correct | Correct **only** if each calling thread has its own runtime (see §7 per-thread) or all calls are serialized |
+| Behavior correctness | Correct | Correct |
 
 ### Reading of the sync case
 
-- For pure sync ODBC, the worker pool buys you almost nothing **except**
-  parallelism inside `parallel_connect`. A TCP-connect race is I/O-bound, so
-  even on `current_thread` the connects interleave concurrently and the
-  first-wins logic still works — you lose simultaneity, not correctness, and the
-  wall-clock difference is usually negligible.
-- The decisive issue for `current_thread` is **sharing**: a single
-  `current_thread` runtime cannot be productively driven by multiple application
-  threads at once (they contend on one scheduler). So `current_thread` only
-  works cleanly with a **per-thread** runtime (§7).
+- For pure sync ODBC, the worker pool buys nothing: no ODBC path spawns a task,
+  and `parallel_connect` is concurrent on the calling task on either flavor.
+- Sharing one `current_thread` runtime across threads is correct. Its cost is
+  that one thread turns the drivers at a time, so a second thread's I/O
+  progresses only while the owner is inside `block_on` or after it takes over.
+  With one runtime per connection this does not arise in practice, because
+  calls on one connection are serialized anyway.
 - `multi_thread` with a small worker count "just works" for any number of
-  application threads with no sharing hazard.
+  application threads, at the cost of a cross-thread wakeup per wait.
 
 ---
 
@@ -397,9 +399,9 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
 | --- | --- | --- | --- |
 | **Global** (one per process) | A single `OnceLock<Runtime>` for the whole driver | Simplest; one worker pool total | Lifetime tied to library load/unload — awkward with `dlclose`; no isolation between unrelated apps in-process |
 | **Per-ENV** | One runtime per `SQLAllocHandle(ENV)`, shared by child DBCs/STMTs via `Arc` | Matches ODBC ownership tree; torn down on `SQLFreeHandle(ENV)`; natural isolation per app environment | Multiple ENVs → multiple worker pools (usually fine; apps rarely allocate many ENVs) |
-| **Per-DBC** | One runtime per connection | Strong isolation per connection | Wasteful: a worker pool per connection; 50 connections → 50 pools |
+| **Per-DBC** | One runtime per connection | With `current_thread` (the adopted design): no workers, the caller drives its own socket, strong isolation per connection | A reactor and blocking pool per connection (extra fds on Linux); with `multi_thread` it would also be a worker pool per connection |
 | **Per-STMT** | One runtime per statement | None meaningful | Absurd overhead; statements are numerous and short-lived |
-| **Per-thread** (`thread_local!`) | Lazily build a `current_thread` runtime on whatever app thread calls in | Zero extra threads; each app thread drives its own work; no cross-thread contention | **A connection can't cross threads** (it is bound to its creating runtime's reactor, and here each thread has its own runtime — breaks even sync; see notes); breaks the spawn-based async design (Fact 2 — no worker between calls; only the poll-on-caller model would work - but there's a caveat; see notes); runtime lifetime tied to app thread exit; `parallel_connect` loses true parallelism |
+| **Per-thread** (`thread_local!`) | Lazily build a `current_thread` runtime on whatever app thread calls in | No worker threads; each app thread drives its own work; no cross-thread contention | **A connection can't cross threads** (it is bound to its creating runtime's reactor, and here each thread has its own runtime — breaks even sync; see notes); breaks the spawn-based async design (Fact 2 — no worker between calls; only the poll-on-caller model would work - but there's a caveat; see notes); runtime lifetime tied to app thread exit |
 
 ### Notes
 
@@ -419,18 +421,18 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
   guarantee by retiring each connection's runtime to its ENV, whose free joins
   them all.
 - **Per-thread `current_thread`** is attractive for a *sync-only* driver because
-  it adds zero threads and sidesteps the "shared `current_thread` contends"
-  problem — each thread gets its own scheduler. **The catch is reactor affinity,
+  it adds no worker threads and each thread gets its own scheduler. **The catch is reactor affinity,
   and the key point is that the affinity is to the *runtime*, not to a thread.** A
   tokio resource — a `TcpStream`, hence the `TdsClient` that owns it — registers
-  with the **reactor of the runtime that created it**, and can only be `.await`ed
-  on that same runtime. In this per-thread model each thread *has its own
+  with the **reactor of the runtime that created it**, and makes progress only
+  while that runtime's driver is turned. In this per-thread model each thread *has its own
   runtime*, so "the runtime that owns the connection" and "the thread that
   created the connection" collapse into one: a connection opened on thread 1
-  lives on thread 1's runtime, and only thread 1 can drive it. If thread 2 tries
+  lives on thread 1's runtime, and only thread 1's `block_on` turns its driver. If thread 2 tries
   (on *its* runtime), the poll registers a waker with thread 1's reactor — which
-  is idle unless thread 1 happens to be in `block_on` — so the call panics or
-  hangs. Because ODBC explicitly lets an application use one connection handle
+  is idle unless thread 1 happens to be in `block_on` — so the call hangs until
+  thread 1 next enters `block_on`, or fails with an error once thread 1's runtime
+  has shut down. Because ODBC explicitly lets an application use one connection handle
   from multiple threads (the driver serializes), this breaks even *sync* usage
   whenever a connection is shared across threads. **It is the exact same
   reactor-affinity hazard as the two-runtime split in §8 ("Why a fixed pool, not
@@ -464,8 +466,8 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
 2. The async ODBC design we favor (`SQL_STILL_EXECUTING` with background
    progress) **requires** live workers (Fact 2). A poll-on-caller design would
    not, but it forfeits between-poll progress.
-3. `mssql-tds` needs Tokio specifically and uses `tokio::spawn` for
-   `parallel_connect`/SSRP.
+3. `mssql-tds` needs Tokio specifically (`net`, `time`, `spawn_blocking`), though no
+   ODBC path spawns a task (§2).
 
 ### Recommendation
 
@@ -486,7 +488,7 @@ Why this is the right default:
 | --- | --- |
 | Sync ODBC from N app threads | Each `block_on` runs on its calling thread; the shared runtime adds no contention. |
 | Async ODBC (`SQL_STILL_EXECUTING`) | Worker thread drives spawned tasks while the app thread is away; `JoinHandle::is_finished()` is the poll primitive. |
-| `parallel_connect` parallelism | Real parallel IP race on the worker(s). |
+| `parallel_connect` | Concurrent IP race on the calling task; the worker does not change it. |
 | Thread footprint | One small worker pool per ENV, regardless of how many app threads call in. |
 | Lifetime | Tied to ENV; dropped on `SQLFreeHandle(ENV)`, waiting for the runtime's threads while the process is alive and skipping teardown entirely once it is exiting. |
 
@@ -504,8 +506,8 @@ rejected it:
   resources (sockets, timers) are bound to the reactor that registered them. The
   `tokio::net::TcpStream` that `mssql-tds` opens inside `TdsClient` registers its
   fd with the reactor of whichever runtime was active during `create_client`, so
-  that `TdsClient` can only be `.await`ed on that *same* runtime — driving it
-  from a second runtime panics or hangs. A connection created on the sync runtime
+  that `TdsClient` makes progress only while that runtime's driver is turned — a
+  second runtime cannot take it over. A connection created on the sync runtime
   therefore can't cheaply migrate to the async runtime mid-life, which forces a
   per-connection runtime decision at connect time. But ODBC enables async
   *per statement, later* (§3b), so at connect time we don't yet
@@ -526,16 +528,17 @@ the async path and avoids the reactor-affinity complexity of multiple runtimes.
 ### When to reconsider
 
 - **Sync-only build, extreme thread-frugality:** a per-thread `current_thread`
-  runtime (`thread_local!`) adds zero threads. Only choose this if async ODBC is
+  runtime (`thread_local!`) adds no worker threads. Only choose this if async ODBC is
   explicitly out of scope and the per-thread lifetime is acceptable.
 - **Heavy concurrent async workloads:** raise `worker_threads` after profiling;
   do not jump to `num_cpus` reflexively.
-- **Never** use per-DBC or per-STMT runtimes — the worker-pool-per-handle cost is
-  not justified.
+- **Never** use per-STMT runtimes, or per-DBC `multi_thread` ones — the
+  worker-pool-per-handle cost is not justified. (Per-DBC `current_thread`, with
+  no workers, is the adopted design; see the TL;DR.)
 
 ### One-line summary
 
-`current_thread` is only viable for a sync-only, per-thread design and cannot
-support the spawn-based (background-progress) async design; `multi_thread`
-(per-ENV, tiny worker count) covers both sync and async cleanly and is the
-recommended path while the driver matures.
+`current_thread` cannot support the spawn-based (background-progress) async
+design; `multi_thread` (per-ENV, tiny worker count) covers both sync and async.
+That was the original recommendation. The sync-only driver now uses a per-DBC
+`current_thread` runtime (see the TL;DR).
