@@ -100,7 +100,9 @@ async fn add_item(client: &mut Client, id: i32) -> Result<()> {
     match client.execute("INSERT INTO items (id) VALUES (@P1)", &[&id]).await {
         Ok(_) => client.commit_transaction().await,
         Err(error) => {
-            client.rollback_transaction().await?;
+            if let Err(rollback_error) = client.rollback_transaction().await {
+                eprintln!("Rollback failed: {rollback_error}");
+            }
             Err(error)
         }
     }
@@ -111,7 +113,9 @@ async fn add_item(client: &mut Client, id: i32) -> Result<()> {
 on a new connection). An explicitly requested level remains in effect for the
 session after commit or rollback. Each transaction method drains unread query
 results first and returns any drain error without sending the request. There is no
-transaction guard or automatic rollback. If an in-flight call is dropped,
+transaction guard or automatic rollback. SQL Server may already have ended the
+transaction after a statement error; report a rollback failure separately so it
+doesn't replace the original error. If an in-flight call is dropped,
 discard the connection; SQL Server may already have acted on the request.
 
 ### Pooling behavior change
