@@ -69,6 +69,78 @@ def trust_server_certificate():
 
 
 # ---------------------------------------------------------------------------
+# Server capabilities
+# ---------------------------------------------------------------------------
+
+# Keep in sync with .pipeline/scripts/probe-sql-capabilities.sh.
+KNOWN_CAPABILITIES = frozenset(
+    {
+        "use_database",
+        "cross_database_reference",
+        "alter_database",
+        "create_schema",
+        "login_system_db",
+        "system_dbs_listed",
+        "alias_type_names",
+        "utf8_binary_fetch",
+    }
+)
+
+
+def _missing_capabilities():
+    """Capabilities the probe declared missing via DB_CAPABILITIES.
+
+    Only the Linux ARM local-sqldb job sets it, so full SQL Server jobs never skip.
+    """
+    declared = set(os.environ.get("DB_CAPABILITIES", "").replace(",", " ").split())
+    unknown = declared - KNOWN_CAPABILITIES
+    if unknown:
+        raise pytest.UsageError(f"DB_CAPABILITIES names unknown capabilities: {sorted(unknown)}")
+    return declared
+
+
+def require_capability(capability, test_id):
+    """Skips the running test when the server declared `capability` missing.
+
+    Skips are appended to DB_CAPABILITY_SKIP_LOG for the pipeline's allow-list check.
+    """
+    if capability not in KNOWN_CAPABILITIES:
+        pytest.fail(f"unknown capability {capability!r}")
+    if capability not in _missing_capabilities():
+        return
+    entry = f"{capability} mssql-py-core::{test_id}"
+    log = os.environ.get("DB_CAPABILITY_SKIP_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(entry + "\n")
+    pytest.skip(f"server lacks capability: {entry}")
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "requires_capability(name): skip when the server declared the capability "
+        "missing through DB_CAPABILITIES",
+    )
+    _missing_capabilities()
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        for marker in item.iter_markers("requires_capability"):
+            if len(marker.args) != 1 or marker.args[0] not in KNOWN_CAPABILITIES:
+                raise pytest.UsageError(
+                    f"{item.nodeid}: unknown capability in {marker.args!r}"
+                )
+
+
+@pytest.fixture(autouse=True)
+def _enforce_required_capability(request):
+    for marker in request.node.iter_markers("requires_capability"):
+        require_capability(marker.args[0], request.node.nodeid)
+
+
+# ---------------------------------------------------------------------------
 # Auth-mode-aware context builders
 # ---------------------------------------------------------------------------
 

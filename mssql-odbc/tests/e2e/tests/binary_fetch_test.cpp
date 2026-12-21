@@ -591,6 +591,8 @@ ODBC_TEST_F_MODES(BinaryFetchLiveTest, FixedWidthKindsAreStillRefused,
 
 ODBC_TEST_F_MODES(BinaryFetchLiveTest, ABoundBinaryReadOfAUtf8ColumnKeepsTheTruncatedTail,
                   odbc_concurrency::kAllModes) {
+    // azure-sql-db-server declares the JSON length (84) instead of streaming it.
+    REQUIRE_CAPABILITY("utf8_binary_fetch");
     // Every character is 2 bytes, so an odd-sized buffer must split one. The
     // whole slot is payload: character trimming would give back 8, not 9.
     ASSERT_SQL_OK(

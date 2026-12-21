@@ -7,6 +7,20 @@ parameters:
   - ARM64
   default: x64
 
+- name: armSql
+  displayName: SQL Server for ARM64 PR tests
+  type: string
+  values:
+  - remote
+  - local-sqldb
+  default: remote
+
+# Digest-pinned multi-arch (native arm64) reduced SQL image used by local-sqldb.
+- name: armSqlImage
+  displayName: Container image for armSql local-sqldb
+  type: string
+  default: mcr.microsoft.com/mssql/azure-sql-db-server@sha256:a3591ad6a6b0e47e768de141cd211c0bef2bf0b739cec0ff21b777894d6b411a
+
 - name: buildType
   displayName: Type of the build to produce
   type: string
@@ -118,13 +132,16 @@ steps:
 # Overlap the x64 SQL Server image pull with SQL-free build, Clippy, and format
 # steps (~8-11m). Non-PR runs never execute SQL-dependent tests in this
 # template, so they skip pulling and starting SQL Server altogether.
-- ${{ if ne(parameters.architecture, 'ARM64') }}:
+- ${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       set -euo pipefail
       bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/linux-sql-pull" \
         bash .pipeline/scripts/start-sql-server-linux.sh pull
     displayName: Start SQL Server image pull in background
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.architecture, 'ARM64') }}:
+      env:
+        SQL_IMAGE: ${{ parameters.armSqlImage }}
 
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -192,7 +209,7 @@ steps:
   displayName: Check Format
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
-- ${{ if ne(parameters.architecture, 'ARM64') }}:
+- ${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
   # Covers start-sql-server-linux.sh's 30m PULL_BUDGET_SECONDS plus 2m grace.
   - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/linux-sql-pull" 1920
     displayName: Wait for SQL Server image pull
@@ -207,6 +224,20 @@ steps:
     timeoutInMinutes: 10
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
+      ${{ if eq(parameters.architecture, 'ARM64') }}:
+        SQL_IMAGE: ${{ parameters.armSqlImage }}
+
+  # Sets DB_CAPABILITIES (the missing features) from the live server. x64 jobs
+  # run a full SQL Server, never set it, and so never skip.
+  - ${{ if eq(parameters.architecture, 'ARM64') }}:
+    - script: |
+        set -euo pipefail
+        mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
+        bash .pipeline/scripts/probe-sql-capabilities.sh
+      displayName: Probe SQL Server capabilities
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+      env:
+        SQL_PASSWORD: $(SQL_PASSWORD)
 
   - script: |
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -220,6 +251,7 @@ steps:
         -e SQL_PASSWORD \
         -e DB_HOST="sql1" \
         -e CERT_HOST_NAME="sql1" \
+        ${{ iif(eq(parameters.architecture, 'ARM64'), '-e DB_USERNAME=sa -e TRUST_SERVER_CERTIFICATE=true -e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/rust.txt', '') }} \
         -e RUST_BACKTRACE=full \
         -w /workspace \
         $BUILD_IMAGE \
@@ -251,10 +283,11 @@ steps:
         -e ODBC_TEST_UID="sa" \
         -e ODBC_TEST_PWD="$SQL_PASSWORD" \
         -e ODBC_TEST_TRUST_CERT="Yes" \
+        ${{ iif(eq(parameters.architecture, 'ARM64'), '-e ODBC_TEST_DATABASE=master -e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/odbc.txt', '') }} \
         -e ODBC_E2E_RETRIES="3" \
         -e ODBC_E2E_TEST_JOBS="$(( $(nproc) < 4 ? $(nproc) : 4 ))" \
         -e ODBC_E2E_COVERAGE="${{ lower(parameters.collectRustCoverage) }}" \
-        -e ODBC_E2E_COMPARE="1" \
+        -e ODBC_E2E_COMPARE="${{ iif(eq(parameters.architecture, 'ARM64'), '0', '1') }}" \
         -e ODBC_E2E_MSODBCSQL_VERSION="$(msodbcsqlVersion)" \
         -e RUST_BACKTRACE=full \
         -w /workspace \
@@ -270,7 +303,7 @@ steps:
 # image pull and boot with ARM64's Build, Clippy, and Format steps (~7m).
 # TRUST_SERVER_CERTIFICATE bypasses cert-chain validation so no host-specific
 # cert wiring is needed on the wire.
-- ${{ if eq(parameters.architecture, 'ARM64') }}:
+- ${{ if and(eq(parameters.architecture, 'ARM64'), ne(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       set -euo pipefail
       bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
@@ -589,6 +622,7 @@ steps:
       -e SQL_SERVER="sql1" \
       -e SQL_DATABASE="master" \
       -e TRUST_SERVER_CERTIFICATE="true" \
+      ${{ iif(and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')), '-e DB_CAPABILITIES="$(DB_CAPABILITIES)" -e DB_CAPABILITY_SKIP_LOG=/workspace/target/capability-skips/python.txt', '') }} \
       -w /workspace \
       $BUILD_IMAGE \
       bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
@@ -620,10 +654,38 @@ steps:
       targetPath: $(Build.SourcesDirectory)/target/pycore-cobertura.xml
       artifactName: CoberturaCoveragePython_$(coverageAttempt.value)
 
+# Fails on any capability skip that is not in the allow-list, or on any skip at
+# all when the probe found nothing missing, and publishes per-capability counts.
+- ${{ if and(eq(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}:
+  - script: |
+      set -euo pipefail
+      mkdir -p "$(Build.SourcesDirectory)/target/capability-skips"
+      args=(--summary "$(Build.SourcesDirectory)/target/capability-skips/summary.txt")
+      if [ -n "${DB_CAPABILITIES:-}" ]; then
+        args+=(--allow-list .pipeline/arm-capability-skips.txt)
+      else
+        args+=(--expect-none)
+      fi
+      python3 .pipeline/scripts/check-capability-skips.py "${args[@]}" \
+        "$(Build.SourcesDirectory)"/target/capability-skips/{rust,odbc,python}.txt
+    displayName: Check capability skips against the allow-list
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+    env:
+      DB_CAPABILITIES: $(DB_CAPABILITIES)
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish capability skip report
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+    continueOnError: true
+    inputs:
+      targetPath: $(Build.SourcesDirectory)/target/capability-skips
+      artifact: 'capability-skips-$(System.JobName)-$(System.StageAttempt)'
+      publishLocation: 'pipeline'
+
 # Release the cross-pool SQL host: publishing this sentinel is what unblocks
 # Sql_Host_build_arm's wait-for-teardown step. always() so failures and
 # cancellations still release the host.
-- ${{ if eq(parameters.architecture, 'ARM64') }}:
+- ${{ if and(eq(parameters.architecture, 'ARM64'), ne(parameters.armSql, 'local-sqldb')) }}:
   - script: |
       mkdir -p "$(Agent.TempDirectory)/teardown"
       echo "$(System.JobName) done at $(date -u +%FT%TZ)" \

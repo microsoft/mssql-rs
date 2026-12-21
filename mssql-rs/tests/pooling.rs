@@ -39,6 +39,9 @@ async fn start_waiting_batch(client: &mut Client) {
 
 #[tokio::test]
 async fn native_pool_reset_isolates_borrowers_on_the_same_connection() {
+    if common::capability_missing("use_database") {
+        return;
+    }
     let Some(config) = common::live_config() else {
         return;
     };

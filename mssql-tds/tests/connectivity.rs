@@ -404,6 +404,9 @@ mod connectivity {
         #[tokio::test]
         async fn session_state_tracked_after_use_database() -> Result<(), Box<dyn std::error::Error>>
         {
+            if crate::common::capability_missing("use_database") {
+                return Ok(());
+            }
             let provider = TdsConnectionProvider {};
             let mut client = provider
                 .create_client(create_context(), &build_tcp_datasource(), None)
@@ -465,6 +468,9 @@ mod connectivity {
         #[tokio::test]
         async fn session_state_restored_after_reconnect() -> Result<(), Box<dyn std::error::Error>>
         {
+            if crate::common::capability_missing("use_database") {
+                return Ok(());
+            }
             let provider = TdsConnectionProvider {};
             let mut client = provider
                 .create_client(create_context(), &build_tcp_datasource(), None)

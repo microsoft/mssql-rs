@@ -190,6 +190,9 @@ mod reset_connection {
     /// client restores the cached state on the ResetConnection acknowledgement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reset_restores_database_getter_to_login_default() {
+        if crate::common::capability_missing("use_database") {
+            return;
+        }
         let mut conn = begin_connection(&build_tcp_datasource()).await;
         assert_eq!(conn.database(), "master");
 

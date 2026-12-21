@@ -1224,6 +1224,7 @@ TEST_F(GetInfoLiveTest, DatabaseNameMatchesCurrentCatalog) {
 }
 
 TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
+    REQUIRE_CAPABILITY("use_database");
     SQLRETURN rc = SQL_ERROR;
     std::string original = GetInfoString(dbc_, SQL_DATABASE_NAME, &rc, nullptr);
     ASSERT_EQ(SQL_SUCCESS, rc);

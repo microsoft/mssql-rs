@@ -451,6 +451,7 @@ ODBC_TEST_F(AttributesTest, AccessModeInvalidValuePreservesMode) {
 // Benefits-from-mock-tds: pin the secondary metadata connection and absence of
 // metadata SQL on the occupied session; live E2E proves uninterrupted fetching.
 ODBC_TEST_F(AttributesTest, AccessModeColdGetPreservesStreamingCursor) {
+    REQUIRE_CAPABILITY("use_database");
     // SpawnConnection omits the session's trust settings (deviation 31).
     SKIP_IF_COMPARING_MSODBCSQL();
     CheckAccessModeDuringStream(false, WorkerToken("access-attr"));
@@ -459,6 +460,7 @@ ODBC_TEST_F(AttributesTest, AccessModeColdGetPreservesStreamingCursor) {
 // Benefits-from-mock-tds: pin that SQLGetInfo and SQLGetConnectAttr share one
 // database-read-only lookup rather than opening two secondary connections.
 ODBC_TEST_F(AttributesTest, AccessModeColdGetInfoPreservesStreamingCursor) {
+    REQUIRE_CAPABILITY("use_database");
     // SpawnConnection omits the session's trust settings (deviation 31).
     SKIP_IF_COMPARING_MSODBCSQL();
     CheckAccessModeDuringStream(true, WorkerToken("access-info"));
@@ -587,12 +589,14 @@ void AttributesTest::CheckReadOnlyDatabaseAndRawUse(bool streaming) {
 }
 
 TEST_F(AttributesTest, AccessModeTracksReadOnlyDatabaseAndRawUse) {
+    REQUIRE_CAPABILITY("use_database");
     CheckReadOnlyDatabaseAndRawUse(false);
 }
 
 // Benefits-from-mock-tds: verify the cold secondary lookup targets the read-only
 // catalog without sending metadata SQL on the original streaming session.
 TEST_F(AttributesTest, AccessModeTracksReadOnlyDatabaseDuringStream) {
+    REQUIRE_CAPABILITY("use_database");
     // Keep idle-session and USE coverage on both legs; isolate deviation 31.
     SKIP_IF_COMPARING_MSODBCSQL();
     CheckReadOnlyDatabaseAndRawUse(true);
@@ -749,6 +753,7 @@ TEST_F(AttributesTest, CurrentCatalogReportsConnectedDb) {
 // "Changed database context" info message.
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, SetCurrentCatalogSwitchesDatabase) {
+    REQUIRE_CAPABILITY("use_database");
     const std::string target = OtherDatabase();
 
     SQLRETURN rc = SetCatalog(target);
@@ -835,6 +840,7 @@ TEST_F(AttributesTest, SetCurrentCatalogNegativeLenFails) {
 // through it: a raw USE has to move it too (TDS ENVCHANGE).
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, CurrentCatalogTracksRawUseStatement) {
+    REQUIRE_CAPABILITY("use_database");
     const std::string target = OtherDatabase();
 
     SqlTString sql = ODBCTestUtils::ToSqlTStr("USE [" + target + "]");
@@ -908,6 +914,7 @@ TEST_F(AttributesTest, SetCurrentCatalogRejectsOpenCursor) {
 // does not implicitly commit, and neither driver rejects the call.
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, SetCurrentCatalogKeepsTransaction) {
+    REQUIRE_CAPABILITY("use_database");
     ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, SQL_ATTR_AUTOCOMMIT,
                                     reinterpret_cast<SQLPOINTER>(
                                         SQL_AUTOCOMMIT_OFF),

@@ -77,8 +77,8 @@ mod data_classification_live {
         client.close_query().await.unwrap();
     }
 
-    /// A table in tempdb, unique per test so runs sharing a server do not
-    /// collide. Dropped by [`drop`](Self::drop).
+    /// A table in the login's default database, unique per test so runs sharing
+    /// a server do not collide. Dropped by [`drop`](Self::drop).
     struct TempTable {
         name: String,
     }
@@ -86,8 +86,8 @@ mod data_classification_live {
     impl TempTable {
         /// `setup` gets the bare table name and returns the batch that creates,
         /// fills and classifies it. ADD SENSITIVITY CLASSIFICATION rejects a
-        /// database part (error 16110), so the batch runs in tempdb with
-        /// two-part names.
+        /// database part (error 16110), so the batch runs in the connection's
+        /// database with two-part names; reduced servers cannot switch databases.
         async fn create(setup: impl FnOnce(&str) -> String) -> Self {
             use futures::FutureExt;
             use rand::Rng;
@@ -95,13 +95,12 @@ mod data_classification_live {
             let batch = setup(&table);
             let outcome = std::panic::AssertUnwindSafe(async {
                 let mut admin = connect(None).await;
-                exec_and_drain(&mut admin, "USE tempdb").await;
                 exec_and_drain(&mut admin, &batch).await;
                 admin.close_connection().await.unwrap();
             })
             .catch_unwind()
             .await;
-            let name = format!("tempdb.dbo.{table}");
+            let name = format!("dbo.{table}");
             if let Err(panic) = outcome {
                 // The batch can fail after CREATE TABLE, for instance when
                 // the login may not add classifications.
@@ -120,8 +119,8 @@ mod data_classification_live {
         }
     }
 
-    /// Runs `test` with the three-part name of a fresh table, dropping the
-    /// table even when `test` panics so a failing run leaves nothing in tempdb.
+    /// Runs `test` with the two-part name of a fresh table, dropping the
+    /// table even when `test` panics so a failing run leaves nothing behind.
     async fn with_table<F, Fut>(setup: impl FnOnce(&str) -> String, test: F)
     where
         F: FnOnce(String) -> Fut,

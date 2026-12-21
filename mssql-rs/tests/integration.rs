@@ -266,6 +266,9 @@ async fn null_handling() {
 
 #[tokio::test]
 async fn multiple_rows() {
+    if common::capability_missing("system_dbs_listed") {
+        return;
+    }
     let cfg = common::live_config_or_exit();
     let mut client = Client::connect(&cfg).await.expect("connect failed");
 

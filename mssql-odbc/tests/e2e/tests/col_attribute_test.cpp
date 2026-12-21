@@ -342,6 +342,8 @@ constexpr unsigned kAliasTypeModes =
 // column keeps its base type name. Where that login succeeds, msodbcsql 18.6.2.1
 // reports the alias name too.
 ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedWhileTheCursorIsOpen, kAliasTypeModes) {
+    // azure-sql-db-server reports the base type name for alias-typed columns.
+    REQUIRE_CAPABILITY("alias_type_names");
     SKIP_IF_COMPARING_MSODBCSQL();
     const std::string typeName = CreateAliasType();
     SelectAliasColumn(typeName);
@@ -355,6 +357,7 @@ ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedWhileTheCursorIsOpen, kAliasT
 
 // Once every row has been read the session is idle and answers itself.
 ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedOnceTheRowsAreRead, kAliasTypeModes) {
+    REQUIRE_CAPABILITY("alias_type_names");
     const std::string typeName = CreateAliasType();
     SelectAliasColumn(typeName);
     FetchAliasValues();
@@ -370,6 +373,7 @@ ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedOnceTheRowsAreRead, kAliasTyp
 // on the session.
 ODBC_TEST_F_MODES(AliasTypeLiveTest, TypeCreatedAfterTheReadIsNamedAfterADatabaseChange,
                   kAliasTypeModes) {
+    REQUIRE_CAPABILITY("alias_type_names");
     const std::string earlier = CreateAliasType();
     SelectAliasColumn(earlier);
     FetchAliasValues();
@@ -396,6 +400,7 @@ ODBC_TEST_F_MODES(AliasTypeLiveTest, TypeCreatedAfterTheReadIsNamedAfterADatabas
 // transaction nor changes the application's setting.
 ODBC_TEST_F_MODES(AliasTypeLiveTest, LookupOnTheSessionBeginsNoImplicitTransaction,
                   kAliasTypeModes) {
+    REQUIRE_CAPABILITY("alias_type_names");
     const std::string typeName = CreateAliasType();
     SelectAliasColumn(typeName);
     FetchAliasValues();
