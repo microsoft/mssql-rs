@@ -35,6 +35,9 @@ use super::util::read_utf16;
 use crate::auth::{UnsupportedAuth, configure_auth};
 use crate::connection::odbc_authentication_transformer::transform_auth;
 use crate::connection::odbc_authentication_validator::validate_auth;
+use crate::connection::odbc_supported_auth_keywords::{
+    auth_attribute_from_keyword, keyword_from_auth_attribute,
+};
 use crate::connection::{ConnectionParams, parse_connection_string};
 
 /// Implementation of `SQLDriverConnectW`.
@@ -251,6 +254,16 @@ fn apply_vendor_overrides(params: &mut ConnectionParams, overrides: &VendorConnO
     if let Some(version) = overrides.vector_type_support {
         params.vector_type_support = Some(version);
     }
+    if let Some(spn) = &overrides.server_spn {
+        params.server_spn = Some(spn.clone());
+    }
+    if let Some(intent) = &overrides.application_intent {
+        params.application_intent = Some(intent.clone());
+    }
+    if overrides.authentication.explicit {
+        params.authentication =
+            keyword_from_auth_attribute(overrides.authentication.value).map(str::to_owned);
+    }
 }
 
 /// Resolves the `Encrypt=` keyword vocabulary onto an mssql-tds setting.
@@ -294,6 +307,9 @@ fn effective_vendor_settings(
         multi_subnet_failover: Some(u32::from(multi_subnet_failover)),
         long_as_max: Some(params.long_as_max.unwrap_or(0)),
         vector_type_support: Some(params.vector_type_support.unwrap_or(VectorVersion::Off)),
+        server_spn: params.server_spn.clone(),
+        application_intent: params.application_intent.clone(),
+        ..VendorConnOverrides::default()
     }
 }
 
@@ -412,6 +428,11 @@ fn do_connect(
             "Server not specified in connection string",
         );
         return SQL_ERROR;
+    }
+
+    if !state.vendor_overrides.authentication.explicit {
+        state.vendor_overrides.authentication.value =
+            auth_attribute_from_keyword(params.authentication.as_deref());
     }
 
     // Resolve authentication. Validate the ODBC keyword/credential combination,
@@ -631,7 +652,7 @@ fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParam
     context.encryption_options.server_certificate =
         params.server_certificate.as_deref().map(PathBuf::from);
 
-    if let Some(server_spn) = &params.server_spn {
+    if let Some(server_spn) = params.server_spn.as_ref().filter(|spn| !spn.is_empty()) {
         context.server_spn = Some(server_spn.clone());
     }
     if let Some(application_name) = &params.application_name {
@@ -909,8 +930,7 @@ mod tests {
                 trust_server_certificate: Some(0),
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(0),
-                long_as_max: None,
-                vector_type_support: None,
+                ..VendorConnOverrides::default()
             },
         );
         assert_eq!(overridden.encrypt.as_deref(), Some("strict"));
@@ -918,6 +938,46 @@ mod tests {
         assert_eq!(overridden.trusted_connection, Some(true));
         assert_eq!(overridden.multi_subnet_failover, Some(false));
         assert_eq!(overridden.transparent_network_ip_resolution, Some(false));
+    }
+
+    #[test]
+    fn login_attributes_override_keywords_before_building_the_client_context() {
+        let (params, _) = parse_connection_string(&cs(
+            "Server=h;ServerSPN=MSSQLSvc/keyword;ApplicationIntent=ReadWrite;Authentication=ActiveDirectoryPassword",
+        ))
+        .unwrap();
+        let mut overridden = params.clone();
+        let mut overrides = VendorConnOverrides {
+            server_spn: Some("MSSQLSvc/attribute".to_owned()),
+            application_intent: Some("rEaDoNlY".to_owned()),
+            authentication: crate::handles::dbc::AuthenticationAttr {
+                value: 1,
+                explicit: true,
+            },
+            ..VendorConnOverrides::default()
+        };
+        apply_vendor_overrides(&mut overridden, &overrides);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &overridden);
+        assert_eq!(context.server_spn.as_deref(), Some("MSSQLSvc/attribute"));
+        assert_eq!(context.application_intent, ApplicationIntent::ReadOnly);
+        assert_eq!(overridden.authentication.as_deref(), Some("SqlPassword"));
+
+        overrides.authentication.value = 0;
+        overrides.server_spn = Some(String::new());
+        apply_vendor_overrides(&mut overridden, &overrides);
+        assert_eq!(overridden.authentication, None);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &overridden);
+        assert_eq!(context.server_spn, None);
+
+        let mut reset = params;
+        overrides.authentication.explicit = false;
+        apply_vendor_overrides(&mut reset, &overrides);
+        assert_eq!(
+            reset.authentication.as_deref(),
+            Some("ActiveDirectoryPassword")
+        );
     }
 
     #[test]
@@ -1075,6 +1135,7 @@ mod tests {
                 multi_subnet_failover: Some(1),
                 long_as_max: Some(0),
                 vector_type_support: Some(VectorVersion::Off),
+                ..VendorConnOverrides::default()
             }
         );
 

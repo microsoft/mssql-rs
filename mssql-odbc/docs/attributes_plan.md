@@ -70,12 +70,20 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_INTEGRATED_SECURITY` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
+| `SQL_COPT_SS_SERVER_SPN` | ✅ | ✅ | pre-connect; overrides `ServerSPN`; read to the NUL terminator regardless of `StringLength` (as native); max 260 UTF-16 code units, `HY090` if exceeded |
+| `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; negative `StringLength` other than `SQL_NTS` is `HY090` and keeps the old value; invalid value clears the override and returns `HY024` |
+| `SQL_COPT_SS_AUTHENTICATION` | ✅ | ✅ | pre-connect; overrides `Authentication`; `SQL_AU_NONE` suppresses the keyword and `SQL_AU_RESET` restores keyword precedence without immediately changing readback |
 | `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
 | `SQL_COPT_SS_AUTOBEGINTXN` | ✅ unchecked | ✗ `HY092` | low 32 bits nonzero = on (default); survives disconnect. See [transactions plan §4.2](transactions_plan.md) |
 | `SQL_COPT_SS_USER_DATA` | ✅ unchecked | ✅ low 32 bits, `StringLength` 4 | opaque cookie; any state; default null (`SQL_UD_NOTSET`); survives disconnect (AB#52142) |
 
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
+
+The Server SPN and application-intent getters return the stored spelling,
+including the resolved keyword while connected. With neither set, they return
+an empty string and `READWRITE`, respectively. All three setters return
+`HY011` after connecting.
 
 ### Statement (§4.2.3)
 
@@ -624,11 +632,11 @@ three above — which the `CURRENT_CATALOG` contrast shows is not safe.
 
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
-  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `CONNECT_RETRY_COUNT`,
-  `CONNECT_RETRY_INTERVAL`, `SERVER_SPN`, `FAILOVER_PARTNER`,
+  first: `CONNECT_RETRY_COUNT`, `CONNECT_RETRY_INTERVAL`, `FAILOVER_PARTNER`,
   `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
-  is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
-  no-op and on returning `HYC00`.
+  is routed (AB#49293), as are `AUTHENTICATION`, `APPLICATION_INTENT`, and
+  `SERVER_SPN` (AB#52140). `TNIR` is deliberately omitted, with off accepted
+  as a no-op and on returning `HYC00`.
 - **Read-only/diagnostic:** `SQL_COPT_SS_SPID`. `SQL_COPT_SS_USER_DATA` is
   implemented (AB#52142).
   `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID

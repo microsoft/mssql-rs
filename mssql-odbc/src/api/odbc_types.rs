@@ -65,8 +65,22 @@ pub const SQL_COPT_SS_ACCESS_TOKEN: SqlInteger = 1256;
 pub const SQL_COPT_SS_INTEGRATED_SECURITY: SqlInteger = 1203;
 pub const SQL_COPT_SS_ENCRYPT: SqlInteger = 1223;
 pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
+pub const SQL_COPT_SS_SERVER_SPN: SqlInteger = 1229;
+pub const SQL_COPT_SS_APPLICATION_INTENT: SqlInteger = 1247;
 pub const SQL_COPT_SS_MULTISUBNET_FAILOVER: SqlInteger = 1248;
 pub const SQL_COPT_SS_TNIR: SqlInteger = 1249;
+pub const SQL_COPT_SS_AUTHENTICATION: SqlInteger = 1255;
+
+pub const SQL_AU_NONE: u32 = 0;
+pub const SQL_AU_PASSWORD: u32 = 1;
+pub const SQL_AU_AD_INTEGRATED: u32 = 2;
+pub const SQL_AU_AD_PASSWORD: u32 = 3;
+pub const SQL_AU_AD_INTERACTIVE: u32 = 4;
+pub const SQL_AU_RESET: u32 = 5;
+pub const SQL_AU_AD_MSI: u32 = 6;
+pub const SQL_AU_AD_SPA: u32 = 7;
+
+pub(crate) const MAX_SPN: usize = 260;
 
 /// `SQL_COPT_SS_USER_DATA` (`SQL_COPT_SS_BASE + 5`): an opaque application
 /// pointer stored on the connection. See

@@ -3,6 +3,39 @@
 
 use mssql_tds::connection::client_context::TdsAuthenticationMethod;
 
+use crate::api::odbc_types::{
+    SQL_AU_AD_INTEGRATED, SQL_AU_AD_INTERACTIVE, SQL_AU_AD_MSI, SQL_AU_AD_PASSWORD, SQL_AU_AD_SPA,
+    SQL_AU_NONE, SQL_AU_PASSWORD,
+};
+
+const AUTHENTICATION_ATTRIBUTES: &[(u32, &str)] = &[
+    (SQL_AU_PASSWORD, "SqlPassword"),
+    (SQL_AU_AD_INTEGRATED, "ActiveDirectoryIntegrated"),
+    (SQL_AU_AD_PASSWORD, "ActiveDirectoryPassword"),
+    (SQL_AU_AD_INTERACTIVE, "ActiveDirectoryInteractive"),
+    (SQL_AU_AD_MSI, "ActiveDirectoryMSI"),
+    (SQL_AU_AD_SPA, "ActiveDirectoryServicePrincipal"),
+];
+
+pub(crate) fn keyword_from_auth_attribute(value: u32) -> Option<&'static str> {
+    AUTHENTICATION_ATTRIBUTES
+        .iter()
+        .find_map(|&(code, keyword)| (code == value).then_some(keyword))
+}
+
+pub(crate) fn auth_attribute_from_keyword(keyword: Option<&str>) -> u32 {
+    let Some(keyword) = keyword else {
+        return SQL_AU_NONE;
+    };
+    if keyword.eq_ignore_ascii_case("ActiveDirectoryManagedIdentity") {
+        return SQL_AU_AD_MSI;
+    }
+    AUTHENTICATION_ATTRIBUTES
+        .iter()
+        .find_map(|&(code, canonical)| keyword.eq_ignore_ascii_case(canonical).then_some(code))
+        .unwrap_or(SQL_AU_NONE)
+}
+
 /// Maps an ODBC connection-string `Authentication=` value to a [`TdsAuthenticationMethod`].
 ///
 /// Case-insensitive. Returns `None` for unrecognized or empty values.

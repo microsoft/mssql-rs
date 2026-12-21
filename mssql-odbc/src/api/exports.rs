@@ -96,9 +96,10 @@ pub unsafe extern "C" fn SQLGetEnvAttr(
 /// - `attribute` must be a valid connection attribute identifier.
 /// - For `SQL_COPT_SS_ACCESS_TOKEN`, `value_ptr` must point to a four-byte
 ///   native-endian length followed by that many readable UTF-16LE token bytes.
-/// - For `SQL_ATTR_CURRENT_CATALOG`, `value_ptr` must be readable for
+/// - For character attributes, non-null `value_ptr` must be readable for
 ///   `string_length` bytes of UTF-16, or through a NUL terminator when
-///   `string_length` is `SQL_NTS`.
+///   `string_length` is `SQL_NTS`. `SQL_COPT_SS_SERVER_SPN` ignores
+///   `string_length`, as native does, and must always be NUL-terminated.
 /// - `string_length` is used only for string-type attributes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SQLSetConnectAttrW(
@@ -130,7 +131,7 @@ pub unsafe extern "C" fn SQLSetConnectAttrW(
 /// - `attribute` must be a valid connection attribute identifier.
 /// - For `SQL_COPT_SS_ACCESS_TOKEN`, `value_ptr` must point to a four-byte
 ///   native-endian length followed by that many readable UTF-16LE token bytes.
-/// - For `SQL_ATTR_CURRENT_CATALOG`, `value_ptr` must be readable for
+/// - For character attributes, non-null `value_ptr` must be readable for
 ///   `string_length` bytes, or through a NUL terminator when `string_length` is
 ///   `SQL_NTS`.
 /// - `string_length` is used only for string-type attributes.
@@ -1128,7 +1129,9 @@ pub unsafe extern "C" fn SQLProceduresW(
 /// # Safety
 /// - `connection_handle` must be a valid DBC handle.
 /// - `attribute` must be a valid connection attribute identifier.
-/// - Output pointers must be valid and writable.
+/// - Non-null output pointers must be writable: `string_length_ptr` for one
+///   `SQLINTEGER`, and `value_ptr` for the fixed-width value or string buffer.
+///   For supported string attributes, `SQL_NO_TOTAL` requires room for the entire string and NUL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SQLGetConnectAttrW(
     connection_handle: SqlHandle,
