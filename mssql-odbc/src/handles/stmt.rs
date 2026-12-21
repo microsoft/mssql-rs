@@ -1919,15 +1919,13 @@ pub(crate) struct PreparedPlan {
     pub(crate) escape_translation: Option<EscapeTranslation>,
 }
 
-/// The inputs [`crate::api::escape::translate_for_execution`] is a pure
-/// function of, besides the plan's fixed `original_sql`, and the one property
-/// of its result that `SQLExecute` re-checks against each execute's bindings.
+/// Inputs that determine `translate_for_execution`'s output for a fixed
+/// `original_sql`, plus whether that output is a `{? = call}`.
 #[derive(Debug)]
 pub(crate) struct EscapeTranslation {
     pub(crate) noscan: bool,
     /// Output direction of each bound parameter, by ordinal.
     pub(crate) output_flags: Vec<bool>,
-    /// The statement is `{? = call ...}`.
     pub(crate) returns_status: bool,
 }
 

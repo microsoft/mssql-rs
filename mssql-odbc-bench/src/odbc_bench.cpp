@@ -4202,7 +4202,7 @@ public:
     }
 
     void preflight() {
-        create_table();
+        create_objects();
         verify_everything_ = true;
         run(1);
         if (is_lob()) {
@@ -4353,7 +4353,8 @@ private:
 
     // The Python workloads build these tables in `_prepare` on the same
     // connection; here the generators are set-based T-SQL with the same values.
-    void create_table() {
+    // `table_` names the `{call}` workloads' temporary procedure instead.
+    void create_objects() {
         if (spec_.kind == PyCursorWorkload::call_proc_int) {
             std::string parameters;
             std::string sum;
