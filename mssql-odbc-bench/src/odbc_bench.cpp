@@ -990,6 +990,13 @@ const std::array<PyCursorSpec, kPyCursorWorkloadCount>& py_cursor_workloads() {
          "insert_lob_nvarchar_1mb", PyCursorWorkload::insert_lob_nvarchar, kMiB, 150},
         {"fetch/mixed_1k_rows_c4_63kb/fetchmany_100", "cursorfetch",
          "fetchmany_mixed_1000_batch100", PyCursorWorkload::fetchmany_mixed, 1'000, 800},
+        // Escape SQL on the same cursor model: prepared once, then re-executed.
+        {"param/call_proc_10_int_40b/execute_fetchone", "escape", "call_proc_int_10",
+         PyCursorWorkload::call_proc_int, 10, 5'000},
+        {"param/call_proc_100_int_400b/execute_fetchone", "escape", "call_proc_int_100",
+         PyCursorWorkload::call_proc_int, 100, 4'000},
+        {"param/escape_fn_d_ts_10_int_40b/execute_fetchone", "escape", "escape_fn_int_10",
+         PyCursorWorkload::escape_fn_int, 10, 5'000},
     }};
     return specs;
 }
@@ -1083,8 +1090,8 @@ Config Config::from_environment() {
         if (!known) {
             throw std::runtime_error(
                 "ODBC_BENCH_SCENARIO must be one of narrow, wide, rowset, varwidth, "
-                "lobfetch, getdata, write, pywrite, latency, params, lobwrite, cursorfetch, "
-                "orm, connect, or unset");
+                "lobfetch, getdata, write, pywrite, latency, params, escape, lobwrite, "
+                "cursorfetch, orm, connect, or unset");
         }
     }
     const auto calls_override = environment_value("ODBC_BENCH_CALLS");
@@ -4204,7 +4211,8 @@ public:
         verify_everything_ = false;
         const std::size_t warmup = std::clamp<std::size_t>(operations_ / 10, 1, 500);
         const auto metrics = run(warmup);
-        std::cerr << "Preflight passed for " << name() << " (mssql-python "
+        std::cerr << "Preflight passed for " << name()
+                  << (is_escape() ? " (mssql-python cursor model, " : " (mssql-python ")
                   << spec_.python_name << "): " << warmup << " warm-up operations at "
                   << metrics.total_seconds * 1e6 / static_cast<double>(warmup)
                   << " us/operation; " << operations_ << " operations per sample\n";
@@ -4218,6 +4226,11 @@ private:
     bool is_lob() const {
         return spec_.kind == PyCursorWorkload::insert_lob_varbinary ||
                spec_.kind == PyCursorWorkload::insert_lob_nvarchar;
+    }
+
+    bool is_escape() const {
+        return spec_.kind == PyCursorWorkload::call_proc_int ||
+               spec_.kind == PyCursorWorkload::escape_fn_int;
     }
 
     void build() {
@@ -4244,6 +4257,26 @@ private:
                 }
             }
             statement += ") AS t(v)";
+            sql_ = wide_text(ascii_u16(statement));
+            break;
+        }
+        case PyCursorWorkload::call_proc_int:
+        case PyCursorWorkload::escape_fn_int: {
+            // The `{fn}` form wraps every marker, so the escape count grows with N.
+            const bool call = spec_.kind == PyCursorWorkload::call_proc_int;
+            std::string statement =
+                call ? "{call " + table_ + "(" : "SELECT SUM(v) FROM (VALUES ";
+            for (std::size_t index = 0; index < spec_.size; ++index) {
+                if (index != 0) {
+                    statement += ", ";
+                }
+                statement += call ? "?" : "({fn ABS(?)})";
+                params_.push_back(py_int(static_cast<std::int64_t>(index)));
+                expected_ += static_cast<std::int64_t>(index);
+            }
+            statement += call ? ")}"
+                              : ") AS t(v) WHERE {d '2024-02-29'} < "
+                                "{ts '2024-03-01 00:00:00'}";
             sql_ = wide_text(ascii_u16(statement));
             break;
         }
@@ -4321,6 +4354,19 @@ private:
     // The Python workloads build these tables in `_prepare` on the same
     // connection; here the generators are set-based T-SQL with the same values.
     void create_table() {
+        if (spec_.kind == PyCursorWorkload::call_proc_int) {
+            std::string parameters;
+            std::string sum;
+            for (std::size_t index = 1; index <= spec_.size; ++index) {
+                const std::string name = "@p" + std::to_string(index);
+                parameters += (index == 1 ? "" : ", ") + name + " INT";
+                sum += (index == 1 ? "" : " + ") + name;
+            }
+            session_.execute_non_query("DROP PROCEDURE IF EXISTS " + table_);
+            session_.execute_non_query("CREATE PROCEDURE " + table_ + " " + parameters +
+                                       " AS SELECT " + sum);
+            return;
+        }
         if (!is_lob() && spec_.kind != PyCursorWorkload::fetchmany_mixed) {
             return;
         }
@@ -4399,6 +4445,8 @@ private:
             return 1;
         case PyCursorWorkload::param_count_int:
         case PyCursorWorkload::param_count_nvarchar:
+        case PyCursorWorkload::call_proc_int:
+        case PyCursorWorkload::escape_fn_int:
             cursor_.execute(sql_, params_);
             expect_int(expected_);
             return 1;
