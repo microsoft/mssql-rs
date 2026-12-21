@@ -348,6 +348,13 @@ Measured:
   `prepared_select_param`, and the saving was positive in all 8 rounds of
   each. The lab saving was 10-12 us/call, so the share of wall time saved is
   similar (about 7-9% locally, 5-8% in the lab).
+- On 2026-12-21, the #939 comparison was repeated on the same machine:
+  `main` @ `12b3c240` vs the same commit with #939 @ `68b923a4` merged in.
+  Paired within each round, #939 saved a median 24.0 us/call on
+  `exec_direct_select1` and 14.8 us/call on `prepared_select_param`. The saving
+  was positive in 11 of 12 pairs. The drivers' absolute timings from that day
+  are not used: the machine was much noisier, and msodbcsql's round medians
+  for `exec_direct_select1` ranged from 187 to 323 us/call.
 - The sampled totals in the component table (282 / 165) measure something
   different from the calling-thread `cpu_time` (259.4 / 166.7), so the two do
   not match exactly.
