@@ -380,6 +380,14 @@ on the `master` branch.
   Read the connection's atomic timeout only after taking the cancellation lock,
   so a waiting publisher cannot overwrite a newer budget with an older snapshot.
   Timeout changes must not restart an already-latched settlement deadline.
+- Deferred teardown that may block (dropping a runtime waits for its
+  `spawn_blocking` work, which a login timeout can abandon inside
+  `getaddrinfo` or Kerberos) must not run serially for many owners: one stuck
+  owner would hold every later one, and its resources, until it finished. Give
+  each owner its own teardown and join them all where the owning handle is
+  freed. Test shape: retire one owner whose teardown is held behind a release
+  signal, then an idle one, and assert the idle one is reclaimed before the
+  release.
 
 ### 7.1. Handle hierarchy and locking
 

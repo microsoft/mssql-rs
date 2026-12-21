@@ -324,6 +324,11 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Which runtime drives a process-wide object's async state?** When a change gives
+  connections their own runtimes, find every cache, credential or client shared across
+  connections and ask whether it keeps pooled connections, spawned tasks or timers that only
+  the creating runtime polls. Ask the same of any teardown queue: can one blocked owner hold
+  back the rest?
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary

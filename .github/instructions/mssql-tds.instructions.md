@@ -90,6 +90,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Use `thiserror` error types and `TdsResult<T>`. Never `unwrap()`, `expect()`, or `panic!` on
   paths reachable from network bytes or caller input.
 - Avoid blocking work on the Tokio runtime; thread cooperative cancellation through `CancelHandle`.
+- Do not assume one runtime drives everything. A consumer can give each connection its own
+  `current_thread` runtime, which only makes progress inside that connection's `block_on`. A
+  process-wide object (a cache, credential or client) therefore must not keep runtime-bound state
+  between uses: no pooled connections, spawned background tasks or timers that a later caller on
+  a different runtime depends on. Test shape: use the shared object from one `current_thread`
+  runtime, leave that runtime idle, then use it from a second `current_thread` runtime under a
+  timeout.
 - Restore acquired state on every exit. A session, token, lock or admission, spawned task, or
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
