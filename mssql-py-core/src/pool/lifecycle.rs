@@ -449,6 +449,11 @@ impl<C: Send + 'static> Retirement<C> {
         Ok(())
     }
 
+    /// Whether finishing this retirement destroys clients or returns slots.
+    pub(super) fn destroys(&self) -> bool {
+        self.armed
+    }
+
     pub(super) fn finish(self) -> PoolResult<()> {
         let failed = self.failed;
         drop(self);

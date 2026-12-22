@@ -74,18 +74,20 @@ each producer's recorded attempt, so retrying macOS does not discard successful
 Windows or Linux coverage or reuse the failed macOS attempt.
 
 The merged artifact is also attempt-scoped (`CoberturaCoverage_<stage>_<job>`).
-GitHub reporting checks the coverage stage and merge job's current successful
-attempt before downloading that exact artifact; it does not select the largest
-suffix or fall back to an older report during a retry. Legacy builds with only
-`CoberturaCoverage` remain supported. Existing builds keep their original pipeline
-definition, so this fix applies to newly queued builds, not retries of old builds.
-Test failures and optional-coverage policies are unchanged.
+The comment job downloads the attempt that the merge job reports through its
+`coverageAttempt.value` output, so a retry always reports its own attempt's coverage. Existing builds keep their original pipeline
+definition, so this applies to newly queued builds, not retries of old builds.
+Test failures and optional-coverage policies are unchanged. The merge job cleans
+its workspace before downloading so a missing optional artifact cannot leave a
+previous attempt's XML in the merge.
 
-For fork PRs, land the backward-compatible GitHub reporter changes on `main`
-before the producer changes: manual `/coverage` reports use default-branch
-tooling, not the fork's scripts. Same-repository PR workflows use their own
-workflow revision. The merge job cleans its workspace before downloading so a
-missing optional artifact cannot leave a previous attempt's XML in the merge.
+`coverage-comment.py` posts the merged report as one sticky PR comment from the
+`Coverage_Comment` job: diff coverage from diff-cover against the merge commit's
+first parent, overall coverage and the lowest-covered files. It edits its own
+earlier comment, found by a hidden marker, and skips posting when a newer build
+already wrote it or the PR head has moved past the build's commit. The job loads
+the script and its requirements from the target branch; only when the target
+branch lacks them does it fall back to the PR's own copy, with a warning.
 
 ### Windows Python certificate bootstrap
 
