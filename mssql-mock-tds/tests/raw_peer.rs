@@ -1543,34 +1543,52 @@ fn read_tds_message(stream: &mut impl std::io::Read) -> Vec<u8> {
     body
 }
 
-/// Logs in over TDS 7.4 TLS with MARS, sending LOGIN7 as one packet or split
-/// in two, then runs `SELECT A` on SID 0.
-fn wrapped_tls_mars_client(addr: std::net::SocketAddr, split_login: bool) {
+/// Logs in with MARS over TDS 8.0 strict TLS or TDS 7.4 wrapped TLS, sending
+/// LOGIN7 as one packet or split in two, runs `SELECT A` on SID 0, then cancels
+/// a delayed `SELECT B` with ATTENTION and reuses the SID.
+fn tls_mars_client(addr: std::net::SocketAddr, strict: bool, split_login: bool) {
     use std::io::{Read, Write};
 
     let mut tcp = std::net::TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(WAIT)).unwrap();
     // MS-TDS 2.2.6.5: VERSION, ENCRYPTION = ENCRYPT_ON, MARS = 1.
-    tcp.write_all(&[
+    let prelogin = [
         0x12, 1, 0, 0x20, 0, 0, 1, 0, 0, 0, 0x10, 0, 6, 1, 0, 0x16, 0, 1, 4, 0, 0x17, 0, 1, 0xff,
         16, 0, 0, 0, 0, 0, 1, 1,
-    ])
-    .unwrap();
-    read_tds_message(&mut tcp);
-
-    let connector = native_tls::TlsConnector::builder()
+    ];
+    let mut builder = native_tls::TlsConnector::builder();
+    builder
         .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
-        .max_protocol_version(Some(native_tls::Protocol::Tlsv12))
-        .build()
-        .unwrap();
-    let wrapped = PreloginWrapped {
-        tcp,
-        handshake: true,
-        unread: 0,
+        .danger_accept_invalid_hostnames(true);
+    let mut tls = if strict {
+        // MS-TDS 1.7: TDS 8.0 establishes TLS, identified by ALPN `tds/8.0`,
+        // before PRELOGIN, which then travels inside it.
+        let connector = builder.request_alpns(&["tds/8.0"]).build().unwrap();
+        let plain = PreloginWrapped {
+            tcp,
+            handshake: false,
+            unread: 0,
+        };
+        let mut tls = connector.connect("localhost", plain).unwrap();
+        tls.write_all(&prelogin).unwrap();
+        read_tds_message(&mut tls);
+        tls
+    } else {
+        tcp.write_all(&prelogin).unwrap();
+        read_tds_message(&mut tcp);
+        let connector = builder
+            .max_protocol_version(Some(native_tls::Protocol::Tlsv12))
+            .build()
+            .unwrap();
+        let wrapped = PreloginWrapped {
+            tcp,
+            handshake: true,
+            unread: 0,
+        };
+        let mut tls = connector.connect("localhost", wrapped).unwrap();
+        tls.get_mut().handshake = false;
+        tls
     };
-    let mut tls = connector.connect("localhost", wrapped).unwrap();
-    tls.get_mut().handshake = false;
 
     // MS-TDS 2.2.6.4: a 94-byte TDS 7.4 LOGIN7 with no variable data.
     let mut body = [0; 94];
@@ -1617,33 +1635,80 @@ fn wrapped_tls_mars_client(addr: std::net::SocketAddr, split_login: bool) {
     let mut payload = [0; 47];
     tls.read_exact(&mut payload).unwrap();
     assert_eq!(payload, RESULT_A);
+
+    // MS-TDS 2.2.1.7 and 2.2.4.3, MC-SMP 3.1.5.2: a delayed request and its
+    // ATTENTION in one TLS write; the mock acknowledges both and answers DONE_ATTN.
+    let mut cancel = frame(8, 0, 2, 4, &BATCH_B);
+    cancel.extend(frame(8, 0, 3, 4, &[6, 1, 0, 8, 0, 0, 1, 0]));
+    tls.write_all(&cancel).unwrap();
+    let (mut saw_ack, mut saw_attention) = (false, false);
+    for _ in 0..2 {
+        let mut header = [0; 16];
+        tls.read_exact(&mut header).unwrap();
+        match header[1] {
+            2 => {
+                assert_eq!(header, [0x53, 2, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
+                assert!(!saw_ack);
+                saw_ack = true;
+            }
+            8 => {
+                assert_eq!(header, [0x53, 8, 0, 0, 37, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0]);
+                let mut payload = [0; 21];
+                tls.read_exact(&mut payload).unwrap();
+                assert_eq!(
+                    payload,
+                    [
+                        4, 1, 0, 21, 0, 0, 1, 0, 0xfd, 0x20, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    ]
+                );
+                assert!(!saw_attention);
+                saw_attention = true;
+            }
+            _ => panic!("unexpected SMP frame {header:02x?}"),
+        }
+    }
+    assert!(saw_ack && saw_attention);
+    tls.write_all(&frame(8, 0, 4, 4, &BATCH_A)).unwrap();
+    tls.read_exact(&mut header).unwrap();
+    assert_eq!(header, [0x53, 8, 0, 0, 63, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0]);
+    tls.read_exact(&mut payload).unwrap();
+    assert_eq!(payload, RESULT_A);
     tls.shutdown().unwrap();
 }
 
-/// TDS 7.4 TLS with MARS reaches the login-to-[MC-SMP] switch inside TLS
-/// records. A LOGIN7 split across packets is answered once, after EOM.
+/// Both TLS modes reach the shared login-to-[MC-SMP] switch inside TLS
+/// records. A LOGIN7 split across packets is answered once, after EOM, and
+/// ATTENTION cancels a delayed request on the multiplexed session.
 #[tokio::test]
-async fn wrapped_tls_mars_login_then_query_on_sid_0() {
-    for split_login in [false, true] {
-        let server = MockTdsServer::new_with_tls("127.0.0.1:0", Some(test_identity()))
-            .await
-            .unwrap();
+async fn tls_mars_login_query_and_attention_on_sid_0() {
+    for (strict, split_login) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("strict={strict} split_login={split_login}");
+        let server = if strict {
+            MockTdsServer::new_with_strict_tls("127.0.0.1:0", test_identity()).await
+        } else {
+            MockTdsServer::new_with_tls("127.0.0.1:0", Some(test_identity())).await
+        }
+        .unwrap();
         let addr = server.local_addr();
-        server
-            .query_registry()
-            .lock()
-            .await
-            .register("SELECT A", rows(&[11, 12]));
+        {
+            let registry = server.query_registry();
+            let mut registry = registry.lock().await;
+            registry.register("SELECT A", rows(&[11, 12]));
+            registry.register(
+                "SELECT B",
+                rows(&[21, 22]).with_delay(Duration::from_secs(30)),
+            );
+        }
         let store = server.connection_store();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
 
         tokio::time::timeout(
             WAIT * 2,
-            tokio::task::spawn_blocking(move || wrapped_tls_mars_client(addr, split_login)),
+            tokio::task::spawn_blocking(move || tls_mars_client(addr, strict, split_login)),
         )
         .await
-        .expect("TLS MARS client timed out")
+        .unwrap_or_else(|_| panic!("TLS MARS client timed out: {case}"))
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
 
         shutdown_tx.send(()).unwrap();
@@ -1661,11 +1726,11 @@ async fn wrapped_tls_mars_login_then_query_on_sid_0() {
         .expect("the connection released its transport");
         let store = store.lock().await;
         let details = store.smp_details(0).unwrap();
-        assert!(details.mars_negotiated, "split_login={split_login}");
-        assert_eq!(details.opened_sids, [0], "split_login={split_login}");
+        assert!(details.mars_negotiated, "{case}");
+        assert_eq!(details.opened_sids, [0], "{case}");
         assert!(
             details.protocol_violations.is_empty(),
-            "split_login={split_login}: {:?}",
+            "{case}: {:?}",
             details.protocol_violations
         );
     }
