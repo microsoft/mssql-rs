@@ -6127,7 +6127,8 @@ mod tests {
     /// State consistency for the AB#47510 guard on the data-at-execution
     /// unwind. `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE sequence
     /// before freeing, so a host freeing handles from an `onexit` handler
-    /// reaches it after the loader has terminated the runtime's worker.
+    /// reaches it after the loader has terminated the process's other threads,
+    /// one of which may still own the runtime's core.
     ///
     /// This pins what the skip arm still owes: the sequence is unwound, the
     /// client is handed back, and the connection is released — without which

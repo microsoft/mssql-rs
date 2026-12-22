@@ -3345,7 +3345,8 @@ mod tests {
 
     /// The AB#47510 guard on the `SQLDisconnect` rollback. A host that
     /// disconnects from a static destructor or `onexit` handler reaches this
-    /// after the loader has terminated the runtime's worker, where
+    /// after the loader has terminated the process's other threads, one of
+    /// which may still own the runtime's core, so
     /// `block_on(rollback_transaction())` can never complete. The flag is
     /// threaded in because a live test process always reads it as `false`;
     /// without that seam this arm is dead code under test.

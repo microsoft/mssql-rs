@@ -1415,8 +1415,9 @@ mod tests {
     }
 
     /// The AB#47510 guard on the cursor drain. Once the loader has terminated
-    /// the runtime's worker, `block_on(close_query())` can never complete, so
-    /// the drain must be skipped entirely. The flag is threaded in because a
+    /// the process's other threads, one may still own the runtime's core, so
+    /// `block_on(close_query())` can never complete and the drain must be
+    /// skipped entirely. The flag is threaded in because a
     /// live test process always reads it as `false`; without that seam this arm
     /// is dead code under test and deleting it leaves the suite green.
     ///

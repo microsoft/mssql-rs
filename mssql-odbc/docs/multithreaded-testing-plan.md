@@ -245,9 +245,10 @@ Measured on both drivers unless noted.
 Purpose-built workloads using the same settings, start gate, and watchdog.
 They register with `add_odbc_mt_only_test`, so only the weekly stress profile
 runs them. Each checks exact per-run results (a worker token) and recovery,
-not only the absence of a crash. Each ENV runs all its connections on one
-Tokio worker thread, so one slow, failed, or cancelled connection could stall
-or corrupt the others; the highest-value scenarios check that it cannot. All
+not only the absence of a crash. Connections on one ENV share its handle
+registry and runtime reaper, and share one process with every other ENV, so
+one slow, failed, or cancelled connection could stall or corrupt the others;
+the highest-value scenarios check that it cannot. All
 run against a real SQL Server; a mock TDS server is only for exact protocol
 sequences.
 
@@ -275,8 +276,8 @@ Ordered by value; the backlog is done top-down.
 - The stall limit (8 s against a 15 s hold) sits above agent noise: on a
   16-core dev box with a local server, healthy queries occasionally took 2-5 s
   on both drivers with no fault at all (a victim that only slept), and the
-  server showed them running, not waiting. Blocking the ENV runtime's worker
-  on a stalled read (a mutation) made healthy queries wait 40 s with a 3 s
+  server showed them running, not waiting. Under the former per-ENV runtime,
+  blocking its worker on a stalled read (a mutation) made healthy queries wait 40 s with a 3 s
   hold, and hung the run past its watchdog with a 15 s hold.
 - Scenarios pick each run's case from its index across all rounds, and add
   rounds when needed, so every case runs even at the msodbcsql leg's 2 x 1.
@@ -302,7 +303,7 @@ Ordered by value; the backlog is done top-down.
 
 Converted suites are a cheap regression net, not a race hunt: the fetch and
 GetData suites passed at 16 x 50 with nothing found. `SharedEnv` workers share
-only the ENV's runtime, the handle registry, and one-time settings;
+only the ENV's runtime reaper, the handle registry, and one-time settings;
 `SharedStmt` reaches the driver only through DBC diagnostics; `CrossThread`
 finds only thread affinity; and a local server keeps race windows small. The
 one driver race found so far, AB#49225, came from `SharedDbc`. Order of effort:
