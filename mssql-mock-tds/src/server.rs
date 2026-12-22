@@ -21,9 +21,7 @@ use crate::protocol::{
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
 };
-use crate::smp::{
-    SMP_ID, SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord, run_smp_connection,
-};
+use crate::smp::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord, run_smp_connection};
 use bytes::BytesMut;
 use native_tls::Identity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -494,13 +492,22 @@ impl ConnectionProcessor {
                 return Err(ProtocolError::Protocol(message));
             }
 
-            // A request larger than the packet size spans several packets, and
-            // only the last carries EOM. Answer once, for the whole message.
-            if matches!(
+            // A message larger than the packet size spans several packets, and
+            // only the last carries EOM (MS-TDS 2.2.3.1.2). Answer once, for the
+            // whole message: a LOGIN7 or FEDAUTH_TOKEN answered early would
+            // authenticate a partial login and, under MARS, hand its
+            // continuation packets to the SMP engine.
+            let request = matches!(
                 header.packet_type,
                 PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
-            ) {
-                if header.status.is_ignore() {
+            );
+            if request
+                || matches!(
+                    header.packet_type,
+                    PacketType::Login7 | PacketType::FedAuthToken
+                )
+            {
+                if request && header.status.is_ignore() {
                     // MS-TDS 2.2.1.7: the server discards a withdrawn request
                     // and answers with a single DONE carrying DONE_ERROR.
                     self.pending_batch.clear();
@@ -976,9 +983,11 @@ impl ConnectionProcessor {
     /// was racing a delayed response against further reads — and, if so,
     /// consumes it and returns its acknowledgment packet numbered from
     /// `first_id`. Returns `Ok(None)` without consuming anything when the
-    /// buffer holds an incomplete packet, a post-login `[MC-SMP]` prefix
-    /// (`allow_smp_prefix`), or a TDS packet of any other type, leaving it for
-    /// the next phase or [`process_packet`] call.
+    /// buffer holds an incomplete packet, a TDS packet of any other type, or,
+    /// once a MARS login may hand off to `[MC-SMP]` (`allow_smp_prefix`), any
+    /// bytes not starting an `Attention` packet: the SMP engine validates
+    /// those, so a malformed frame is recorded as a violation rather than
+    /// misparsed as a TDS header.
     ///
     /// [`process_packet`]: Self::process_packet
     fn try_take_attention(
@@ -986,7 +995,7 @@ impl ConnectionProcessor {
         first_id: u8,
         allow_smp_prefix: bool,
     ) -> Result<Option<BytesMut>, ProtocolError> {
-        if allow_smp_prefix && self.buffer.first() == Some(&SMP_ID) {
+        if allow_smp_prefix && self.buffer.first() != Some(&(PacketType::Attention as u8)) {
             return Ok(None);
         }
         if self.buffer.len() < PACKET_HEADER_SIZE {
@@ -1564,7 +1573,9 @@ const MAX_PRELOGIN_BODY_SIZE: usize = (u16::MAX as usize) + (u16::MAX as usize);
 
 /// Validates a `PRELOGIN` packet header (`MS-TDS 2.2.3.1.2` / `2.2.6.5`),
 /// returning `Ok(true)` on `EOM` (`0x01`), `Ok(false)` on a multi-packet
-/// continuation (`0x00`), and `Err` for any other packet type or status bit.
+/// continuation (`0x00`), and `Err` for any other packet type or a defined
+/// `IGNORE`/`RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` bit. Undefined status
+/// bits "are not used and MUST be ignored".
 fn validate_prelogin_header(header: &PacketHeader) -> Result<bool, ProtocolError> {
     if header.packet_type != PacketType::PreLogin {
         return Err(ProtocolError::Io(std::io::Error::new(
@@ -1572,7 +1583,7 @@ fn validate_prelogin_header(header: &PacketHeader) -> Result<bool, ProtocolError
             format!("Expected PreLogin, got {:?}", header.packet_type),
         )));
     }
-    match header.status.bits() {
+    match header.status.bits() & 0x1B {
         0x00 => Ok(false),
         0x01 => Ok(true),
         bits => Err(ProtocolError::Protocol(format!(
@@ -3944,7 +3955,7 @@ mod tests {
             ("PRELOGIN with EOM|IGNORE (0x03)", 0x03),
             ("PRELOGIN with EOM|RESETCONNECTION (0x09)", 0x09),
             ("PRELOGIN with EOM|RESETCONNECTIONSKIPTRAN (0x11)", 0x11),
-            ("PRELOGIN with undefined status bit (0x81)", 0x81),
+            ("PRELOGIN with EOM|IGNORE and unused bit (0x83)", 0x83),
         ];
 
         // 1. Plain MockTdsServer
@@ -4056,11 +4067,12 @@ mod tests {
                 "no rejected PreLogin may negotiate MARS"
             );
         }
-        // Valid two-packet PRELOGIN (0x00 continuation + 0x01 EOM) must succeed.
-        {
+        // Valid two-packet PRELOGIN (continuation + EOM) must succeed, with the
+        // unused status bits 0x04/0x20/0x40/0x80 ignored (MS-TDS 2.2.3.1.2).
+        for (first, last) in [(0x00, 0x01), (0x80, 0x05), (0x40, 0x81), (0x24, 0x21)] {
             let mut client = TcpStream::connect(addr).await.unwrap();
-            let mut wire = packet(PacketType::PreLogin, 0x00, &valid_mars_body[..11]);
-            wire.extend_from_slice(&packet(PacketType::PreLogin, 0x01, &valid_mars_body[11..]));
+            let mut wire = packet(PacketType::PreLogin, first, &valid_mars_body[..11]);
+            wire.extend_from_slice(&packet(PacketType::PreLogin, last, &valid_mars_body[11..]));
             client.write_all(&wire).await.unwrap();
             let mut hdr = [0u8; 8];
             tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut hdr))
@@ -4070,7 +4082,7 @@ mod tests {
             assert_eq!(
                 hdr[0],
                 PacketType::TabularResult as u8,
-                "multi-packet PreLogin must receive TabularResult reply"
+                "multi-packet PreLogin 0x{first:02x}/0x{last:02x} must receive TabularResult reply"
             );
         }
         // Valid multi-packet PRELOGIN exceeding u16::MAX (65,535) bytes:
@@ -4448,6 +4460,26 @@ mod tests {
                 .unwrap();
         }
 
+        // SID 0's answer to `data_frame`, and nothing else: a second login
+        // reply would fail the SMP header decode.
+        async fn read_select_1(client: &mut TcpStream) {
+            let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+                .await
+                .expect("SYN+DATA after LOGIN7 must produce SMP DATA reply")
+                .unwrap();
+            let decoded = SmpHeader::decode(&smp_hdr).unwrap();
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
+            let mut payload = vec![0u8; decoded.payload_len()];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81); // COLMETADATA
+        }
+
+        let split_login7 = [
+            packet(PacketType::Login7, 0x00, &[0u8; 64]),
+            packet(PacketType::Login7, 0x01, &[0u8; 30]),
+        ];
+
         // 1. Plain connection: coalesced LOGIN7 + SYN + DATA answers SELECT 1 on SID 0,
         //    coalesced LOGIN7 + partial SYN followed by tail opens SID 0, and
         //    coalesced LOGIN7 + malformed SMP frame closes and records the violation.
@@ -4519,12 +4551,34 @@ mod tests {
             assert_eq!(n, 0);
         }
 
+        // 1d. MS-TDS 2.2.3.1.2: a LOGIN7 split across packets is answered once,
+        //     after EOM, and only the bytes after it reach the SMP engine.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&mars_prelogin).await.unwrap();
+            read_tds_reply(&mut client).await;
+            client.write_all(&split_login7[0]).await.unwrap();
+            let mut early = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), client.read(&mut early))
+                    .await
+                    .is_err(),
+                "LOGIN7 without EOM must not be answered"
+            );
+            client
+                .write_all(&[&split_login7[1][..], &syn_frame, &data_frame].concat())
+                .await
+                .unwrap();
+            read_tds_reply(&mut client).await;
+            read_select_1(&mut client).await;
+        }
+
         shutdown_tx.send(()).unwrap();
         let _ = task.await;
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let locked = store.lock().await;
-                if locked.all().len() == 3
+                if locked.all().len() == 4
                     && locked
                         .all()
                         .keys()
@@ -4537,70 +4591,50 @@ mod tests {
             }
         })
         .await
-        .expect("all 3 plain connections must close");
+        .expect("all 4 plain connections must close");
         let locked = store.lock().await;
         let ids: Vec<u64> = locked.all().keys().copied().collect();
-        assert!(
-            locked
-                .smp_details(ids[0])
-                .unwrap()
-                .protocol_violations
-                .is_empty()
-        );
-        assert!(
-            locked
-                .smp_details(ids[1])
-                .unwrap()
-                .protocol_violations
-                .is_empty()
-        );
+        for id in [ids[0], ids[1], ids[3]] {
+            let details = locked.smp_details(id).unwrap();
+            assert!(details.protocol_violations.is_empty(), "connection {id}");
+            assert_eq!(details.opened_sids, [0], "connection {id}");
+        }
         assert_eq!(
             locked.smp_details(ids[2]).unwrap().protocol_violations,
             &["Invalid SMP SMID: 0x52"]
         );
         drop(locked);
 
-        // 2. Strict-TLS stream: coalesced PRELOGIN + LOGIN7 + SYN + DATA in one write.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(local).await.unwrap();
-        let (server_sock, peer) = listener.accept().await.unwrap();
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-        let strict_store = Arc::new(Mutex::new(ConnectionStore::new()));
-        let handler = tokio::spawn(handle_strict_stream(
-            server_sock,
-            peer,
-            0,
-            registry,
-            Arc::clone(&strict_store),
-            None,
-            Arc::new(SmpMockConfig::default()),
-        ));
-        let all = [&mars_prelogin[..], &login7, &syn_frame, &data_frame].concat();
-        client.write_all(&all).await.unwrap();
-        read_tds_reply(&mut client).await; // PreLogin reply
-        read_tds_reply(&mut client).await; // Login7 reply
-        let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
-        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
-            .await
-            .expect("strict-TLS coalesced PRELOGIN+LOGIN7+SYN+DATA must answer")
-            .unwrap();
-        let decoded = SmpHeader::decode(&smp_hdr).unwrap();
-        assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
-        let mut payload = vec![0u8; decoded.payload_len()];
-        client.read_exact(&mut payload).await.unwrap();
-        assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
-        drop(client);
-        handler.await.unwrap().unwrap();
-        assert!(
-            strict_store
-                .lock()
-                .await
-                .smp_details(0)
-                .unwrap()
-                .protocol_violations
-                .is_empty()
-        );
+        // 2. Strict-TLS stream: coalesced PRELOGIN + LOGIN7 (intact or split) + SYN + DATA
+        //    in one write.
+        for login in [login7.clone(), split_login7.concat()] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let strict_store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&strict_store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            let all = [&mars_prelogin[..], &login, &syn_frame, &data_frame].concat();
+            client.write_all(&all).await.unwrap();
+            read_tds_reply(&mut client).await; // PreLogin reply
+            read_tds_reply(&mut client).await; // Login7 reply
+            read_select_1(&mut client).await;
+            drop(client);
+            handler.await.unwrap().unwrap();
+            let strict_store = strict_store.lock().await;
+            let details = strict_store.smp_details(0).unwrap();
+            assert!(details.protocol_violations.is_empty());
+            assert_eq!(details.opened_sids, [0]);
+        }
 
         // 3. Delayed LOGIN7 (LOGIN_DELAY_KEY) with coalesced PRELOGIN + LOGIN7 + SYN + DATA:
         //    buffered SMP bytes must survive the login delay without being parsed as a TDS header.
@@ -4621,36 +4655,53 @@ mod tests {
             client.write_all(&coalesced).await.unwrap();
             read_tds_reply(&mut client).await; // PreLogin reply
             read_tds_reply(&mut client).await; // Delayed Login7 reply
-            let mut smp_hdr = [0u8; SMP_HEADER_SIZE];
-            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut smp_hdr))
+            read_select_1(&mut client).await;
+        }
+
+        // A malformed SMP frame buffered during the login delay belongs to the
+        // SMP engine, which records it, however much of it arrived early.
+        for early in [0, 7, 8, 16] {
+            let mut client = TcpStream::connect(delayed_addr).await.unwrap();
+            let coalesced = [&mars_prelogin[..], &login7, &bad_smid_frame[..early]].concat();
+            client.write_all(&coalesced).await.unwrap();
+            read_tds_reply(&mut client).await; // PreLogin reply
+            read_tds_reply(&mut client).await; // Delayed Login7 reply
+            client.write_all(&bad_smid_frame[early..]).await.unwrap();
+            let mut extra = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut extra))
                 .await
-                .expect("coalesced SYN+DATA after delayed LOGIN7 must produce SMP DATA reply")
+                .unwrap_or_else(|_| panic!("{early} early bytes: malformed SMP must close"))
                 .unwrap();
-            let decoded = SmpHeader::decode(&smp_hdr).unwrap();
-            assert_eq!((decoded.sid, decoded.seqnum), (0, 1));
-            let mut payload = vec![0u8; decoded.payload_len()];
-            client.read_exact(&mut payload).await.unwrap();
-            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
+            assert_eq!(n, 0, "{early} early bytes");
         }
 
         delayed_tx.send(()).unwrap();
         let _ = delayed_task.await;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !delayed_store.lock().await.is_transport_closed(0) {
+            while !{
+                let locked = delayed_store.lock().await;
+                (0..5).all(|id| locked.is_transport_closed(id))
+            } {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("delayed login connection must close");
+        .expect("delayed login connections must close");
+        let delayed_store = delayed_store.lock().await;
         assert!(
             delayed_store
-                .lock()
-                .await
                 .smp_details(0)
                 .unwrap()
                 .protocol_violations
                 .is_empty()
         );
+        for (id, early) in (1..5).zip([0, 7, 8, 16]) {
+            assert_eq!(
+                delayed_store.smp_details(id).unwrap().protocol_violations,
+                &["Invalid SMP SMID: 0x52"],
+                "{early} early bytes"
+            );
+        }
     }
 
     /// MS-TDS 2.2.5.3.3 requires rejecting a Trace Activity header on requests

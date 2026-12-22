@@ -31,11 +31,11 @@ tls-tests = { max-threads = 1 }
 sqlclient-reference = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "test(mock_server_tls_tests::)"
+filter = "test(mock_server_tls_tests::) | test(=wrapped_tls_mars_login_then_query_on_sid_0)"
 test-group = "tls-tests"
 
 [[profile.ci.overrides]]
-filter = "test(mock_server_tls_tests::)"
+filter = "test(mock_server_tls_tests::) | test(=wrapped_tls_mars_login_then_query_on_sid_0)"
 test-group = "tls-tests"
 
 # Restores and builds a .NET client before running it. Default overrides apply

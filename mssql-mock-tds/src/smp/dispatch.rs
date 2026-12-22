@@ -399,7 +399,7 @@ pub(super) async fn process_session_tds_packets(
                 }
             }
             PacketType::BulkLoad => {
-                // MS-TDS 2.2.6.8: validate COLMETADATA -> ROW* -> DONE; report validated row count.
+                // MS-TDS 2.2.6.1: validate COLMETADATA -> ROW* -> DONE; report validated row count.
                 let rows = validate_bulk_load_stream(packet_body)?;
                 let pkt = frame_message(
                     PacketType::TabularResult,

@@ -551,7 +551,7 @@ async fn a_client_fin_is_published_before_its_fin_reply_is_written() {
     );
 }
 
-/// Builds a valid `MS-TDS 2.2.6.8` `BulkLoadBCP` token stream with one `INT4`
+/// Builds a valid `MS-TDS 2.2.6.1` `BulkLoadBCP` token stream with one `INT4`
 /// column named `"id"`, one `ROW` (`0xD1`) per value in `rows`, and a 9-byte
 /// client BCP `DONE` (`0xFD`) token.
 fn valid_bulk_load_stream(rows: &[i32]) -> Vec<u8> {
@@ -5197,7 +5197,7 @@ async fn delayed_attention_against_held_eom_keeps_valid_packet_ids() {
     }
 }
 
-/// `BulkLoad` (`0x07`, `MS-TDS 2.2.6.8`) validates `COLMETADATA -> ROW* -> DONE`
+/// `BulkLoad` (`0x07`, `MS-TDS 2.2.6.1`) validates `COLMETADATA -> ROW* -> DONE`
 /// across fixed, nullable, temporal, decimal, bounded string/binary, and PLP/XML/JSON
 /// columns (accepting both 9-byte client BCP `DONE` and 13-byte TDS 7.2+ `DONE`)
 /// and rejects malformed token streams immediately with EOF.
@@ -5242,7 +5242,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     multi.extend_from_slice(&[3, 1, 2, 3]); // DATEN
     multi.extend_from_slice(&[5, 0, 0, 0, 0, 0]); // TIMEN(7)
     multi.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]); // DATETIME2N(3)
-    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0]); // DATETIMEOFFSETN(0)
+    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0x48, 0x03]); // DATETIMEOFFSETN(0), +840
     multi.extend_from_slice(&[5, 1, 10, 0, 0, 0]); // DECIMALN(5 <= 9)
     multi.extend_from_slice(&[4, 0, b'h', 0, b'i', 0]); // NVARCHAR "hi"
     multi.extend_from_slice(&[2, 0, 0xAA, 0xBB]); // BIGVARBINARY
@@ -5325,7 +5325,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 34] = [
+    let malformed: [(&str, Vec<u8>); 36] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5340,33 +5340,33 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             ],
         ),
         (
-            "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF1, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden UDTTYPE (0xF0) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden UDTTYPE (0xF0) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
                 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden TVPTYPE (0xF3) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden TVPTYPE (0xF3) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0, 0, 0xFD, 0,
                 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden DECIMALTYPE (0x37) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden DECIMALTYPE (0x37) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x37, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden NUMERICTYPE (0x3F) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden NUMERICTYPE (0x3F) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x3F, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
@@ -5450,10 +5450,25 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             ],
         ),
         (
-            "BulkLoad SSVARIANT DECIMALN precision=10 with 5-byte payload",
+            "BulkLoad SSVARIANT DECIMALN precision=10 with 13-byte payload",
             vec![
-                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
-                0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 17, 0,
+                0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DATETIMEOFFSETN offset +841 minutes (MS-TDS 2.2.5.5.1.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 11, 0,
+                0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x03, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad DATETIMEOFFSETN offset -841 minutes (MS-TDS 2.2.5.5.1.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x2B, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0, 0, 0,
+                0xB7, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
@@ -5524,7 +5539,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         assert_eq!(details.protocol_violations.len(), 1, "{case}");
     }
 
-    // 3. Spec-valid MS-TDS 2.2.6.8 BulkLoad types not yet implemented by the mock
+    // 3. Spec-valid MS-TDS 2.2.6.1 BulkLoad types not yet implemented by the mock
     //    (IMAGE 0x22, TEXT 0x23, SSVARIANT 0x62, NTEXT 0x63, VECTOR 0xF5) must
     //    close with UnsupportedByMock without recording a client protocol violation.
     let lob_stream = |type_id: u8, with_collation: bool| {
@@ -5543,6 +5558,13 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     ssvariant_stream.extend_from_slice(&8009u32.to_le_bytes());
     ssvariant_stream
         .extend_from_slice(&[1, b'v', 0, 0xD1, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // MS-TDS 2.2.5.5.1.6 and 2.2.5.5.1.8: a compact decimal(10,2) and offset -840.
+    let mut ssvariant_bounds_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62];
+    ssvariant_bounds_stream.extend_from_slice(&8009u32.to_le_bytes());
+    ssvariant_bounds_stream.extend_from_slice(&[1, b'v', 0]);
+    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 9, 0, 0, 0, 0x6A, 2, 10, 2, 1, 1, 0, 0, 0]);
+    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0]);
+    ssvariant_bounds_stream.extend_from_slice(&[0xB8, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut vector_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5];
     vector_stream.extend_from_slice(&20u16.to_le_bytes()); // 8-byte header + 3*f32
     vector_stream.push(0x00); // Float32 base type
@@ -5552,6 +5574,11 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         ("IMAGETYPE (0x22)", "0x22", lob_stream(0x22, false)),
         ("TEXTTYPE (0x23)", "0x23", lob_stream(0x23, true)),
         ("SSVARIANTTYPE (0x62)", "0x62", ssvariant_stream),
+        (
+            "SSVARIANTTYPE (0x62) compact DECIMALN and DATETIMEOFFSETN -840",
+            "0x62",
+            ssvariant_bounds_stream,
+        ),
         ("NTEXTTYPE (0x63)", "0x63", lob_stream(0x63, true)),
         ("VECTORTYPE (0xF5)", "0xf5", vector_stream),
     ] {

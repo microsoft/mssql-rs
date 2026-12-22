@@ -119,7 +119,7 @@ const NCHAR: u8 = 0xEF;
 const UDT: u8 = 0xF0;
 /// PLP `XMLTYPE` (MS-TDS 2.2.5.4.4).
 const XML: u8 = 0xF1;
-/// Table-valued parameter `TVPTYPE` (MS-TDS 2.2.5.5.3).
+/// Table-valued parameter `TVPTYPE` (MS-TDS 2.2.5.5.5).
 const TVP: u8 = 0xF3;
 /// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
 const JSON: u8 = 0xF4;
@@ -500,7 +500,7 @@ fn read_empty_b_varchar<'a>(data: &'a [u8], field: &str) -> Result<&'a [u8], Pro
         .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
     if char_len != 0 {
         return Err(rpc_error(format!(
-            "{field} must be zero-length, got {char_len} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+            "{field} must be zero-length, got {char_len} UTF-16 units (MS-TDS 2.2.5.5.5.1)"
         )));
     }
     Ok(rest)
@@ -516,7 +516,7 @@ fn read_bounded_b_varchar<'a>(
         .ok_or_else(|| rpc_error(format!("Truncated {field} B_VARCHAR length")))?;
     if char_len > max_chars {
         return Err(rpc_error(format!(
-            "{field} length {char_len} exceeds maximum {max_chars} UTF-16 units (MS-TDS 2.2.5.5.3.1)"
+            "{field} length {char_len} exceeds maximum {max_chars} UTF-16 units (MS-TDS 2.2.5.5.5.1)"
         )));
     }
     read_b_varchar(data)
@@ -587,8 +587,8 @@ fn read_long_lob(
 }
 
 /// Parsed `TYPE_INFO` (`MS-TDS 2.2.5.4`) shared between RPC parameters
-/// (`MS-TDS 2.2.6.6`), TVP columns (`MS-TDS 2.2.5.5.3.1`), and `BulkLoadBCP`
-/// columns (`MS-TDS 2.2.6.8`).
+/// (`MS-TDS 2.2.6.6`), TVP columns (`MS-TDS 2.2.5.5.5.1`), and `BulkLoadBCP`
+/// columns (`MS-TDS 2.2.6.1`).
 #[derive(Clone, Copy)]
 enum TdsTypeSpec {
     Fixed(usize),
@@ -597,6 +597,7 @@ enum TdsTypeSpec {
     Int4,
     IntN4,
     ByteLenExact(u8),
+    DateTimeOffsetN(u8),
     DecimalN(u8),
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
@@ -628,6 +629,14 @@ fn min_decimal_byte_len(precision: u8) -> Option<u8> {
         29..=38 => Some(17),
         _ => None,
     }
+}
+
+/// `MS-TDS 2.2.5.5.1.8`: a `DATETIMEOFFSET` value ends with its UTC offset in
+/// minutes, which "MUST be between -840 and 840". An empty (NULL) value passes.
+fn valid_utc_offset(value: &[u8]) -> bool {
+    value
+        .last_chunk()
+        .is_none_or(|&offset| (-840..=840).contains(&i16::from_le_bytes(offset)))
 }
 
 /// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2` / `2.2.5.5.4`):
@@ -687,13 +696,17 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
                     _ => 5,
                 };
                 time_len.is_some_and(|t| data_len == base + t)
+                    && (base_type != DATETIMEOFFSETN || valid_utc_offset(val_bytes))
             }
         }
         DECIMALN | NUMERICN => {
+            // MS-TDS 2.2.5.5.1.6: the magnitude may be narrower than the
+            // precision's maximum; SqlClient always sends the 16-byte form.
             prop_len == 2
                 && min_decimal_byte_len(props[0]).is_some_and(|min_len| {
                     props[1] <= props[0]
-                        && (data_len == usize::from(min_len) || data_len == 17)
+                        && matches!(data_len, 5 | 9 | 13 | 17)
+                        && (data_len <= usize::from(min_len) || data_len == 17)
                         && matches!(val_bytes[0], 0x00 | 0x01)
                 })
         }
@@ -783,7 +796,7 @@ fn skip_vector_value(max_len: u16, scale: u8, data: &[u8]) -> Result<&[u8], Prot
 }
 
 /// Validates an `IMAGE`/`TEXT`/`NTEXT` row value in `BulkLoadBCP`
-/// (`MS-TDS 2.2.5.4.2` / `2.2.6.8`): 1-byte `TEXTPTR` length (`0` = NULL;
+/// (`MS-TDS 2.2.5.4.2` / `2.2.6.1`): 1-byte `TEXTPTR` length (`0` = NULL;
 /// otherwise `textptr` + 8-byte timestamp + `u32` data length + payload).
 fn skip_bcp_lob_value(type_id: u8, max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolError> {
     let (&textptr_len, rest) = data
@@ -831,7 +844,7 @@ fn skip_udt_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
 /// columns with `fDefault` `0x0200` column flags), optional metadata tokens
 /// (`TVP_ORDER_UNIQUE` `0x10`, `TVP_COLUMN_ORDERING` `0x11`, terminated by
 /// `0x00`), and `TVP_ROW` (`0x01`) rows terminated by `0x00`
-/// (`MS-TDS 2.2.5.5.3` / `2.2.5.5.3.2`).
+/// (`MS-TDS 2.2.5.5.5` / `2.2.5.5.5.2`).
 fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
     const TVP_END_TOKEN: u8 = 0x00;
     const TVP_ROW_TOKEN: u8 = 0x01;
@@ -841,7 +854,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
     const TVP_FLAG_DEFAULT: u16 = 0x0200;
     const MAX_TVP_COLUMNS: usize = 1024;
 
-    // MS-TDS 2.2.5.5.3.1: DbName MUST be zero-length; OwningSchema and TypeName
+    // MS-TDS 2.2.5.5.5.1: DbName MUST be zero-length; OwningSchema and TypeName
     // are limited to 128 Unicode characters and may be empty when stored-procedure
     // metadata supplies the TVP type.
     let rest = read_empty_b_varchar(rest, "TVP DbName")?;
@@ -881,20 +894,20 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         let col_type = head[6];
         let (spec, after_type) = match col_type {
             UDT => {
-                // MS-TDS 2.2.5.5.2 / 2.2.5.5.3.1: CLR UDT columns in RPC TVPs carry
+                // MS-TDS 2.2.5.5.2 / 2.2.5.5.5.1: CLR UDT columns in RPC TVPs carry
                 // UDT_INFO_IN_RPC (DB_NAME, SCHEMA_NAME, TYPE_NAME as B_VARCHAR; parts
                 // may be empty when server TVP metadata supplies the column type) and
                 // PLP row cells. Kept out of `parse_type_spec` so BulkLoad still rejects
-                // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.8).
+                // UDT (0xF0) as a protocol violation (MS-TDS 2.2.6.1).
                 let after_db = read_b_varchar(&rest[7..])?;
                 let after_schema = read_b_varchar(after_db)?;
                 let after_name = read_b_varchar(after_schema)?;
                 (TdsTypeSpec::Plp { unicode: false }, after_name)
             }
             IMAGE | TEXT | NTEXT => {
-                // MS-TDS 2.2.5.5.3.3 does not prohibit IMAGE/TEXT/NTEXT in TVPs;
+                // MS-TDS 2.2.5.5.5.3 does not prohibit IMAGE/TEXT/NTEXT in TVPs;
                 // TVP_COLMETADATA uses TYPE_INFO (4-byte max_len <= 2 GB + 5-byte
-                // collation for TEXT/NTEXT, no TableName per 2.2.5.5.3.1) and
+                // collation for TEXT/NTEXT, no TableName per 2.2.5.5.5.1) and
                 // TVP_ROW uses TYPE_VARBYTE (4-byte LONGLEN / 0xFFFFFFFF NULL per
                 // 2.2.5.6), distinct from BulkLoadBCP's TableName + TEXTPTR form.
                 let collation = if col_type == IMAGE { 0 } else { 5 };
@@ -907,7 +920,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                     after_meta,
                 )
             }
-            // MS-TDS 2.2.5.5.3.3: TVP columns prohibit only the 17 legacy fixed /
+            // MS-TDS 2.2.5.5.5.3: TVP columns prohibit only the 17 legacy fixed /
             // non-nullable TDS types (requiring their *N / Big* replacements),
             // NULLTYPE (0x1F), and nested TVPTYPE (0xF3).
             INTN | BITN | FLTN | MONEYN | DATETIMN | GUID | DATEN | TIMEN | DATETIME2N
@@ -917,11 +930,11 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             }
             other => {
                 return Err(rpc_error(format!(
-                    "TDS type 0x{other:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.3.3)"
+                    "TDS type 0x{other:02x} is not allowed as a TVP column (MS-TDS 2.2.5.5.5.3)"
                 )));
             }
         };
-        // MS-TDS 2.2.5.5.3.1: ColName MUST be a zero-length string in the TVP.
+        // MS-TDS 2.2.5.5.5.1: ColName MUST be a zero-length string in the TVP.
         rest = read_empty_b_varchar(after_type, "TVP ColName")?;
         cols.push(spec);
         defaulted.push(flags & TVP_FLAG_DEFAULT != 0);
@@ -940,7 +953,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             TVP_ORDER_UNIQUE_TOKEN => {
                 if seen_order_unique {
                     return Err(rpc_error(
-                        "Duplicate TVP_ORDER_UNIQUE token (MS-TDS 2.2.5.5.3.2)",
+                        "Duplicate TVP_ORDER_UNIQUE token (MS-TDS 2.2.5.5.5.2)",
                     ));
                 }
                 seen_order_unique = true;
@@ -967,21 +980,21 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                     }
                     if seen_ou[ord - 1] {
                         return Err(rpc_error(format!(
-                            "Duplicate TVP_ORDER_UNIQUE column ordinal {ord} (MS-TDS 2.2.5.5.3.2)"
+                            "Duplicate TVP_ORDER_UNIQUE column ordinal {ord} (MS-TDS 2.2.5.5.5.2)"
                         )));
                     }
                     seen_ou[ord - 1] = true;
                     if defaulted[ord - 1] {
                         return Err(rpc_error(format!(
                             "TVP_ORDER_UNIQUE ordinal {ord} references a defaulted column \
-                             (MS-TDS 2.2.5.5.3.2)"
+                             (MS-TDS 2.2.5.5.5.2)"
                         )));
                     }
-                    // MS-TDS 2.2.5.5.3.2: only bits 0..3 are defined; 0x00 and
+                    // MS-TDS 2.2.5.5.5.2: only bits 0..2 are defined; 0x00 and
                     // (fOrderAsc | fOrderDesc) are invalid flag combinations.
                     if order_flags == 0 || order_flags & !0x07 != 0 || order_flags & 0x03 == 0x03 {
                         return Err(rpc_error(format!(
-                            "Invalid TVP_ORDER_UNIQUE flags 0x{order_flags:02x} (MS-TDS 2.2.5.5.3.2)"
+                            "Invalid TVP_ORDER_UNIQUE flags 0x{order_flags:02x} (MS-TDS 2.2.5.5.5.2)"
                         )));
                     }
                     rest = next;
@@ -990,7 +1003,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             TVP_COLUMN_ORDERING_TOKEN => {
                 if seen_column_ordering {
                     return Err(rpc_error(
-                        "Duplicate TVP_COLUMN_ORDERING token (MS-TDS 2.2.5.5.3.2)",
+                        "Duplicate TVP_COLUMN_ORDERING token (MS-TDS 2.2.5.5.5.2)",
                     ));
                 }
                 seen_column_ordering = true;
@@ -1001,7 +1014,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                 if count != col_count {
                     return Err(rpc_error(format!(
                         "TVP_COLUMN_ORDERING count {count} must match column count {col_count} \
-                         (MS-TDS 2.2.5.5.3.2)"
+                         (MS-TDS 2.2.5.5.5.2)"
                     )));
                 }
                 rest = after_cnt;
@@ -1020,7 +1033,7 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                     if seen_ord[ord - 1] {
                         return Err(rpc_error(format!(
                             "Duplicate TVP_COLUMN_ORDERING column ordinal {ord} \
-                             (MS-TDS 2.2.5.5.3.2)"
+                             (MS-TDS 2.2.5.5.5.2)"
                         )));
                     }
                     seen_ord[ord - 1] = true;
@@ -1102,12 +1115,12 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 5..=7 => 5,
                 _ => return Err(rpc_error(format!("Invalid temporal scale: {scale}"))),
             };
-            let base = match type_id {
-                TIMEN => 0,
-                DATETIME2N => 3,
-                _ => 5,
+            let (base, spec): (u8, fn(u8) -> TdsTypeSpec) = match type_id {
+                TIMEN => (0, TdsTypeSpec::ByteLenExact),
+                DATETIME2N => (3, TdsTypeSpec::ByteLenExact),
+                _ => (5, TdsTypeSpec::DateTimeOffsetN),
             };
-            Ok((TdsTypeSpec::ByteLenExact(base + time_len), next))
+            Ok((spec(base + time_len), next))
         }
         DECIMALN | NUMERICN => {
             let &[max_len, precision, scale, ref next @ ..] = rest else {
@@ -1167,7 +1180,7 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
         }
         // MS-TDS 2.2.5.4.2: JSONTYPE (0xF4) has no schema-present byte.
         JSON => Ok((TdsTypeSpec::Plp { unicode: false }, rest)),
-        // Spec-valid MS-TDS 2.2.5.4 / 2.2.6.8 types whose wire framing is
+        // Spec-valid MS-TDS 2.2.5.4 / 2.2.6.1 types whose wire framing is
         // validated completely before classifying the request as UnsupportedByMock.
         SSVARIANT => {
             let &[b0, b1, b2, b3, ref next @ ..] = rest else {
@@ -1313,7 +1326,7 @@ fn read_typed_value(
             };
             Ok((parsed, &val[usize::from(len)..]))
         }
-        TdsTypeSpec::ByteLenExact(expected) => {
+        TdsTypeSpec::ByteLenExact(expected) | TdsTypeSpec::DateTimeOffsetN(expected) => {
             let (&len, val) = data
                 .split_first()
                 .ok_or_else(|| rpc_error("Truncated nullable value length"))?;
@@ -1322,11 +1335,15 @@ fn read_typed_value(
                     "Invalid value length {len} for declared width {expected}"
                 )));
             }
-            Ok((
-                RpcParamValue::Other,
-                val.get(usize::from(len)..)
-                    .ok_or_else(|| rpc_error("Truncated nullable value"))?,
-            ))
+            let value = val
+                .get(..usize::from(len))
+                .ok_or_else(|| rpc_error("Truncated nullable value"))?;
+            if matches!(spec, TdsTypeSpec::DateTimeOffsetN(_)) && !valid_utc_offset(value) {
+                return Err(rpc_error(
+                    "DATETIMEOFFSET offset out of range (MS-TDS 2.2.5.5.1.8)",
+                ));
+            }
+            Ok((RpcParamValue::Other, &val[usize::from(len)..]))
         }
         TdsTypeSpec::DecimalN(max_len) => {
             let (&len, val) = data
@@ -1432,19 +1449,20 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         TEXT => (RpcParamValue::Other, read_long_lob(after_type, 5)?.1),
         IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
         // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this mock.
-        // Kept out of `parse_type_spec` so BulkLoad still rejects both as violations (MS-TDS 2.2.6.8).
+        // Kept out of `parse_type_spec` so BulkLoad still rejects both as violations (MS-TDS 2.2.6.1).
         UDT => {
             let rest = skip_udt_rpc_param(after_type)?;
             unsupported = Some("RPC parameter TDS type 0xf0 is not supported by the mock".into());
             (RpcParamValue::Other, rest)
         }
         TVP => {
-            // MS-TDS 2.2.6.6 / 2.2.5.5.3.1: fByRefValue and fDefaultValue MUST be 0
-            // for TVP_TYPE_INFO (and fEncrypted / reserved bits are also disallowed).
-            if status != 0 {
+            // MS-TDS 2.2.6.6 / 2.2.5.5.5.1: fByRefValue and fDefaultValue MUST be 0
+            // for TVP_TYPE_INFO; fEncrypted is rejected above and FRESERVEDBIT
+            // bits "MUST be ignored on receipt".
+            if status & (BY_REF_VALUE_FLAG | DEFAULT_VALUE_FLAG) != 0 {
                 return Err(rpc_error(format!(
-                    "TVP parameter StatusFlags must be 0x00, got 0x{status:02x} \
-                     (MS-TDS 2.2.6.6 / 2.2.5.5.3.1)"
+                    "TVP parameter StatusFlags must not set fByRefValue or fDefaultValue, \
+                     got 0x{status:02x} (MS-TDS 2.2.6.6 / 2.2.5.5.5.1)"
                 )));
             }
             let rest = skip_tvp_rpc_param(after_type)?;
@@ -1803,7 +1821,7 @@ impl PreparedPlans {
     }
 }
 
-/// Validates a client `BulkLoadBCP` (`0x07`, `MS-TDS 2.2.6.8`) token stream:
+/// Validates a client `BulkLoadBCP` (`0x07`, `MS-TDS 2.2.6.1`) token stream:
 /// `COLMETADATA (0x81) -> ROW (0xD1)* -> DONE (0xFD)`, returning the validated
 /// row count. Accepts both the 9-byte client BCP `DONE` (4-byte row count, as
 /// emitted by `.NET SqlBulkCopy` / `mssql-tds`) and the 13-byte TDS 7.2+ `DONE`
@@ -1840,10 +1858,10 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
                 "Encrypted BulkLoad columns require negotiated encryption",
             ));
         }
-        // MS-TDS 2.2.6.8 forbids XMLTYPE in INSERT BULK; send XML as NVARCHAR.
+        // MS-TDS 2.2.6.1 forbids XMLTYPE in INSERT BULK; send XML as NVARCHAR.
         if head[6] == XML {
             return Err(rpc_error(
-                "XMLTYPE (0xF1) is not allowed in BulkLoad (MS-TDS 2.2.6.8)",
+                "XMLTYPE (0xF1) is not allowed in BulkLoad (MS-TDS 2.2.6.1)",
             ));
         }
         let (spec, after_type) = parse_type_spec(head[6], &rest[7..])?;
@@ -3079,9 +3097,45 @@ mod tests {
                 ],
             ),
             (
-                "SSVARIANT DECIMALN precision=10 with 5-byte payload (too narrow for precision)",
+                "SSVARIANT DECIMALN precision=10 with 13-byte payload (wider than precision allows)",
                 vec![
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0,
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 17, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT DECIMALN precision=10 with 6-byte payload (not a 4/8/12/16-byte magnitude)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 10, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT DATETIMEOFFSETN offset +841 minutes (MS-TDS 2.2.5.5.1.8)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0x49,
+                    0x03,
+                ],
+            ),
+            (
+                "SSVARIANT DATETIMEOFFSETN offset -841 minutes (MS-TDS 2.2.5.5.1.8)",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0xB7,
+                    0xFC,
+                ],
+            ),
+            (
+                "DATETIMEOFFSETN offset +841 minutes (MS-TDS 2.2.5.5.1.8)",
+                vec![0, 0, 0x2B, 0, 8, 0, 0, 0, 0, 0, 0, 0x49, 0x03],
+            ),
+            (
+                "TVP DATETIMEOFFSETN column offset +841 minutes (MS-TDS 2.2.5.5.1.8)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, 0x2B, 0, 0,    // DATETIMEOFFSETN(0)
+                    0x00, // end optional metadata
+                    0x01, 8, 0, 0, 0, 0, 0, 0, 0x49, 0x03, // TVP_ROW
+                    0x00, // end rows
                 ],
             ),
             (
@@ -3174,8 +3228,8 @@ mod tests {
                 vec![0, 0x02, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
-                "TVP reserved StatusFlags bit (0x04)",
-                vec![0, 0x04, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+                "TVP fDefaultValue alongside FRESERVEDBIT bits (0xF6)",
+                vec![0, 0xF6, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
                 "TVP BITN column invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
@@ -3222,7 +3276,7 @@ mod tests {
                     0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
                     1, 0, // col_count = 1
                     0, 0, 0, 0, 0x01, 0x01, UDT, 0, 0, 1, b'p', 0, // UDT_INFO_IN_RPC ("p")
-                    1, b'c', 0, // non-empty ColName (forbidden by MS-TDS 2.2.5.5.3.1)
+                    1, b'c', 0, // non-empty ColName (forbidden by MS-TDS 2.2.5.5.5.1)
                     0x00, 0x00,
                 ],
             ),
@@ -3270,19 +3324,19 @@ mod tests {
                 ],
             ),
             (
-                "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
+                "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.5.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
                 ],
             ),
             (
-                "TVP forbidden legacy BIT (0x32) column type (MS-TDS 2.2.5.5.3.3)",
+                "TVP forbidden legacy BIT (0x32) column type (MS-TDS 2.2.5.5.5.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x32, 0, 0x00, 0x00,
                 ],
             ),
             (
-                "TVP forbidden legacy DATETIME (0x3D) column type (MS-TDS 2.2.5.5.3.3)",
+                "TVP forbidden legacy DATETIME (0x3D) column type (MS-TDS 2.2.5.5.5.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x3D, 0, 0x00, 0x00,
                 ],
@@ -3359,6 +3413,31 @@ mod tests {
                 ],
             ),
             (
+                "SSVARIANTTYPE (0x62) valid DECIMALN precision=10 compact 5-byte value (MS-TDS 2.2.5.5.1.6)",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid NUMERICN precision=10 full 9-byte value",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, 0x6C, 2, 10, 2, 0x00, 1, 0, 0, 0, 0,
+                    0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANTTYPE (0x62) valid DATETIMEOFFSETN offsets +840 and -840 minutes",
+                "0x62",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0x48,
+                    0x03, // +840
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0xB8,
+                    0xFC, // -840
+                ],
+            ),
+            (
                 "SSVARIANTTYPE (0x62) valid BIGBINARY(4) exact 4-byte payload",
                 "0x62",
                 vec![
@@ -3400,6 +3479,23 @@ mod tests {
                 "TVPTYPE (0xF3) NULL named",
                 "0xf3",
                 vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVPTYPE (0xF3) FRESERVEDBIT StatusFlags 0xF4 ignored on receipt (MS-TDS 2.2.6.6)",
+                "0xf3",
+                vec![0, 0xF4, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVPTYPE (0xF3) DATETIMEOFFSETN column offset -840 minutes",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, 0x2B, 0, 0,    // DATETIMEOFFSETN(0)
+                    0x00, // end optional metadata
+                    0x01, 8, 0, 0, 0, 0, 0, 0, 0xB8, 0xFC, // TVP_ROW
+                    0x00, // end rows
+                ],
             ),
             (
                 "TVPTYPE (0xF3) NULL with three empty name parts",
@@ -3528,7 +3624,7 @@ mod tests {
         }
 
         // Named stored procedure with a NULL TVP whose three name parts are all
-        // empty (MS-TDS 2.2.5.5.3) must return UnsupportedByMock, not Protocol.
+        // empty (MS-TDS 2.2.5.5.5) must return UnsupportedByMock, not Protocol.
         let named_empty_tvp =
             named_rpc_body("dbo.proc1", &[0, 0, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00]);
         assert!(
@@ -4419,7 +4515,23 @@ mod tests {
             ),
             (
                 "DATETIMEOFFSETN scale 7",
-                vec![0, 0, DATETIMEOFFSETN, 7, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                vec![
+                    0,
+                    0,
+                    DATETIMEOFFSETN,
+                    7,
+                    10,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    0x48,
+                    0x03,
+                ],
             ),
             (
                 "DECIMALN",

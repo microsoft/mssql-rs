@@ -51,8 +51,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        flag bit, inner header format, optional-name rule, container column-type allowlist (auditing
        every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
        permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
-       `BulkLoad`), and per-base-type payload width (including `DECIMAL`/`NUMERIC` precision vs
-       storage width and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
+       `BulkLoad`), and per-base-type payload width and value domain (including `DECIMAL`/`NUMERIC`
+       magnitudes shorter than the precision's maximum, `DATETIMEOFFSET` offsets at and beyond
+       ±840 minutes, and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
        `sql_variant`), validate full metadata, value framing, and remaining message bytes before
        returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
        CLR-UDT and legacy-LOB TVP columns, column reordering, omitted defaulted cells, empty
@@ -62,7 +63,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
        0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
-       mid-handshake packet-type switch, `IGNORE`/`RESETCONNECTION`/undefined status bits, valid
+       mid-handshake packet-type switch, rejected `IGNORE`/`RESETCONNECTION` vs ignored undefined
+       status bits, valid
        multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
        client enum/terminator values across every spec-defined option (distinguishing client-only
        vs server-only widths/values and pre-TLS vs post-TLS transport-mode rules — such as
@@ -76,7 +78,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
        `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
        into the same read as the preceding phase — including when the preceding phase is delayed
-       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers; for
+       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers, and
+       when the preceding message (`LOGIN7`, `FedAuthToken`) spans several packets, which must not
+       be answered before `EOM`; for
        version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
        7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
        multiplexed and non-multiplexed paths with both older and newer negotiated versions; for

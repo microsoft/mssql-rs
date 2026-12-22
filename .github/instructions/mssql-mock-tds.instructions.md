@@ -28,14 +28,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   without rows) or classify unimplemented spec-valid procedures as `UnsupportedByMock`. Whenever
   the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
-  parameter/column flag bit (including `StatusFlags` zero requirements on TVP and unnegotiated
-  `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.3.3` forbidding legacy
-  fixed/non-nullable types in TVP columns), header format/version, required-zero field (such as
-  TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
+  parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
+  `fDefaultValue` while ignoring `FRESERVEDBIT` bits on receipt per `MS-TDS 2.2.6.6`, and
+  unnegotiated `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.5.3`
+  forbidding legacy fixed/non-nullable types in TVP columns), header format/version, required-zero
+  field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
   `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
-  `0x00`/`0x01` and `BIT`/`BITN` `0x00`/`0x01` consistently across RPC, TVP, BulkLoad, and
-  `sql_variant`) against the exact `[MS-TDS]` section
+  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, `DECIMAL`/`NUMERIC` magnitudes no longer than the
+  precision's maximum per `MS-TDS 2.2.5.5.1.6`, and `DATETIMEOFFSET` offsets within ±840 minutes
+  per `2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against the exact
+  `[MS-TDS]` section
   (and sibling `mssql-tds` encoder/decoder) rather than checking only outer byte bounds, validate
   its full metadata/value framing and the entire remaining message (all parameters, trailing
   commands, rows, and terminal tokens) before classifying valid unimplemented input as
@@ -49,7 +52,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
   status `0x00` multi-packet continuation up to `u16::MAX + u16::MAX` = 131,070 bytes — matching the
   farthest reachable `u16 PL_OFFSET + u16 PL_OPTION_LENGTH` — or `0x01` `EOM` only, rejecting
-  `IGNORE`, `RESETCONNECTION`, undefined status bits, any EOF or non-`PreLogin` packet before
+  `IGNORE` and either reset bit while ignoring undefined status bits, any EOF or non-`PreLogin`
+  packet before
   PRELOGIN completes — guarded on the phase-completion boolean rather than accumulator emptiness so
   0-byte EOF, truncated headers, truncated payloads, empty continuation packets followed by EOF or
   `LOGIN7`, and direct `LOGIN7` without `PreLogin` all fail — and mid-PRELOGIN packet-type changes)
@@ -66,10 +70,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
   unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
   protocol phases (such as `PRELOGIN` → `LOGIN7` or
-  `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), never discard bytes already read into the previous
-  phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
-  MARS-negotiated connection), do not parse buffered next-phase framing (such as `[MC-SMP]`
-  `0x53` headers) as previous-phase TDS packets while still honoring valid `Attention` packets:
+  `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), reassemble multi-packet `LOGIN7` and `FedAuthToken`
+  through `EOM` before replying or switching phases, never discard bytes already read into the
+  previous phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
+  MARS-negotiated connection), inspect only buffers that start with an `Attention` packet type,
+  leaving every other buffered byte (valid or malformed `[MC-SMP]` framing) to the next phase:
   read exact phase lengths or replay buffered trailing bytes ahead of the underlying stream so
   coalesced valid, partial, and malformed follow-up frames are handled identically to separate
   writes. Whenever a protocol check depends on negotiated configuration (such as `MS-TDS
@@ -167,7 +172,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   clauses.** Do not accept arbitrary placeholder bytes or unvalidated payloads for any request
   packet type — including `BulkLoad` `0x07` (`COLMETADATA -> ROW* -> DONE`, rejecting forbidden
   `XMLTYPE` `0xF1` / `UDTTYPE` `0xF0` / `DECIMALTYPE` `0x37` / `NUMERICTYPE` `0x3F` per MS-TDS
-  2.2.6.8, matching MS-TDS 2.2.5.4.2 native `JSONTYPE` `0xF4` without an invented schema byte, and
+  2.2.6.1, matching MS-TDS 2.2.5.4.2 native `JSONTYPE` `0xF4` without an invented schema byte, and
   validating terminal `DONE` Status flags against MS-TDS 2.2.7.6 across both accepted 8- and
   12-byte body widths rather than checking length alone) and `TransactionManager` `0x0E` (validating
   the complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 —
@@ -177,7 +182,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
   when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
   LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP` — including
-  every type not explicitly prohibited by `MS-TDS 2.2.5.5.3.3`, such as CLR `UDT` with
+  every type not explicitly prohibited by `MS-TDS 2.2.5.5.5.3`, such as CLR `UDT` with
   `UDT_INFO_IN_RPC` + `PLP` cells and `IMAGE`/`TEXT`/`NTEXT` with `TYPE_INFO` + `TYPE_VARBYTE` —
   or `VECTOR` parameters, keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
   `BulkLoad` as client violations), audit every type ID in the spec table 1:1 against the spec's
