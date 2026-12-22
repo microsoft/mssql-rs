@@ -88,7 +88,10 @@ for details.
 
 ### Transactions
 
-Use explicit begin, commit, and rollback methods on the same client:
+Use explicit begin, commit, and rollback methods on the same client. The example
+requires a client with no active transaction so it owns the outer transaction.
+If a transaction is already active, a commit only decrements the nesting count,
+and a rollback can undo the caller's earlier work.
 
 ```rust
 use mssql_rs::{Client, IsolationLevel, Result};

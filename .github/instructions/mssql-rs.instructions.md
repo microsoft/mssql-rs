@@ -43,6 +43,11 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
 - When a facade method drains unread results before sending a request, test the drain failure
   through each entry point: leave a real SQL error unread, assert its exact diagnostic and unchanged
   server state, and verify the connection remains usable when the drain completed.
+- Check cancellation both during a pending drain and after dispatch. Before dispatch, hold the
+  previous response open and assert connection retirement without a new request on the wire.
+- If a transaction helper must own the outer transaction, document that it requires a session
+  with no active transaction. Test nesting against both the server's count and the persisted
+  rows after an inner commit followed by an outer rollback.
 
 ## Validation
 

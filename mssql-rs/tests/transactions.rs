@@ -209,12 +209,39 @@ async fn live_nested_transactions_follow_sql_server_counts() {
     let mut client = Client::connect(&common::live_config_or_exit())
         .await
         .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #nested_transactions (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table before starting the transaction");
     client.begin_transaction().await.expect("begin outer");
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .execute("INSERT #nested_transactions VALUES (11)", &[])
+        .await
+        .expect("write in outer transaction");
     client.begin_transaction().await.expect("begin inner");
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client
+        .execute("INSERT #nested_transactions VALUES (22)", &[])
+        .await
+        .expect("write in inner transaction");
     client.commit_transaction().await.expect("commit inner");
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    assert_eq!(
+        scalar(&mut client, "SELECT SUM(n) FROM #nested_transactions").await,
+        33
+    );
+    client
+        .rollback_transaction()
+        .await
+        .expect("roll back outer");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(
+        scalar(&mut client, "SELECT COUNT(*) FROM #nested_transactions").await,
+        0
+    );
+
+    client.begin_transaction().await.expect("begin outer again");
     client.begin_transaction().await.expect("begin inner again");
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
     client

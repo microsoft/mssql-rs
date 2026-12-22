@@ -321,16 +321,24 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 
 ## Where Reviews Have Failed to Look
 
-- **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
-  does each public entry point document its effective deadline and what an external timeout means
-  for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
-
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
+  does each public entry point document its effective deadline and what an external timeout means
+  for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
 - **Success after draining doesn't prove drain errors stop the next request.** Does each entry
   point return the unread diagnostic without changing server state? Leave a real error unread
   and assert both outcomes for each operation.
+- **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
+  draining retire the connection without dispatching? Hold the previous response open and check
+  the peer for unexpected requests as well as checking client health.
+- **A transaction count doesn't prove which writes persisted.** Does completing an inner
+  transaction make its writes durable? Write at both levels, complete the inner one, roll back
+  the outer one, and check the table.
+- **Transaction examples can assume ownership they don't have.** Can a helper commit or undo
+  caller-owned work on a borrowed session? State whether it requires no active transaction and
+  trace the example's success and error branches with one already open.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary

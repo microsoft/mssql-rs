@@ -106,12 +106,16 @@ mod wire {
 
 use std::time::Duration;
 
+use futures_util::{StreamExt, poll};
 use mssql_mock_tds::TerminalError;
 use mssql_mock_tds::protocol::{
-    PacketType, build_attention_ack_packet, build_done_token, build_terminal_error_tokens,
+    PacketType, TM_BEGIN_XACT, build_attention_ack_packet, build_done_token,
+    build_terminal_error_tokens, build_transaction_manager_response,
+    parse_transaction_manager_request,
 };
 use mssql_rs::{
     AuthMethod, BatchErrorMode, BatchItem, Client, Config, EncryptionLevel, Error, ExecuteOptions,
+    IsolationLevel,
 };
 use mssql_tds::error::Error as TdsError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -385,4 +389,107 @@ async fn continue_reads_results_after_statement_error() {
 #[tokio::test]
 async fn continue_replaces_rowset_end_with_statement_error() {
     exercise_continue_after_error(true).await;
+}
+
+#[tokio::test]
+async fn dropping_transactions_during_drain_retires_the_session_without_dispatch() {
+    #[derive(Debug)]
+    enum Transaction {
+        Begin,
+        BeginWithIsolation,
+        Commit,
+        Rollback,
+    }
+
+    const SQL: &str = "SELECT 1 AS n";
+    for transaction in [
+        Transaction::Begin,
+        Transaction::BeginWithIsolation,
+        Transaction::Commit,
+        Transaction::Rollback,
+    ] {
+        let needs_active_transaction =
+            matches!(transaction, Transaction::Commit | Transaction::Rollback);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(listener.local_addr().expect("mock server address").port())
+            .authentication(AuthMethod::sql_server("mock", String::new()))
+            .encryption(EncryptionLevel::Off);
+
+        let server = async {
+            let (mut socket, _) = listener.accept().await.expect("accept client");
+            wire::login(&mut socket).await;
+            if needs_active_transaction {
+                let begin = wire::read(&mut socket, PacketType::TransactionManager).await;
+                assert_eq!(
+                    parse_transaction_manager_request(&begin),
+                    Some(TM_BEGIN_XACT)
+                );
+                let tokens = build_transaction_manager_response(TM_BEGIN_XACT);
+                wire::send(&mut socket, &tokens, 1, true).await;
+            }
+            wire::expect_batch(&mut socket, SQL).await;
+            let mut tokens = wire::rowset("n", &[1]);
+            // Deliver the first row but keep the response open until disconnect.
+            tokens.truncate(tokens.len() - build_done_token(0).len());
+            wire::send(&mut socket, &tokens, 1, false).await;
+            assert_eq!(
+                socket.read(&mut [0]).await.expect("read until disconnect"),
+                0,
+                "{transaction:?}: expected disconnect without a new request"
+            );
+        };
+
+        let consumer = async {
+            let mut client = Client::connect(&config).await.expect("connect to mock");
+            if needs_active_transaction {
+                client
+                    .begin_transaction()
+                    .await
+                    .expect("begin for completion");
+                assert!(client.inner_mut().has_active_transaction());
+            }
+            {
+                let mut rows = client.simple_query_streamed(SQL);
+                let row = rows.next().await.expect("first row").expect("read row");
+                assert_eq!(row.get::<i32, _>("n"), Some(1));
+            }
+            assert!(
+                !client.is_connection_dead(),
+                "{transaction:?}: setup must leave a live session"
+            );
+            {
+                let mut call = std::pin::pin!(async {
+                    match transaction {
+                        Transaction::Begin => client.begin_transaction().await,
+                        Transaction::BeginWithIsolation => {
+                            client
+                                .begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+                                .await
+                        }
+                        Transaction::Commit => client.commit_transaction().await,
+                        Transaction::Rollback => client.rollback_transaction().await,
+                    }
+                });
+                assert!(
+                    poll!(call.as_mut()).is_pending(),
+                    "{transaction:?}: drain must wait for the missing response tail"
+                );
+            }
+            assert!(
+                client.is_connection_dead(),
+                "{transaction:?}: dropping the pending drain must retire the session"
+            );
+        };
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, consumer)
+        })
+        .await
+        .expect("scripted drain exchange did not complete");
+    }
 }
