@@ -1788,11 +1788,26 @@ const WITHDRAWN_BULK_LOAD_ANSWER: [u8; 106] = [
 /// IGNORE and EOM, of the message's type and with its next PacketID, and no
 /// payload (`MS-TDS 2.2.1.7`, `2.2.3.1.3`); no ATTENTION may follow an
 /// incomplete request. Only an answer that ends in a DONE_ERROR after nothing
-/// but INFO tokens settles it, in however many packets it arrives.
+/// but INFO tokens settles it, in however many packets it arrives. Any other
+/// answer — including live SQL Server 2025 transactional rollback replies
+/// (`ENVCHANGE 10 + SESSIONSTATE + DONE_ERROR`, with or without `ERROR 4002`) —
+/// fails settlement and retires the shared connection so sibling sessions
+/// cannot reuse invalidated connection-wide state (e.g., Msg 3971).
 #[tokio::test(start_paused = true)]
 async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
     let partial = [0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4];
-    let answers: [(&str, Vec<u8>, bool); 13] = [
+    let envchange_rollback: [u8; 14] = [
+        0xE3, 0x0B, 0x00, 0x0A, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let session_state: [u8; 11] = [
+        0xE4, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let error_4002: [u8; 17] = [
+        0xAA, 0x0E, 0x00, 0xA2, 0x0F, 0x00, 0x00, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    let done_err_fd: [u8; 13] = [0xFD, 0x02, 0x00, 0xFD, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+    let answers: [(&str, Vec<u8>, bool); 16] = [
         ("DONE_ERROR", done_token(0x0002).to_vec(), true),
         (
             "SQL Server's answer to a withdrawn bulk load",
@@ -1833,6 +1848,27 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             false,
         ),
         (
+            "SQL Server batch withdrawal with XACT_ABORT ON rollback",
+            [&envchange_rollback[..], &session_state, &done_err_fd].concat(),
+            false,
+        ),
+        (
+            "SQL Server RPC withdrawal with ERROR 4002 and rollback",
+            [
+                &error_4002[..],
+                &envchange_rollback,
+                &session_state,
+                &done_err_fd,
+            ]
+            .concat(),
+            false,
+        ),
+        (
+            "SQL Server multi-packet RPC withdrawal with ERROR 4002",
+            [&error_4002[..], &done_err_fd].concat(),
+            false,
+        ),
+        (
             "an INFO longer than the answer",
             [&[0xAB, 0x20, 0][..], &done_token(0x0002)].concat(),
             false,
@@ -1842,6 +1878,13 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
     for (answer, payload, accepted) in answers {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
         transport.send(&partial).await.unwrap();
         assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
         let settle = settle_in_background(transport).await;
@@ -1866,16 +1909,66 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
         let (transport, result) = settle.await.unwrap();
         assert_eq!(result.is_ok(), accepted, "{answer}: {result:?}");
         assert_eq!(transport.is_smp_clean(), accepted, "{answer}");
-        // An answer read to its end leaves no request running: a refused one
-        // ends this session only, not the connection its siblings share.
-        assert!(!mux.is_dead(), "{answer}");
+        assert_eq!(mux.is_dead(), !accepted, "{answer}");
+        assert_eq!(
+            TdsTransport::connection_known_dead(&sibling),
+            !accepted,
+            "{answer}"
+        );
+        if accepted {
+            let ping = tabular_packet(b"sib", true);
+            sibling.send(&ping).await.expect(answer);
+            loop {
+                let (hdr, body) = read_peer_frame(&mut server).await.expect(answer);
+                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                    assert_eq!(body, ping, "{answer}");
+                    break;
+                }
+            }
+        } else {
+            assert!(
+                sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                "{answer}: sibling must not reuse connection after unreconciled withdrawal"
+            );
+        }
+    }
+
+    // Even when peer FIN accompanies a rollback withdrawal reply on this SID,
+    // connection-wide transaction state changed, so the shared connection must
+    // still retire.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport.send(&partial).await.unwrap();
+        let settle = settle_in_background(transport).await;
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        let rollback_reply = [&envchange_rollback[..], &session_state, &done_err_fd].concat();
+        let packet = tabular_packet(&rollback_reply, true);
+        let mut wire = Vec::new();
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, packet.len(), 1, 4)
+            .unwrap()
+            .encode(&mut hdr);
+        wire.extend_from_slice(&hdr);
+        wire.extend_from_slice(&packet);
+        SmpHeader::fin(0, 1, 4).encode(&mut hdr);
+        wire.extend_from_slice(&hdr);
+        server.write_all(&wire).await.unwrap();
+        let (_transport, result) = settle.await.unwrap();
+        assert!(matches!(result, Err(crate::error::Error::ProtocolError(_))));
+        assert!(
+            mux.is_dead(),
+            "rollback withdrawal accompanied by peer FIN must still retire shared connection"
+        );
     }
 }
 
 /// A withdrawal's answer is kept whole to be checked, so one larger than a
 /// few INFO tokens and a DONE ends the settlement instead of growing without
-/// bound. Refused before its end, the withdrawn request may still be answered,
-/// so a MARS connection is retired with it.
+/// bound. Whether the bound is crossed before end-of-message or on the EOM
+/// packet itself, connection-wide state tokens may have been discarded unread,
+/// so the MARS connection is retired with it.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_withdrawal_answer_is_refused() {
     let context = ClientContext {
@@ -1909,33 +2002,39 @@ async fn an_oversized_withdrawal_answer_is_refused() {
     drop(transport);
     let _server = writer.await.unwrap();
 
-    let (mut transport, mut server) = create_smp_network_transport_with_window(512, 64).await;
-    let mux = transport.smp_session_for_test().multiplexer();
-    transport
-        .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
-        .await
-        .unwrap();
-    let settle = settle_in_background(transport).await;
-    let _partial = read_peer_frame(&mut server).await.unwrap();
-    let _terminator = read_peer_frame(&mut server).await.unwrap();
-    let answer = [&info[..], &done_token(0x0002)].concat();
-    let chunks: Vec<&[u8]> = answer.chunks(400).collect();
-    for (seqnum, chunk) in (1..).zip(&chunks) {
-        let packet = tabular_packet(chunk, usize::try_from(seqnum).unwrap() == chunks.len());
-        let header = SmpHeader::data(0, packet.len(), seqnum, 64).unwrap();
-        if write_smp_frame_if_open(&mut server, header, &packet)
+    for (case, packet_size, chunk_size) in [
+        ("crosses bound before EOM", 512u32, 400usize),
+        ("crosses bound on EOM packet", 16_384u32, 16_000usize),
+    ] {
+        let (mut transport, mut server) =
+            create_smp_network_transport_with_window(packet_size, 64).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
             .await
-            .is_err()
-        {
-            break;
+            .unwrap();
+        let settle = settle_in_background(transport).await;
+        let _partial = read_peer_frame(&mut server).await.unwrap();
+        let _terminator = read_peer_frame(&mut server).await.unwrap();
+        let answer = [&info[..], &done_token(0x0002)].concat();
+        let chunks: Vec<&[u8]> = answer.chunks(chunk_size).collect();
+        for (seqnum, chunk) in (1..).zip(&chunks) {
+            let packet = tabular_packet(chunk, usize::try_from(seqnum).unwrap() == chunks.len());
+            let header = SmpHeader::data(0, packet.len(), seqnum, 64).unwrap();
+            if write_smp_frame_if_open(&mut server, header, &packet)
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
+        let (_transport, result) = settle.await.unwrap();
+        assert!(
+            matches!(&result, Err(crate::error::Error::ProtocolError(message)) if message.contains("more than")),
+            "{case}: {result:?}"
+        );
+        assert!(mux.is_dead(), "{case}: shared connection must retire");
     }
-    let (_transport, result) = settle.await.unwrap();
-    assert!(
-        matches!(&result, Err(crate::error::Error::ProtocolError(message)) if message.contains("more than")),
-        "{result:?}"
-    );
-    assert!(mux.is_dead(), "the withdrawn request may still be answered");
 }
 
 /// A session holding part of a message and response data the client has not
@@ -5494,49 +5593,71 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
 }
 
 /// A shared connection that fails while a request start's frame is being
-/// written reports the failure as a protocol error too, but the start was
-/// stamped and may have reached the server: it is not a refusal, so the facts
-/// it recorded stand, a reset's dispatch included.
+/// written reports the failure as a protocol error or connection close too,
+/// but the start was stamped and may have reached the server: it is not a
+/// refusal, so the facts it recorded stand, a reset's dispatch included.
 #[tokio::test(start_paused = true)]
 async fn a_connection_failing_while_a_request_start_is_written_keeps_its_facts() {
-    let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
-    let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
-    let session = mux.open_session().unwrap();
-    let mut syn = [0u8; SMP_HEADER_SIZE];
-    server.read_exact(&mut syn).await.unwrap();
-    let template = SmpTransportTemplate {
-        encryption: None,
-        packet_size: 512,
-        encryption_setting: EncryptionSetting::PreferOff,
-        use_tds74_tls_wrapping: false,
-        column_encryption_supported: false,
-        data_classification_version: None,
-    };
-    let mut transport = NetworkTransport::from_smp_session(session, &template);
-    // Larger than the pipe, so its write is still pending when the server fails.
-    let mut request = tabular_packet(&[0x5A; 400], true);
-    request[1] |= PacketStatusFlags::ResetConnection as u8;
-    let sent = {
-        let send = transport.send(&request);
-        tokio::pin!(send);
-        assert!(futures::poll!(&mut send).is_pending(), "the write waits");
-        server.write_all(&[0u8; SMP_HEADER_SIZE]).await.unwrap();
-        timeout(Duration::from_secs(5), send)
-            .await
-            .expect("the failure ends the write")
-    };
-    assert!(
-        matches!(sent, Err(crate::error::Error::ProtocolError(_))),
-        "{sent:?}"
-    );
-    assert!(mux.is_dead());
-    assert!(TdsTransport::connection_known_dead(&transport));
-    assert!(NetworkWriter::take_last_send_committed(&mut transport));
-    assert!(
-        transport.smp_response_owed(),
-        "the request may have started"
-    );
-    assert!(NetworkWriter::take_reset_dispatched(&mut transport));
+    for (case, proto_error) in [("protocol error", true), ("peer eof", false)] {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(session, &template);
+        // Larger than the pipe, so its write is still pending when the server fails.
+        let mut request = tabular_packet(&[0x5A; 400], true);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
+        let sent = {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            assert!(
+                futures::poll!(&mut send).is_pending(),
+                "{case}: write waits"
+            );
+            if proto_error {
+                server.write_all(&[0u8; SMP_HEADER_SIZE]).await.unwrap();
+            } else {
+                server.shutdown().await.unwrap();
+            }
+            timeout(Duration::from_secs(5), send)
+                .await
+                .expect("the failure ends the write")
+        };
+        if proto_error {
+            assert!(
+                matches!(sent, Err(crate::error::Error::ProtocolError(_))),
+                "{case}: {sent:?}"
+            );
+        } else {
+            assert!(
+                matches!(sent, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: {sent:?}"
+            );
+        }
+        assert!(mux.is_dead(), "{case}");
+        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        assert!(
+            NetworkWriter::take_last_send_committed(&mut transport),
+            "{case}"
+        );
+        assert!(
+            transport.smp_response_owed(),
+            "{case}: the request may have started"
+        );
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "{case}"
+        );
+    }
 }
 
 /// Response data read from the connection but not yet dispatched to the
@@ -5767,5 +5888,293 @@ async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written()
         result.unwrap();
         assert!(transport.is_smp_clean());
         assert!(!mux.is_dead());
+    }
+}
+
+/// A send failing after the server closed only this SMP session with `FIN`
+/// must mark this transport known-dead across every send path (idle, credit
+/// wait, queued start refused at stamp, continuation packet, and `TdsClient`)
+/// while sparing sibling sessions and the shared connection. When a queued
+/// request start is refused at `stamp_data` by peer `FIN`, nothing reached the
+/// wire so the facts recorded on enqueue are restored as well.
+#[tokio::test(start_paused = true)]
+async fn a_send_failing_after_peer_fin_marks_the_session_dead_and_spares_siblings() {
+    use crate::connection::execution_context::ExecutionContext;
+    use crate::connection::tds_client::TdsClient;
+    use crate::connection::transport::any_transport::AnyTransport;
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+
+    async fn assert_sibling_alive(
+        sibling: &mut NetworkTransport,
+        sibling_sid: u16,
+        server: &mut DuplexStream,
+        case: &str,
+    ) {
+        let ping = tabular_packet(b"sib", true);
+        sibling.send(&ping).await.expect(case);
+        loop {
+            let (header, payload) = read_peer_frame(server).await.expect(case);
+            if header.flags == SmpFlags::Data && header.sid == sibling_sid {
+                assert_eq!(payload, ping, "{case}");
+                break;
+            }
+        }
+    }
+
+    // 1. Idle session closed by peer FIN before the send.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+        assert!(!TdsTransport::connection_known_dead(&transport));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Ended);
+
+        let err = transport
+            .send(&tabular_packet(b"idle", true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(TdsTransport::is_connection_dead(&transport));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+        assert!(!TdsTransport::connection_known_dead(&sibling));
+        assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "idle").await;
+    }
+
+    // 2. Session parked waiting for send credit when peer FIN arrives.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        for _ in 0..INITIAL_SMP_WINDOW {
+            transport
+                .send(&tabular_packet(b"fill", false))
+                .await
+                .unwrap();
+            let (hdr, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, 0));
+        }
+
+        let blocked = tabular_packet(b"wait", true);
+        let err = {
+            let send = transport.send(&blocked);
+            tokio::pin!(send);
+            assert!(
+                futures::poll!(&mut send).is_pending(),
+                "send parks on send window"
+            );
+            write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+            timeout(Duration::from_secs(5), send)
+                .await
+                .expect("FIN wakes parked send")
+                .unwrap_err()
+        };
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(TdsTransport::is_connection_dead(&transport));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+        assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "credit wait").await;
+    }
+
+    // 3. Queued request start carrying RESETCONNECTION refused at stamp_data by
+    // peer FIN: facts recorded on enqueue are restored and retry sees ConnectionClosed.
+    {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xAB; 16 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let mut request = tabular_packet(b"queued", true);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
+        let (sent, written) = {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let first = futures::poll!(&mut send);
+            write_smp_frame(&mut server, SmpHeader::fin(sid, 0, INITIAL_SMP_WINDOW), &[]).await;
+            timeout(Duration::from_secs(5), async {
+                while session.state() != SmpSessionState::FinReceived {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer FIN dispatched before queued start is stamped");
+            let drain = async {
+                let mut frame = vec![0u8; busy.len()];
+                server.read_exact(&mut frame).await.unwrap();
+                let mut written = Vec::new();
+                while let Ok(Some((header, payload))) =
+                    timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+                {
+                    if header.sid == sid && !payload.is_empty() {
+                        written.push(payload);
+                    }
+                }
+                written
+            };
+            match first {
+                std::task::Poll::Ready(sent) => (sent, drain.await),
+                std::task::Poll::Pending => tokio::join!(send, drain),
+            }
+        };
+        assert!(
+            matches!(sent, Err(crate::error::Error::ConnectionClosed(_))),
+            "{sent:?}"
+        );
+        assert!(written.is_empty(), "wrote {written:?}");
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(TdsTransport::is_connection_dead(&transport));
+        assert!(!NetworkWriter::take_last_send_committed(&mut transport));
+        assert!(!NetworkWriter::take_reset_dispatched(&mut transport));
+        assert!(!transport.smp_response_owed());
+        assert!(!transport.smp_mid_message);
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        let retry = transport
+            .send(&tabular_packet(b"retry", true))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(retry, crate::error::Error::ConnectionClosed(_)),
+            "retry after queued-start FIN must report ConnectionClosed, got {retry:?}"
+        );
+        assert!(!mux.is_dead());
+        assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "queued start").await;
+    }
+
+    // 4. Continuation / EOM packet (!message_start) after peer FIN arrives mid-message.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        transport
+            .send(&tabular_packet(b"part1", false))
+            .await
+            .unwrap();
+        let (hdr, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, 0));
+
+        write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+
+        let err = transport
+            .send(&tabular_packet(b"part2", true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(TdsTransport::is_connection_dead(&transport));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(!mux.is_dead());
+        assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "continuation").await;
+    }
+
+    // 5. TdsClient requests on an SMP session closed by peer FIN observe dead
+    // state after the first failed send and stop trying to write.
+    {
+        let (transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while !client
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_closed_by_server()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+
+        let first = client
+            .execute("SELECT 1".to_string(), ())
+            .await
+            .unwrap_err();
+        assert!(matches!(first, crate::error::Error::ConnectionClosed(_)));
+        assert!(client.is_connection_dead());
+        assert!(client.transport.connection_known_dead());
+        assert!(client.transport.is_connection_dead());
+
+        let second = client
+            .execute("SELECT 2".to_string(), ())
+            .await
+            .unwrap_err();
+        assert!(matches!(second, crate::error::Error::ConnectionClosed(_)));
+        assert!(client.is_connection_dead());
+        assert!(!mux.is_dead());
+        assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "tds client").await;
     }
 }

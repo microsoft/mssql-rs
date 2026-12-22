@@ -761,11 +761,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   acknowledgement and leave the second to contaminate a later response) instead of rejecting and
   retiring the connection; require same-path and cross-path poll-commit-drop-re-enter tests with
   the first acknowledgement queued, asserting rejection, zero duplicate bytes, and retirement.
-- **Cached liveness checks on multiplexed handles can miss driver-published shared death.** When a
-  multiplexed transport's background driver observes peer EOF or a sibling handle retires the
-  shared connection, ask whether every socket-free cached liveness predicate on an untouched handle
-  still reads only a local flag; require peer-EOF and sibling-retirement tests asserting every
-  cached and live liveness predicate reports dead before the untouched handle attempts I/O.
+- **Cached liveness checks on multiplexed handles can miss driver-published shared death or
+  per-session peer-close send errors.** When a multiplexed transport's background driver observes
+  peer EOF or a sibling handle retires the shared connection, ask whether every socket-free cached
+  liveness predicate on an untouched handle still reads only a local flag; and when the peer closes
+  only one logical session while the shared connection stays up, ask whether a send error path
+  gated on shared-connection death leaves that handle's local dead flag false (or a queued start's
+  unstamped facts dirty). Require peer-EOF and sibling-retirement tests before I/O, plus
+  per-session peer-close send tests (idle, credit-wait, queued start refused at stamp,
+  continuation, and client request) asserting local dead state and sibling survival.
 - **Every async settlement, tail-drain, pre-send framing, and typed cancellation-acknowledgement
   exit must re-verify cleanliness across every inbound buffer tier, not trust the inner drain's
   `Ok`.** When a multiplexed transport drains a framing tail, withdrawal, or cancellation
@@ -779,6 +783,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   future-local validation state while transport flags still permit a retry to accept the remaining
   valid tail; require an RAII drop guard armed on first complete packet consumption plus a
   consume-packet/drop/re-enter test with disallowed prefixes and a partial-first-packet control.
+  Whenever an unparsed settlement path rejects a complete or oversized reply that can carry
+  unreconciled connection-wide state changes (such as transaction rollback `ENVCHANGE` or
+  `SESSIONSTATE` tokens on a withdrawal), ask whether clearing response-owed on EOM prevents
+  shared-connection retirement; require sibling-failure tests covering those wire shapes,
+  EOM-packet bound crossings, and replies bundled with peer `FIN`.
 - **A terminal token recorded only after its framing tail leaves a failed tail looking like an
   active request.** When a token that ends a request can arrive before its message's last packet,
   ask whether the end is recorded before the tail is awaited; otherwise a missing or invalid tail

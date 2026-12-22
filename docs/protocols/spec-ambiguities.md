@@ -26,7 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens (at most 8 KiB); any other answer fails settlement and ends the session, retiring the connection only when refused before its end of message |
+| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a clean withdrawn SQL batch with `DONE_ERROR` and a withdrawn bulk load with `INFO` 3621 + `DONE_ERROR`, but can emit `ERROR` 4002 on multi-packet RPC withdrawals and `ENVCHANGE` 10 (rollback) + `SESSIONSTATE` when withdrawing inside a transaction; unparsed withdrawal settles only on `[INFO*] DONE_ERROR` (<= 8 KiB) and any other answer fails settlement and retires the shared connection |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -60,30 +60,60 @@ DONE token ... that has a status of DONE_ERROR". It does not single out a bulk l
 (`BulkLoad`, `0x07`), which the server starts loading before the message is complete.
 
 **What really happens.** On SQL Server 2025, with TLS off and on:
-- A SQL batch withdrawn while it is still being sent is answered by a single `DONE` with
-  `DONE_ERROR`, as the spec says.
-- A bulk load's data withdrawn after 20,000 rows were sent is answered by an `INFO` token first
-  (Msg 3621, class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR`
-  and without `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+- A SQL batch or RPC withdrawn after ≤ 5 packets is answered by a single `DONE` with `DONE_ERROR`
+  (`0x0002`, curcmd `0x0000`, rowcount 0), and an open transaction survives.
+- A SQL batch withdrawn after 6+ packets with `XACT_ABORT OFF` is answered by a single `DONE` with
+  `DONE_ERROR` (`0x0002`, curcmd `0x00fd`, rowcount 0), and an open transaction survives.
+- Outside a transaction, a bulk load's data withdrawn after 20,000 rows is answered by an `INFO`
+  token first (Msg 3621, class 0, "The statement has been terminated."), then by a `DONE` with
+  `DONE_ERROR` and without `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+- At 6+ packets (regardless of packet size 2,048–32,576), withdrawing an RPC (`sp_executesql`) or
+  withdrawing a batch inside a committable Transaction Manager transaction under `XACT_ABORT ON`
+  emits additional tokens before `DONE` with `DONE_ERROR` (`0x0002`, curcmd `0x00fd`, rowcount 0),
+  never `DONEPROC`:
+  - outside a transaction, an RPC withdrawn after 6+ packets returns `ERROR` 4002 (state 4, class
+    16) → `DONE(DONE_ERROR)`;
+  - inside a committable TM transaction, a batch withdrawn after 6+ packets with `XACT_ABORT ON`
+    returns `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)` (no `ERROR`),
+    rolling back the connection-wide transaction;
+  - inside a committable TM transaction, an RPC withdrawn after 6+ packets with either `XACT_ABORT
+    OFF` or `ON` returns `ERROR` 4002 → `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` →
+    `DONE(DONE_ERROR)` (60/60 rollbacks).
+- Similarly, cancelling a running batch with `ATTENTION` inside a committable TM transaction under
+  `XACT_ABORT ON` emits `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)`
+  → `DONE(DONE_ATTN)` and rolls back the transaction (whereas under `XACT_ABORT OFF` the
+  transaction survives).
 
 **Resolution (what we do).** `NetworkTransport::drain_unparsed` (`UnparsedEnd::Withdrawal`) and
-`answers_withdrawal` accept as the answer to a withdrawal a `DONE` with `DONE_ERROR` and without
-`MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO` tokens, at most 8 KiB in all. Any
-other answer — including `ERROR`, `ENVCHANGE` or `SESSIONSTATE` tokens — fails settlement with
-`Error::ProtocolError` and marks the transport dead: nothing then shows the withdrawal left the
-session as it was. An answer read to its end of message leaves no request running, so only the
-session ends and its siblings keep the connection; one refused before its end of message (larger
-than 8 KiB) may still be answered, so the connection is retired.
+`answers_withdrawal` accept as the answer to an unparsed withdrawal only a `DONE` with `DONE_ERROR`
+and without `MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO` tokens, at most 8 KiB in
+all — matching the cases where no connection-wide state changed (`SmpSettlement::Withdrawal`
+therefore keeps `skips_response() == false`). Any other withdrawal answer — including `ERROR`,
+`ENVCHANGE` (such as rollback type 10), `SESSIONSTATE`, wrong `DONE` flags, or answers exceeding 8
+KiB (whether crossed before or on the EOM packet) — fails settlement with `Error::ProtocolError`,
+marks the transport dead, and retires the shared physical connection
+(`SmpSession::retire_connection`), even if peer `FIN` accompanied the reply: `drain_unparsed`
+cannot reconcile connection-wide transaction or session-state changes, and leaving the multiplexer
+alive would let sibling sessions reuse an invalidated transaction descriptor (SQL Server Msg 3971).
+Unparsed `ATTENTION` settlement (`SmpSettlement::Attention`) already reports `skips_response() ==
+true`, so higher MARS connection layers must reconcile or retire rather than reusing shared
+transaction state across an unparsed settlement.
 
-**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
-off and on: driver wire traces of a 16 MiB SQL batch withdrawn mid-send and a `BulkLoad` (`0x07`)
-data stream withdrawn after 20,000 rows (raw 106-byte SQL Server response captured in
-`WITHDRAWN_BULK_LOAD_ANSWER` in `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`).
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`, TLS
+off and on, and LocalDB `17.0.4025.3`, named pipes): driver wire traces of a 16 MiB SQL batch
+withdrawn mid-send and a `BulkLoad` (`0x07`) data stream withdrawn after 20,000 rows (raw 106-byte
+SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`), plus empirical LocalDB
+`17.0.4025.3` probes of batch and `sp_executesql` RPC withdrawals across 1–256 packets (packet
+sizes 2,048–32,576) and `ATTENTION` under `XACT_ABORT OFF`/`ON` in committable TM transactions
+(observing the 6-packet threshold, `ERROR` 4002, `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg
+3971 when the shared connection was left alive).
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
 `drain_unparsed`) + `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`a_smp_session_holding_part_of_a_message_is_withdrawn` with `WITHDRAWN_BULK_LOAD_ANSWER` split
-across packets, `an_oversized_withdrawal_answer_is_refused`).
+across packets and the live rollback / `ERROR` 4002 / peer-`FIN` retirement cases,
+`an_oversized_withdrawal_answer_is_refused` both before and on the EOM packet).
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

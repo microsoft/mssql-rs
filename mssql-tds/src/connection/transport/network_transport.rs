@@ -2010,20 +2010,28 @@ impl NetworkTransport {
                         Ok(())
                     }
                     Err(err) => {
-                        // Response data found queued as a request starts ends this
-                        // transport, before or as its packet is stamped, so nothing
-                        // reached the wire and the facts it recorded are undone, a
-                        // reset's dispatch included, though not the reset hook's
-                        // call: a bulk load's data still owed retires the connection.
-                        // A sender dropped by then undoes nothing: its start stays
-                        // recorded as sent, and a reset it carried as dispatched,
-                        // though the server got neither. Other session errors leave
-                        // it to the dead check.
-                        // A failed shared connection fails a frame being written
-                        // with a protocol error too, and that frame may have gone out.
+                        // A live connection refuses a request start before anything
+                        // reaches the wire — because response data was queued or the
+                        // session is no longer open — so the facts it recorded are
+                        // undone, a reset's dispatch included, though not the reset
+                        // hook's call: a bulk load's data still owed retires the
+                        // connection unless the peer closed the session. A sender
+                        // dropped by then undoes nothing: its start stays recorded as
+                        // sent, and a reset it carried as dispatched, though the
+                        // server got neither. A failed shared connection reports its
+                        // failure with the same error kinds even after the frame was
+                        // stamped, so liveness keeps those facts. Every closed or
+                        // refused send marks this transport dead (as on Direct) while
+                        // sparing siblings on a peer-closed session; a pre-commit
+                        // deadline expiry leaves a healthy session alive.
+                        let closed = session.state() != SmpSessionState::Established;
                         let refused = message_start
-                            && matches!(err, crate::error::Error::ProtocolError(_))
-                            && !session.is_dead();
+                            && !session.is_dead()
+                            && matches!(
+                                err,
+                                crate::error::Error::ProtocolError(_)
+                                    | crate::error::Error::ConnectionClosed(_)
+                            );
                         if refused {
                             self.smp_send_committed = false;
                             (
@@ -2033,7 +2041,11 @@ impl NetworkTransport {
                                 self.reset_dispatched,
                             ) = before;
                         }
-                        if session.is_dead() || refused {
+                        if session.is_dead()
+                            || refused
+                            || closed
+                            || matches!(err, crate::error::Error::ConnectionClosed(_))
+                        {
                             self.set_known_dead();
                         }
                         Err(err)
@@ -2964,6 +2976,14 @@ impl NetworkTransport {
             message_len += payload.len();
             if end == UnparsedEnd::Withdrawal {
                 if message_len > MAX_WITHDRAWAL_ANSWER {
+                    if let Some(session) = guard.transport.smp_session() {
+                        warn!(
+                            sid = session.sid(),
+                            "Retiring the MARS connection: a withdrawn request's answer \
+                             exceeded the plain DONE_ERROR bound"
+                        );
+                        session.retire_connection();
+                    }
                     return Err(crate::error::Error::ProtocolError(
                         "A withdrawn MARS request was answered with more than a DONE_ERROR"
                             .to_string(),
@@ -3003,6 +3023,23 @@ impl NetworkTransport {
                 }
                 UnparsedEnd::Withdrawal => {
                     if !answers_withdrawal(&answer) {
+                        // SQL Server can answer a withdrawn request with
+                        // connection-wide state changes (e.g., ENVCHANGE 10
+                        // transaction rollback and SESSIONSTATE, with or
+                        // without ERROR 4002; see
+                        // docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7).
+                        // Because `drain_unparsed` discards tokens without
+                        // reconciling shared connection state, retire the
+                        // shared connection so siblings cannot reuse
+                        // invalidated state (e.g., Msg 3971).
+                        if let Some(session) = guard.transport.smp_session() {
+                            warn!(
+                                sid = session.sid(),
+                                "Retiring the MARS connection: a withdrawn request was not \
+                                 answered with a plain DONE_ERROR"
+                            );
+                            session.retire_connection();
+                        }
                         return Err(crate::error::Error::ProtocolError(
                             "A withdrawn MARS request was not answered with a DONE_ERROR"
                                 .to_string(),

@@ -279,16 +279,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and known-dead marking with zero subsequent request bytes written and without retiring a healthy
   shared connection, and falsify every exit-path guard, every individual disjunct of a multi-clause
   guard, and each inbound buffer-tier check independently. For every refused settlement answer,
-  also assert whether the shared connection was retired: only while the request may still run.
-  Never `||` a catch-all state check (such as `Close`) into a specific `ProtocolError` branch where
-  it can mislabel a clean transport close or peer EOF as a server protocol violation; test peer
-  EOF immediately after acknowledgement to confirm it does not fabricate a `ProtocolError`. When
-  an async drain accumulates multi-packet validation state in future-local variables (`answer`,
-  byte counts, or rolling trailers) across `.await`s, arm an RAII drop guard as soon as a complete
-  packet is consumed so dropping the future mid-drain invalidates the transport (retiring the
-  connection if a request may still run) instead of letting a retry accept a valid trailing packet
-  without the discarded disallowed prefix; test consume-packet/drop/re-enter with disallowed
-  prefixes plus a partial-first-packet control, and falsify by disarming the drop guard.
+  also assert whether the shared connection was retired: whenever the request may still run, or
+  when an unparsed withdrawal rejects an answer that may carry unreconciled connection-wide state
+  tokens (such as `ENVCHANGE` rollback, `SESSIONSTATE`, `ERROR`, or an oversized answer crossing
+  its bound before or on the EOM packet — even if peer `FIN` accompanied the reply). Never `||` a
+  state check (such as `Close`) into a specific `ProtocolError` branch where it can mislabel a
+  clean transport close or peer EOF as a server protocol violation; test peer EOF immediately after
+  acknowledgement to confirm it does not fabricate a `ProtocolError`. When an async drain
+  accumulates multi-packet validation state in future-local variables (`answer`, byte counts, or
+  rolling trailers) across `.await`s, arm an RAII drop guard as soon as a complete packet is
+  consumed so dropping the future mid-drain invalidates the transport (retiring the connection if a
+  request may still run) instead of letting a retry accept a valid trailing packet without the
+  discarded disallowed prefix; test consume-packet/drop/re-enter with disallowed prefixes plus a
+  partial-first-packet control, and falsify by disarming the drop guard.
 - Record a terminal fact before awaiting what frames it. A token that ends a request, such as an
   ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
   last. Record that the request ended before draining the framing tail, so a tail that times out
@@ -336,14 +339,22 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   still waiting, so also test a sender dropped once queued: its settlement must be that of a
   start that went out.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
-  predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
-  connection retirement asynchronously, cached liveness checks cannot read only a per-handle local
-  flag that stays false until that handle performs failing I/O. *Audit question:* when a shared
-  driver observes EOF or a sibling retires the connection, does every cached (non-probing) liveness
-  check on an untouched handle report dead immediately before any I/O? *Required test shape:* drive
-  both peer EOF and sibling retirement with an untouched sibling handle, assert every cached and
-  live liveness check reports dead before any I/O (with healthy and parked controls), and falsify
-  by reading only the local flag.
+  predicate, and mark a single logical handle dead on every closed or refused send — including
+  per-session peer close while the shared connection stays alive. On a multiplexed transport whose
+  background driver observes peer EOF or sibling connection retirement asynchronously, cached
+  liveness checks cannot read only a per-handle local flag that stays false until that handle
+  performs failing I/O; and a send error path that gates its local dead flag on shared-transport
+  death alone misses a peer close of just one logical session, leaving cached and live liveness
+  predicates reporting healthy forever after failed sends and leaving a queued request start's
+  pre-stamp facts dirty. *Audit question:* when a shared driver observes EOF or sibling retirement,
+  does every cached (non-probing) liveness check on an untouched handle report dead before I/O —
+  and when the peer closes only one logical session before or during a send, does every send path
+  mark that handle dead (and undo unstamped start facts while the shared connection is alive)
+  without retiring siblings? *Required test shape:* drive peer EOF and sibling retirement with an
+  untouched handle (healthy and parked controls), plus peer-closed sends across idle, credit-wait,
+  queued-start (refused at stamp, asserting restored start/reset facts and clean closed error on
+  retry), continuation, and client-level request paths asserting local dead state and sibling
+  survival; falsify each liveness gate and rollback clause independently.
 
 ## Testing & Validation
 

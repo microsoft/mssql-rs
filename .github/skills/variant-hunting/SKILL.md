@@ -109,7 +109,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      failure, and remove each guard independently.
    - **Shared-transport death propagation:** when multiple logical handles share one background I/O
      driver, cross both peer EOF and sibling retirement against an untouched handle across every
-     cached (non-probing) and live liveness predicate before that handle attempts I/O.
+     cached (non-probing) and live liveness predicate before that handle attempts I/O, and cross a
+     per-session peer close with every send path (idle, credit-wait, queued start refused at stamp,
+     continuation, and client request) asserting local dead marking without retiring siblings.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
