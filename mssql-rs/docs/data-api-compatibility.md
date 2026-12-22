@@ -53,7 +53,7 @@ separate from the data API scenarios above.
 | --- | --- |
 | `Client::begin_transaction()` | Same method; uses the current session isolation. |
 | `Client::begin_transaction_with_isolation(level)` | Same method; takes the crate's `IsolationLevel` (`Unspecified`, `ReadUncommitted`, `ReadCommitted`, `RepeatableRead`, `Serializable`, `Snapshot`). |
-| `Client::commit_transaction()` / `rollback_transaction()` | Same methods; finish the current transaction without opening another one. |
+| `Client::commit_transaction()` / `rollback_transaction()` | Same methods; use SQL Server's commit and rollback semantics without opening another transaction. |
 | `Client::save_transaction(name)` | Not part of the explicit begin/commit/rollback API. |
 
 All four methods drain unread results before sending the transaction request.
@@ -62,7 +62,9 @@ A level set by `begin_transaction_with_isolation` remains in effect on the
 SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
 Server and native errors keep their existing liveness classification. Dropping
 an in-flight call retires the connection without retrying; the transaction outcome
-may be unknown. The API does not add transaction guards or nesting abstractions.
+may be unknown. The API does not add transaction guards or nesting abstractions:
+a second begin increments SQL Server's `@@TRANCOUNT`. Each commit decrements
+it, committing the work only when it reaches zero; one rollback undoes all levels.
 
 ## Conversions and rows
 

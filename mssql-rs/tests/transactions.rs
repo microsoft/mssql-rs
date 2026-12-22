@@ -152,12 +152,7 @@ async fn live_invalid_completion_keeps_the_session_usable() {
     );
 }
 
-#[tokio::test]
-async fn live_drain_error_is_returned_without_completing_the_transaction() {
-    let mut client = Client::connect(&common::live_config_or_exit())
-        .await
-        .expect("connect to SQL Server");
-    client.begin_transaction().await.expect("begin");
+async fn leave_unread_error(client: &mut Client) {
     let mut rows = client.simple_query_streamed("SELECT 1 AS n; THROW 50001, 'unread error', 1;");
     assert_eq!(
         rows.next()
@@ -167,15 +162,65 @@ async fn live_drain_error_is_returned_without_completing_the_transaction() {
             .get::<i32, _>("n"),
         Some(1)
     );
-    drop(rows);
+}
 
+#[tokio::test]
+async fn live_drain_error_leaves_transaction_state_unchanged() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.begin_transaction().await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+
+    leave_unread_error(&mut client).await;
+    assert_sql_error(
+        client
+            .begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+            .await,
+        50001,
+    );
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+
+    client.begin_transaction().await.expect("begin");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    leave_unread_error(&mut client).await;
     assert_sql_error(client.commit_transaction().await, 50001);
     assert!(!client.is_connection_dead());
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.rollback_transaction().await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+
     client
         .rollback_transaction()
         .await
         .expect("rollback after drain error");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+}
+
+#[tokio::test]
+async fn live_nested_transactions_follow_sql_server_counts() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client.begin_transaction().await.expect("begin outer");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.begin_transaction().await.expect("begin inner");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client.commit_transaction().await.expect("commit inner");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.begin_transaction().await.expect("begin inner again");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client
+        .rollback_transaction()
+        .await
+        .expect("roll back all levels");
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
 }
 

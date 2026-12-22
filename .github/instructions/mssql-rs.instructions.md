@@ -37,6 +37,9 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
 - Keep `TdsManager` default recycling on native `RESETCONNECTION` (`reset_session()`), with
   `RecyclingMethod::Ping` remaining zero-I/O cached health check.
 - Redact secrets (passwords, access tokens) in `Debug` output for `Config` and `AuthMethod`.
+- When a facade method drains unread results before sending a request, test the drain failure
+  through each entry point: leave a real SQL error unread, assert its exact diagnostic and unchanged
+  server state, and verify the connection remains usable when the drain completed.
 
 ## Validation
 

@@ -324,6 +324,9 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Success after draining doesn't prove drain errors stop the next request.** Does each entry
+  point return the unread diagnostic without changing server state? Leave a real error unread
+  and assert both outcomes for each operation.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
