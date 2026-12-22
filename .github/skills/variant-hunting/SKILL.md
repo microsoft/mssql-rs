@@ -52,7 +52,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
        permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
        `BulkLoad`), and per-base-type payload width and value domain (including `DECIMAL`/`NUMERIC`
-       magnitudes shorter than the precision's maximum, `DATETIMEOFFSET` offsets at and beyond
+       compact and padded values, `DATETIMEOFFSET` offsets at and beyond
        ±840 minutes, and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
        `sql_variant`), validate full metadata, value framing, and remaining message bytes before
        returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
@@ -60,6 +60,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        optional names → `UnsupportedByMock`, zero client violations) against truncated/bad-header
        metadata/values, width mismatches, and malformed tails (`Protocol`, client violation
        recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
+       Does a width check stand in for a digit limit? Vary declared capacity, encoded width and
+       unscaled magnitude independently. Cross both signs at and one above the largest magnitude
+       in each container, including nonzero high bytes where padding would otherwise be valid.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
        0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,

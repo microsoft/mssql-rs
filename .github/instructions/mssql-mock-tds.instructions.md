@@ -41,11 +41,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
   `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
-  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, `DECIMAL`/`NUMERIC` magnitudes no longer than the
-  precision's maximum per `MS-TDS 2.2.5.5.1.6`, and `DATETIMEOFFSET` offsets within ±840 minutes
-  per `2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against the exact
-  `[MS-TDS]` section
-  (and sibling `mssql-tds` encoder/decoder) rather than checking only outer byte bounds, validate
+  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, and `DATETIMEOFFSET` offsets within ±840 minutes
+  per `MS-TDS 2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against
+  the exact `[MS-TDS]` section (and sibling `mssql-tds` encoder/decoder) rather than checking
+  only outer byte bounds, validate
   its full metadata/value framing and the entire remaining message (all parameters, trailing
   commands, rows, and terminal tokens) before classifying valid unimplemented input as
   `ProtocolError::UnsupportedByMock` (closing with zero recorded client protocol violations),
@@ -53,6 +52,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   in `mssql-mock-tds/README.md` and test spec-valid unimplemented inputs (including non-NULL
   payloads, optional metadata tokens, omitted defaulted cells, and empty optional names) separately
   from truncated or malformed metadata, values, and tails.
+- **Separate storage width from numeric range.** Can a padded value fit its precision and a
+  shorter one exceed it? For `DECIMAL`/`NUMERIC`, enforce declared capacity but accept compact
+  and zero-padded 5/9/13/17-byte values including sign (see `docs/protocols/spec-ambiguities.md`,
+  `MS-TDS 2.2.5.5.1.6`). Cross both signs and every fitting width with unscaled magnitudes
+  `10^p - 1` and `10^p` across RPC, TVP, BulkLoad and `sql_variant`; test excess width separately.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:

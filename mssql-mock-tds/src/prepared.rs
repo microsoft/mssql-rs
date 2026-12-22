@@ -593,7 +593,7 @@ enum TdsTypeSpec {
     IntN4,
     ByteLenExact(u8),
     DateTimeOffsetN(u8),
-    DecimalN(u8),
+    DecimalN { max_len: u8, precision: u8 },
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
     LongLob { max_len: u32, unicode: bool },
@@ -613,9 +613,7 @@ impl TdsTypeSpec {
     }
 }
 
-/// Minimum TDS `DECIMALN`/`NUMERICN` wire byte width (`1` sign byte +
-/// `4`/`8`/`12`/`16` magnitude bytes) required for `precision` (`1..=38`,
-/// `MS-TDS 2.2.5.4.2`).
+/// Minimum declared capacity including sign, not the actual value length (MS-TDS 2.2.5.5.1.6).
 fn min_decimal_byte_len(precision: u8) -> Option<u8> {
     match precision {
         1..=9 => Some(5),
@@ -624,6 +622,20 @@ fn min_decimal_byte_len(precision: u8) -> Option<u8> {
         29..=38 => Some(17),
         _ => None,
     }
+}
+
+/// SQL Server accepts zero padding beyond the precision's nominal width
+/// (MS-TDS 2.2.5.5.1.6; see docs/protocols/spec-ambiguities.md).
+fn valid_decimal_value(precision: u8, value: &[u8]) -> bool {
+    let [0 | 1, magnitude @ ..] = value else {
+        return false;
+    };
+    if !matches!(magnitude.len(), 4 | 8 | 12 | 16) {
+        return false;
+    }
+    let mut bytes = [0; 16];
+    bytes[..magnitude.len()].copy_from_slice(magnitude);
+    u128::from_le_bytes(bytes) < 10u128.pow(u32::from(precision))
 }
 
 /// `MS-TDS 2.2.5.5.1.8`: a `DATETIMEOFFSET` value ends with its UTC offset in
@@ -695,15 +707,10 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
             }
         }
         DECIMALN | NUMERICN => {
-            // MS-TDS 2.2.5.5.1.6: the magnitude may be narrower than the
-            // precision's maximum; SqlClient always sends the 16-byte form.
             prop_len == 2
-                && min_decimal_byte_len(props[0]).is_some_and(|min_len| {
-                    props[1] <= props[0]
-                        && matches!(data_len, 5 | 9 | 13 | 17)
-                        && (data_len <= usize::from(min_len) || data_len == 17)
-                        && matches!(val_bytes[0], 0x00 | 0x01)
-                })
+                && min_decimal_byte_len(props[0]).is_some()
+                && props[1] <= props[0]
+                && valid_decimal_value(props[0], val_bytes)
         }
         BIGVARBINARY | BIGBINARY => {
             if prop_len != 2 {
@@ -740,7 +747,7 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
     if !valid {
         return Err(rpc_error(format!(
             "Invalid SQL_VARIANT payload: base_type=0x{base_type:02x}, prop_len={prop_len}, \
-             data_len={data_len} (MS-TDS 2.2.5.4.2)"
+             data_len={data_len} (MS-TDS 2.2.5.5.4)"
         )));
     }
     Ok(&rest[len..])
@@ -1121,17 +1128,15 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             let &[max_len, precision, scale, ref next @ ..] = rest else {
                 return Err(rpc_error("Truncated DECIMALN/NUMERICN metadata"));
             };
-            let Some(min_len) = min_decimal_byte_len(precision) else {
-                return Err(rpc_error(format!(
-                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
-                )));
-            };
-            if !matches!(max_len, 5 | 9 | 13 | 17) || max_len < min_len || scale > precision {
+            if !matches!(max_len, 5 | 9 | 13 | 17)
+                || min_decimal_byte_len(precision).is_none_or(|min_len| max_len < min_len)
+                || scale > precision
+            {
                 return Err(rpc_error(format!(
                     "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
                 )));
             }
-            Ok((TdsTypeSpec::DecimalN(max_len), next))
+            Ok((TdsTypeSpec::DecimalN { max_len, precision }, next))
         }
         NVARCHAR | NCHAR | BIGVARCHAR | BIGCHAR | BIGVARBINARY | BIGBINARY => {
             let unicode = matches!(type_id, NVARCHAR | NCHAR);
@@ -1340,11 +1345,11 @@ fn read_typed_value(
             }
             Ok((RpcParamValue::Other, &val[usize::from(len)..]))
         }
-        TdsTypeSpec::DecimalN(max_len) => {
+        TdsTypeSpec::DecimalN { max_len, precision } => {
             let (&len, val) = data
                 .split_first()
                 .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value length"))?;
-            if len != 0 && (!matches!(len, 5 | 9 | 13 | 17) || len > max_len) {
+            if len > max_len {
                 return Err(rpc_error(format!(
                     "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
                 )));
@@ -1352,12 +1357,10 @@ fn read_typed_value(
             let bytes = val
                 .get(..usize::from(len))
                 .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?;
-            if let Some(&sign) = bytes.first()
-                && !matches!(sign, 0x00 | 0x01)
-            {
+            if len != 0 && !valid_decimal_value(precision, bytes) {
                 return Err(rpc_error(format!(
-                    "Invalid DECIMALN/NUMERICN sign byte 0x{sign:02x} (expected 0x00 or 0x01, \
-                     MS-TDS 2.2.5.4.2)"
+                    "Invalid DECIMALN/NUMERICN value for precision {precision}, length {len} \
+                     (MS-TDS 2.2.5.5.1.6)"
                 )));
             }
             Ok((RpcParamValue::Other, &val[usize::from(len)..]))
@@ -3265,22 +3268,37 @@ mod tests {
                 vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0x02, 0, 0, 0, 0x38, 0x00],
             ),
             (
-                "SSVARIANT DECIMALN invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                "SSVARIANT DECIMALN invalid sign byte 0x02 (MS-TDS 2.2.5.5.1.6)",
                 vec![
                     0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0,
                 ],
             ),
             (
-                "SSVARIANT NUMERICN invalid sign byte 0xFF (MS-TDS 2.2.5.4.2)",
+                "SSVARIANT NUMERICN invalid sign byte 0xFF (MS-TDS 2.2.5.5.1.6)",
                 vec![
                     0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6C, 2, 9, 2, 0xFF, 1, 0, 0, 0,
                 ],
             ),
             (
-                "SSVARIANT DECIMALN precision=10 with 13-byte payload (wider than precision allows)",
+                "SSVARIANT DECIMALN missing inner value (only the outer variant can be NULL)",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 4, 0, 0, 0, 0x6A, 2, 10, 2],
+            ),
+            (
+                "SSVARIANT DECIMALN zero precision",
                 vec![
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 17, 0, 0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 9, 0, 0, 0, 0x6A, 2, 0, 0, 1, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT DECIMALN extra property byte",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 10, 0, 0, 0, 0x6A, 3, 10, 2, 0, 1, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                "SSVARIANT DECIMALN missing scale",
+                vec![
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 8, 0, 0, 0, 0x6A, 1, 10, 1, 0, 0, 0, 0,
                 ],
             ),
             (
@@ -3319,9 +3337,9 @@ mod tests {
                 ],
             ),
             (
-                "SSVARIANT NUMERICN precision=5 with 9-byte payload (invalid width for precision)",
+                "SSVARIANT NUMERICN scale exceeds precision",
                 vec![
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, 0x6C, 2, 5, 2, 0x01, 1, 0, 0, 0, 0,
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 13, 0, 0, 0, 0x6C, 2, 5, 6, 0x01, 1, 0, 0, 0, 0,
                     0, 0, 0,
                 ],
             ),
@@ -3354,8 +3372,22 @@ mod tests {
                 vec![0, 0, 0x6A, 5, 38, 0, 5, 0x01, 1, 0, 0, 0],
             ),
             (
-                "DECIMALN non-variant invalid sign byte 0x02 (MS-TDS 2.2.5.4.2)",
+                "DECIMALN invalid declared width with NULL value",
+                vec![0, 0, 0x6A, 10, 10, 2, 0],
+            ),
+            (
+                "NUMERICN scale exceeds precision with NULL value",
+                vec![0, 0, 0x6C, 9, 10, 11, 0],
+            ),
+            (
+                "DECIMALN non-variant invalid sign byte 0x02 (MS-TDS 2.2.5.5.1.6)",
                 vec![0, 0, 0x6A, 5, 9, 2, 5, 0x02, 1, 0, 0, 0],
+            ),
+            (
+                "DECIMALN value fits precision but exceeds declared maximum length",
+                vec![
+                    0, 0, 0x6A, 9, 10, 2, 13, 1, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
             ),
             (
                 "SSVARIANT value length exceeds max_len",
@@ -4634,6 +4666,127 @@ mod tests {
                 .response,
             build_procedure_results(one, &[], &[], &[], None)
         );
+    }
+
+    // MS-TDS 2.2.5.5.1.6: the sign and magnitude are the same in all four
+    // containers; sql_variant (2.2.5.5.4) has no inner length prefix.
+    fn check_decimal_forms(id: u8, precision: u8, value: &[u8], valid: bool) {
+        let len = u8::try_from(value.len()).unwrap();
+        let meta = [id, 17, precision, 2];
+        let rpc = |param: &[u8]| {
+            let mut body = stmt_rpc_body(10, "SELECT 1");
+            body.extend_from_slice(param);
+            parse_rpc_proc_call(&body)
+        };
+        let direct = rpc(&[&[0, 0][..], &meta, &[len], value].concat());
+        let tvp = rpc(&[
+            &[0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 1, 0][..],
+            &meta,
+            &[0, 0, 1, len],
+            value,
+            &[0],
+        ]
+        .concat());
+        let variant = rpc(&[
+            &[0, 0, 0x62, 0x49, 0x1F, 0, 0][..],
+            &[4 + len, 0, 0, 0, id, 2, precision, 2],
+            value,
+        ]
+        .concat());
+        let bulk = validate_bulk_load_stream(
+            &[
+                &[0x81, 1, 0, 0, 0, 0, 0, 9, 0][..],
+                &meta,
+                &[0, 0xD1, len],
+                value,
+                &[0xFD, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+            .concat(),
+        );
+        let case = format!("{id:#x} precision {precision}, value {value:02x?}");
+        if valid {
+            assert_eq!(
+                direct.unwrap(),
+                Some(RpcProcCall {
+                    proc_id: 10,
+                    first_int: None
+                }),
+                "{case}"
+            );
+            assert_eq!(bulk.unwrap(), 1, "{case}");
+        } else {
+            assert!(
+                matches!(direct, Err(ProtocolError::Protocol(_))),
+                "RPC {case}: {direct:?}"
+            );
+            assert!(
+                matches!(bulk, Err(ProtocolError::Protocol(_))),
+                "BulkLoad {case}: {bulk:?}"
+            );
+        }
+        for (kind, result) in [("0xf3", tvp), ("0x62", variant)] {
+            let err = result.unwrap_err();
+            if valid {
+                assert!(
+                    matches!(&err, ProtocolError::UnsupportedByMock(m) if m.contains(kind)),
+                    "{kind} {case}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, ProtocolError::Protocol(_)),
+                    "{kind} {case}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_padding_is_independent_of_precision() {
+        // LocalDB 17.0.4025.3 returned 1.23 for every width (docs/protocols/spec-ambiguities.md).
+        for id in [0x6A, 0x6C] {
+            for precision in [5, 10, 19, 20, 28, 29, 38] {
+                let mut value = [0; 17];
+                value[..2].copy_from_slice(&[1, 123]);
+                for len in [5, 9, 13, 17] {
+                    check_decimal_forms(id, precision, &value[..len], true);
+                }
+            }
+            check_decimal_forms(id, 10, &[2, 123, 0, 0, 0], false);
+            check_decimal_forms(id, 10, &[1, 123, 0, 0, 0, 0], false);
+            check_decimal_forms(id, 10, &[1, 123, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], false);
+            check_decimal_forms(id, 39, &[1, 123, 0, 0, 0], false);
+        }
+    }
+
+    #[test]
+    fn decimal_unscaled_magnitude_must_fit_precision() {
+        for id in [0x6A, 0x6C] {
+            check_decimal_forms(id, 2, &[1, 99, 0, 0, 0], true);
+            check_decimal_forms(id, 2, &[1, 100, 0, 0, 0], false);
+        }
+        // First rejected magnitudes and widths measured on both signs, scale 2.
+        for (precision, limit, widths) in [
+            (5, 100_000u128, &[5, 9, 13, 17][..]),
+            (10, 10_000_000_000, &[9, 13, 17]),
+            (
+                38,
+                100_000_000_000_000_000_000_000_000_000_000_000_000,
+                &[17],
+            ),
+        ] {
+            for id in [0x6A, 0x6C] {
+                for sign in [0, 1] {
+                    for &len in widths {
+                        for (magnitude, valid) in [(limit - 1, true), (limit, false)] {
+                            let mut value = [0; 17];
+                            value[0] = sign;
+                            value[1..].copy_from_slice(&magnitude.to_le_bytes());
+                            check_decimal_forms(id, precision, &value[..len], valid);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Trailing user parameters of standard `MS-TDS 2.2.5.4` data types are

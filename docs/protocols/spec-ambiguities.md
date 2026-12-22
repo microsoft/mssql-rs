@@ -29,6 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. With pending work on another session it refuses `TM_COMMIT` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`); it models unmeasured `TM_ROLLBACK` like `TM_COMMIT`. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length and checks the unscaled magnitude against precision, not the nominal storage width. |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue` |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -135,6 +136,32 @@ uses a length-prefixed type and can carry `NULL`.
 
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
 `string_column_metadata_carries_the_sql_latin1_collation`.
+
+## MS-TDS 2.2.5.5.1.6 — Padded `DECIMALN` and `NUMERICN` values
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.5.1.6` specifies a sign byte and
+4, 8, 12 or 16 magnitude bytes. It calls the width for a precision the maximum and allows a
+smaller width. Read literally, that rules out 12 magnitude bytes for precision 10.
+
+**What really happens.** SQL Server returned `1.23` for both `0x6A` and `0x6C` at all four
+widths, including a 13-byte `decimal(10,2)` value with sign. This held for precisions 5, 10,
+19, 20, 28, 29 and 38 at scale 2 in RPC parameters, TVP cells, BulkLoad rows and `sql_variant`.
+At precisions 5, 10 and 38, for both signs and every width that could hold the boundary,
+unscaled `10^p - 1` succeeded and `10^p` failed (8023 for RPC and `sql_variant`, 8043 for
+TVP, 9803 for BulkLoad). Even 9 bytes can hold an invalid `decimal(10,2)`.
+
+**Resolution (what we do).** The mock checks the full little-endian magnitude independently
+of width. It honors the declared maximum where present; `sql_variant` carries only precision
+and scale for these base types (`2.2.5.5.4`). A range violation is `Protocol`, not a simulated
+server diagnostic. A valid TVP or `sql_variant` remains `UnsupportedByMock` after validation.
+
+**Authoritative source.** Raw TDS 7.4 probes against SQL Server 2025 LocalDB 17.0.4025.3 only,
+using `sp_executesql` and `INSERT BULK` with value readback. Declared maximum 17 for direct
+values and columns; outer maximum 8,009 for `sql_variant`.
+
+**Pinned by.** `mssql-mock-tds/src/prepared.rs` + `decimal_padding_is_independent_of_precision`,
+`decimal_unscaled_magnitude_must_fit_precision`; `mssql-mock-tds/src/smp/tests.rs` +
+`bulk_load_validates_token_stream_and_rejects_malformed_payloads`.
 
 ## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions
 

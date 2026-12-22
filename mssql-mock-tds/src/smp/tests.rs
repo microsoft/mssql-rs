@@ -5514,11 +5514,11 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             ],
         ),
         (
-            "BulkLoad SSVARIANT DECIMALN precision=10 with 13-byte payload",
+            "BulkLoad SSVARIANT DECIMALN unscaled 10,000,000,000 exceeds precision 10",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 17, 0,
-                0, 0, 0x6A, 2, 10, 2, 0x01, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
-                0, 0, 0, 0,
+                0, 0, 0x6A, 2, 10, 2, 1, 0, 0xE4, 0x0B, 0x54, 2, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0,
+                0, 0, 0, 0, 0, 0,
             ],
         ),
         (
@@ -5627,6 +5627,10 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     ssvariant_bounds_stream.extend_from_slice(&8009u32.to_le_bytes());
     ssvariant_bounds_stream.extend_from_slice(&[1, b'v', 0]);
     ssvariant_bounds_stream.extend_from_slice(&[0xD1, 9, 0, 0, 0, 0x6A, 2, 10, 2, 1, 1, 0, 0, 0]);
+    // Padded decimal(10,2) 1.23 (docs/protocols/spec-ambiguities.md).
+    ssvariant_bounds_stream.extend_from_slice(&[
+        0xD1, 17, 0, 0, 0, 0x6A, 2, 10, 2, 1, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
     ssvariant_bounds_stream.extend_from_slice(&[0xD1, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0]);
     ssvariant_bounds_stream.extend_from_slice(&[0xB8, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut vector_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5];
@@ -5639,7 +5643,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         ("TEXTTYPE (0x23)", "0x23", lob_stream(0x23, true)),
         ("SSVARIANTTYPE (0x62)", "0x62", ssvariant_stream),
         (
-            "SSVARIANTTYPE (0x62) compact DECIMALN and DATETIMEOFFSETN -840",
+            "SSVARIANTTYPE (0x62) compact and padded DECIMALN and DATETIMEOFFSETN -840",
             "0x62",
             ssvariant_bounds_stream,
         ),
