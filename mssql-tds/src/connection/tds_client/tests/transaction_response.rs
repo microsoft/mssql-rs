@@ -124,6 +124,20 @@ async fn transaction_response_surfaces_server_errors_when_drain_fails() {
     assert!(!client.is_session_recovery_enabled());
 }
 
+#[tokio::test]
+async fn transaction_response_surfaces_error_chain_cut_by_eof() {
+    let mut stream = error_token_bytes(3902, 16, "first");
+    stream.extend(error_token_bytes(3903, 16, "second"));
+    let mut client = client_over_bytes(stream);
+    client.recovery_context.session_recovery_negotiated = true;
+
+    let diagnostics = expect_sql_error(client.save_transaction("point".into()).await.unwrap_err());
+    let numbers: Vec<_> = diagnostics.errors.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, [3902, 3903]);
+    assert!(client.is_connection_dead());
+    assert!(client.is_session_recovery_enabled());
+}
+
 async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
     let mut client = client_over_bytes(tokens);
     client.recovery_context.session_recovery_negotiated = true;
