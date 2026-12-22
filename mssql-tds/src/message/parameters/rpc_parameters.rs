@@ -904,21 +904,17 @@ impl RpcParameter {
         Self::write_quoted_part(&type_name.type_name, out);
     }
 
-    /// The B_VARCHAR count for a parameter name is a single byte, so the name
-    /// is bounded. Shared by [`Self::validate_named_before_send`] and the
-    /// write path in `serialize`, so the two cannot drift.
-    ///
-    /// NOTE: the bound is measured in `len()` (UTF-8 bytes) while the payload
-    /// is written as UTF-16 by `write_string_unicode_async`. The two agree for
-    /// the ASCII names this driver generates (`@P1`, ...), but not in general.
-    /// Pre-existing behaviour, preserved here rather than changed silently.
-    fn validate_name_length(name: &str) -> TdsResult<()> {
-        if name.len() > 0xFF {
-            return Err(Error::UsageError(
-                "Parameter name is too long. Maximum length is 255 characters.".to_string(),
-            ));
-        }
-        Ok(())
+    /// The B_VARCHAR count for a parameter name: one byte holding the number
+    /// of UTF-16 units ([MS-TDS] 2.2.5.2.2 gives B_VARCHAR lengths in Unicode
+    /// characters, and the name is written as UTF-16LE). Shared by
+    /// [`Self::validate_named_before_send`] and the write path in `serialize`,
+    /// so the bound and the emitted count cannot drift.
+    fn name_char_count(name: &str) -> TdsResult<u8> {
+        u8::try_from(name.encode_utf16().count()).map_err(|_| {
+            Error::UsageError(
+                "Parameter name is too long. Maximum length is 255 UTF-16 code units.".to_string(),
+            )
+        })
     }
 
     /// Validates whatever must be correct before *any* byte of this parameter
@@ -958,7 +954,7 @@ impl RpcParameter {
     /// overlong.
     pub(crate) fn validate_named_before_send(&self, db_collation: &SqlCollation) -> TdsResult<()> {
         if let Some(name) = &self.name {
-            Self::validate_name_length(name)?;
+            Self::name_char_count(name)?;
         }
         self.validate_before_send(db_collation)
     }
@@ -1038,9 +1034,7 @@ impl RpcParameter {
         } else {
             match self.name {
                 Some(ref name) => {
-                    Self::validate_name_length(name)?;
-                    let name_length = name.len() as u8;
-                    // We can only send byte length.
+                    let name_length = Self::name_char_count(name)?;
                     packet_writer.write_byte_async(name_length).await?;
                     packet_writer.write_string_unicode_async(name).await?;
                 }
@@ -1454,6 +1448,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::PLP_UNKNOWN_LEN;
+    use crate::core::TdsResult;
     use crate::datatypes::sql_string::{EncodingType, SqlString};
     use crate::datatypes::sqltypes::SqlType;
     use crate::error::Error;
@@ -2416,6 +2411,100 @@ mod tests {
         let encoder = GenericEncoder {};
         block_on(param.serialize(&mut w, &collation, is_positional, &encoder)).unwrap();
         payload(&w)
+    }
+
+    fn serialize_named(name: &str) -> TdsResult<Vec<u8>> {
+        let param = RpcParameter::new(
+            Some(name.to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(1)),
+        );
+        let mut mock = MockNetworkWriter::new(16384);
+        let mut w = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        block_on(param.serialize(&mut w, &SqlCollation::default(), false, &GenericEncoder {}))?;
+        Ok(payload(&w))
+    }
+
+    fn validate_named(name: &str) -> TdsResult<()> {
+        RpcParameter::new(
+            Some(name.to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(1)),
+        )
+        .validate_named_before_send(&SqlCollation::default())
+    }
+
+    /// [MS-TDS] 2.2.5.2.2: a B_VARCHAR count is in UTF-16 units, not UTF-8
+    /// bytes. `@é` is 2 units (3 UTF-8 bytes); `@😀` is 3 units, the emoji
+    /// a surrogate pair (5 UTF-8 bytes).
+    #[test]
+    fn named_parameter_name_count_is_utf16_units() {
+        let cases: [(&str, &[u8]); 3] = [
+            ("@p", &[0x02, 0x40, 0x00, 0x70, 0x00]),
+            ("@é", &[0x02, 0x40, 0x00, 0xE9, 0x00]),
+            ("@😀", &[0x03, 0x40, 0x00, 0x3D, 0xD8, 0x00, 0xDE]),
+        ];
+        for (name, expected_name) in cases {
+            let bytes = serialize_named(name).unwrap();
+            assert_eq!(&bytes[..expected_name.len()], expected_name, "{name}");
+            // Status flags, then INTN(4) TYPE_INFO and value 1.
+            assert_eq!(
+                &bytes[expected_name.len()..],
+                &[0x00, 0x26, 0x04, 0x04, 0x01, 0x00, 0x00, 0x00],
+                "{name}"
+            );
+        }
+    }
+
+    /// 255 UTF-16 units is the largest B_VARCHAR count, whatever the UTF-8
+    /// length; 256 is rejected by both preflight and serialize, before any
+    /// byte is written.
+    #[test]
+    fn named_parameter_name_bound_is_255_utf16_units() {
+        let bmp_max = format!("@{}", "é".repeat(254));
+        let supplementary_max = format!("@{}", "😀".repeat(127));
+        for name in [&bmp_max, &supplementary_max] {
+            assert_eq!(name.encode_utf16().count(), 255);
+            assert!(name.len() > 255);
+            validate_named(name).unwrap();
+            let bytes = serialize_named(name).unwrap();
+            assert_eq!(bytes[0], 0xFF);
+            assert_eq!(bytes.len(), 1 + 255 * 2 + 8);
+        }
+
+        let bmp_over = format!("@{}", "é".repeat(255));
+        let supplementary_over = format!("@a{}", "😀".repeat(127));
+        for name in [&bmp_over, &supplementary_over] {
+            assert_eq!(name.encode_utf16().count(), 256);
+            for result in [validate_named(name), serialize_named(name).map(|_| ())] {
+                assert!(
+                    matches!(&result, Err(Error::UsageError(m)) if m.contains("too long")),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
+    /// A positional parameter never writes its name, so an overlong one is
+    /// neither validated nor emitted.
+    #[test]
+    fn positional_parameter_ignores_overlong_name() {
+        let param = RpcParameter::new(
+            Some(format!("@{}", "é".repeat(300))),
+            StatusFlags::NONE,
+            SqlType::Int(Some(1)),
+        );
+        param
+            .validate_before_send(&SqlCollation::default())
+            .unwrap();
+        let mut mock = MockNetworkWriter::new(16384);
+        let mut w = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        block_on(param.serialize(&mut w, &SqlCollation::default(), true, &GenericEncoder {}))
+            .unwrap();
+        assert_eq!(
+            payload(&w),
+            [0x00, 0x00, 0x26, 0x04, 0x04, 0x01, 0x00, 0x00, 0x00]
+        );
     }
 
     /// A named data-at-execution `nvarchar(max)` param serializes to just the

@@ -148,6 +148,52 @@ mod rpc_results {
         assert_eq!(returned_parameter.status, ReturnValueStatus::OutputParam);
     }
 
+    /// Non-ASCII parameter names travel as B_VARCHARs counted in UTF-16 units
+    /// (issue #1175). A UTF-8 byte count made the server read past `@é` and
+    /// fail with error 8009.
+    #[tokio::test]
+    async fn test_stored_proc_non_ascii_parameter_names() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+
+        execute_non_query(
+            &mut connection,
+            "CREATE PROCEDURE #NonAsciiParamNames
+                @é INT,
+                @résultat INT OUTPUT
+            AS
+            BEGIN
+                SET @résultat = @é + 1;
+            END;"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let params = vec![
+            RpcParameter::new(
+                Some("@é".to_string()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(41)),
+            ),
+            RpcParameter::new(
+                Some("@résultat".to_string()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(None),
+            ),
+        ];
+        connection
+            .execute_stored_procedure("#NonAsciiParamNames".to_string(), None, Some(params), ())
+            .await
+            .unwrap();
+        connection.advance_to_rows().await.unwrap();
+
+        let returned = connection.get_return_values();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].param_name, "@résultat");
+        assert_eq!(returned[0].value, ColumnValues::Int(42));
+        assert_eq!(returned[0].status, ReturnValueStatus::OutputParam);
+    }
+
     #[tokio::test]
     async fn test_sp_execute_sql_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
