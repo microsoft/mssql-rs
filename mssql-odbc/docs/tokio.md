@@ -16,7 +16,8 @@ runtime it uses, why, and the rules that keep it correct.
   Linux instead of 1), on-demand blocking-pool threads per connection, and a
   short-lived thread per freed connection.
 - **Gives up:** progress between ODBC calls. The driver implements no async
-  ODBC today; adding it would need an extra thread per connection (see
+  ODBC today. Polling-mode async fits this design; notification mode would need
+  an extra thread per connection with async work in flight (see
   [Async ODBC](#async-odbc-not-implemented)).
 
 ## How a call runs
