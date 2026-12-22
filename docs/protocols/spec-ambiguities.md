@@ -184,9 +184,14 @@ a simulated server diagnostic. A valid TVP or `sql_variant` remains `Unsupported
 validation.
 
 **Authoritative source.** Raw TDS 7.4 probes against SQL Server 2025 LocalDB 17.0.4025.3 only,
-using `sp_executesql` and `INSERT BULK` with value readback. Declared maximums 17, and 5, 9 or
-13 where narrower or exceeded, for direct values and columns; outer maximum 8,009 for
-`sql_variant`.
+over the instance's named pipe with integrated authentication and no encryption, a fresh
+connection per case. RPC and `sql_variant`: `sp_executesql` (ProcID 10) running
+`SELECT CONVERT(nvarchar(60),@p) AS answer` with `@p decimal(p,2)` or `@p sql_variant`. TVP:
+`SELECT CONVERT(nvarchar(60),v) AS answer FROM @p` over a table type `(v decimal(p,2) NULL)`,
+dropped afterwards. BulkLoad: `INSERT BULK #wt ([v] decimal(p,2))` into
+`#wt(v decimal(p,2) NULL)`, read back with `SELECT CONVERT(nvarchar(60),v) AS answer FROM #wt`.
+Declared maximums 17, and 5, 9 or 13 where narrower or exceeded, for direct values and columns;
+outer maximum 8,009 for `sql_variant`.
 
 **Pinned by.** `mssql-mock-tds/src/prepared.rs` + `decimal_padding_is_independent_of_precision`,
 `decimal_unscaled_magnitude_must_fit_precision`; `mssql-mock-tds/src/smp/tests.rs` +
@@ -215,8 +220,10 @@ gives `FEDAUTH_TOKEN` and requests no length limit, SQL Server's documented batc
 8,388,608-byte `nvarchar(max)` value.
 
 **Authoritative source.** Raw TDS 7.4 probes over named pipes against SQL Server 2025 LocalDB
-17.0.4025.3 only, a fresh connection per length; batches and RPCs through `System.Data.SqlClient`
-with 4,096-byte packets against the same instance;
+17.0.4025.3 only, a fresh connection per length; through `System.Data.SqlClient` with 4,096-byte
+packets against the same instance, the batch `SELECT 1 AS a /*`, 131,072 or 1,048,576 `x`
+characters and `*/`, and `SELECT DATALENGTH(@p)` with an `nvarchar(max)` `@p` of 131,072 or
+4,194,304 characters;
 [maximum capacity specifications](https://learn.microsoft.com/en-us/sql/sql-server/maximum-capacity-specifications-for-sql-server).
 
 **Pinned by.** `mssql-mock-tds/src/server.rs` + `multi_packet_login7_is_capped_at_128k_minus_one`,
@@ -269,7 +276,8 @@ It leaves the ERROR `ProcName` empty for calls by name, returns a lone `DONE` ra
 `sp_execute` of a released handle, and omits `DONE_COUNT` from every result set's `DONE` or `DONEINPROC`.
 
 **Authoritative source.** SQL Server 2025 LocalDB 17.0.4025.3 only. Raw TDS 7.4 ProcID 11
-captures with a NULL output `int` and NULL declaration, plus `System.Data.SqlClient`
+captures over the instance's named pipe, with integrated authentication and no encryption, with a
+NULL output `int` and NULL declaration, plus `System.Data.SqlClient`
 stored-procedure calls checking field and row counts, output values and diagnostics. Raw TDS 7.4
 `sp_prepexec` captures by ProcID 13 and by name, with NULL, 5 and live handles, by value and as
 OUTPUT, named empty, `@handle` and `@h`.
