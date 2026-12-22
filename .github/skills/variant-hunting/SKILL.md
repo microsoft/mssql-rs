@@ -58,6 +58,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).
+     - *Terminal-token consumers:* cross every token kind and status an acceptance check admits
+       (`DONE`, `DONEPROC` and `DONEINPROC`, with and without `RPC_IN_BATCH`), not only the
+       canonical one, and assert each records what the canonical one does: a fact recorded
+       elsewhere, such as by a parser, may cover only some of them.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      Cross declared input totals with per-call truncation or code-unit rounding:

@@ -2305,12 +2305,15 @@ impl NetworkTransport {
     }
 
     /// An ATTENTION's acknowledgement was read: the request it cancelled is over,
-    /// a bulk load it cancelled included.
+    /// a bulk load it cancelled included, and so is its response, whichever
+    /// DONE-family token acknowledged it (`MS-TDS 2.2.1.7`). The parser records
+    /// that only for a DONE or DONEPROC that would end an ordinary response.
     fn note_attention_acknowledged(&mut self) {
         if let Some(session) = self.smp_session() {
             session.set_attention_outstanding(false);
         }
         self.smp_request.awaiting_bulk_load = false;
+        self.smp_request.response_done = true;
     }
 
     /// A request on this `[MC-SMP]` session may still be running on the server,

@@ -2670,63 +2670,82 @@ async fn a_smp_attention_acknowledgement_is_read_to_its_last_packet() {
     assert!(!transport.attention_outstanding());
 }
 
+/// Every DONE-family token an ATTENTION drain accepts as its acknowledgement:
+/// with ATTN and without MORE (`MS-TDS 2.2.1.7`), whichever kind and whether or
+/// not it would end an ordinary response.
+fn attention_acks() -> [(&'static str, [u8; 13]); 4] {
+    [
+        ("DONE", done_of(TokenType::Done, 0x0020)),
+        ("DONEPROC", done_of(TokenType::DoneProc, 0x0020)),
+        ("DONEINPROC", done_of(TokenType::DoneInProc, 0x0020)),
+        (
+            "DONE in an RPC batch",
+            done_of(TokenType::Done, 0x0020 | 0x0080),
+        ),
+    ]
+}
+
 /// The acknowledgement ends the cancelled request even when the packets
 /// framing it never come or carry more data: the transport fails, but the
 /// connection its sibling sessions share stays up.
 #[tokio::test(start_paused = true)]
 async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connection() {
-    for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
-        for tail in ["missing", "invalid"] {
-            let case = format!("{entry}, {tail} tail");
-            let (mut transport, mut server) = create_smp_network_transport(512).await;
-            let mux = transport.smp_session_for_test().multiplexer();
-            transport
-                .send(&tabular_packet(b"request", true))
-                .await
-                .unwrap();
-            let peer = tokio::spawn(async move {
-                read_peer_frame(&mut server).await.unwrap();
-                let (_, attention) = read_peer_frame(&mut server).await.unwrap();
-                assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
-                let ack = tabular_packet(&done_token(0x0020), false);
-                let header = SmpHeader::data(0, ack.len(), 1, 4).unwrap();
-                write_smp_frame(&mut server, header, &ack).await;
-                if tail == "invalid" {
-                    let more = tabular_packet(b"more", true);
-                    let header = SmpHeader::data(0, more.len(), 2, 4).unwrap();
-                    write_smp_frame(&mut server, header, &more).await;
-                }
-                server
-            });
-            let result = if entry == "send_attention_with_timeout" {
-                TdsTransport::send_attention_with_timeout(
-                    &mut transport,
-                    &ParserContext::None(()),
-                    Duration::from_secs(5),
-                )
-                .await
-                .map(|_| ())
-            } else {
+    for (kind, ack_token) in attention_acks() {
+        for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
+            for tail in ["missing", "invalid"] {
+                let case = format!("{kind}, {entry}, {tail} tail");
+                let (mut transport, mut server) = create_smp_network_transport(512).await;
+                let mux = transport.smp_session_for_test().multiplexer();
                 transport
-                    .receive_token(&ParserContext::None(()), None, Some(&cancelled_handle()))
+                    .send(&tabular_packet(b"request", true))
+                    .await
+                    .unwrap();
+                let peer = tokio::spawn(async move {
+                    read_peer_frame(&mut server).await.unwrap();
+                    let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+                    assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+                    let ack = tabular_packet(&ack_token, false);
+                    let header = SmpHeader::data(0, ack.len(), 1, 4).unwrap();
+                    write_smp_frame(&mut server, header, &ack).await;
+                    if tail == "invalid" {
+                        let more = tabular_packet(b"more", true);
+                        let header = SmpHeader::data(0, more.len(), 2, 4).unwrap();
+                        write_smp_frame(&mut server, header, &more).await;
+                    }
+                    server
+                });
+                let result = if entry == "send_attention_with_timeout" {
+                    TdsTransport::send_attention_with_timeout(
+                        &mut transport,
+                        &ParserContext::None(()),
+                        Duration::from_secs(5),
+                    )
                     .await
                     .map(|_| ())
-            };
-            let err = result.unwrap_err();
-            let expected = match (entry, tail) {
-                ("send_attention_with_timeout", "missing") => matches!(&err, TimeoutError(_)),
-                ("send_attention_with_timeout", _) => matches!(
-                    &err,
-                    crate::error::Error::ProtocolError(m) if m.contains("final DONE")
-                ),
-                _ => matches!(&err, OperationCancelledError(_)),
-            };
-            assert!(expected, "{case}: {err:?}");
-            let _server = peer.await.unwrap();
-            assert!(TdsTransport::connection_known_dead(&transport), "{case}");
-            assert!(!transport.has_unapplied_attention_settlement(), "{case}");
-            assert!(!transport.attention_outstanding(), "{case}");
-            assert!(!mux.is_dead(), "{case}");
+                } else {
+                    transport
+                        .receive_token(&ParserContext::None(()), None, Some(&cancelled_handle()))
+                        .await
+                        .map(|_| ())
+                };
+                let err = result.unwrap_err();
+                let expected = match (entry, tail) {
+                    ("send_attention_with_timeout", "missing") => {
+                        matches!(&err, TimeoutError(_))
+                    }
+                    ("send_attention_with_timeout", _) => matches!(
+                        &err,
+                        crate::error::Error::ProtocolError(m) if m.contains("final DONE")
+                    ),
+                    _ => matches!(&err, OperationCancelledError(_)),
+                };
+                assert!(expected, "{case}: {err:?}");
+                let _server = peer.await.unwrap();
+                assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+                assert!(!transport.has_unapplied_attention_settlement(), "{case}");
+                assert!(!transport.attention_outstanding(), "{case}");
+                assert!(!mux.is_dead(), "{case}");
+            }
         }
     }
 }
@@ -2736,58 +2755,62 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
 /// no later request goes out without it, and leaves the shared connection up.
 #[tokio::test(start_paused = true)]
 async fn a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_session() {
-    // ENVCHANGE 10 (transaction rolled back), then DONE(ATTN), without EOM.
-    let mut ack = vec![0xE3, 0x0B, 0, 0x0A, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
-    ack.extend_from_slice(&done_token(0x0020));
-    let ack = tabular_packet(&ack, false);
-    for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
-        let (mut transport, mut server) = create_smp_network_transport(512).await;
-        let mux = transport.smp_session_for_test().multiplexer();
-        transport
-            .send(&tabular_packet(b"request", true))
-            .await
-            .unwrap();
-        read_peer_frame(&mut server).await.unwrap();
-        {
-            let cancel = cancelled_handle();
-            let wait = async {
-                let context = ParserContext::None(());
-                if entry == "send_attention_with_timeout" {
-                    TdsTransport::send_attention_with_timeout(
-                        &mut transport,
-                        &context,
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .map(|_| ())
-                } else {
-                    transport
-                        .receive_token(&context, None, Some(&cancel))
+    for (kind, ack_token) in attention_acks() {
+        // ENVCHANGE 10 (transaction rolled back), then the acknowledgement,
+        // without EOM.
+        let mut ack = vec![0xE3, 0x0B, 0, 0x0A, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        ack.extend_from_slice(&ack_token);
+        let ack = tabular_packet(&ack, false);
+        for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
+            let case = format!("{kind}, {entry}");
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            transport
+                .send(&tabular_packet(b"request", true))
+                .await
+                .unwrap();
+            read_peer_frame(&mut server).await.unwrap();
+            {
+                let cancel = cancelled_handle();
+                let wait = async {
+                    let context = ParserContext::None(());
+                    if entry == "send_attention_with_timeout" {
+                        TdsTransport::send_attention_with_timeout(
+                            &mut transport,
+                            &context,
+                            Duration::from_secs(5),
+                        )
                         .await
                         .map(|_| ())
+                    } else {
+                        transport
+                            .receive_token(&context, None, Some(&cancel))
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                tokio::pin!(wait);
+                assert!(futures::poll!(&mut wait).is_pending(), "{case}");
+                let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+                let header = SmpHeader::data(0, ack.len(), 1, 4).unwrap();
+                write_smp_frame(&mut server, header, &ack).await;
+                for _ in 0..50 {
+                    tokio::task::yield_now().await;
+                    assert!(futures::poll!(&mut wait).is_pending(), "{case}");
                 }
-            };
-            tokio::pin!(wait);
-            assert!(futures::poll!(&mut wait).is_pending(), "{entry}");
-            let (_, attention) = read_peer_frame(&mut server).await.unwrap();
-            assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
-            let header = SmpHeader::data(0, ack.len(), 1, 4).unwrap();
-            write_smp_frame(&mut server, header, &ack).await;
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-                assert!(futures::poll!(&mut wait).is_pending(), "{entry}");
             }
-        }
-        let tail = tabular_packet(&[], true);
-        let header = SmpHeader::data(0, tail.len(), 2, 4).unwrap();
-        write_smp_frame(&mut server, header, &tail).await;
+            let tail = tabular_packet(&[], true);
+            let header = SmpHeader::data(0, tail.len(), 2, 4).unwrap();
+            write_smp_frame(&mut server, header, &tail).await;
 
-        let next = transport.send(&tabular_packet(b"next", true)).await;
-        assert!(
-            matches!(&next, Err(crate::error::Error::ConnectionClosed(_))),
-            "{entry}: {next:?}"
-        );
-        assert!(!mux.is_dead(), "{entry}");
+            let next = transport.send(&tabular_packet(b"next", true)).await;
+            assert!(
+                matches!(&next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: {next:?}"
+            );
+            assert!(!mux.is_dead(), "{case}");
+        }
     }
 }
 

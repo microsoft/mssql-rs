@@ -784,8 +784,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   ask whether the end is recorded before the tail is awaited; otherwise a missing or invalid tail
   retires the shared connection although the request has ended. Once it is recorded, ask what a
   wait dropped during the tail loses: what the token settled, held only by that future, must not
-  leave the session usable. Require missing-tail, invalid-tail and dropped-wait tests through
-  every entry that reads the token.
+  leave the session usable. Ask too whether every token the path accepts as terminal records the
+  end, or only those a parser also counts as ending an ordinary response. Require missing-tail,
+  invalid-tail and dropped-wait tests through every entry that reads the token, for every token
+  kind and status its acceptance check admits.
 - **A check made when a frame is queued is stale by the time the writer stamps it.** When a send
   checks shared state and queues the frame for another task to write, ask what can change before
   that task stamps it, including in a batch with the frame ahead or in bytes the stamping holder

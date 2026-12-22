@@ -293,14 +293,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
   last. Record that the request ended before draining the framing tail, so a tail that times out
   or fails ends only this session instead of leaving the request looking active, which retires
-  the shared connection. *Audit question:* on each path that sees a terminal token, can an await
-  or a failure come between seeing it and recording it, and can a drop there lose what the token
-  settled? Until the tail is read, only the waiting future may hold that, such as a rollback, so
-  a drop during the tail must end the session. *Required test shape:* send the token in a packet
-  without end of message, then a missing and an invalid tail, and drop the wait during the tail,
-  through every entry that reads it (a cancellation with a timeout, an interrupted read). Assert
-  the error or the refused next send, that the transport is dead and that the shared connection
-  stays up, and falsify by recording the fact after the drain and by arming no drop guard.
+  the shared connection. Record it wherever the token is accepted as terminal, for every token
+  the acceptance check admits: a parser that records the end for a narrower set (only the kinds
+  and statuses that end an ordinary response) leaves the others looking active. *Audit
+  question:* on each path that sees a terminal token, can an await or a failure come between
+  seeing it and recording it, can a drop there lose what the token settled, and does every token
+  the path accepts record the end, or only those another check also recognizes? Until the tail is
+  read, only the waiting future may hold what it settled, such as a rollback, so a drop during the
+  tail must end the session. *Required test shape:* send the token in a packet without end of
+  message, then a missing and an invalid tail, and drop the wait during the tail, through every
+  entry that reads it (a cancellation with a timeout, an interrupted read) and for every token
+  kind and status the acceptance check admits. Assert the error or the refused next send, that
+  the transport is dead and that the shared connection stays up, and falsify by recording the
+  fact after the drain, by arming no drop guard and by recording it only where the parser does.
 - Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
   (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
   data itself. Check again on every commit path, under the lock that orders inbound dispatch and
