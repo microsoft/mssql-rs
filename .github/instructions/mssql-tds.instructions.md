@@ -219,6 +219,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
+- Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading
+  to no context on `AccessError`. Hosts call drivers from exit handlers after the thread's
+  thread-locals are destroyed, where `LocalKey::with` panics. Test by calling the path from a
+  thread-local destructor.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
 - Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
   method of a pooled or reused struct — and recursively on every nested helper it delegates to —
