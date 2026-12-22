@@ -85,7 +85,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
-     restored on each. Cross the drop with each state the call can hold at that `.await`, such
+     restored on each. A failure after the token that ends a request was read, while its framing
+     tail is still pending, is an exit of its own: the request has ended even though the read
+     failed. Cross the drop with each state the call can hold at that `.await`, such
      as an open result set or a parked write, not only with calls that start a command.
      Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
      when post-`.await` logic reconciles a side effect the callee may have committed before

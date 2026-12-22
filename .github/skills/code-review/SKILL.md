@@ -562,7 +562,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   deadline` — including when contention on a blocking session/state lock crosses the deadline or
   cancel/abort/retire/death arrives after an entry check; require checking expiration, cancellation,
   and liveness both at entry and under the lock before mutating accounting or writing, plus
-  regressions pinning zero bytes written and unskipped sequence.
+  regressions pinning zero bytes written and unskipped sequence. A send wrapped in `timeout_at`
+  that is not given the deadline can still commit after it, because `timeout_at` polls its future
+  first: ask whether the deadline reaches the point where the send commits, or a late commit is
+  recorded as sent.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -776,6 +779,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   future-local validation state while transport flags still permit a retry to accept the remaining
   valid tail; require an RAII drop guard armed on first complete packet consumption plus a
   consume-packet/drop/re-enter test with disallowed prefixes and a partial-first-packet control.
+- **A terminal token recorded only after its framing tail leaves a failed tail looking like an
+  active request.** When a token that ends a request can arrive before its message's last packet,
+  ask whether the end is recorded before the tail is awaited; otherwise a missing or invalid tail
+  retires the shared connection although the request has ended. Require missing-tail and
+  invalid-tail tests through every entry that reads the token.
 - **Guards or cleanup steps added for a dark-launched mode can leak onto the existing live path,
   and shared-helper teardown changes can stale caller comments outside the diff.** When a PR adds
   a dark-launched backend or mode branch while claiming the existing path is unchanged, check

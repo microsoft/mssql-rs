@@ -149,8 +149,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
   sequence), and falsify each under-lock guard independently. A side-effecting call that takes no
   deadline is not bounded by wrapping it in `timeout_at`: the timeout polls its future first, so
-  an immediately ready write still lands after the deadline. Check the deadline before such a
-  call, and test it with a deadline already past at entry, asserting zero bytes written.
+  an immediately ready write still lands after the deadline. A check before the call misses a
+  wait inside it, such as for credit or a lock, that ends after the deadline, and a cancellation
+  loses to a send ready on the same poll (`run_until_cancelled` favors completion). Pass the
+  deadline into the call so it is checked again where it commits, or record a late commit as
+  sent and still report the timeout or cancellation. Test with a deadline already past at entry
+  and with one that passes during a wait ending on the poll that would commit, asserting zero
+  bytes written or the bytes recorded as sent, and falsify by passing no deadline or dropping
+  the record.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -277,6 +283,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   connection if a request may still run) instead of letting a retry accept a valid trailing packet
   without the discarded disallowed prefix; test consume-packet/drop/re-enter with disallowed
   prefixes plus a partial-first-packet control, and falsify by disarming the drop guard.
+- Record a terminal fact before awaiting what frames it. A token that ends a request, such as an
+  ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
+  last. Record that the request ended before draining the framing tail, so a tail that times out
+  or fails ends only this session instead of leaving the request looking active, which retires
+  the shared connection. *Audit question:* on each path that sees a terminal token, can an await
+  or a failure come between seeing it and recording it? *Required test shape:* send the token in
+  a packet without end of message, then a missing and an invalid tail, through every entry that
+  reads it (a cancellation with a timeout, an interrupted read). Assert the error, that the
+  transport is dead and that the shared connection stays up, and falsify by recording the fact
+  after the drain.
 - Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
   (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
   data itself. Check again on every commit path, under the lock that orders inbound dispatch and

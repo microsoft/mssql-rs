@@ -1862,9 +1862,11 @@ impl NetworkReader for NetworkTransport {
     }
 }
 
-#[async_trait]
-impl NetworkWriter for NetworkTransport {
-    async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
+impl NetworkTransport {
+    /// [`NetworkWriter::send`], with a deadline an `[MC-SMP]` send checks again as
+    /// it commits: credit granted after it sends nothing, which `timeout_at`
+    /// alone, polling its future first, would not prevent.
+    async fn send_until(&mut self, data: &[u8], deadline: Option<Instant>) -> TdsResult<()> {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
             if self.known_dead {
                 return Err(crate::error::Error::ConnectionClosed(
@@ -1973,11 +1975,18 @@ impl NetworkWriter for NetworkTransport {
                 };
                 let res = if message_start {
                     session
-                        .send_drained_data_with_hook(data, None, None, is_eom, inline, on_enqueued)
+                        .send_drained_data_with_hook(
+                            data,
+                            deadline,
+                            None,
+                            is_eom,
+                            inline,
+                            on_enqueued,
+                        )
                         .await
                 } else {
                     session
-                        .send_data_with_hook(data, None, None, is_eom, inline, on_enqueued)
+                        .send_data_with_hook(data, deadline, None, is_eom, inline, on_enqueued)
                         .await
                 };
                 match res {
@@ -1999,6 +2008,13 @@ impl NetworkWriter for NetworkTransport {
                 }
             }
         }
+    }
+}
+
+#[async_trait]
+impl NetworkWriter for NetworkTransport {
+    async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
+        self.send_until(data, None).await
     }
 
     fn packet_size(&self) -> u32 {
@@ -2794,14 +2810,8 @@ impl NetworkTransport {
                 self.smp_request.partial_next_id,
                 0x00,
             ];
-            // `timeout_at` polls its future first, so an expired deadline would
-            // not stop a send that completes at once.
-            if Instant::now() >= deadline {
-                return Err(Self::unparsed_timeout("sending the withdrawal packet"));
-            }
-            timeout_at(deadline, NetworkWriter::send(self, &terminator))
-                .await
-                .map_err(|_| Self::unparsed_timeout("sending the withdrawal packet"))??;
+            self.send_settling(&terminator, deadline, "sending the withdrawal packet")
+                .await?;
         }
         self.drain_unparsed(deadline, UnparsedEnd::Withdrawal).await
     }
@@ -2819,14 +2829,18 @@ impl NetworkTransport {
             false,
             ResetConnectionMode::None,
         )?;
-        if Instant::now() >= deadline {
-            return Err(Self::unparsed_timeout("sending the attention packet"));
-        }
-        timeout_at(deadline, NetworkWriter::send(self, &attention))
-            .await
-            .map_err(|_| Self::unparsed_timeout("sending the attention packet"))??;
+        self.send_settling(&attention, deadline, "sending the attention packet")
+            .await?;
         self.drain_unparsed(deadline, UnparsedEnd::AttentionAck)
             .await
+    }
+
+    /// Sends a settlement's packet by `deadline`, naming `what` timed out.
+    async fn send_settling(&mut self, data: &[u8], deadline: Instant, what: &str) -> TdsResult<()> {
+        match timeout_at(deadline, self.send_until(data, Some(deadline))).await {
+            Ok(Err(TimeoutError(_))) | Err(_) => Err(Self::unparsed_timeout(what)),
+            Ok(sent) => sent,
+        }
     }
 
     #[cold]
@@ -3685,15 +3699,15 @@ impl NetworkTransport {
         {
             Ok(Ok(settlement)) => {
                 if matches!(self.stream, Some(TransportIo::Smp(_))) {
-                    // On an `[MC-SMP]` session, the acknowledgement ends its
-                    // message, but packets may still frame it; left unread,
-                    // their end of message would be taken for the next
-                    // request's.
+                    // The acknowledgement ends the cancelled request, so a
+                    // framing tail that fails ends this session only. Packets
+                    // may still frame it; left unread, their end of message
+                    // would be taken for the next request's.
+                    self.note_attention_acknowledged();
                     if !self.tds_read_buffer.end_of_message {
                         self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
                             .await?;
                     }
-                    self.note_attention_acknowledged();
                     // Reject any trailing bytes in the current packet or any
                     // of the three SMP unframed inbound layers before
                     // publishing success so stale bytes cannot survive
