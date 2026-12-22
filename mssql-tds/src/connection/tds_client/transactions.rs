@@ -65,6 +65,7 @@ impl TdsClient {
     /// cannot wait past a caller-supplied deadline. Mirrors msodbcsql's
     /// `CheckOptions`, which passes `GetQueryTimeOut(lpstmt)` to
     /// `ExecTMRImmediate` (`sqlccmd.cpp:10572-10586`).
+    /// Names longer than 32 UTF-16 code units are rejected before starting a command.
     #[instrument(skip(self, options), level = "info")]
     pub async fn begin_transaction_with_options<'a>(
         &mut self,
@@ -101,7 +102,7 @@ impl TdsClient {
             ));
         }
         let params = TransactionManagementType::Save(name);
-        params.validate_name_lengths()?;
+        params.name_byte_lengths()?;
         self.begin_command();
         let transaction = TransactionManagementRequest::new(params, &self.execution_context);
         let mut packet_writer =
@@ -132,6 +133,7 @@ impl TdsClient {
 
     /// Commits with a request timeout and cancellation budget supplied through
     /// `options`. Transaction completion never reconnects onto a new session.
+    /// Both names must be at most 32 UTF-16 code units.
     pub async fn commit_transaction_with_options<'a>(
         &mut self,
         name: Option<String>,
@@ -160,6 +162,7 @@ impl TdsClient {
     /// after the rollback.
     /// Runs unbounded; use [`rollback_transaction_with_options`](Self::rollback_transaction_with_options)
     /// to supply a timeout or cancellation handle.
+    /// Use `None` for an unnamed full rollback; an explicit empty `name` is rejected.
     /// Both names must be at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn rollback_transaction(
@@ -173,6 +176,8 @@ impl TdsClient {
 
     /// Rolls back with a request timeout and cancellation budget supplied through
     /// `options`. Transaction completion never reconnects onto a new session.
+    /// Use `None` for an unnamed full rollback; an explicit empty `name` is rejected.
+    /// Both names must be at most 32 UTF-16 code units.
     pub async fn rollback_transaction_with_options<'a>(
         &mut self,
         name: Option<String>,
@@ -207,7 +212,7 @@ impl TdsClient {
                     .to_string(),
             ));
         }
-        transaction_params.validate_name_lengths()?;
+        transaction_params.name_byte_lengths()?;
         Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,

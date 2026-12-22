@@ -324,6 +324,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Empty input can collide with an omission sentinel.** Does that change which operation is
+  sent? Test explicit empty input and the omitted control, including the wire bytes. For names
+  assigned by a compound request, can the follow-up ignore the name? Verify it using a
+  name-sensitive operation and a wrong-name control.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary

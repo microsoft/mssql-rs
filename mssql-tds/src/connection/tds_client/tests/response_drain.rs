@@ -1545,6 +1545,10 @@ async fn rejected_transaction_names_leave_connection_usable() {
         client.save_transaction(String::new()).await,
         Err(UsageError(message)) if message.contains("non-empty")
     ));
+    assert!(matches!(
+        client.rollback_transaction(Some(String::new()), None).await,
+        Err(UsageError(message)) if message == "A named rollback requires a non-empty name."
+    ));
     assert!(sent.lock().unwrap().is_empty());
     assert_eq!(client.last_rows_affected, 7);
 

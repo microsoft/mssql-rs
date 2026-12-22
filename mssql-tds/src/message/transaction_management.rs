@@ -94,10 +94,23 @@ pub enum TransactionManagementType {
     Save(String) = 9,
 }
 
+pub(crate) struct TransactionNameByteLengths {
+    name: u8,
+    next_name: u8,
+}
+
 impl TransactionManagementType {
-    pub(crate) fn validate_name_lengths(&self) -> TdsResult<(u8, u8)> {
-        match self {
-            Self::Begin(params) => Ok((name_byte_length(params.name.as_deref())?, 0)),
+    pub(crate) fn name_byte_lengths(&self) -> TdsResult<TransactionNameByteLengths> {
+        let (name, next_name) = match self {
+            Self::Begin(params) => (params.name.as_deref(), None),
+            // A zero-length rollback name means full rollback (MS-TDS 2.2.6.9).
+            Self::Rollback {
+                name: Some(name), ..
+            } if name.is_empty() => {
+                return Err(UsageError(
+                    "A named rollback requires a non-empty name.".to_string(),
+                ));
+            }
             Self::Commit {
                 name,
                 create_txn_params,
@@ -105,22 +118,24 @@ impl TransactionManagementType {
             | Self::Rollback {
                 name,
                 create_txn_params,
-            } => Ok((
-                name_byte_length(name.as_deref())?,
-                name_byte_length(
-                    create_txn_params
-                        .as_ref()
-                        .and_then(|params| params.name.as_deref()),
-                )?,
-            )),
+            } => (
+                name.as_deref(),
+                create_txn_params
+                    .as_ref()
+                    .and_then(|params| params.name.as_deref()),
+            ),
             Self::Save(name) => {
                 if name.is_empty() {
                     return Err(UsageError("Savepoint name must be non-empty.".to_string()));
                 }
-                Ok((name_byte_length(Some(name))?, 0))
+                (Some(name.as_str()), None)
             }
-            Self::GetDtcAddress | Self::Propagate(_) | Self::Promote => Ok((0, 0)),
-        }
+            Self::GetDtcAddress | Self::Propagate(_) | Self::Promote => (None, None),
+        };
+        Ok(TransactionNameByteLengths {
+            name: name_byte_length(name)?,
+            next_name: name_byte_length(next_name)?,
+        })
     }
 }
 
@@ -196,7 +211,7 @@ impl Request for TransactionManagementRequest {
     where
         'b: 'a,
     {
-        let (name_length, new_name_length) = self.transaction_params.validate_name_lengths()?;
+        let lengths = self.transaction_params.name_byte_lengths()?;
         write_headers(&self.headers, packet_writer).await?;
         packet_writer
             .write_u16_async(u16::from(&self.transaction_params))
@@ -212,7 +227,7 @@ impl Request for TransactionManagementRequest {
                 packet_writer.write_string_unicode_async(payload).await?;
             }
             TransactionManagementType::Begin(payload) => {
-                payload.serialize(packet_writer, name_length).await?;
+                payload.serialize(packet_writer, lengths.name).await?;
             }
             TransactionManagementType::Promote => (),
             TransactionManagementType::Commit {
@@ -223,12 +238,12 @@ impl Request for TransactionManagementRequest {
                 name,
                 create_txn_params: new_transaction_metadata,
             } => {
-                write_name(packet_writer, name.as_deref(), name_length).await?;
+                write_name(packet_writer, name.as_deref(), lengths.name).await?;
                 match new_transaction_metadata {
                     Some(new_transaction_metadata) => {
                         packet_writer.write_byte_async(TM_BEGIN_NEW_XACT).await?;
                         new_transaction_metadata
-                            .serialize(packet_writer, new_name_length)
+                            .serialize(packet_writer, lengths.next_name)
                             .await?;
                     }
                     None => {
@@ -237,7 +252,7 @@ impl Request for TransactionManagementRequest {
                 }
             }
             TransactionManagementType::Save(payload) => {
-                write_name(packet_writer, Some(payload), name_length).await?;
+                write_name(packet_writer, Some(payload), lengths.name).await?;
             }
         }
         packet_writer.finalize().await?;
@@ -274,7 +289,6 @@ mod tests {
         })
     }
 
-    // MS-TDS 2.2.6.9: the B_VARBYTE names carry a byte count.
     #[test]
     fn transaction_names_use_utf16_byte_lengths() {
         use TransactionManagementType::{Begin, Commit, Rollback, Save};
@@ -337,6 +351,34 @@ mod tests {
             drop(writer);
             assert!(mock.data.is_empty());
         }
+    }
+
+    #[test]
+    fn rollback_distinguishes_empty_from_absent_name() {
+        assert_eq!(
+            request_body(TransactionManagementType::Rollback {
+                name: None,
+                create_txn_params: None,
+            }),
+            [8, 0, 0, 0]
+        );
+
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::TransactionManager, &mut mock, None, None);
+        let request = TransactionManagementRequest::new(
+            TransactionManagementType::Rollback {
+                name: Some(String::new()),
+                create_txn_params: begin_new(Some("new")),
+            },
+            &ExecutionContext::new(),
+        );
+        let err = block_on(request.serialize(&mut writer)).unwrap_err();
+        assert!(
+            matches!(err, UsageError(message) if message == "A named rollback requires a non-empty name.")
+        );
+        assert_eq!(writer.position(), 0);
+        drop(writer);
+        assert!(mock.data.is_empty());
     }
 
     #[test]

@@ -233,12 +233,13 @@ mod transactions {
     async fn test_req_commit_new_transaction_named() {
         let expected = [ExpectedQueryResultType::Update(0)];
         let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let original_name = "a".repeat(32);
+        let restarted_name = "commit\u{1f600}";
 
-        // Begin transaction with name "test03"
         connection
             .begin_transaction(
                 TransactionIsolationLevel::ReadCommitted,
-                Some("test03".to_string()),
+                Some(original_name.clone()),
             )
             .await
             .unwrap();
@@ -250,13 +251,12 @@ mod transactions {
         )
         .await;
 
-        // Commit transaction "test03" and start new transaction "test04"
         connection
             .commit_transaction(
-                Some("test03".to_string()),
+                Some(original_name),
                 Some(CreateTxnParams {
                     level: TransactionIsolationLevel::NoChange,
-                    name: Some("test04".to_string()),
+                    name: Some(restarted_name.into()),
                 }),
             )
             .await
@@ -270,11 +270,13 @@ mod transactions {
         )
         .await;
 
-        // Commit the new transaction "test04"
+        // Named rollback, unlike commit, checks the name against the server's transaction.
+        assert!(connection.has_active_transaction());
         connection
-            .commit_transaction(Some("test04".to_string()), None)
+            .rollback_transaction(Some(restarted_name.into()), None)
             .await
             .unwrap();
+        assert!(!connection.has_active_transaction());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -442,6 +444,7 @@ mod transactions {
     async fn test_req_rollback_new_transaction_named() {
         let expected = [ExpectedQueryResultType::Update(0)];
         let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let restarted_name = "rollback\u{1f600}";
 
         // Begin transaction with name "test08"
         connection
@@ -479,13 +482,12 @@ mod transactions {
         )
         .await;
 
-        // Rollback transaction "test09" and start new transaction "test10"
         connection
             .rollback_transaction(
                 Some("test09".to_string()),
                 Some(CreateTxnParams {
                     level: TransactionIsolationLevel::NoChange,
-                    name: Some("test10".to_string()),
+                    name: Some(restarted_name.into()),
                 }),
             )
             .await
@@ -499,11 +501,12 @@ mod transactions {
         )
         .await;
 
-        // Commit the new transaction "test10"
+        assert!(connection.has_active_transaction());
         connection
-            .commit_transaction(Some("test10".to_string()), None)
+            .rollback_transaction(Some(restarted_name.into()), None)
             .await
             .unwrap();
+        assert!(!connection.has_active_transaction());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -606,7 +609,6 @@ mod transactions {
         )
         .await;
 
-        // Rollback to the savepoint.
         connection
             .rollback_transaction(Some(savepoint), None)
             .await

@@ -57,25 +57,36 @@ Mirror each entry's one-line resolution into the index table above.
 are `B_VARBYTE` (one-byte length in bytes), but the section does not specify the
 encoding or identifier limit.
 
-**What really happens.** SqlClient writes UTF-16LE names with a byte count.
-SQL Server 2019 LocalDB (15.0.4382.1) accepted 32 UTF-16 code units for named
-begin and save requests, including 16 supplementary characters. At 33 units,
-named begin, save, and rollback returned error 103, including for 17 Unicode
-scalar values (16 supplementary characters followed by one BMP character).
-The reference SqlClient sends no name for commit.
+**What really happens.** Using `System.Data.SqlClient`, SQL Server 2019 LocalDB
+(15.0.4382.1) accepted 32 UTF-16 code units for named begin and save requests,
+including 16 supplementary characters. At 33 units, named begin, save, and
+rollback returned error 103, including for 17 Unicode scalar values (16
+supplementary characters followed by one BMP character). Separately, the
+`Microsoft.Data.SqlClient` request writer encodes the UTF-16LE byte count with
+an unchecked byte cast, which can wrap at 128 code units or more. Its commit
+request sends no name.
+
+The driver integration tests also verified supplementary-character restart
+names for both commit-and-begin and rollback-and-begin on LocalDB.
 
 **Resolution (what we do).** Encode names with their UTF-16 byte count.
-Apply the 32-unit limit to every name, including names supplied to commit and
-names for the new transaction in a combined commit/rollback-and-begin request.
-Reject invalid names before starting a command or writing a request.
+Reject names over 32 units before starting a command or writing a request
+instead of relying on server rejection. The same limit for a named commit or
+the new name in commit/rollback-and-begin is driver policy; the probes did not
+establish the upper bound for those server paths. Reject an explicit empty rollback name rather
+than encoding it as an unnamed full rollback.
 
 **Authoritative source.** Live LocalDB using `System.Data.SqlClient` named
 `BeginTransaction`, `Save`, and `Rollback` APIs;
-[`Microsoft.Data.SqlClient` `TdsParser.TdsExecuteTransactionManagerRequest`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs).
+[`Microsoft.Data.SqlClient` `TdsParser.TdsExecuteTransactionManagerRequest`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
+for request framing and [`SqlInternalTransaction.Rollback(string)`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/SqlInternalTransaction.cs)
+for empty-name rejection.
 
 **Pinned by.** `transaction_names_use_utf16_byte_lengths`,
-`transaction_name_utf16_limit`, `rejected_transaction_names_leave_connection_usable`,
-and `test_req_savepoint` in `mssql-tds`.
+`transaction_name_utf16_limit`, `rollback_distinguishes_empty_from_absent_name`,
+`rejected_transaction_names_leave_connection_usable`, `test_req_savepoint`,
+`test_req_commit_new_transaction_named`, and `test_req_rollback_new_transaction_named`
+in `mssql-tds`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
