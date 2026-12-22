@@ -4869,11 +4869,12 @@ mod tests {
         }
     }
 
-    /// Non-SMP `RpcRequest` dispatch must propagate `UnsupportedByMock` for a
-    /// spec-valid multi-RPC batch (`BatchFlag` / `NoExecFlag` followed by a
-    /// valid RPC) separately from `ProtocolError::Protocol` for a malformed tail.
+    /// Non-SMP `RpcRequest` dispatch distinguishes valid unsupported batches
+    /// and procedure options from malformed tails.
     #[tokio::test]
     async fn non_smp_rpc_separates_valid_multi_rpc_unsupported_from_malformed_tail() {
+        use crate::protocol::test_oracle::PREPARE_WITH_METADATA;
+
         let mut all_headers = Vec::new();
         all_headers.extend_from_slice(&22u32.to_le_bytes());
         all_headers.extend_from_slice(&18u32.to_le_bytes());
@@ -4893,6 +4894,12 @@ mod tests {
         .concat();
 
         for (case, body, expect_unsupported) in [
+            ("sp_prepare RETURN_METADATA", PREPARE_WITH_METADATA, true),
+            (
+                "truncated @options",
+                &PREPARE_WITH_METADATA[..PREPARE_WITH_METADATA.len() - 1],
+                false,
+            ),
             ("valid two-RPC batch", &valid_two_rpc, true),
             ("malformed tail after BatchFlag", &malformed_tail, false),
         ] {

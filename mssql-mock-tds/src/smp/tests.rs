@@ -4384,6 +4384,8 @@ async fn ignored_reset_request_does_not_count_reset_or_clear_prepared_plans() {
 /// rather than returning a lookup-miss `DONE` or recording an `rpc_calls` entry.
 #[tokio::test]
 async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
+    use crate::protocol::test_oracle::PREPARE_WITH_METADATA;
+
     let hdrs = tm_body(0, 0)[..22].to_vec();
     let overlong_name = {
         let mut body = hdrs.clone();
@@ -4392,7 +4394,11 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 13] = [
+    let cases = [
+        (
+            "truncated parameter after sp_prepare RETURN_METADATA",
+            [PREPARE_WITH_METADATA, &[0]].concat(),
+        ),
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4579,16 +4585,19 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert!(details.rpc_calls.is_empty(), "{case}");
     }
 
-    // Spec-valid unimplemented system RPCs (sp_cursorprepare ProcID 3, sp_prepexecrpc ProcID 14)
+    // Spec-valid unimplemented system RPCs and options
     // close with UnsupportedByMock and zero client protocol violations.
-    for (case, proc_id) in [
-        ("sp_cursorprepare (ProcID 3)", 3u16),
-        ("sp_prepexecrpc (ProcID 14)", 14u16),
+    for (case, body) in [
+        (
+            "sp_cursorprepare (ProcID 3)",
+            [&hdrs[..], &[0xff, 0xff, 3, 0, 0, 0]].concat(),
+        ),
+        (
+            "sp_prepexecrpc (ProcID 14)",
+            [&hdrs[..], &[0xff, 0xff, 14, 0, 0, 0]].concat(),
+        ),
+        ("sp_prepare RETURN_METADATA", PREPARE_WITH_METADATA.to_vec()),
     ] {
-        let mut body = hdrs.clone();
-        body.extend_from_slice(&[0xFF, 0xFF]);
-        body.extend_from_slice(&proc_id.to_le_bytes());
-        body.extend_from_slice(&[0, 0]);
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
         let pkt = tds_packet(0x03, 0x01, &body);

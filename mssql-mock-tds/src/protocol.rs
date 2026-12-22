@@ -1621,7 +1621,7 @@ pub fn build_procedure_done_response() -> BytesMut {
     build_procedure_prepare_response(None)
 }
 
-/// The answer to `sp_prepare` (MS-TDS 2.2.6.6, 2.2.7.18–2.2.7.19):
+/// The default `sp_prepare` response (MS-TDS 2.2.6.6, 2.2.7.18–2.2.7.19):
 /// `RETURNSTATUS 0`, `@handle` `RETURNVALUE` when `handle` is given, and
 /// `DONEPROC` with no result rows.
 pub fn build_procedure_prepare_response(handle: Option<i32>) -> BytesMut {
@@ -2511,6 +2511,17 @@ fn query_notifications_breaches(data: &[u8]) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod test_oracle {
     use super::{MAX_PACKET_SIZE, PACKET_HEADER_SIZE};
+
+    /// MS-TDS 2.2.6.6 RPC framing for `sp_prepare 'SELECT 1'` with `RETURN_METADATA`.
+    pub(crate) const PREPARE_WITH_METADATA: &[u8] = &[
+        22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // ALL_HEADERS
+        0xff, 0xff, 11, 0, 0, 0, // ProcID and OptionFlags
+        0, 1, 0x26, 4, 0, // output handle
+        0, 0, 0xe7, 2, 0, 9, 4, 0xd0, 0, 0x34, 0xff, 0xff, // NULL @params
+        0, 0, 0xe7, 16, 0, 9, 4, 0xd0, 0, 0x34, 16, 0, // @stmt
+        b'S', 0, b'E', 0, b'L', 0, b'E', 0, b'C', 0, b'T', 0, b' ', 0, b'1', 0, // SELECT 1
+        0, 0, 0x26, 4, 4, 1, 0, 0, 0, // @options
+    ];
 
     /// The payload of `wire`, one message framed as MS-TDS 2.2.3.1 requires:
     /// every packet within the [`MAX_PACKET_SIZE`] the mock grants, packet IDs

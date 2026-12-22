@@ -198,6 +198,7 @@ enum RpcTerminator {
 
 struct ParsedRpcParams<'a> {
     first_int: Option<i32>,
+    fourth_int: Option<i32>,
     first_by_ref: bool,
     statement: Option<String>,
     non_default_params: Vec<&'a [u8]>,
@@ -1535,6 +1536,7 @@ fn parse_rpc_parameters<'a>(
     statement_index: Option<usize>,
 ) -> Result<ParsedRpcParams<'a>, ProtocolError> {
     let mut first_int = None;
+    let mut fourth_int = None;
     let mut first_by_ref = false;
     let mut statement = None;
     let mut non_default_params = Vec::new();
@@ -1580,14 +1582,12 @@ fn parse_rpc_parameters<'a>(
                 }
                 if index == 0 {
                     first_by_ref = param.is_by_ref;
-                    if let RpcParamValue::Int32(handle) = param.value {
-                        first_int = Some(handle);
-                    }
                 }
-                if statement_index == Some(index)
-                    && let RpcParamValue::Text(stmt) = param.value
-                {
-                    statement = Some(stmt);
+                match (index, param.value) {
+                    (0, RpcParamValue::Int32(handle)) => first_int = Some(handle),
+                    (3, RpcParamValue::Int32(value)) => fourth_int = Some(value),
+                    (_, RpcParamValue::Text(stmt)) => statement = Some(stmt),
+                    _ => {}
                 }
                 rest = param.rest;
                 index += 1;
@@ -1601,6 +1601,7 @@ fn parse_rpc_parameters<'a>(
 
     Ok(ParsedRpcParams {
         first_int,
+        fourth_int,
         first_by_ref,
         statement,
         non_default_params,
@@ -1674,9 +1675,10 @@ impl PreparedPlans {
     /// Implemented MS-TDS 2.2.6.6 system procedures (`sp_executesql`,
     /// `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_unprepare`) work
     /// identically whether encoded by `ProcID` or by `ProcName` (optionally
-    /// `sys.`/`dbo.`-qualified and bracket-delimited). `sp_prepare` parses
-    /// `@stmt`, allocates a handle on match (without executing or returning
-    /// rows), and emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (when
+    /// `sys.`/`dbo.`-qualified and bracket-delimited). `sp_prepare` with
+    /// `@options = 1` (`RETURN_METADATA`) returns `UnsupportedByMock`.
+    /// Otherwise it parses `@stmt`, allocates a handle on match without
+    /// executing, and emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (when
     /// `fByRefValue` is set) + `DONEPROC`, or procedure error tokens without a
     /// handle when the registration carries a `terminal_error`. `sp_prepexec`
     /// allocates a handle and returns rows alongside `@handle`; `sp_execute`
@@ -1692,18 +1694,16 @@ impl PreparedPlans {
         registry: &QueryRegistry,
     ) -> Result<RpcAnswer, ProtocolError> {
         let target = parse_rpc_target(body)?;
-        let stmt_index = match &target {
-            RpcTarget::ProcId { proc_id, .. } => statement_param_index(*proc_id),
+        let proc_id = match &target {
+            RpcTarget::ProcId { proc_id, .. } => Some(*proc_id),
             RpcTarget::Named { .. } => None,
         };
+        let stmt_index = proc_id.and_then(statement_param_index);
         let parsed = parse_rpc_parameters(target.params(), stmt_index)?;
-        let call = match &target {
-            RpcTarget::ProcId { proc_id, .. } => Some(RpcProcCall {
-                proc_id: *proc_id,
-                first_int: parsed.first_int,
-            }),
-            RpcTarget::Named { .. } => None,
-        };
+        let call = proc_id.map(|proc_id| RpcProcCall {
+            proc_id,
+            first_int: parsed.first_int,
+        });
         if parsed.terminator == RpcTerminator::NoExecFlag {
             return Ok(RpcAnswer {
                 call,
@@ -1715,7 +1715,13 @@ impl PreparedPlans {
                 ),
             });
         }
-        let proc_id = call.map(|call| call.proc_id);
+        // Microsoft Learn, sp_prepare (Transact-SQL), "options": 0x0001 requests
+        // column descriptions. The same slot in sp_prepexec holds a user value.
+        if proc_id == Some(SP_PREPARE) && parsed.fourth_int == Some(1) {
+            return Err(ProtocolError::UnsupportedByMock(
+                "sp_prepare RETURN_METADATA is not supported by the mock".into(),
+            ));
+        }
         if let Some(id @ (SP_CURSOR..=SP_CURSORCLOSE | SP_PREPEXECRPC)) = proc_id {
             return Err(ProtocolError::UnsupportedByMock(format!(
                 "System RPC ProcID {id} is not supported by the mock"
@@ -1751,7 +1757,7 @@ impl PreparedPlans {
                 proc_id: SP_EXECUTE,
                 ..
             } => held.map(|handle| self.queries[&handle].clone()),
-            RpcTarget::ProcId { proc_id, .. } if statement_param_index(proc_id).is_some() => {
+            RpcTarget::ProcId { .. } if stmt_index.is_some() => {
                 parsed.statement.map(|stmt| stmt.to_uppercase())
             }
             RpcTarget::Named {
@@ -1780,10 +1786,7 @@ impl PreparedPlans {
         let data_classification = registry.data_classification(&query);
         let following = registry.following_result_sets(&query);
         let trailing_info = registry.trailing_info(&query);
-        // MS-TDS 2.2.6.6, 2.2.7.8, 2.2.7.19: sp_prepare compiles without
-        // executing (returning RETURNSTATUS + optional RETURNVALUE @handle +
-        // DONEPROC with no rows, or procedure error tokens without a handle on
-        // terminal_error); executing RPCs close with procedure completion tokens.
+        // Default sp_prepare returns a handle without rows (MS-TDS 2.2.7.19).
         if proc_id == Some(SP_PREPARE) {
             let response = if registered.terminal_error.is_none() {
                 self.last_handle += 1;
@@ -2447,6 +2450,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sp_prepare_return_metadata_is_unsupported_after_validation_without_allocating_a_handle() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT @p", rows("a", 1));
+        let mut plans = PreparedPlans::default();
+
+        // sp_prepexec's fourth argument is a user value. Keep its handle live.
+        let mut execute = null_int_param("", 0x01);
+        execute.extend_from_slice(&nvarchar_max_param("", Some("@p int")));
+        execute.extend_from_slice(&nvarchar_max_param("", Some("SELECT @p")));
+        execute.extend_from_slice(&int_param(1));
+        let answer = plans
+            .answer(&rpc_body(SP_PREPEXEC, &execute), &registry)
+            .unwrap();
+        assert_eq!(payload(&answer.response)[0], 0x81);
+
+        let params = stmt_params(SP_PREPARE, "SELECT 1");
+        let mut named = param_prefix("@options", 0);
+        named.extend_from_slice(&[0x38, 1, 0, 0, 0]); // INT4
+        for option in [int_param(1), named] {
+            let request = [&params[..], &option].concat();
+            for mut body in [
+                rpc_body(11, &request),
+                named_rpc_body("[sys].[sp_prepare]", &request),
+            ] {
+                assert!(matches!(
+                    plans.answer(&body, &registry),
+                    Err(ProtocolError::UnsupportedByMock(msg)) if msg.contains("RETURN_METADATA")
+                ));
+                body.push(0xFE); // MS-TDS 2.2.6.6: NoExecFlag suppresses the procedure.
+                let suppressed = plans.answer(&body, &registry).unwrap();
+                let error = payload(&suppressed.response);
+                assert_eq!(error[0], 0xAA);
+                assert_eq!(&error[3..7], &2812u32.to_le_bytes());
+                body.push(0xFF); // truncated NameLenProcID of the following RPC
+                assert!(matches!(
+                    plans.answer(&body, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ));
+            }
+        }
+
+        let mut unregistered = stmt_rpc_body(SP_PREPARE, "SELECT 99");
+        unregistered.extend_from_slice(&int_param(1));
+        assert!(matches!(
+            plans.answer(&unregistered, &registry),
+            Err(ProtocolError::UnsupportedByMock(_))
+        ));
+        let run = rpc_body(SP_EXECUTE, &[int_param(1), int_param(1)].concat());
+        assert_eq!(
+            payload(&plans.answer(&run, &registry).unwrap().response)[0],
+            0x81
+        );
+
+        let mut default = int_param(1);
+        default[1] = 0x02; // fDefaultValue discards the encoded 1.
+        for (option, handle) in [(int_param(0), 2i32), (default, 4)] {
+            let request = [&params[..], &option].concat();
+            for (body, expected) in [
+                (rpc_body(11, &request), handle),
+                (named_rpc_body("sp_prepare", &request), handle + 1),
+            ] {
+                let answer = plans.answer(&body, &registry).unwrap();
+                let tokens = payload(&answer.response);
+                // MS-TDS 2.2.7.18, 2.2.7.19, 2.2.7.8: status, @handle, DONEPROC.
+                assert_eq!(tokens.len(), 5 + 32 + 13);
+                assert_eq!(&tokens[..6], &[0x79, 0, 0, 0, 0, 0xAC]);
+                assert_eq!(&tokens[33..37], &expected.to_le_bytes());
+                assert_eq!(tokens[37], 0xFE);
+            }
+        }
+    }
+
     /// `sp_prepare` compiles without executing: it allocates a handle on the
     /// connection, emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (only when
     /// `fByRefValue` is set) + `DONEPROC` with NO rows, and round-trips through
@@ -2480,8 +2556,7 @@ mod tests {
             })
         );
         let p1 = payload(&prep1.response);
-        assert_ne!(p1[0], 0x81, "sp_prepare must not emit COLMETADATA/rows");
-        assert_eq!(p1[0], 0x79, "sp_prepare starts with RETURNSTATUS");
+        assert_eq!(p1[0], 0x79, "default sp_prepare starts with RETURNSTATUS");
         assert!(
             p1.windows(2).any(|w| w == [0xAC, 0x00]),
             "sp_prepare must emit RETURNVALUE @handle when fByRefValue is set"

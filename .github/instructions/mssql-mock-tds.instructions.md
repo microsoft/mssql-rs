@@ -27,8 +27,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a row-returning execution path that emits
   results SQL Server never sends: either model their real response contract (e.g., `sp_prepare`
   allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC`
-  without rows) or classify unimplemented spec-valid procedures as `UnsupportedByMock`. Whenever
-  the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
+  without rows) or classify unimplemented spec-valid calls as `UnsupportedByMock`. Can an optional
+  argument change the response without executing the statement? Check metadata, rows and handles
+  separately for omitted, defaulted, disabled and enabled options by both name and ID. Reject
+  unsupported options only after validating the full request and before allocating a handle.
+  When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
   parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
   `fDefaultValue` per `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`, and

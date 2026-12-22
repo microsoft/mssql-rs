@@ -99,6 +99,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        malformed inputs return a distinct parse error without mutating state rather than a
        lookup-miss response. Cross ignored padding bits with each meaningful flag and its
        dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
+       Does an optional argument change the response? Cross omitted, defaulted, disabled and
+       enabled values with sibling procedures that use the same slot for ordinary data.
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).
