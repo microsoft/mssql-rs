@@ -151,12 +151,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   deadline is not bounded by wrapping it in `timeout_at`: the timeout polls its future first, so
   an immediately ready write still lands after the deadline. A check before the call misses a
   wait inside it, such as for credit or a lock, that ends after the deadline, and a cancellation
-  loses to a send ready on the same poll (`run_until_cancelled` favors completion). Pass the
-  deadline into the call so it is checked again where it commits, or record a late commit as
-  sent and still report the timeout or cancellation. Test with a deadline already past at entry
-  and with one that passes during a wait ending on the poll that would commit, asserting zero
-  bytes written or the bytes recorded as sent, and falsify by passing no deadline or dropping
-  the record.
+  loses to a send ready on the same poll (`run_until_cancelled` favors completion). For a send
+  that commits whole or not at all, select the cancellation first (`biased`), so one that comes
+  with the credit before the next poll still wins; one that arrives during the poll that commits
+  loses, so the send returns `Ok` and the next read reports it. Pass the deadline into the call
+  so it is checked again where it commits, or record a late commit as sent and still report the
+  timeout, or the cancellation when it won after the commit. Attach a deadline to a frame a shared
+  writer holds only where missing it retires the connection anyway: the writer's stall watchdog
+  ends every session on it.
+  Test with a deadline already past at entry and with one that passes during a wait ending on the
+  poll that would commit, and with a cancellation delivered with the credit before one poll,
+  asserting zero bytes written or the bytes recorded as sent, and falsify by passing no deadline,
+  polling the send first or dropping the record.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -288,11 +294,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   last. Record that the request ended before draining the framing tail, so a tail that times out
   or fails ends only this session instead of leaving the request looking active, which retires
   the shared connection. *Audit question:* on each path that sees a terminal token, can an await
-  or a failure come between seeing it and recording it? *Required test shape:* send the token in
-  a packet without end of message, then a missing and an invalid tail, through every entry that
-  reads it (a cancellation with a timeout, an interrupted read). Assert the error, that the
-  transport is dead and that the shared connection stays up, and falsify by recording the fact
-  after the drain.
+  or a failure come between seeing it and recording it, and can a drop there lose what the token
+  settled? Until the tail is read, only the waiting future may hold that, such as a rollback, so
+  a drop during the tail must end the session. *Required test shape:* send the token in a packet
+  without end of message, then a missing and an invalid tail, and drop the wait during the tail,
+  through every entry that reads it (a cancellation with a timeout, an interrupted read). Assert
+  the error or the refused next send, that the transport is dead and that the shared connection
+  stays up, and falsify by recording the fact after the drain and by arming no drop guard.
 - Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
   (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
   data itself. Check again on every commit path, under the lock that orders inbound dispatch and
@@ -300,9 +308,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   commit on any path that commits a request start? *Required test shape:* queue stale data during
   the wait through each commit path (inline and queued), assert that only the transport dies, with
   no credit spent and nothing written, keep a credit-only control and a passing control for each
-  send exempt from the check, and falsify each commit-path check and each exemption. Bytes a
-  multiplexer has read but not yet dispatched cannot be told from bytes in flight, so document
-  such checks as exact for dispatched bytes only.
+  send exempt from the check, and falsify each commit-path check and each exemption. Check where
+  the frame is stamped, not where it is queued: a frame queued for another task to write takes
+  its place on the wire only when that task stamps it, possibly in a batch with the frame ahead.
+  The stamping holder of the stream also holds the bytes read but not yet dispatched, so check
+  those too; only bytes still in the socket at the stamp pass unseen, like bytes in flight (a
+  writer that stamps before it reads narrows the gap, it does not close it). Test on each
+  stamping path with stale data dispatched while the request waits behind a write in progress,
+  and with stale data left in the read buffer (a frame still arriving, or one a read's frame
+  budget left over). A sender that hears the refusal must undo exactly the facts it recorded,
+  including an obligation that predates the request, such as bulk data still owed. A refusal at
+  the stamp reaches only a sender still waiting, so also test a sender dropped once queued: its
+  settlement must be that of a start that went out.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

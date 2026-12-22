@@ -632,12 +632,16 @@ impl<'a> PacketWriter<'a> {
                 let handle = writer.cancel_handle.as_ref();
                 let send_data_fut = writer.network_writer.send(data_slice);
                 // Neither expiry nor cancellation waits for the packet: a committed
-                // frame goes out regardless, and an uncommitted one must not.
+                // frame goes out regardless, and an uncommitted one must not. A
+                // cancellation seen before the send is polled again wins, even if the
+                // credit it waited for came with it.
                 let sent = async {
                     match handle {
-                        Some(handle) => {
-                            handle.cancel_token.run_until_cancelled(send_data_fut).await
-                        }
+                        Some(handle) => tokio::select! {
+                            biased;
+                            () = handle.cancel_token.cancelled() => None,
+                            sent = send_data_fut => Some(sent),
+                        },
                         None => Some(send_data_fut.await),
                     }
                 };

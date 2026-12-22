@@ -561,10 +561,11 @@ pub(crate) enum InlineWrite {
 /// failure is left for it to publish; the sender waits for either through the
 /// task, which is woken for it.
 ///
-/// With `require_drained`, a session holding received payload bytes is not
-/// written, before any credit is reserved. Received frames are only dispatched
-/// by a holder of the stream, which this one is, so the check is exact up to
-/// the commit.
+/// With `require_drained`, a session holding received payload bytes, queued or
+/// still in the read buffer, is not written, before any credit is reserved.
+/// Only a holder of the stream, which this one is, reads or dispatches frames,
+/// so the check sees every byte read before the commit; bytes still in the
+/// socket pass unseen, like bytes in flight.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
@@ -606,7 +607,8 @@ pub(crate) fn write_inline(
             || shared.has_queued_cmds()
             || cancel.is_some_and(|c| c.cancel_token.is_cancelled())
             || deadline.is_some_and(|dl| Instant::now() >= dl)
-            || (require_drained && core.has_queued_recv_bytes())
+            || (require_drained
+                && (core.has_queued_recv_bytes() || holds_payload_for(&io.rx, entry.sid)))
         {
             return InlineWrite::NotNow;
         }
@@ -826,6 +828,25 @@ pub(crate) fn next_buffered_frame(rx: &BytesMut) -> TdsResult<BufferedFrame> {
         Some(missing) if missing > 0 => BufferedFrame::Incomplete { needed: missing },
         _ => BufferedFrame::Complete(header),
     })
+}
+
+/// Whether `rx` holds the header of a `DATA` frame with payload for session
+/// `sid`, read but not yet dispatched: payload the session will receive, even
+/// if the rest of the frame is still to come. An invalid header is left to
+/// the dispatcher, which fails the connection.
+pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
+    let mut rest = rx;
+    while let Some(raw) = rest.first_chunk::<SMP_HEADER_SIZE>() {
+        match SmpHeader::decode(raw) {
+            Ok(h) if h.sid == sid && h.flags == SmpFlags::Data && h.payload_len() > 0 => {
+                return true;
+            }
+            // A decoded header's length covers at least the header itself.
+            Ok(h) => rest = rest.get(h.length as usize..).unwrap_or_default(),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The bytes of an inbound frame's payload.
@@ -1393,6 +1414,37 @@ mod tests {
         assert!(taken.is_empty());
         assert_eq!(taken.as_ptr(), ptr);
         assert_eq!(taken.capacity(), cap);
+    }
+
+    /// A request start may not be sent over payload its session will receive,
+    /// even a frame still arriving: the walk skips control frames, empty `DATA`
+    /// and other sessions' frames, and stops at a header it cannot decode.
+    #[test]
+    fn holds_payload_for_finds_a_sessions_payload_behind_other_frames() {
+        let ack = encode_frame(SmpHeader::ack(1, 1, 4), &[]);
+        let empty = encode_frame(SmpHeader::data(1, 0, 2, 4).unwrap(), &[]);
+        let sibling = encode_frame(SmpHeader::data(2, 3, 1, 4).unwrap(), b"abc");
+        let own = encode_frame(SmpHeader::data(1, 3, 3, 4).unwrap(), b"abc");
+        let mut bad = own.clone();
+        bad[0] = 0x00;
+        for (case, rx, holds) in [
+            ("nothing", Vec::new(), false),
+            (
+                "controls and others",
+                [&ack[..], &empty, &sibling].concat(),
+                false,
+            ),
+            (
+                "behind them",
+                [&ack[..], &empty, &sibling, &own].concat(),
+                true,
+            ),
+            ("header only", own[..SMP_HEADER_SIZE].to_vec(), true),
+            ("partial header", own[..SMP_HEADER_SIZE - 1].to_vec(), false),
+            ("behind an invalid header", [&bad[..], &own].concat(), false),
+        ] {
+            assert_eq!(holds_payload_for(&rx, 1), holds, "{case}");
+        }
     }
 
     #[test]

@@ -1730,6 +1730,11 @@ impl SmpSettlement {
 enum UnparsedEnd {
     /// The end of a response whose final DONE was already read.
     FramingTail,
+    /// As [`Self::FramingTail`], after an ATTENTION's acknowledgement, which only
+    /// the waiting future holds until it is read: dropping this drain loses what
+    /// the acknowledgement settled, such as a rollback, so it ends the session
+    /// even before a packet is consumed.
+    AckTail,
     /// The answer to a withdrawn message (see [`answers_withdrawal`]).
     Withdrawal,
     /// The acknowledgement of an ATTENTION.
@@ -1914,7 +1919,8 @@ impl NetworkTransport {
                         != 0;
                 // The response cannot start before the EOM packet, so only it waits
                 // for the wire; a failed earlier write kills the transport, which this
-                // EOM send or the next read reports.
+                // EOM send or the next read reports. A request's first packet waits
+                // too, as the driver may still refuse it when it stamps it.
                 let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
                 let inline = is_eom
                     || self.smp_request.sent_packets < SMP_INLINE_PACKETS
@@ -1932,6 +1938,11 @@ impl NetworkTransport {
                 // would be read as its response (see `frame_previous_response`).
                 let message_start =
                     !self.smp_mid_message && packet_type != PacketType::Attention as u8;
+                let before = (
+                    self.smp_request,
+                    self.smp_mid_message,
+                    self.smp_response_owed,
+                );
                 let reset_dispatched = &mut self.reset_dispatched;
                 let committed = &mut self.smp_send_committed;
                 let mid_message = &mut self.smp_mid_message;
@@ -1979,7 +1990,7 @@ impl NetworkTransport {
                             data,
                             deadline,
                             None,
-                            is_eom,
+                            true,
                             inline,
                             on_enqueued,
                         )
@@ -1996,11 +2007,21 @@ impl NetworkTransport {
                     }
                     Err(err) => {
                         // Response data found queued as a request starts ends this
-                        // transport; other session errors leave it to the dead check.
-                        if session.is_dead()
-                            || (message_start
-                                && matches!(err, crate::error::Error::ProtocolError(_)))
-                        {
+                        // transport, before or as its packet is stamped, so nothing
+                        // reached the wire and the facts it recorded are undone: a
+                        // bulk load's data still owed retires the connection. Other
+                        // session errors leave it to the dead check.
+                        let refused =
+                            message_start && matches!(err, crate::error::Error::ProtocolError(_));
+                        if refused {
+                            self.smp_send_committed = false;
+                            (
+                                self.smp_request,
+                                self.smp_mid_message,
+                                self.smp_response_owed,
+                            ) = before;
+                        }
+                        if session.is_dead() || refused {
                             self.set_known_dead();
                         }
                         Err(err)
@@ -2385,7 +2406,8 @@ impl NetworkTransport {
     /// unframed payload bytes: `tds_read_buffer.pending_bytes`, the unconsumed
     /// tail of the current SMP `DATA` payload (`smp.pending`), or a separate
     /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`. Frames the
-    /// multiplexer has read but not yet dispatched to the session are not seen.
+    /// multiplexer has read but not yet dispatched to the session are not seen
+    /// here; the next request start is refused over them as it is stamped.
     fn has_unframed_smp_bytes(&self) -> bool {
         self.tds_read_buffer.pending_bytes > 0
             || matches!(
@@ -2732,10 +2754,12 @@ impl NetworkTransport {
     /// of message they carry would otherwise be taken for the new message's
     /// response. Also rejects stale unframed bytes left behind the previous
     /// response's EOM so the next request cannot consume them; the send checks
-    /// the session's receive queue again at commit, as more may be dispatched
-    /// while it waits for credit. Bytes the multiplexer has read but not yet
-    /// dispatched, like bytes still in flight, cannot be told from the next
-    /// response. An ATTENTION, which may cut into a response, is exempt.
+    /// the session's receive queue again as it reserves credit, and again with
+    /// the bytes read but not yet dispatched as its packet is stamped. Bytes still
+    /// in the socket then cannot be told from the next response, like bytes in
+    /// flight. A send dropped once queued does not hear a refusal at the stamp and
+    /// is settled as a request that went out.
+    /// An ATTENTION, which may cut into a response, is exempt.
     async fn frame_previous_response(&mut self, data: &[u8]) -> TdsResult<()> {
         if self.smp_mid_message || data.first() == Some(&(PacketType::Attention as u8)) {
             return Ok(());
@@ -2835,7 +2859,10 @@ impl NetworkTransport {
             .await
     }
 
-    /// Sends a settlement's packet by `deadline`, naming `what` timed out.
+    /// Sends a settlement's packet by `deadline`, naming `what` timed out. The
+    /// deadline also bounds the frame's write: settlement sends only while a
+    /// request may still be active, whose failed settlement retires the
+    /// connection anyway, as the stall watchdog would.
     async fn send_settling(&mut self, data: &[u8], deadline: Instant, what: &str) -> TdsResult<()> {
         match timeout_at(deadline, self.send_until(data, Some(deadline))).await {
             Ok(Err(TimeoutError(_))) | Err(_) => Err(Self::unparsed_timeout(what)),
@@ -2864,7 +2891,8 @@ impl NetworkTransport {
         /// Invalidates the transport if this drain future is dropped after
         /// consuming a complete packet into local validation state (`answer`,
         /// `message_len`, or `last`), so a retry cannot accept a later EOM
-        /// packet without the discarded prefix.
+        /// packet without the discarded prefix. It starts armed for
+        /// [`UnparsedEnd::AckTail`].
         struct DrainUnparsedGuard<'a> {
             transport: &'a mut NetworkTransport,
             consumed_packet: bool,
@@ -2888,7 +2916,7 @@ impl NetworkTransport {
         }
         let mut guard = DrainUnparsedGuard {
             transport: self,
-            consumed_packet: false,
+            consumed_packet: end == UnparsedEnd::AckTail,
             completed: false,
         };
         let mut last = [0u8; DONE_TOKEN_LEN];
@@ -2945,7 +2973,7 @@ impl NetworkTransport {
             .then(|| DoneStatus::from(u16::from_le_bytes([last[1], last[2]])));
             let settled = match end {
                 // Nothing may follow the final DONE.
-                UnparsedEnd::FramingTail => {
+                UnparsedEnd::FramingTail | UnparsedEnd::AckTail => {
                     if message_len != 0 {
                         return Err(crate::error::Error::ProtocolError(
                             "Response data followed a response's final DONE".to_string(),
@@ -3705,8 +3733,7 @@ impl NetworkTransport {
                     // would be taken for the next request's.
                     self.note_attention_acknowledged();
                     if !self.tds_read_buffer.end_of_message {
-                        self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
-                            .await?;
+                        self.drain_unparsed(deadline, UnparsedEnd::AckTail).await?;
                     }
                     // Reject any trailing bytes in the current packet or any
                     // of the three SMP unframed inbound layers before

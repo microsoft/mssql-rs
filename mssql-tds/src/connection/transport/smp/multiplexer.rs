@@ -521,10 +521,13 @@ impl SmpSession {
 
     /// As [`Self::send_data_with_hook`], for a frame that must not reach the
     /// wire while received payload bytes are queued on the session, such as the
-    /// first packet of a request, which would take them for its response. They
-    /// may arrive while it waits for credit, after its caller last checked, so
-    /// both commit paths check again under the session's lock and fail with
-    /// `Error::ProtocolError` before reserving credit.
+    /// first packet of a request, which would take them for its response. Both
+    /// paths check the session's queue again under its lock as they reserve
+    /// credit, and again with the bytes read but not yet dispatched as the frame
+    /// is stamped, inline or by the driver, failing with `Error::ProtocolError`.
+    /// Bytes still in the socket at the stamp pass unseen, like bytes in flight.
+    /// A sender that stops waiting once the frame is queued does not hear a
+    /// refusal at the stamp.
     pub(crate) fn send_drained_data_with_hook(
         &self,
         payload: &[u8],
@@ -786,6 +789,7 @@ impl SmpSession {
             deadline,
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
+            require_drained,
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();

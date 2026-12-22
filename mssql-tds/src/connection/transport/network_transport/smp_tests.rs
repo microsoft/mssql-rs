@@ -2731,6 +2731,66 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
     }
 }
 
+/// Until an acknowledgement's framing tail is read, only the waiting future holds
+/// what it settled, such as a rollback. A wait dropped there ends the session, so
+/// no later request goes out without it, and leaves the shared connection up.
+#[tokio::test(start_paused = true)]
+async fn a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_session() {
+    // ENVCHANGE 10 (transaction rolled back), then DONE(ATTN), without EOM.
+    let mut ack = vec![0xE3, 0x0B, 0, 0x0A, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+    ack.extend_from_slice(&done_token(0x0020));
+    let ack = tabular_packet(&ack, false);
+    for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        read_peer_frame(&mut server).await.unwrap();
+        {
+            let cancel = cancelled_handle();
+            let wait = async {
+                let context = ParserContext::None(());
+                if entry == "send_attention_with_timeout" {
+                    TdsTransport::send_attention_with_timeout(
+                        &mut transport,
+                        &context,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    transport
+                        .receive_token(&context, None, Some(&cancel))
+                        .await
+                        .map(|_| ())
+                }
+            };
+            tokio::pin!(wait);
+            assert!(futures::poll!(&mut wait).is_pending(), "{entry}");
+            let (_, attention) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!(attention, crate::test_packet_support::ATTENTION_PACKET);
+            let header = SmpHeader::data(0, ack.len(), 1, 4).unwrap();
+            write_smp_frame(&mut server, header, &ack).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                assert!(futures::poll!(&mut wait).is_pending(), "{entry}");
+            }
+        }
+        let tail = tabular_packet(&[], true);
+        let header = SmpHeader::data(0, tail.len(), 2, 4).unwrap();
+        write_smp_frame(&mut server, header, &tail).await;
+
+        let next = transport.send(&tabular_packet(b"next", true)).await;
+        assert!(
+            matches!(&next, Err(crate::error::Error::ConnectionClosed(_))),
+            "{entry}: {next:?}"
+        );
+        assert!(!mux.is_dead(), "{entry}");
+    }
+}
+
 /// `consume_buffered_token(..., ends_response)` marks `response_done` only
 /// when `ends_response == true`, turning an unended SMP response from
 /// `Attention` into `Tail`.
@@ -4667,13 +4727,15 @@ async fn a_request_start_is_refused_over_response_data_queued_while_it_waits_for
     }
 }
 
-/// A request waiting for credit can still be sent when its cancellation, or a
-/// deadline whose timer has not fired, comes with the credit before its next
-/// poll: the send wins that race, as a socket write does. Whatever is sent is
-/// recorded, so the request's response stays owed and the session is settled by
-/// what reached the wire; a timer that has fired sends nothing.
+/// A request waiting for credit is not sent when its cancellation comes with
+/// the credit before its next poll, nor once its deadline's timer has fired. A
+/// deadline that has passed before its timer, which tokio rounds up to the next
+/// millisecond, fires loses that race, as a socket write does: the request is
+/// sent and reported as timed out. Whatever is sent is recorded, so the
+/// request's response stays owed and the session is settled by what reached
+/// the wire.
 #[tokio::test(start_paused = true)]
-async fn a_request_send_racing_its_cancellation_or_deadline_is_recorded_as_sent() {
+async fn a_request_send_racing_its_cancellation_or_deadline_records_what_it_sends() {
     for case in ["cancel", "deadline unfired", "deadline fired"] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
@@ -4742,10 +4804,13 @@ async fn a_request_send_racing_its_cancellation_or_deadline_is_recorded_as_sent(
             }
         };
         match case {
-            "cancel" => assert!(result.is_ok(), "{case}: {result:?}"),
+            "cancel" => assert!(
+                matches!(result, Err(OperationCancelledError(_))),
+                "{case}: {result:?}"
+            ),
             _ => assert!(matches!(result, Err(TimeoutError(_))), "{case}: {result:?}"),
         }
-        let sent = case != "deadline fired";
+        let sent = case == "deadline unfired";
         let written = timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await;
         match &written {
             Ok(Some((_, packet))) => {
@@ -5241,4 +5306,361 @@ async fn write_smp_frame_if_open(
     header.encode(&mut raw);
     peer.write_all(&raw).await?;
     peer.write_all(payload).await
+}
+
+/// A request start queued behind another session's frame is checked again when
+/// the driver stamps it, as response data dispatched while it waited would be
+/// read as its response. Only the transport dies, with nothing of the request
+/// written, the facts it recorded undone, the send credit returned and the
+/// connection kept for other sessions, unless the server still awaits a bulk
+/// load's data, which retires it.
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_its_stamp() {
+    for (case, eom) in [
+        ("single packet", true),
+        ("first of several", false),
+        ("bulk load preamble", true),
+        ("bulk load data", true),
+    ] {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+        // Larger than the pipe, so the driver holds the stream writing it.
+        let busy = vec![0xAB; 16 * SMP_HEADER_SIZE];
+        sibling
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        transport.smp_request.pending_bulk_load_preamble = case == "bulk load preamble";
+        transport.smp_request.awaiting_bulk_load = case == "bulk load data";
+        // Stamped and being written, so the request waits behind it in the queue.
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let mut request = tabular_packet(b"request", eom);
+        if case == "bulk load data" {
+            request[0] = PacketType::BulkLoad as u8;
+        }
+        let (sent, written) = {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let first = futures::poll!(&mut send);
+            let stale = tabular_packet(b"stale", true);
+            let header = SmpHeader::data(sid, stale.len(), 1, INITIAL_SMP_WINDOW).unwrap();
+            write_smp_frame(&mut server, header, &stale).await;
+            timeout(Duration::from_secs(5), async {
+                while session.recv_queue_len() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dispatched while the request waits in the queue");
+            let drain = async {
+                let mut frame = vec![0u8; busy.len()];
+                server.read_exact(&mut frame).await.unwrap();
+                let mut written = Vec::new();
+                while let Ok(Some((header, payload))) =
+                    timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+                {
+                    if header.sid == sid && !payload.is_empty() {
+                        written.push(payload);
+                    }
+                }
+                written
+            };
+            match first {
+                std::task::Poll::Ready(sent) => (sent, drain.await),
+                std::task::Poll::Pending => tokio::join!(send, drain),
+            }
+        };
+        assert!(
+            matches!(sent, Err(crate::error::Error::ProtocolError(_))),
+            "{case}: {sent:?}"
+        );
+        assert!(written.is_empty(), "{case}: wrote {written:?}");
+        assert!(
+            !NetworkWriter::take_last_send_committed(&mut transport),
+            "{case}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        if !eom {
+            let rest = transport.send(&tabular_packet(b"rest", true)).await;
+            assert!(
+                matches!(rest, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the rest of the message is refused too: {rest:?}"
+            );
+        }
+        assert!(
+            !transport.smp_mid_message && !transport.smp_response_owed,
+            "{case}"
+        );
+        assert_eq!(
+            (
+                transport.smp_request.pending_bulk_load_preamble,
+                transport.smp_request.awaiting_bulk_load
+            ),
+            (case == "bulk load preamble", case == "bulk load data"),
+            "{case}: as before the request"
+        );
+        if case == "bulk load data" {
+            assert!(mux.is_dead(), "{case}: the server still awaits the data");
+            continue;
+        }
+        assert!(!mux.is_dead(), "{case}: siblings keep the connection");
+        let spare = (0..=INITIAL_SMP_WINDOW)
+            .take_while(|_| {
+                session
+                    .send_data_with_hook(b"x", None, None, false, false, || {})
+                    .now_or_never()
+                    .is_some_and(|sent| sent.is_ok())
+            })
+            .count();
+        assert_eq!(
+            spare, INITIAL_SMP_WINDOW as usize,
+            "{case}: credit returned"
+        );
+        let next = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.sid == sid && header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(next, b"x", "{case}: nothing of the request written");
+    }
+}
+
+/// Response data read from the connection but not yet dispatched to the
+/// session, a frame still arriving or one a streamed response's catch-up read
+/// left over when its frame budget ran out, is response data too: a request
+/// start is refused over it, whether written inline or stamped by the driver
+/// from the queue, alone or behind another session's frame. Only the transport dies, with nothing of the request written
+/// and no credit spent. `ACK`s, an empty `DATA` and another session's data left
+/// the same way refuse nothing.
+#[tokio::test(start_paused = true)]
+async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched() {
+    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        header.encode(&mut raw);
+        [&raw[..], payload].concat()
+    }
+    async fn next_data(server: &mut DuplexStream) -> Vec<u8> {
+        loop {
+            let (header, payload) = read_peer_frame(server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                return payload;
+            }
+        }
+    }
+    let last = STREAMED_RESPONSE_PACKETS + 1;
+    let stale = tabular_packet(b"stale", true);
+    let stale_frame = encode_frame(
+        SmpHeader::data(0, stale.len(), last + 1, 4).unwrap(),
+        &stale,
+    );
+    let budget_fill = encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1);
+    for (left, path) in [
+        ("arriving", "inline"),
+        ("arriving", "queued"),
+        ("left over", "inline"),
+        ("left over", "queued"),
+        ("left over", "batched"),
+        ("empty", "inline"),
+        ("sibling's", "inline"),
+    ] {
+        let case = format!("{left} via {path}");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let sibling = mux.open_session().unwrap();
+        read_peer_frame(&mut server).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        let eom = tabular_packet(&done_token(0x0000), true);
+        let mut wire = encode_frame(SmpHeader::data(0, eom.len(), last, 4).unwrap(), &eom);
+        let unread = match left {
+            "arriving" => stale_frame[..SMP_HEADER_SIZE + 2].to_vec(),
+            "left over" => stale_frame.clone(),
+            "empty" => encode_frame(SmpHeader::data(0, 0, last + 1, 4).unwrap(), &[]),
+            _ => encode_frame(SmpHeader::data(1, stale.len(), 1, 4).unwrap(), &stale)
+                [..SMP_HEADER_SIZE + 2]
+                .to_vec(),
+        };
+        if left == "left over" || left == "empty" {
+            wire.extend_from_slice(&budget_fill);
+        }
+        wire.extend_from_slice(&unread);
+        server.write_all(&wire).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+        assert!(transport.is_smp_clean(), "{case}");
+        let cell = mux.read_cell().expect("the stream");
+        assert_eq!(cell.try_lock_io().unwrap().rx()[..], unread[..], "{case}");
+        assert!(!session.has_queued_recv_bytes(), "{case}: not dispatched");
+
+        let request = tabular_packet(b"request", true);
+        let (paths, sent) = {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            if path != "inline" {
+                let _held = cell.try_lock_io().expect("nothing else holds the stream");
+                if path == "batched" {
+                    let queued = sibling
+                        .send_data_with_hook(b"sib", None, None, false, false, || {})
+                        .now_or_never();
+                    assert!(queued.is_some_and(|sent| sent.is_ok()), "{case}");
+                }
+                assert!(send.as_mut().now_or_never().is_none(), "{case}: waits");
+            }
+            let paths = mux.data_frame_paths();
+            let sent = timeout(Duration::from_secs(5), send).await;
+            (paths, sent.expect(&case))
+        };
+        if path != "inline" {
+            let queued = if path == "batched" { 2 } else { 1 };
+            assert_eq!(
+                paths,
+                (0, queued),
+                "{case}: queued while the stream was held"
+            );
+        }
+        if left == "empty" || left == "sibling's" {
+            sent.unwrap();
+            assert_eq!(next_data(&mut server).await, request, "{case}");
+            assert!(!TdsTransport::connection_known_dead(&transport), "{case}");
+            continue;
+        }
+        assert!(
+            matches!(sent, Err(crate::error::Error::ProtocolError(_))),
+            "{case}: {sent:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        assert!(!mux.is_dead(), "{case}: siblings keep the connection");
+        let spare = (0..=INITIAL_SMP_WINDOW)
+            .take_while(|_| {
+                session
+                    .send_data_with_hook(b"x", None, None, false, false, || {})
+                    .now_or_never()
+                    .is_some_and(|sent| sent.is_ok())
+            })
+            .count();
+        assert_eq!(
+            spare, INITIAL_SMP_WINDOW as usize,
+            "{case}: the refused packet spent no credit"
+        );
+        assert_eq!(
+            next_data(&mut server).await,
+            b"x",
+            "{case}: nothing written"
+        );
+    }
+}
+
+/// A request start whose send is dropped once queued was recorded as sent, so
+/// when the driver refuses it at its stamp nobody hears of it: the session gets
+/// the settlement of a start that was written. A single packet's ATTENTION, the
+/// first packet written, drains the response data the start was refused over;
+/// a partly sent message over unread response data cannot be withdrawn, so the
+/// connection retires, as it would had the start gone out.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written() {
+    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        header.encode(&mut raw);
+        [&raw[..], payload].concat()
+    }
+    for (case, eom) in [("single packet", true), ("first of several", false)] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        let last = STREAMED_RESPONSE_PACKETS + 1;
+        let end = tabular_packet(&done_token(0x0000), true);
+        let stale = tabular_packet(&done_token(0x0000), true);
+        let wire = [
+            encode_frame(SmpHeader::data(0, end.len(), last, 4).unwrap(), &end),
+            encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1),
+            encode_frame(
+                SmpHeader::data(0, stale.len(), last + 1, 4).unwrap(),
+                &stale,
+            ),
+        ]
+        .concat();
+        server.write_all(&wire).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+        let cell = mux.read_cell().expect("the stream");
+        let request = tabular_packet(b"request", eom);
+        {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let _held = cell.try_lock_io().expect("nothing else holds the stream");
+            assert!(send.as_mut().now_or_never().is_none(), "{case}: queued");
+        }
+        assert_eq!(mux.data_frame_paths(), (0, 1), "{case}");
+        timeout(Duration::from_secs(5), async {
+            while !session.has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver stamps, then dispatches");
+        assert_eq!(
+            (transport.smp_response_owed(), transport.smp_mid_message),
+            (eom, !eom),
+            "{case}: recorded as sent"
+        );
+        assert!(!TdsTransport::connection_known_dead(&transport), "{case}");
+
+        let settle = settle_in_background(transport).await;
+        if !eom {
+            let (_, result) = settle.await.unwrap();
+            assert!(result.is_err(), "{case}");
+            assert!(mux.is_dead(), "{case}: retired");
+            while let Ok(Some((header, payload))) =
+                timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+            {
+                assert!(
+                    header.flags != SmpFlags::Data || payload.is_empty(),
+                    "{case}: wrote {payload:?}"
+                );
+            }
+            continue;
+        }
+        let written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(written, crate::test_packet_support::ATTENTION_PACKET);
+        let ack = tabular_packet(&done_token(0x0020), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, ack.len(), last + 2, 4).unwrap(),
+            &ack,
+        )
+        .await;
+        let (transport, result) = settle.await.unwrap();
+        result.unwrap();
+        assert!(transport.is_smp_clean());
+        assert!(!mux.is_dead());
+    }
 }

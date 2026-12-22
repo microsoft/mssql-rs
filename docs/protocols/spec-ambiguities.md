@@ -287,7 +287,9 @@ still be active:
 cannot be settled — an `ATTENTION` is already outstanding, the transport failed, settlement fails
 or times out, or the transport is dropped/closed/aborted while active —
 `retire_if_request_may_be_active` retires the physical connection (`SmpSession::retire_connection`)
-without emitting a session `FIN`, marking the multiplexer retired even if it already failed.
+without emitting a session `FIN`, marking the multiplexer retired even if it already failed. It
+does so only while one of the four facts still holds; otherwise only the session ends, as when a
+response's or an `ATTENTION` acknowledgement's framing tail fails or its wait is dropped.
 Graceful multiplexer shutdown (`SmpMultiplexer::shutdown(true)`) is the one exception: it `FIN`s
 every session once the whole connection is closed for good, when no later request can meet the kill
 state.
@@ -311,7 +313,9 @@ state.
 `a_smp_session_holding_part_of_a_message_is_withdrawn`,
 `a_smp_session_awaiting_bulk_data_is_settled_with_attention`,
 `an_unacknowledged_smp_attention_leaves_its_session_unsettleable`,
-`reentering_cancellation_after_dropped_attention_rejects_and_retires`);
+`reentering_cancellation_after_dropped_attention_rejects_and_retires`,
+`an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connection`,
+`a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_session`);
 `mssql-tds/src/connection/transport/smp/multiplexer/tests.rs` +
 `a_requested_retirement_is_the_failure_reported`.
 
