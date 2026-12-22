@@ -878,8 +878,9 @@ implicit BEGIN, recovery and the statement; at that deadline it cancels through 
 TDS cancel handle, which stops recovery or settles the request with ATTENTION. Work that completes
 in a poll that crosses the deadline is also reported as a timeout. A client left known
 dead, or whose recovery failed or was refused, retires the logical connection, which close then
-discards. A credential binding or expiry check that fails raises `OperationalError` whether the
-scope is refused at activation or fails at completion. Operations without an active scope, such as fetch, transaction completion, finalizers
+discards. A credential binding check that fails raises `OperationalError` whether the scope is
+refused at activation or fails at completion. A recovery login whose token expires within the
+reuse margin is not an error: the completed result is delivered and the session is not reused. Operations without an active scope, such as fetch, transaction completion, finalizers
 and disabled-at-admission direct opens, never acquire a token: their recovery fails closed.
 
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current
