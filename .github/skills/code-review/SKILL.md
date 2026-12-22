@@ -783,11 +783,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   future-local validation state while transport flags still permit a retry to accept the remaining
   valid tail; require an RAII drop guard armed on first complete packet consumption plus a
   consume-packet/drop/re-enter test with disallowed prefixes and a partial-first-packet control.
-  Whenever an unparsed settlement path rejects a complete or oversized reply that can carry
-  unreconciled connection-wide state changes (such as transaction rollback `ENVCHANGE` or
-  `SESSIONSTATE` tokens on a withdrawal), ask whether clearing response-owed on EOM prevents
-  shared-connection retirement; require sibling-failure tests covering those wire shapes,
-  EOM-packet bound crossings, and replies bundled with peer `FIN`.
+  Whenever an unparsed settlement path rejects or aborts an unvalidated withdrawal reply that can
+  carry unreconciled connection-wide state changes (such as transaction rollback `ENVCHANGE` or
+  `SESSIONSTATE` tokens), ask whether clearing response-owed on EOM or peer `FIN` moving the
+  session out of `Established` bypasses shared-connection retirement in either error returns or the
+  RAII drain guard; require sibling-failure tests covering those wire shapes, EOM-packet bound
+  crossings, replies bundled with peer `FIN`, consumed non-EOM prefixes followed by peer `FIN`
+  (read error and dropped guard), and truncated first packets followed by peer `FIN`.
 - **A terminal token recorded only after its framing tail leaves a failed tail looking like an
   active request.** When a token that ends a request can arrive before its message's last packet,
   ask whether the end is recorded before the tail is awaited; otherwise a missing or invalid tail

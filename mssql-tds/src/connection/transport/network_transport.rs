@@ -2918,19 +2918,44 @@ impl NetworkTransport {
     /// ATTENTION was sent, which no earlier ATTENTION preceded, so it is never
     /// partly read.
     async fn drain_unparsed(&mut self, deadline: Instant, end: UnparsedEnd) -> TdsResult<()> {
-        /// Invalidates the transport if this drain future is dropped after
-        /// consuming a complete packet into local validation state (`answer`,
-        /// `message_len`, or `last`), so a retry cannot accept a later EOM
-        /// packet without the discarded prefix. It starts armed for
-        /// [`UnparsedEnd::AckTail`].
+        /// Invalidates the transport if this drain future exits or is dropped
+        /// after consuming a complete packet into local validation state
+        /// (`answer`, `message_len`, or `last`), so a retry cannot accept a
+        /// later EOM packet without the discarded prefix. Starts armed for
+        /// [`UnparsedEnd::AckTail`]. For [`UnparsedEnd::Withdrawal`], also
+        /// retires the shared connection regardless of peer-`FIN` state:
+        /// SQL Server can emit connection-wide state changes (e.g., `ENVCHANGE
+        /// 10` rollback and `SESSIONSTATE`, with or without `ERROR 4002`; see
+        /// `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`), and
+        /// discarding unvalidated withdrawal bytes without retiring would let
+        /// sibling sessions reuse invalidated state (e.g., Msg 3971).
         struct DrainUnparsedGuard<'a> {
             transport: &'a mut NetworkTransport,
             consumed_packet: bool,
+            retire_on_incomplete: bool,
             completed: bool,
         }
         impl Drop for DrainUnparsedGuard<'_> {
             fn drop(&mut self) {
-                if self.consumed_packet && !self.completed {
+                if self.completed {
+                    return;
+                }
+                let peer_closed = self
+                    .transport
+                    .smp_session()
+                    .is_some_and(|session| session.state() != SmpSessionState::Established);
+                if self.retire_on_incomplete
+                    && (self.consumed_packet || peer_closed)
+                    && let Some(session) = self.transport.smp_session()
+                {
+                    warn!(
+                        sid = session.sid(),
+                        "Retiring the MARS connection: an unparsed withdrawal ended \
+                         before a plain DONE_ERROR was validated"
+                    );
+                    session.retire_connection();
+                    self.transport.set_known_dead();
+                } else if self.consumed_packet {
                     self.transport.set_known_dead();
                 }
             }
@@ -2947,6 +2972,7 @@ impl NetworkTransport {
         let mut guard = DrainUnparsedGuard {
             transport: self,
             consumed_packet: end == UnparsedEnd::AckTail,
+            retire_on_incomplete: end == UnparsedEnd::Withdrawal,
             completed: false,
         };
         let mut last = [0u8; DONE_TOKEN_LEN];
@@ -2974,14 +3000,6 @@ impl NetworkTransport {
             message_len += payload.len();
             if end == UnparsedEnd::Withdrawal {
                 if message_len > MAX_WITHDRAWAL_ANSWER {
-                    if let Some(session) = guard.transport.smp_session() {
-                        warn!(
-                            sid = session.sid(),
-                            "Retiring the MARS connection: a withdrawn request's answer \
-                             exceeded the plain DONE_ERROR bound"
-                        );
-                        session.retire_connection();
-                    }
                     return Err(crate::error::Error::ProtocolError(
                         "A withdrawn MARS request was answered with more than a DONE_ERROR"
                             .to_string(),
@@ -3021,23 +3039,6 @@ impl NetworkTransport {
                 }
                 UnparsedEnd::Withdrawal => {
                     if !answers_withdrawal(&answer) {
-                        // SQL Server can answer a withdrawn request with
-                        // connection-wide state changes (e.g., ENVCHANGE 10
-                        // transaction rollback and SESSIONSTATE, with or
-                        // without ERROR 4002; see
-                        // docs/protocols/spec-ambiguities.md, MS-TDS 2.2.1.7).
-                        // Because `drain_unparsed` discards tokens without
-                        // reconciling shared connection state, retire the
-                        // shared connection so siblings cannot reuse
-                        // invalidated state (e.g., Msg 3971).
-                        if let Some(session) = guard.transport.smp_session() {
-                            warn!(
-                                sid = session.sid(),
-                                "Retiring the MARS connection: a withdrawn request was not \
-                                 answered with a plain DONE_ERROR"
-                            );
-                            session.retire_connection();
-                        }
                         return Err(crate::error::Error::ProtocolError(
                             "A withdrawn MARS request was not answered with a DONE_ERROR"
                                 .to_string(),

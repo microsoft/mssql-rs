@@ -282,16 +282,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   also assert whether the shared connection was retired: whenever the request may still run, or
   when an unparsed withdrawal rejects an answer that may carry unreconciled connection-wide state
   tokens (such as `ENVCHANGE` rollback, `SESSIONSTATE`, `ERROR`, or an oversized answer crossing
-  its bound before or on the EOM packet — even if peer `FIN` accompanied the reply). Never `||` a
+  its bound before or on the EOM packet — even if peer `FIN` accompanied the reply, or ended/dropped
+  the drain after a non-EOM rollback prefix or truncated first packet). Never `||` a catch-all
   state check (such as `Close`) into a specific `ProtocolError` branch where it can mislabel a
   clean transport close or peer EOF as a server protocol violation; test peer EOF immediately after
   acknowledgement to confirm it does not fabricate a `ProtocolError`. When an async drain
   accumulates multi-packet validation state in future-local variables (`answer`, byte counts, or
   rolling trailers) across `.await`s, arm an RAII drop guard as soon as a complete packet is
-  consumed so dropping the future mid-drain invalidates the transport (retiring the connection if a
-  request may still run) instead of letting a retry accept a valid trailing packet without the
-  discarded disallowed prefix; test consume-packet/drop/re-enter with disallowed prefixes plus a
-  partial-first-packet control, and falsify by disarming the drop guard.
+  consumed so dropping or failing the future mid-drain invalidates the transport (and retires the
+  shared connection directly for unvalidated withdrawals, even when peer `FIN` already moved the
+  session out of `Established` so active-request retirement would skip) instead of letting a retry
+  accept a valid trailing packet without the discarded disallowed prefix or letting siblings reuse
+  invalidated shared state; test consume-packet/drop/re-enter with disallowed prefixes, non-EOM
+  prefix + peer `FIN` (read failure and dropped guard), truncated first packet + peer `FIN`, and a
+  partial-first-packet control, and falsify by disarming the drop guard and its retirement clause.
 - Record a terminal fact before awaiting what frames it. A token that ends a request, such as an
   ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
   last. Record that the request ended before draining the framing tail, so a tail that times out

@@ -1934,54 +1934,162 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
         }
     }
 
-    // Even when peer FIN accompanies a rollback withdrawal reply on this SID,
-    // connection-wide transaction state changed, so the shared connection must
-    // still retire.
-    {
+    // Even when peer FIN accompanies a withdrawal reply on this SID — whether
+    // after EOM, after a consumed non-EOM rollback prefix (read error or
+    // dropped wait), after a truncated first packet (read error or dropped
+    // wait), or with zero response bytes — connection-wide state may have
+    // changed without validation, so the shared connection must still retire.
+    let rollback_reply = [&envchange_rollback[..], &session_state, &done_err_fd].concat();
+    for case in [
+        "eom_then_fin",
+        "non_eom_prefix_then_fin",
+        "non_eom_prefix_fin_then_drop",
+        "truncated_first_packet_then_fin",
+        "half_packet_fin_then_drop",
+        "empty_then_fin",
+    ] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let mux = transport.smp_session_for_test().multiplexer();
-        transport.send(&partial).await.unwrap();
-        let settle = settle_in_background(transport).await;
-        let _ = read_peer_frame(&mut server).await.unwrap();
-        let _ = read_peer_frame(&mut server).await.unwrap();
-        let rollback_reply = [&envchange_rollback[..], &session_state, &done_err_fd].concat();
-        let packet = tabular_packet(&rollback_reply, true);
-        let mut wire = Vec::new();
-        let mut hdr = [0u8; SMP_HEADER_SIZE];
-        SmpHeader::data(0, packet.len(), 1, 4)
-            .unwrap()
-            .encode(&mut hdr);
-        wire.extend_from_slice(&hdr);
-        wire.extend_from_slice(&packet);
-        SmpHeader::fin(0, 1, 4).encode(&mut hdr);
-        wire.extend_from_slice(&hdr);
-        server.write_all(&wire).await.unwrap();
-        let (_transport, result) = settle.await.unwrap();
-        assert!(matches!(result, Err(crate::error::Error::ProtocolError(_))));
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        if matches!(
+            case,
+            "non_eom_prefix_fin_then_drop" | "half_packet_fin_then_drop"
+        ) {
+            let mut ignored = tabular_packet(b"ignored", true);
+            ignored[1] |= PacketStatusFlags::Ignore as u8;
+            transport.send(&ignored).await.unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+
+            let pkt1 = if case == "non_eom_prefix_fin_then_drop" {
+                tabular_packet(&[&envchange_rollback[..], &session_state].concat(), false)
+            } else {
+                tabular_packet(&rollback_reply, true)[..4].to_vec()
+            };
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, pkt1.len(), 1, 4).unwrap(),
+                &pkt1,
+            )
+            .await;
+            timeout(Duration::from_secs(5), async {
+                while transport.smp_session_for_test().recv_queue_len() < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("driver queues withdrawal bytes");
+
+            let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+                panic!("an SMP transport");
+            };
+            {
+                let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+                tokio::pin!(settle);
+                assert!(
+                    futures::poll!(&mut settle).is_pending(),
+                    "{case}: drain suspends"
+                );
+                write_smp_frame(&mut server, SmpHeader::fin(0, 1, 4), &[]).await;
+                timeout(Duration::from_secs(5), async {
+                    while session.state() != SmpSessionState::FinReceived {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("peer FIN observed before guard drops");
+            }
+        } else {
+            transport.send(&partial).await.unwrap();
+            let settle = settle_in_background(transport).await;
+            let _ = read_peer_frame(&mut server).await.unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+            let mut wire = Vec::new();
+            let mut hdr = [0u8; SMP_HEADER_SIZE];
+            let fin_seq = if case == "empty_then_fin" {
+                0
+            } else {
+                let packet = match case {
+                    "eom_then_fin" => tabular_packet(&rollback_reply, true),
+                    "non_eom_prefix_then_fin" => {
+                        tabular_packet(&[&envchange_rollback[..], &session_state].concat(), false)
+                    }
+                    "truncated_first_packet_then_fin" => {
+                        let full = tabular_packet(&rollback_reply, true);
+                        full[..PacketWriter::PACKET_HEADER_SIZE + envchange_rollback.len()].to_vec()
+                    }
+                    _ => unreachable!(),
+                };
+                SmpHeader::data(0, packet.len(), 1, 4)
+                    .unwrap()
+                    .encode(&mut hdr);
+                wire.extend_from_slice(&hdr);
+                wire.extend_from_slice(&packet);
+                1
+            };
+            SmpHeader::fin(0, fin_seq, 4).encode(&mut hdr);
+            wire.extend_from_slice(&hdr);
+            server.write_all(&wire).await.unwrap();
+            let (returned, result) = settle.await.unwrap();
+            transport = returned;
+            if case == "eom_then_fin" {
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{case}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: {result:?}"
+                );
+            }
+        }
+
+        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
         assert!(
             mux.is_dead(),
-            "rollback withdrawal accompanied by peer FIN must still retire shared connection"
+            "{case}: unvalidated withdrawal accompanied by peer FIN must retire shared connection"
+        );
+        assert!(TdsTransport::connection_known_dead(&sibling), "{case}");
+        assert!(
+            sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+            "{case}: sibling must not reuse connection after unvalidated withdrawal"
         );
     }
 }
 
 /// A withdrawal's answer is kept whole to be checked, so one larger than a
 /// few INFO tokens and a DONE ends the settlement instead of growing without
-/// bound. Whether the bound is crossed before end-of-message or on the EOM
-/// packet itself, connection-wide state tokens may have been discarded unread,
-/// so the MARS connection is retired with it.
+/// bound. Exactly 8,192 bytes is accepted; 8,193 bytes or larger — whether
+/// crossed before end-of-message or on the EOM packet, with or without peer
+/// `FIN` — fails settlement and retires the MARS connection.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_withdrawal_answer_is_refused() {
+    fn info_padded_withdrawal(total_len: usize) -> Vec<u8> {
+        // One INFO token (1 byte kind + 2 byte len + body) plus 13-byte DONE_ERROR.
+        let body_len = total_len - DONE_TOKEN_LEN - 3;
+        let mut out = Vec::with_capacity(total_len);
+        out.push(0xAB);
+        out.extend_from_slice(&u16::try_from(body_len).unwrap().to_le_bytes());
+        out.resize(out.len() + body_len, 0);
+        out.extend_from_slice(&done_token(0x0002));
+        assert_eq!(out.len(), total_len);
+        out
+    }
+
     let context = ClientContext {
         packet_size: 512,
         ..Default::default()
     };
     let (mut transport, mut server) = create_readable_network_transport(&context);
-    let text = [0u8; 9000];
-    let info = [&[0xAB][..], &9000u16.to_le_bytes(), &text].concat();
-    let answer = [&info[..], &done_token(0x0002)].concat();
+    let oversized = info_padded_withdrawal(9_016);
     let writer = tokio::spawn(async move {
-        let chunks: Vec<&[u8]> = answer.chunks(500).collect();
+        let chunks: Vec<&[u8]> = oversized.chunks(500).collect();
         for (index, chunk) in chunks.iter().enumerate() {
             let packet = tabular_packet(chunk, index + 1 == chunks.len());
             if server.write_all(&packet).await.is_err() {
@@ -2003,9 +2111,47 @@ async fn an_oversized_withdrawal_answer_is_refused() {
     drop(transport);
     let _server = writer.await.unwrap();
 
-    for (case, packet_size, chunk_size) in [
-        ("crosses bound before EOM", 512u32, 400usize),
-        ("crosses bound on EOM packet", 16_384u32, 16_000usize),
+    for (case, total_len, packet_size, chunk_size, with_fin, accepted) in [
+        (
+            "exact 8192-byte bound accepted",
+            8_192usize,
+            16_384u32,
+            16_000usize,
+            false,
+            true,
+        ),
+        (
+            "8193 bytes refused on EOM",
+            8_193usize,
+            16_384u32,
+            16_000usize,
+            false,
+            false,
+        ),
+        (
+            "8193 bytes + peer FIN refused on EOM",
+            8_193usize,
+            16_384u32,
+            16_000usize,
+            true,
+            false,
+        ),
+        (
+            "crosses bound before EOM",
+            9_016usize,
+            512u32,
+            400usize,
+            false,
+            false,
+        ),
+        (
+            "crosses bound before EOM + peer FIN",
+            9_016usize,
+            512u32,
+            400usize,
+            true,
+            false,
+        ),
     ] {
         let (mut transport, mut server) =
             create_smp_network_transport_with_window(packet_size, 64).await;
@@ -2017,24 +2163,38 @@ async fn an_oversized_withdrawal_answer_is_refused() {
         let settle = settle_in_background(transport).await;
         let _partial = read_peer_frame(&mut server).await.unwrap();
         let _terminator = read_peer_frame(&mut server).await.unwrap();
-        let answer = [&info[..], &done_token(0x0002)].concat();
+        let answer = info_padded_withdrawal(total_len);
         let chunks: Vec<&[u8]> = answer.chunks(chunk_size).collect();
-        for (seqnum, chunk) in (1..).zip(&chunks) {
+        let mut wire = Vec::new();
+        let mut last_seq = 0u32;
+        for (seqnum, chunk) in (1u32..).zip(&chunks) {
             let packet = tabular_packet(chunk, usize::try_from(seqnum).unwrap() == chunks.len());
-            let header = SmpHeader::data(0, packet.len(), seqnum, 64).unwrap();
-            if write_smp_frame_if_open(&mut server, header, &packet)
-                .await
-                .is_err()
-            {
-                break;
-            }
+            let mut hdr = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(0, packet.len(), seqnum, 64)
+                .unwrap()
+                .encode(&mut hdr);
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(&packet);
+            last_seq = seqnum;
         }
-        let (_transport, result) = settle.await.unwrap();
-        assert!(
-            matches!(&result, Err(crate::error::Error::ProtocolError(message)) if message.contains("more than")),
-            "{case}: {result:?}"
-        );
-        assert!(mux.is_dead(), "{case}: shared connection must retire");
+        if with_fin {
+            let mut hdr = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::fin(0, last_seq, 64).encode(&mut hdr);
+            wire.extend_from_slice(&hdr);
+        }
+        let _ = server.write_all(&wire).await;
+        let (transport, result) = settle.await.unwrap();
+        if accepted {
+            result.expect(case);
+            assert!(transport.is_smp_clean(), "{case}");
+            assert!(!mux.is_dead(), "{case}");
+        } else {
+            assert!(
+                matches!(&result, Err(crate::error::Error::ProtocolError(message)) if message.contains("more than")),
+                "{case}: {result:?}"
+            );
+            assert!(mux.is_dead(), "{case}: shared connection must retire");
+        }
     }
 }
 

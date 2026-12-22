@@ -67,9 +67,12 @@ DONE token ... that has a status of DONE_ERROR". It does not single out a bulk l
     class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR` and without
     `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
 - Measured on LocalDB `17.0.4025.3` (named pipes, plaintext after login):
-  - For SQL batches outside a transaction across packet sizes `2,048–32,576`: withdrawing after ≤ 5
-    packets returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`, and withdrawing after 6+ packets with
-    `XACT_ABORT OFF` returns `DONE(0x0002, curcmd 0x00fd, rowcount 0)`.
+  - For SQL batches outside a transaction across packet sizes `2,048–32,576` (up to 26 packets) and
+    at packet size `8,000` (1–256 packets): withdrawing after ≤ 5 packets returns `DONE(0x0002,
+    curcmd 0x0000, rowcount 0)`, and withdrawing after 6+ packets with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`. Outside a transaction at packet size `8,000`,
+    withdrawing an `sp_executesql` RPC after 1 or 5 packets also returns plain `DONE(0x0002, curcmd
+    0x0000, rowcount 0)` (4/4).
   - At packet size `8,000`, withdrawing a batch or `sp_executesql` RPC after ≤ 5 packets inside a
     committable Transaction Manager transaction returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`
     and leaves the transaction open; withdrawing a 6+ packet batch with `XACT_ABORT OFF` returns
@@ -111,17 +114,18 @@ transaction state across an unparsed settlement.
   106-byte SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
   `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`).
 - LocalDB `17.0.4025.3` (named pipes, plaintext after login): empirical probes of non-transactional
-  batch withdrawals across 1–256 packets and packet sizes `2,048–32,576`, plus `sp_executesql` RPC
-  withdrawals, transactional batch/RPC withdrawals, and `ATTENTION` under `XACT_ABORT OFF`/`ON` at
-  packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002, `ENVCHANGE` 10,
-  `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
+  batch withdrawals across packet sizes `2,048–32,576` (up to 26 packets), plus 1–256 packet batch
+  and `sp_executesql` RPC withdrawals, transactional batch/RPC withdrawals, and `ATTENTION` under
+  `XACT_ABORT OFF`/`ON` at packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002,
+  `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
 `drain_unparsed`) + `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
-split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002 /
-peer-`FIN` retirement cases, `an_oversized_withdrawal_answer_is_refused` both before and on the EOM
-packet).
+split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002
+replies plus synthetic peer-`FIN` retirement cases — including non-EOM rollback prefix + `FIN`,
+dropped guard after `FIN`, and truncated first packet + `FIN` —
+`an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
