@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use super::config::ConfigFile;
 use super::create::CreateMssql;
-use super::environment::{Environment, Prompt, UrlProbe};
+use super::environment::{Environment, Prompt, RuntimeResolver, UrlProbe};
 use super::output::{Output, Verbosity, tests::Captured};
 use super::sql::{SqlConnector, SqlError, SqlLogin, SqlSession};
 use crate::container::{
-    ContainerError, ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait,
-    Platform, RunSpec, RuntimeKind,
+    ContainerError, ContainerId, ContainerRuntime, ContainerState, Destination, EnvVar, ExecOutput,
+    Found, Identity, LogWait, Origin, Platform, RunSpec, RuntimeRequest, SelectError, Selected,
+    SqlEndpoint,
 };
 
 pub(crate) const CONTAINER_ID: &str = "c0ffee";
@@ -46,6 +47,9 @@ pub(crate) struct FakeRuntime {
     pub fail: RefCell<Option<&'static str>>,
     /// The environment each `exec` was given, in order.
     pub exec_envs: RefCell<Vec<Vec<(String, String)>>>,
+    /// Where the runtime says SQL Server is reached, when not on this computer's
+    /// loopback address.
+    pub sql_endpoint: RefCell<Option<SqlEndpoint>>,
 }
 
 impl Default for FakeRuntime {
@@ -57,6 +61,7 @@ impl Default for FakeRuntime {
             exec_results: RefCell::default(),
             fail: RefCell::default(),
             exec_envs: RefCell::default(),
+            sql_endpoint: RefCell::default(),
         }
     }
 }
@@ -81,8 +86,23 @@ impl FakeRuntime {
 }
 
 impl ContainerRuntime for FakeRuntime {
-    fn kind(&self) -> RuntimeKind {
-        RuntimeKind::Docker
+    fn tool(&self) -> &str {
+        "docker"
+    }
+
+    fn sql_endpoint(
+        &self,
+        _id: &ContainerId,
+        published_port: u16,
+    ) -> Result<SqlEndpoint, ContainerError> {
+        Ok(self
+            .sql_endpoint
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| SqlEndpoint {
+                address: "127.0.0.1".to_string(),
+                port: published_port,
+            }))
     }
 
     fn pull(
@@ -156,6 +176,72 @@ impl ContainerRuntime for FakeRuntime {
     }
 }
 
+/// The address the fake runtime is reached at.
+pub(crate) const RUNTIME_ADDRESS: &str = "npipe:////./pipe/fake_engine";
+
+/// Hands out the fake runtime, and records what it was asked for.
+pub(crate) struct FakeResolver {
+    runtime: Rc<FakeRuntime>,
+    pub selected: RefCell<Vec<RuntimeRequest>>,
+    pub reopened: RefCell<Vec<Destination>>,
+    /// The other runtimes a selection reports as found.
+    pub others: RefCell<Vec<Found>>,
+    /// What the next selection fails with.
+    pub select_error: RefCell<Option<SelectError>>,
+    /// What the next reopening fails with.
+    pub reopen_error: RefCell<Option<SelectError>>,
+}
+
+impl FakeResolver {
+    fn new(runtime: Rc<FakeRuntime>) -> Self {
+        Self {
+            runtime,
+            selected: RefCell::default(),
+            reopened: RefCell::default(),
+            others: RefCell::default(),
+            select_error: RefCell::default(),
+            reopen_error: RefCell::default(),
+        }
+    }
+
+    fn selected(&self, destination: Destination, origin: Origin) -> Selected {
+        Selected {
+            runtime: Rc::clone(&self.runtime) as Rc<dyn ContainerRuntime>,
+            identity: Identity {
+                name: "docker".into(),
+                display: "Docker Desktop".into(),
+            },
+            destination,
+            origin,
+            others: self.others.borrow().clone(),
+        }
+    }
+}
+
+impl RuntimeResolver for FakeResolver {
+    fn select(&self, request: &RuntimeRequest) -> Result<Selected, SelectError> {
+        self.selected.borrow_mut().push(request.clone());
+        if let Some(error) = self.select_error.borrow_mut().take() {
+            return Err(error);
+        }
+        Ok(self.selected(
+            Destination {
+                provider: "engine".into(),
+                address: RUNTIME_ADDRESS.into(),
+            },
+            Origin::Detected,
+        ))
+    }
+
+    fn reopen(&self, destination: &Destination) -> Result<Selected, SelectError> {
+        self.reopened.borrow_mut().push(destination.clone());
+        if let Some(error) = self.reopen_error.borrow_mut().take() {
+            return Err(error);
+        }
+        Ok(self.selected(destination.clone(), Origin::Configured("sqlconfig".into())))
+    }
+}
+
 /// Records the logins and the batches run over them.
 #[derive(Default)]
 pub(crate) struct FakeSql {
@@ -215,7 +301,8 @@ impl Prompt for FakePrompt {
 /// Fakes, a config file in a folder that goes away with the test, and the
 /// output a command printed.
 pub(crate) struct Harness {
-    pub runtime: FakeRuntime,
+    pub runtime: Rc<FakeRuntime>,
+    pub runtimes: FakeResolver,
     pub sql: FakeSql,
     pub web: FakeWeb,
     pub prompt: FakePrompt,
@@ -233,8 +320,10 @@ impl Harness {
         let folder = tempfile::tempdir().unwrap();
         let config = ConfigFile::open(folder.path().join("sqlconfig")).unwrap();
         let (out, printed) = super::output::tests::output(Verbosity::INFO);
+        let runtime = Rc::new(FakeRuntime::default());
         Self {
-            runtime: FakeRuntime::default(),
+            runtimes: FakeResolver::new(Rc::clone(&runtime)),
+            runtime,
             sql: FakeSql::default(),
             web: FakeWeb(true),
             prompt: FakePrompt("y"),
@@ -256,7 +345,7 @@ impl Harness {
         let busy = self.busy_ports.clone();
         let is_port_free = move |port: u16| !busy.contains(&port);
         let environment = Environment {
-            runtime: &self.runtime,
+            runtimes: &self.runtimes,
             sql: &self.sql,
             web: &self.web,
             prompt: &self.prompt,

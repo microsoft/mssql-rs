@@ -1,0 +1,356 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The adapter family for every engine that speaks the Docker Engine API.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::super::error::ContainerError;
+use super::super::provider::{
+    AddressRefused, Candidate, Destination, Opened, Origin, RuntimeProvider,
+};
+use super::client;
+use super::endpoint::Endpoint;
+use super::info::EngineInfo;
+use super::locate::{Host, SystemHost, configured, well_known};
+use super::runtime::EngineRuntime;
+
+/// The adapter's name in sqlconfig.
+pub const PROVIDER_ID: &str = "engine";
+
+/// The runtime names this adapter answers to. Any other engine is reached by
+/// its address.
+const NAMES: &[&str] = &["docker", "podman"];
+
+pub struct EngineProvider<H: Host = SystemHost> {
+    host: H,
+    runtime: RefCell<Option<Rc<tokio::runtime::Runtime>>>,
+}
+
+impl EngineProvider {
+    pub fn new() -> Self {
+        Self::with_host(SystemHost)
+    }
+}
+
+impl Default for EngineProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H: Host> EngineProvider<H> {
+    pub fn with_host(host: H) -> Self {
+        Self {
+            host,
+            runtime: RefCell::new(None),
+        }
+    }
+
+    /// The runtime that drives the requests, made when first needed and then
+    /// shared by every engine this adapter opens.
+    fn runtime(&self) -> Result<Rc<tokio::runtime::Runtime>, ContainerError> {
+        let mut slot = self.runtime.borrow_mut();
+        if let Some(runtime) = slot.as_ref() {
+            return Ok(Rc::clone(runtime));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|source| ContainerError::Unreachable {
+                endpoint: "the engine API client".to_string(),
+                source,
+            })?;
+        let runtime = Rc::new(runtime);
+        *slot = Some(Rc::clone(&runtime));
+        Ok(runtime)
+    }
+
+    fn probe(&self, endpoint: &Endpoint) -> Result<EngineInfo, ContainerError> {
+        let runtime = self.runtime()?;
+        let transport = self.host.transport(endpoint);
+        runtime.block_on(client::probe(&*transport))
+    }
+
+    fn destination(endpoint: &Endpoint) -> Destination {
+        Destination {
+            provider: PROVIDER_ID.to_string(),
+            address: endpoint.to_string(),
+        }
+    }
+
+    fn candidate(&self, endpoint: &Endpoint, origin: Origin) -> (Candidate, Option<String>) {
+        let probed = self.probe(endpoint);
+        let fingerprint = probed.as_ref().ok().map(|info| info.fingerprint.clone());
+        let candidate = Candidate {
+            destination: Self::destination(endpoint),
+            origin,
+            state: probed
+                .map(|info| info.identity)
+                .map_err(|error| error.to_string()),
+        };
+        (candidate, fingerprint)
+    }
+
+    /// Asks the engine at `endpoint` what it is and adds it to `found`, unless
+    /// it was already asked there, or it is an engine already found at another
+    /// address, as a Podman machine on Windows answers the default Docker pipe
+    /// and its own.
+    fn add(&self, found: &mut Found, endpoint: Endpoint, origin: Origin) {
+        if found.endpoints.contains(&endpoint) {
+            return;
+        }
+        let (candidate, fingerprint) = self.candidate(&endpoint, origin);
+        found.endpoints.push(endpoint);
+        if let Some(fingerprint) = fingerprint {
+            if found.engines.contains(&fingerprint) {
+                return;
+            }
+            found.engines.push(fingerprint);
+        }
+        found.candidates.push(candidate);
+    }
+}
+
+/// What a discovery has found so far.
+#[derive(Default)]
+struct Found {
+    candidates: Vec<Candidate>,
+    endpoints: Vec<Endpoint>,
+    engines: Vec<String>,
+}
+
+impl<H: Host> RuntimeProvider for EngineProvider<H> {
+    fn id(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        NAMES
+    }
+
+    fn discover(&self) -> Vec<Candidate> {
+        let mut found = Found::default();
+
+        if let Some(setting) = configured(&self.host) {
+            match setting.endpoint {
+                Ok(endpoint) => self.add(&mut found, endpoint, Origin::Configured(setting.source)),
+                // A setting that points nowhere is still the user's choice,
+                // and is reported as one.
+                Err(reason) => found.candidates.push(Candidate {
+                    destination: Destination {
+                        provider: PROVIDER_ID.to_string(),
+                        address: setting.source.clone(),
+                    },
+                    origin: Origin::Configured(setting.source),
+                    state: Err(reason),
+                }),
+            }
+        }
+        for endpoint in well_known(&self.host) {
+            self.add(&mut found, endpoint, Origin::Detected);
+        }
+        found.candidates
+    }
+
+    fn candidate_at(&self, address: &str) -> Option<Result<Candidate, AddressRefused>> {
+        let address = address.trim();
+        let looks_like_address =
+            address.contains("://") || address.starts_with('/') || address.starts_with(r"\\");
+        if !looks_like_address {
+            return None;
+        }
+        Some(match Endpoint::parse(address) {
+            Ok(endpoint) => Ok(self
+                .candidate(&endpoint, Origin::Configured("--runtime".to_string()))
+                .0),
+            Err(error) => Err(AddressRefused(error.to_string())),
+        })
+    }
+
+    fn open(&self, destination: &Destination) -> Result<Opened, ContainerError> {
+        let unexpected = |detail: String| ContainerError::Unexpected {
+            endpoint: destination.address.clone(),
+            operation: "open",
+            detail,
+        };
+        if destination.provider != PROVIDER_ID {
+            return Err(unexpected(format!(
+                "`{}` is not an engine address",
+                destination.provider
+            )));
+        }
+        let endpoint =
+            Endpoint::parse(&destination.address).map_err(|error| unexpected(error.to_string()))?;
+        let runtime = self.runtime()?;
+        let transport = self.host.transport(&endpoint);
+        let (client, info) = runtime.block_on(client::connect(transport))?;
+        let engine = EngineRuntime::new(client, runtime, &info.identity);
+        Ok(Opened {
+            runtime: Rc::new(engine),
+            identity: info.identity,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::locate::HostOs;
+    use super::super::locate::tests::FakeHost;
+    use super::super::testing::Script;
+    use super::*;
+
+    fn version_script(server: &str, body: &str) -> Script {
+        Script::bytes(
+            format!(
+                "HTTP/1.1 200 OK\r\nServer: {server}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn docker() -> Script {
+        version_script(
+            "Docker/29.10.1 (linux)",
+            r#"{"Platform":{"Name":"Docker Desktop 4.102.0"},"Version":"29.10.1","ApiVersion":"1.57","MinAPIVersion":"1.40","GitCommit":"d"}"#,
+        )
+    }
+
+    fn podman() -> Script {
+        version_script(
+            "Libpod/5.8.11 (linux)",
+            r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24","GitCommit":"p","KernelVersion":"6.18"}"#,
+        )
+    }
+
+    fn windows_with_both() -> FakeHost {
+        FakeHost::new(HostOs::Windows)
+            .var("USERPROFILE", "/h")
+            .file("/h/.docker/config.json", r#"{"currentContext":"desktop-linux"}"#)
+            .file(
+                "/h/.docker/contexts/meta/fe9c6bd7/meta.json",
+                r#"{"Name":"desktop-linux","Endpoints":{"docker":{"Host":"npipe:////./pipe/dockerDesktopLinuxEngine"}}}"#,
+            )
+            .engine("npipe:////./pipe/dockerDesktopLinuxEngine", vec![docker()])
+            // Podman answers the default Docker pipe, and its own.
+            .engine("npipe:////./pipe/docker_engine", vec![podman()])
+            .engine("npipe:////./pipe/podman-machine-default", vec![podman()])
+    }
+
+    #[test]
+    fn docker_and_podman_running_together_are_told_apart_by_what_answers() {
+        let provider = EngineProvider::with_host(windows_with_both());
+        let found = provider.discover();
+        let summary: Vec<(String, String, bool)> = found
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.destination.address.clone(),
+                    candidate.state.as_ref().unwrap().name.clone(),
+                    matches!(candidate.origin, Origin::Configured(_)),
+                )
+            })
+            .collect();
+        // The context's pipe is also on the well-known list and is listed
+        // once; the Podman machine's own pipe is the engine already found.
+        assert_eq!(
+            summary,
+            [
+                (
+                    "npipe:////./pipe/dockerDesktopLinuxEngine".to_string(),
+                    "docker".to_string(),
+                    true
+                ),
+                (
+                    "npipe:////./pipe/docker_engine".to_string(),
+                    "podman".to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            found[0].origin,
+            Origin::Configured("the Docker context desktop-linux".into())
+        );
+    }
+
+    #[test]
+    fn an_address_nothing_answers_at_is_a_candidate_that_cannot_be_used() {
+        let provider = EngineProvider::with_host(FakeHost::new(HostOs::Windows));
+        let found = provider.discover();
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|candidate| candidate.state.is_err()));
+        assert!(
+            found[0]
+                .state
+                .as_ref()
+                .unwrap_err()
+                .contains("dockerDesktopLinuxEngine")
+        );
+    }
+
+    #[test]
+    fn a_docker_host_that_is_wrong_is_a_candidate_that_says_so() {
+        let host = FakeHost::new(HostOs::Linux).var("DOCKER_HOST", "ssh://me@elsewhere");
+        let found = EngineProvider::with_host(host).discover();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].origin, Origin::Configured("DOCKER_HOST".into()));
+        assert!(found[0].state.as_ref().unwrap_err().contains("ssh"));
+    }
+
+    #[test]
+    fn an_address_the_user_types_is_probed() {
+        let host = FakeHost::new(HostOs::Linux).engine("unix:///p.sock", vec![podman()]);
+        let provider = EngineProvider::with_host(host);
+        let candidate = provider.candidate_at("unix:///p.sock").unwrap().unwrap();
+        assert_eq!(candidate.state.unwrap().name, "podman");
+        assert_eq!(candidate.destination.provider, "engine");
+
+        // Words are names, not addresses, and an address that is no good is
+        // refused rather than passed over.
+        assert!(provider.candidate_at("podman").is_none());
+        let refused = provider
+            .candidate_at("tcp://10.0.0.5:2375")
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.0.contains("not on this computer"));
+    }
+
+    #[test]
+    fn opening_connects_and_names_the_runtime_by_what_it_is() {
+        let host = FakeHost::new(HostOs::Linux).engine("unix:///p.sock", vec![podman()]);
+        let provider = EngineProvider::with_host(host);
+        let opened = provider
+            .open(&Destination {
+                provider: "engine".into(),
+                address: "unix:///p.sock".into(),
+            })
+            .unwrap();
+        assert_eq!(opened.identity.name, "podman");
+        assert_eq!(opened.runtime.tool(), "podman");
+    }
+
+    #[test]
+    fn opening_fails_plainly_when_nothing_answers_or_the_destination_is_foreign() {
+        let provider = EngineProvider::with_host(FakeHost::new(HostOs::Linux));
+        let nothing = provider.open(&Destination {
+            provider: "engine".into(),
+            address: "unix:///gone.sock".into(),
+        });
+        assert!(matches!(nothing, Err(ContainerError::Unreachable { .. })));
+
+        let foreign = provider.open(&Destination {
+            provider: "wslc".into(),
+            address: "x".into(),
+        });
+        assert!(matches!(foreign, Err(ContainerError::Unexpected { .. })));
+
+        let broken = provider.open(&Destination {
+            provider: "engine".into(),
+            address: "garbage".into(),
+        });
+        assert!(matches!(broken, Err(ContainerError::Unexpected { .. })));
+    }
+}

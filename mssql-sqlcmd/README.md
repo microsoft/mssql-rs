@@ -79,13 +79,16 @@ when its first argument names one or is `--help`, which lists them
 (`mssql_sqlcmd_modern_is_command`); the
 classic options never reach this crate. They keep their state in
 `~/.sqlcmd/sqlconfig` in go-sqlcmd's format, so either tool can manage the
-containers the other made. Docker is the container tool today; the others
-(Podman, nerdctl, ...) are added behind the same `ContainerRuntime` trait. Like
+containers the other made. They use the container runtime they find, or the one
+`--runtime` names or gives the address of: Docker, Podman and any engine with
+the Docker Engine API, and runtimes with an API of their own through an adapter
+each. A container keeps the runtime it was made in. Like
 diagnose, the modern commands need `mssql-tds` and are left out of `win-x86`
 builds.
 
 See the [modern commands guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/modern-commands.md)
-for how they differ from go-sqlcmd and how to add a container tool.
+for how a runtime is chosen, how they differ from go-sqlcmd and how to add a
+runtime.
 
 ## Localization
 

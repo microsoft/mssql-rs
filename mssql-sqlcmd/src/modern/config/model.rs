@@ -44,6 +44,23 @@ pub struct AssetDetails {
 pub struct ContainerDetails {
     pub id: String,
     pub image: String,
+    /// The runtime the container was made in, which `start`, `stop` and
+    /// `delete` go back to. A container go-sqlcmd made has none, and neither
+    /// does one made before sqlcmd kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeDetails>,
+}
+
+/// Where a container's runtime is, as the adapter that drives it needs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDetails {
+    /// The adapter, which is `engine` for a runtime with the Docker Engine API.
+    pub provider: String,
+    /// What the adapter reaches the runtime by: for `engine`, its address.
+    pub address: String,
+    /// What the runtime said it is (`docker`, `podman`), for messages.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +170,57 @@ users:
     fn writes_what_it_read_unchanged() {
         let config: SqlConfig = serde_norway::from_str(GO_SQLCMD_FILE).unwrap();
         assert_eq!(serde_norway::to_string(&config).unwrap(), GO_SQLCMD_FILE);
+    }
+
+    #[test]
+    fn a_container_made_by_go_sqlcmd_has_no_runtime() {
+        let config: SqlConfig = serde_norway::from_str(GO_SQLCMD_FILE).unwrap();
+        assert_eq!(config.endpoints[0].container().unwrap().runtime, None);
+    }
+
+    #[test]
+    fn the_runtime_of_a_container_is_kept_and_read_back() {
+        let mut config: SqlConfig = serde_norway::from_str(GO_SQLCMD_FILE).unwrap();
+        config.endpoints[0]
+            .asset
+            .as_mut()
+            .unwrap()
+            .container
+            .as_mut()
+            .unwrap()
+            .runtime = Some(RuntimeDetails {
+            provider: "engine".into(),
+            address: "npipe:////./pipe/docker_engine".into(),
+            name: "podman".into(),
+        });
+        let yaml = serde_norway::to_string(&config).unwrap();
+        assert!(
+            yaml.contains(
+                "      runtime:\n        provider: engine\n        address: npipe:////./pipe/docker_engine\n        name: podman\n"
+            ),
+            "{yaml}"
+        );
+        let read: SqlConfig = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(read, config);
+    }
+
+    #[test]
+    fn a_runtime_without_a_name_is_read() {
+        let yaml = GO_SQLCMD_FILE.replace(
+            "      image: mcr.microsoft.com/mssql/server:2022-latest\n",
+            "      image: mcr.microsoft.com/mssql/server:2022-latest\n      runtime:\n        provider: engine\n        address: unix:///x.sock\n",
+        );
+        let config: SqlConfig = serde_norway::from_str(&yaml).unwrap();
+        let runtime = config.endpoints[0]
+            .container()
+            .unwrap()
+            .runtime
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (runtime.address.as_str(), runtime.name.as_str()),
+            ("unix:///x.sock", "")
+        );
     }
 
     #[test]

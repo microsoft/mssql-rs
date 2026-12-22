@@ -12,4 +12,4 @@ pub mod model;
 pub use contexts::{CurrentContext, NewContainerContext};
 pub use error::ConfigError;
 pub use file::ConfigFile;
-pub use model::SqlConfig;
+pub use model::{RuntimeDetails, SqlConfig};

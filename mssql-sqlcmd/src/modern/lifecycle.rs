@@ -7,12 +7,13 @@ use std::path::Path;
 
 use clap::Args;
 
-use super::config::{ConfigFile, SqlConfig};
+use super::config::{ConfigFile, RuntimeDetails, SqlConfig};
 use super::create::with_sqlconfig;
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
-use crate::container::ContainerId;
+use super::selection;
+use crate::container::{ContainerId, ContainerRuntime};
 use crate::i18n::tr;
 
 /// The databases SQL Server keeps for itself, which `delete` does not mind
@@ -44,6 +45,8 @@ struct CurrentContainer {
     context: String,
     image: String,
     id: ContainerId,
+    /// The runtime it was made in, when that was kept.
+    runtime: Option<RuntimeDetails>,
 }
 
 /// Starts the current context's container.
@@ -53,11 +56,12 @@ pub fn start(
     out: &mut Output,
 ) -> Result<(), CommandError> {
     let current = current_container(config, "modern.start.hint_create")?;
+    let runtime = selection::of_container(env, current.runtime.as_ref(), out)?;
     out.info(&tr(
         "modern.start.starting",
         &[("image", &current.image), ("context", &current.context)],
     ));
-    env.runtime.start(&current.id)?;
+    runtime.start(&current.id)?;
     Ok(())
 }
 
@@ -68,11 +72,12 @@ pub fn stop(
     out: &mut Output,
 ) -> Result<(), CommandError> {
     let current = current_container(config, "modern.stop.hint_create")?;
+    let runtime = selection::of_container(env, current.runtime.as_ref(), out)?;
     out.info(&tr(
         "modern.stop.stopping",
         &[("image", &current.image), ("context", &current.context)],
     ));
-    env.runtime.stop(&current.id)?;
+    runtime.stop(&current.id)?;
     Ok(())
 }
 
@@ -103,6 +108,7 @@ fn current_container(
         context: current.name.to_string(),
         image: container.image.clone(),
         id: config.current_container_id()?,
+        runtime: container.runtime.clone(),
     })
 }
 
@@ -118,6 +124,7 @@ fn container_of(config: &SqlConfig, name: &str) -> Result<Option<CurrentContaine
         context: name.to_string(),
         image: container.image.clone(),
         id: ContainerId::new(&container.id)?,
+        runtime: container.runtime.clone(),
     }))
 }
 
@@ -150,6 +157,16 @@ impl Delete {
             }
             _ => {}
         }
+        // The runtime is reached before the lock is taken, so that one that is
+        // not running is reported without the file held.
+        let runtime = match (&planned, &shared) {
+            (Some(container), None) => Some(selection::of_container(
+                env,
+                container.runtime.as_ref(),
+                out,
+            )?),
+            _ => None,
+        };
 
         // What was confirmed is checked again under the lock, which stays
         // taken until the context is gone: another command could have replaced
@@ -167,7 +184,8 @@ impl Delete {
                 return Err(changed());
             }
             if let (Some(container), None) = (&now, &still_shared) {
-                self.remove_container(env, container, &config_path, out)?;
+                let runtime = runtime.as_deref().ok_or_else(changed)?;
+                self.remove_container(runtime, container, &config_path, out)?;
             }
             config.remove_context(&name);
             Ok(())
@@ -208,20 +226,19 @@ impl Delete {
 
     fn remove_container(
         &self,
-        env: &Environment<'_>,
+        runtime: &dyn ContainerRuntime,
         current: &CurrentContainer,
         config_path: &Path,
         out: &mut Output,
     ) -> Result<(), CommandError> {
         // go-sqlcmd looks for the container among the running ones only, so a
         // stopped container is treated as gone and is left behind.
-        let running = env
-            .runtime
+        let running = runtime
             .inspect(&current.id)?
             .is_some_and(|state| state.running);
         if running && !self.force {
             out.info(&tr("modern.delete.verifying", &[]));
-            user_database_safety_check(env, &current.id, config_path)?;
+            user_database_safety_check(runtime, &current.id, config_path)?;
         }
 
         out.info(&tr(
@@ -230,8 +247,8 @@ impl Delete {
         ));
         if running {
             out.info(&tr("modern.delete.stopping", &[("image", &current.image)]));
-            env.runtime.stop(&current.id)?;
-            env.runtime.remove(&current.id)?;
+            runtime.stop(&current.id)?;
+            runtime.remove(&current.id)?;
         } else {
             out.warn(&tr("modern.delete.already_gone", &[("id", &current.id)]));
         }
@@ -263,13 +280,11 @@ fn no_current_context() -> CommandError {
 /// Refuses to go on when the container holds a database that is not one of
 /// SQL Server's own, which deleting the container would destroy.
 fn user_database_safety_check(
-    env: &Environment<'_>,
+    runtime: &dyn ContainerRuntime,
     container: &ContainerId,
     config_path: &Path,
 ) -> Result<(), CommandError> {
-    let found = env
-        .runtime
-        .exec(container, &["find", "/", "-iname", "*.mdf"])?;
+    let found = runtime.exec(container, &["find", "/", "-iname", "*.mdf"])?;
     let files: Vec<&str> = found.stdout.lines().map(str::trim).collect();
 
     // `find` exits with 1 when it could not read some folder, but a scan that
@@ -327,7 +342,9 @@ mod tests {
     use super::super::secret::PasswordEncryption;
     use super::super::testing::{CONTAINER_ID, Harness};
     use super::*;
-    use crate::container::{ContainerState, ExecOutput};
+    use crate::container::{
+        ContainerError, ContainerState, Destination, ExecOutput, RuntimeRequest, SelectError,
+    };
 
     /// A harness whose config holds a context for a container.
     fn with_context(name: &str, port: u16) -> Harness {
@@ -338,8 +355,10 @@ mod tests {
             .add_container_context(NewContainerContext {
                 context_name: name,
                 image: "mcr.microsoft.com/mssql/server:latest",
+                sql_address: "127.0.0.1",
                 port,
                 container_id: CONTAINER_ID,
+                runtime: None,
                 username: "alice",
                 password: "p@ss",
                 password_encryption: PasswordEncryption::None,
@@ -394,6 +413,166 @@ mod tests {
         assert!(printed.contains(
             "Stopping \"mcr.microsoft.com/mssql/server:latest\" for context \"mssql\"\n"
         ));
+    }
+
+    /// A harness whose context's container was made in a runtime that was kept.
+    fn with_saved_runtime() -> Harness {
+        let mut harness = Harness::new();
+        harness
+            .config
+            .config_mut()
+            .add_container_context(NewContainerContext {
+                context_name: "mssql",
+                image: "mcr.microsoft.com/mssql/server:latest",
+                sql_address: "127.0.0.1",
+                port: 1433,
+                container_id: CONTAINER_ID,
+                runtime: Some(saved_runtime()),
+                username: "alice",
+                password: "p@ss",
+                password_encryption: PasswordEncryption::None,
+            })
+            .unwrap();
+        harness.config.save().unwrap();
+        harness
+    }
+
+    fn saved_runtime() -> RuntimeDetails {
+        RuntimeDetails {
+            provider: "engine".into(),
+            address: "unix:///run/user/1000/podman/podman.sock".into(),
+            name: "podman".into(),
+        }
+    }
+
+    fn saved_destination() -> Destination {
+        Destination {
+            provider: "engine".into(),
+            address: "unix:///run/user/1000/podman/podman.sock".into(),
+        }
+    }
+
+    fn unreachable() -> SelectError {
+        SelectError::SavedUnreachable {
+            destination: saved_destination(),
+            error: Box::new(ContainerError::Unreachable {
+                endpoint: "unix:///run/user/1000/podman/podman.sock".into(),
+                source: std::io::Error::other("no such file"),
+            }),
+        }
+    }
+
+    #[test]
+    fn start_stop_and_delete_go_back_to_the_runtime_the_container_was_made_in() {
+        let mut harness = with_saved_runtime();
+        harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap();
+        harness
+            .run(|env, config, out| stop(env, config, out))
+            .unwrap();
+        let delete_yes = Delete {
+            yes: true,
+            force: true,
+        };
+        delete(&mut harness, &delete_yes).unwrap();
+
+        // The saved destination is reopened, and nothing is looked for.
+        assert_eq!(
+            *harness.runtimes.reopened.borrow(),
+            [
+                saved_destination(),
+                saved_destination(),
+                saved_destination()
+            ]
+        );
+        assert!(harness.runtimes.selected.borrow().is_empty());
+        assert!(
+            !harness.printed().contains("Using "),
+            "{}",
+            harness.printed()
+        );
+    }
+
+    #[test]
+    fn a_container_that_kept_no_runtime_is_looked_for_as_a_new_one_is() {
+        // go-sqlcmd's containers, and ones made before the runtime was kept.
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap();
+        assert_eq!(*harness.runtimes.selected.borrow(), [RuntimeRequest::Auto]);
+        assert!(harness.runtimes.reopened.borrow().is_empty());
+        assert!(
+            harness
+                .printed()
+                .contains("Using Docker Desktop at npipe:////./pipe/fake_engine\n")
+        );
+        assert_eq!(harness.runtime.events(), [format!("start {CONTAINER_ID}")]);
+    }
+
+    #[test]
+    fn a_runtime_that_is_not_reachable_is_reported_and_no_other_is_used() {
+        let mut harness = with_saved_runtime();
+        for command in ["start", "stop"] {
+            *harness.runtimes.reopen_error.borrow_mut() = Some(unreachable());
+            let error = harness
+                .run(|env, config, out| match command {
+                    "start" => start(env, config, out),
+                    _ => stop(env, config, out),
+                })
+                .unwrap_err();
+            assert!(
+                error.message().starts_with(
+                    "The container runtime this context was created in (podman at unix:///run/user/1000/podman/podman.sock) is not reachable: "
+                ),
+                "{error}"
+            );
+            let Hints::Suggestions(hints) = error.hints() else {
+                panic!("no suggestions: {error:?}");
+            };
+            assert!(hints[0].contains("Start it and try again"), "{hints:?}");
+        }
+        // Another runtime was not chosen in its place.
+        assert!(harness.runtimes.selected.borrow().is_empty());
+        assert!(harness.runtime.events().is_empty());
+    }
+
+    #[test]
+    fn delete_keeps_the_context_when_its_runtime_cannot_be_reached() {
+        let mut harness = with_saved_runtime();
+        *harness.runtimes.reopen_error.borrow_mut() = Some(unreachable());
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert!(error.message().contains("is not reachable"), "{error}");
+        assert!(harness.runtime.events().is_empty());
+        assert_eq!(harness.config.config().current_context, "mssql");
+        assert_eq!(
+            ConfigFile::open(harness.config.path())
+                .unwrap()
+                .config()
+                .contexts
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_container_another_context_still_uses_needs_no_runtime_to_delete_the_context() {
+        let mut harness = with_saved_runtime();
+        let config = harness.config.config_mut();
+        let endpoint = config.endpoints[0].name.clone();
+        let user = config.users[0].name.clone();
+        config.contexts.push(super::super::config::model::Context {
+            context: super::super::config::model::ContextDetails {
+                endpoint,
+                user: Some(user),
+            },
+            name: "second".into(),
+        });
+        harness.config.save().unwrap();
+        delete(&mut harness, &Delete::default()).unwrap();
+        assert!(harness.runtimes.reopened.borrow().is_empty());
+        assert!(harness.runtime.events().is_empty());
     }
 
     #[test]
@@ -496,8 +675,10 @@ mod tests {
             .add_container_context(NewContainerContext {
                 context_name: "two",
                 image: "img",
+                sql_address: "127.0.0.1",
                 port: 1434,
                 container_id: "beef",
+                runtime: None,
                 username: "alice",
                 password: "p@ss",
                 password_encryption: PasswordEncryption::None,
@@ -745,8 +926,10 @@ mod tests {
                 config.add_container_context(NewContainerContext {
                     context_name: "mssql",
                     image: "img",
+                    sql_address: "127.0.0.1",
                     port: 1500,
                     container_id: "beef",
+                    runtime: None,
                     username: "bob",
                     password: "x",
                     password_encryption: PasswordEncryption::None,

@@ -11,7 +11,7 @@ use std::ffi::OsString;
 
 use clap::Parser;
 
-use crate::container::CliRuntime;
+use crate::container::RuntimeCatalog;
 
 pub mod cli;
 pub mod config;
@@ -21,6 +21,7 @@ pub mod error;
 pub mod lifecycle;
 pub mod output;
 pub mod secret;
+pub mod selection;
 pub mod sql;
 pub mod tags;
 pub mod trace;
@@ -61,10 +62,10 @@ where
     let verbosity = Verbosity(cli.verbosity);
     trace::printing_events(verbosity, || {
         let mut out = Output::stdout(verbosity);
-        let runtime = CliRuntime::docker();
+        let runtimes = RuntimeCatalog::standard();
         let user = os_user();
         let environment = Environment {
-            runtime: &runtime,
+            runtimes: &runtimes,
             sql: &TdsConnector,
             web: &HttpProbe,
             prompt: &StdinPrompt,

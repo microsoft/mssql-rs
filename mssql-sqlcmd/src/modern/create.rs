@@ -9,13 +9,17 @@ use std::path::Path;
 use clap::Args;
 use reqwest::Url;
 
-use super::config::{ConfigError, ConfigFile, NewContainerContext};
+use super::config::{ConfigError, ConfigFile, NewContainerContext, RuntimeDetails};
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
 use super::secret::{PasswordEncryption, PasswordPolicy, SecretError, generate_password};
+use super::selection;
 use super::sql::{SqlLogin, SqlSession};
-use crate::container::{ContainerId, EnvVar, LogWait, Platform, PortBinding, RunSpec};
+use crate::container::{
+    ContainerId, ContainerRuntime, EnvVar, LogWait, Platform, PortBinding, RunSpec, RuntimeRequest,
+    SqlEndpoint,
+};
 use crate::i18n::tr;
 
 const DEFAULT_CONTEXT_NAME: &str = "mssql";
@@ -112,6 +116,40 @@ pub struct CreateMssql {
     /// Download (into container) and attach database (.bak) from URL
     #[arg(long)]
     pub using: Option<String>,
+
+    /// Container runtime to create the container in: docker, podman, auto
+    /// (the default), or the address of a Docker-compatible runtime, such as
+    /// npipe:////./pipe/podman-machine-default
+    #[arg(long, default_value = "auto")]
+    pub runtime: RuntimeRequest,
+}
+
+/// What a new container's context is made of that is known before the
+/// container exists.
+struct NewContext<'a> {
+    name: &'a str,
+    image: &'a str,
+    username: &'a str,
+    password: &'a str,
+    encryption: PasswordEncryption,
+    runtime: &'a RuntimeDetails,
+}
+
+impl<'a> NewContext<'a> {
+    /// The context of the container `container_id`, reached at `sql`.
+    fn of(&self, container_id: &'a str, sql: &'a SqlEndpoint) -> NewContainerContext<'a> {
+        NewContainerContext {
+            context_name: self.name,
+            image: self.image,
+            sql_address: &sql.address,
+            port: sql.port,
+            container_id,
+            runtime: Some(self.runtime.clone()),
+            username: self.username,
+            password: self.password,
+            password_encryption: self.encryption,
+        }
+    }
 }
 
 impl CreateMssql {
@@ -164,40 +202,54 @@ impl CreateMssql {
         }
 
         let username = env.os_user;
-        let new_context = |container_id| NewContainerContext {
-            context_name,
+        // The runtime is chosen before anything is made, so that a choice that
+        // cannot be made is told before a long download.
+        let selected = selection::choose(env, &self.runtime, out)?;
+        let runtime = selected.runtime.as_ref();
+        let runtime_details = selection::details_of(&selected);
+        let new_context = NewContext {
+            name: context_name,
             image,
-            port,
-            container_id,
             username,
             password: &password,
-            password_encryption: self.password_encryption,
+            encryption: self.password_encryption,
+            runtime: &runtime_details,
         };
         // Everything the context needs is checked before a container is
         // started for it.
+        let loopback = SqlEndpoint {
+            address: "127.0.0.1".to_string(),
+            port,
+        };
         config
             .config()
             .clone()
-            .add_container_context(new_context("pending"))?;
+            .add_container_context(new_context.of("pending", &loopback))?;
 
         if !self.cached {
             out.info(&tr("modern.create.downloading", &[("image", &image)]));
-            self.pull_image(image, env)?;
+            self.pull_image(image, runtime)?;
         }
 
         out.info(&tr("modern.create.starting", &[("image", &image)]));
-        let container_id = env.runtime.run(&self.run_spec(image, &sa_password, port))?;
+        let container_id = runtime.run(&self.run_spec(image, &sa_password, port))?;
+        // Where SQL Server is reached from here depends on the runtime.
+        let sql_endpoint = match runtime.sql_endpoint(&container_id, port) {
+            Ok(endpoint) => endpoint,
+            Err(error) => return Err(discard_container(runtime, &container_id, error.into())),
+        };
 
         // Saved before SQL Server is ready, so `delete` can remove the
         // container even if SQL Server never comes up.
         let saved: Result<_, ConfigError> = config.update(|config| {
             let previous_context = config.current_context.clone();
-            let name = config.add_container_context(new_context(container_id.as_str()))?;
+            let name = config
+                .add_container_context(new_context.of(container_id.as_str(), &sql_endpoint))?;
             Ok((name, previous_context))
         });
         let (context_name, previous_context) = match saved {
             Ok(saved) => saved,
-            Err(error) => return Err(discard_container(env, &container_id, error.into())),
+            Err(error) => return Err(discard_container(runtime, &container_id, error.into())),
         };
         out.info(&tr(
             "modern.create.context_created",
@@ -207,10 +259,7 @@ impl CreateMssql {
             ],
         ));
 
-        match env
-            .runtime
-            .wait_for_log(&container_id, &self.errorlog_wait_line, None)?
-        {
+        match runtime.wait_for_log(&container_id, &self.errorlog_wait_line, None)? {
             LogWait::Found => {}
             LogWait::StreamEnded => tracing::trace!(
                 "the container's log ended without {:?}",
@@ -220,8 +269,8 @@ impl CreateMssql {
 
         out.info(&tr("modern.create.creating_user", &[("user", &username)]));
         let mut sql = env.sql.connect(&SqlLogin {
-            address: "127.0.0.1".to_string(),
-            port,
+            address: sql_endpoint.address.clone(),
+            port: sql_endpoint.port,
             username: "sa".to_string(),
             password: sa_password,
             database: "master".to_string(),
@@ -229,7 +278,7 @@ impl CreateMssql {
 
         self.create_login(sql.as_mut(), username, &password, out)?;
         if let Some(backup) = &backup {
-            restore_database(env, sql.as_mut(), &container_id, backup, username, out)?;
+            restore_database(runtime, sql.as_mut(), &container_id, backup, username, out)?;
         }
 
         let sqlconfig = |command: &str| with_sqlconfig(command, config.path());
@@ -293,8 +342,8 @@ impl CreateMssql {
         }
     }
 
-    fn pull_image(&self, image: &str, env: &Environment<'_>) -> Result<(), CommandError> {
-        env.runtime
+    fn pull_image(&self, image: &str, runtime: &dyn ContainerRuntime) -> Result<(), CommandError> {
+        runtime
             .pull(image, &self.platform(), &mut |line| {
                 tracing::trace!("{line}");
             })
@@ -573,12 +622,12 @@ fn shell_quote(text: &str) -> String {
 /// Takes down the container of a context that could not be saved, and says
 /// where it is when that fails.
 fn discard_container(
-    env: &Environment<'_>,
+    runtime: &dyn ContainerRuntime,
     container: &ContainerId,
     error: CommandError,
 ) -> CommandError {
-    let _ = env.runtime.stop(container);
-    match env.runtime.remove(container) {
+    let _ = runtime.stop(container);
+    match runtime.remove(container) {
         Ok(()) => error,
         Err(_) => error.with_suggestions(vec![tr(
             "modern.create.hint_remove_container",
@@ -586,7 +635,7 @@ fn discard_container(
                 ("id", &container.as_str()),
                 (
                     "command",
-                    &format!("{} rm --force {container}", env.runtime.kind().program()),
+                    &format!("{} rm --force {container}", runtime.tool()),
                 ),
             ],
         )]),
@@ -594,7 +643,7 @@ fn discard_container(
 }
 
 fn restore_database(
-    env: &Environment<'_>,
+    runtime: &dyn ContainerRuntime,
     sql: &mut dyn SqlSession,
     container: &ContainerId,
     backup: &Backup,
@@ -609,11 +658,11 @@ fn restore_database(
 
     out.info(&tr("modern.create.downloading_file", &[("file", file)]));
     // Fails when the folder exists, which is no reason to stop.
-    env.runtime.exec(container, &["mkdir", BACKUP_FOLDER])?;
+    runtime.exec(container, &["mkdir", BACKUP_FOLDER])?;
     let destination = format!("{BACKUP_FOLDER}/{file}");
     // The URL can carry a signature, so it reaches the container in its
     // environment and not on a command line.
-    let download = env.runtime.exec_with_env(
+    let download = runtime.exec_with_env(
         container,
         &[
             EnvVar::new("BACKUP_URL", url),
@@ -735,9 +784,9 @@ EXEC(@sql)"
 #[cfg(test)]
 mod tests {
     use super::super::error::Hints;
-    use super::super::testing::{CONTAINER_ID, Harness, create_options};
+    use super::super::testing::{CONTAINER_ID, Harness, RUNTIME_ADDRESS, create_options};
     use super::*;
-    use crate::container::ExecOutput;
+    use crate::container::{Destination, ExecOutput, Found, Identity, RuntimeRequest, SelectError};
 
     fn run(harness: &mut Harness, arguments: &[&str]) -> Result<(), CommandError> {
         let options = create_options(arguments);
@@ -872,6 +921,115 @@ mod tests {
             "sqlcmd config use-context mssql --sqlconfig {}\n",
             harness.config.path().display()
         )));
+    }
+
+    #[test]
+    fn the_runtime_is_asked_for_as_the_user_gave_it_and_auto_by_default() {
+        let mut harness = accepted();
+        run(&mut harness, &[]).unwrap();
+        run(&mut harness, &["--runtime", "Podman"]).unwrap();
+        run(&mut harness, &["--runtime", "npipe:////./pipe/x"]).unwrap();
+        run(&mut harness, &["--runtime", "AUTO"]).unwrap();
+        assert_eq!(
+            *harness.runtimes.selected.borrow(),
+            [
+                RuntimeRequest::Auto,
+                RuntimeRequest::Name("podman".into()),
+                RuntimeRequest::Address("npipe:////./pipe/x".into()),
+                RuntimeRequest::Auto,
+            ]
+        );
+    }
+
+    #[test]
+    fn create_says_which_runtime_it_uses_and_which_others_there_were() {
+        let mut harness = accepted();
+        harness.runtimes.others.borrow_mut().push(Found {
+            identity: Identity {
+                name: "podman".into(),
+                display: "Podman 5.8.11".into(),
+            },
+            destination: Destination {
+                provider: "engine".into(),
+                address: "npipe:////./pipe/podman-machine-default".into(),
+            },
+        });
+        run(&mut harness, &[]).unwrap();
+        let printed = harness.printed();
+        let using = "Using Docker Desktop at npipe:////./pipe/fake_engine\n";
+        assert!(printed.contains(using), "{printed}");
+        assert!(
+            printed.contains(
+                "Also found: Podman 5.8.11 (npipe:////./pipe/podman-machine-default). Use --runtime podman to choose another one\n"
+            ),
+            "{printed}"
+        );
+        // Said before the download, which is the long part.
+        assert!(printed.find(using).unwrap() < printed.find("Downloading").unwrap());
+    }
+
+    #[test]
+    fn the_context_keeps_the_runtime_the_container_was_made_in() {
+        let mut harness = accepted();
+        run(&mut harness, &[]).unwrap();
+        let saved = ConfigFile::open(harness.config.path()).unwrap();
+        let container = saved
+            .config()
+            .current()
+            .unwrap()
+            .endpoint
+            .container()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            container.runtime,
+            Some(RuntimeDetails {
+                provider: "engine".into(),
+                address: RUNTIME_ADDRESS.into(),
+                name: "docker".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn sql_server_is_reached_where_the_runtime_says_it_is() {
+        let mut harness = accepted();
+        // A runtime that gives each container an address of its own.
+        *harness.runtime.sql_endpoint.borrow_mut() = Some(SqlEndpoint {
+            address: "192.168.64.2".into(),
+            port: 1433,
+        });
+        run(&mut harness, &["--port", "1500"]).unwrap();
+
+        let login = harness.sql.logins.borrow()[0].clone();
+        assert_eq!((login.address.as_str(), login.port), ("192.168.64.2", 1433));
+        let saved = ConfigFile::open(harness.config.path()).unwrap();
+        let endpoint = &saved.config().current().unwrap().endpoint.endpoint;
+        assert_eq!(
+            (endpoint.address.as_str(), endpoint.port),
+            ("192.168.64.2", 1433)
+        );
+        // The published port is still the one that was asked for.
+        assert_eq!(harness.runtime.created.borrow()[0].ports[0].host_port, 1500);
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_be_chosen_stops_create_before_anything_is_made() {
+        let mut harness = accepted();
+        *harness.runtimes.select_error.borrow_mut() = Some(SelectError::NotFound {
+            wanted: None,
+            found: Vec::new(),
+        });
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert_eq!(error.message(), "No container runtime was found");
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.sql.logins.borrow().is_empty());
+        assert!(
+            !ConfigFile::open(harness.config.path())
+                .unwrap()
+                .config()
+                .has_endpoints()
+        );
     }
 
     #[test]

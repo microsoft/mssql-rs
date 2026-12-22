@@ -120,6 +120,7 @@ pub fn dispatch(cli: &Cli, env: &Environment<'_>, out: &mut Output) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::RuntimeRequest;
 
     fn parse(arguments: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("sqlcmd").chain(arguments.iter().copied()))
@@ -181,7 +182,30 @@ mod tests {
         assert_eq!(options.errorlog_wait_line, "The default language");
         assert_eq!(options.port, 0);
         assert!(!options.accept_eula && !options.cached);
+        assert_eq!(options.runtime, RuntimeRequest::Auto);
         assert_eq!(cli.verbosity, 2);
+    }
+
+    #[test]
+    fn the_runtime_is_a_name_an_address_or_auto() {
+        let runtime = |value: &str| {
+            let cli = parse(&["create", "mssql", "--runtime", value]).unwrap();
+            let Command::Create {
+                target: CreateTarget::Mssql(mssql),
+            } = cli.command
+            else {
+                panic!("not create mssql");
+            };
+            mssql.options.runtime
+        };
+        assert_eq!(runtime("docker"), RuntimeRequest::Name("docker".into()));
+        assert_eq!(runtime("Auto"), RuntimeRequest::Auto);
+        assert_eq!(
+            runtime("unix:///run/user/1000/podman/podman.sock"),
+            RuntimeRequest::Address("unix:///run/user/1000/podman/podman.sock".into())
+        );
+        assert!(parse(&["create", "mssql", "--runtime", " "]).is_err());
+        assert!(parse(&["create", "mssql", "--runtime"]).is_err());
     }
 
     #[test]

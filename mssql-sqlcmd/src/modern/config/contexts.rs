@@ -6,7 +6,7 @@
 use super::error::ConfigError;
 use super::model::{
     AssetDetails, BASIC_AUTHENTICATION, BasicAuth, ContainerDetails, Context, ContextDetails,
-    Endpoint, EndpointDetails, SqlConfig, User,
+    Endpoint, EndpointDetails, RuntimeDetails, SqlConfig, User,
 };
 use crate::container::ContainerId;
 use crate::modern::secret::PasswordEncryption;
@@ -20,8 +20,13 @@ const LAST_TDS_PORT: u16 = 5000;
 pub struct NewContainerContext<'a> {
     pub context_name: &'a str,
     pub image: &'a str,
+    /// Where SQL Server is reached from this computer, which is the loopback
+    /// address for a runtime that publishes the container's port there.
+    pub sql_address: &'a str,
     pub port: u16,
     pub container_id: &'a str,
+    /// The runtime the container was made in.
+    pub runtime: Option<RuntimeDetails>,
     pub username: &'a str,
     pub password: &'a str,
     pub password_encryption: PasswordEncryption,
@@ -88,6 +93,7 @@ impl SqlConfig {
         let required = [
             ("the container id", new.container_id.is_empty()),
             ("the image name", new.image.is_empty()),
+            ("the address", new.sql_address.is_empty()),
             ("the port number", new.port == 0),
             ("the user name", new.username.is_empty()),
             ("the password", new.password.is_empty()),
@@ -107,10 +113,11 @@ impl SqlConfig {
                 container: Some(ContainerDetails {
                     id: new.container_id.to_string(),
                     image: new.image.to_string(),
+                    runtime: new.runtime,
                 }),
             }),
             endpoint: EndpointDetails {
-                address: "127.0.0.1".to_string(),
+                address: new.sql_address.to_string(),
                 port: new.port,
             },
             name: endpoint_name.clone(),
@@ -254,8 +261,10 @@ mod tests {
         NewContainerContext {
             context_name: name,
             image: "mcr.microsoft.com/mssql/server:latest",
+            sql_address: "127.0.0.1",
             port,
             container_id: "abc123",
+            runtime: None,
             username: "alice",
             password: "p@ss",
             password_encryption: PasswordEncryption::None,

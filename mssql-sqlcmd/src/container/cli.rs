@@ -3,9 +3,10 @@
 
 //! A runtime driven through its command line (`docker run ...`).
 //!
-//! sqlcmd runs the tool's command line rather than calling an engine API: the
-//! command line is the one surface every container tool has, so adding a tool
-//! is a matter of its flags and output, not a new client library.
+//! This is the adapter for a runtime that has a command line and no Docker
+//! Engine API to call: it runs the tool's command and reads what it prints.
+//! A runtime with the API is driven through [`engine`](super::engine) instead,
+//! which needs no knowledge of the tool.
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -91,8 +92,8 @@ impl<R: CommandRunner> CliRuntime<R> {
 }
 
 impl<R: CommandRunner> ContainerRuntime for CliRuntime<R> {
-    fn kind(&self) -> RuntimeKind {
-        self.kind
+    fn tool(&self) -> &str {
+        self.kind.program()
     }
 
     fn pull(

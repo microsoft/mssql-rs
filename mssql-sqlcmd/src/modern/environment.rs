@@ -9,7 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use super::sql::SqlConnector;
-use crate::container::ContainerRuntime;
+use crate::container::{Destination, RuntimeCatalog, RuntimeRequest, SelectError, Selected};
 
 /// Whether a file is served at a URL.
 pub trait UrlProbe {
@@ -22,8 +22,27 @@ pub trait Prompt {
     fn answer(&self) -> io::Result<String>;
 }
 
+/// Chooses the container runtime a command works with.
+pub trait RuntimeResolver {
+    /// The runtime for a new container, from what the user asked for.
+    fn select(&self, request: &RuntimeRequest) -> Result<Selected, SelectError>;
+
+    /// The runtime a container was made in, and no other.
+    fn reopen(&self, destination: &Destination) -> Result<Selected, SelectError>;
+}
+
+impl RuntimeResolver for RuntimeCatalog {
+    fn select(&self, request: &RuntimeRequest) -> Result<Selected, SelectError> {
+        RuntimeCatalog::select(self, request)
+    }
+
+    fn reopen(&self, destination: &Destination) -> Result<Selected, SelectError> {
+        RuntimeCatalog::reopen(self, destination)
+    }
+}
+
 pub struct Environment<'a> {
-    pub runtime: &'a dyn ContainerRuntime,
+    pub runtimes: &'a dyn RuntimeResolver,
     pub sql: &'a dyn SqlConnector,
     pub web: &'a dyn UrlProbe,
     pub prompt: &'a dyn Prompt,

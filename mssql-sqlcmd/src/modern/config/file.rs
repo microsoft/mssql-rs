@@ -269,8 +269,10 @@ mod tests {
         NewContainerContext {
             context_name: "mssql",
             image: "mcr.microsoft.com/mssql/server:latest",
+            sql_address: "127.0.0.1",
             port: 1433,
             container_id: "abc123",
+            runtime: None,
             username: "alice",
             password: "p@ss",
             password_encryption: PasswordEncryption::None,

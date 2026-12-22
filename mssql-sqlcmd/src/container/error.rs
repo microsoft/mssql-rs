@@ -55,6 +55,49 @@ pub enum ContainerError {
         operation: &'static str,
         after: Duration,
     },
+
+    /// The runtime's API could not be reached: nothing listens at its address,
+    /// or the runtime is not running.
+    #[error("unable to reach the container runtime at {endpoint}: {source}")]
+    Unreachable {
+        endpoint: String,
+        #[source]
+        source: io::Error,
+    },
+
+    /// The runtime's API refused a request.
+    #[error("the container runtime refused `{operation}` (HTTP {status}): {message}")]
+    Refused {
+        operation: &'static str,
+        status: u16,
+        message: String,
+    },
+
+    /// The runtime's API answered, but not as the API says it does.
+    #[error("the container runtime at {endpoint} answered `{operation}` unexpectedly: {detail}")]
+    Unexpected {
+        endpoint: String,
+        operation: &'static str,
+        detail: String,
+    },
+
+    /// The runtime accepted a request and then reported that it failed, as a
+    /// download does when the image is not there.
+    #[error("the container runtime reported an error during `{operation}`: {message}")]
+    Reported {
+        operation: &'static str,
+        message: String,
+    },
+
+    /// The runtime's API and the client share no version.
+    #[error(
+        "the container runtime at {endpoint} speaks API version {engine}, and sqlcmd needs {needed}"
+    )]
+    IncompatibleApi {
+        endpoint: String,
+        engine: String,
+        needed: String,
+    },
 }
 
 fn exit_suffix(code: Option<i32>) -> String {

@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use super::error::ContainerError;
 
-/// The container tools sqlcmd can drive.
+/// The container tools [`CliRuntime`](super::CliRuntime) drives through their
+/// command lines. A runtime with an API of its own does not need one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeKind {
     Docker,
@@ -20,6 +21,13 @@ impl RuntimeKind {
             Self::Docker => "docker",
         }
     }
+}
+
+/// Where SQL Server in a container is reached from this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlEndpoint {
+    pub address: String,
+    pub port: u16,
 }
 
 /// A container's id, which only means something to the tool that made it.
@@ -131,9 +139,30 @@ pub enum LogWait {
     StreamEnded,
 }
 
-/// The operations sqlcmd needs from a container tool.
+/// The operations sqlcmd needs from a container runtime.
+///
+/// What implements it is a runtime's adapter: one for every engine that speaks
+/// the Docker Engine API ([`engine`](super::engine)), and one for each runtime
+/// that has only a command line or an API of its own.
 pub trait ContainerRuntime {
-    fn kind(&self) -> RuntimeKind;
+    /// The runtime's own command, as a person would type it to manage the
+    /// container by hand, for the messages that tell the user how.
+    fn tool(&self) -> &str;
+
+    /// Where SQL Server in the container is reached, given the port the
+    /// container published for it. A runtime that publishes ports on this
+    /// computer is reached on the loopback address; one that does not, as some
+    /// give each container an address of its own, says where.
+    fn sql_endpoint(
+        &self,
+        _id: &ContainerId,
+        published_port: u16,
+    ) -> Result<SqlEndpoint, ContainerError> {
+        Ok(SqlEndpoint {
+            address: "127.0.0.1".to_string(),
+            port: published_port,
+        })
+    }
 
     /// Downloads `image` for `platform`, handing the tool's progress lines to
     /// `on_progress`.
@@ -187,7 +216,7 @@ pub trait ContainerRuntime {
         if let Err(error) = self.start(&id) {
             if let Err(cleanup) = self.remove(&id) {
                 return Err(ContainerError::LeftBehind {
-                    program: self.kind().program().to_string(),
+                    program: self.tool().to_string(),
                     id: id.to_string(),
                     start: error.to_string(),
                     cleanup: cleanup.to_string(),
