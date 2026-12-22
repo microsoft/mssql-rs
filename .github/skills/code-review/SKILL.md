@@ -613,6 +613,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   Could a malformed next-phase header alias a cancellation type? Require a wrong-length case
   alongside real cancellation. Does a rejection target ignored padding rather than a defined
   flag? Check both values of the defined flag with padding set on every sibling request.
+  Could the mock emit the right error number with the wrong class? Check both against measured
+  refusals, including after any leading informational token.
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.

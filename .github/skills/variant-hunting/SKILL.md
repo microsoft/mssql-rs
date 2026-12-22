@@ -95,11 +95,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        value lengths, parameter `StatusFlags` (`fDefaultValue` on direct and raw-fallback lookup
        arms, `fEncrypted`), unpaired UTF-16 surrogates vs odd byte counts in unused Unicode
        parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
-       leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`). Cross
-       ignored padding bits with each meaningful flag and its dependent tail on sibling requests
-       (e.g. `COMMIT` and `ROLLBACK`), verifying
+       leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
        malformed inputs return a distinct parse error without mutating state rather than a
-       lookup-miss response.
+       lookup-miss response. Cross ignored padding bits with each meaningful flag and its
+       dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).

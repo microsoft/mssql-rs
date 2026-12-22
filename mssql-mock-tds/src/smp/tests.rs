@@ -816,6 +816,19 @@ async fn message_on<R: AsyncRead + Unpin>(r: &mut R, sid: u16) -> Vec<u8> {
     }
 }
 
+fn assert_tm_refusal_class(payload: &[u8]) {
+    // MS-TDS 2.2.7.13 / 2.2.7.10: skip the optional INFO before reading ERROR.Class.
+    let error = match payload {
+        [0xAB, lo, hi, rest @ ..] => &rest[usize::from(u16::from_le_bytes([*lo, *hi]))..],
+        _ => payload,
+    };
+    assert_eq!(error[0], 0xAA);
+    assert_eq!(
+        error[8], 16,
+        "refusal class (docs/protocols/spec-ambiguities.md)"
+    );
+}
+
 /// The mock applies the observed COMMIT refusal to ROLLBACK too, including
 /// the request's INFO and delay (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2).
 #[tokio::test]
@@ -867,11 +880,9 @@ async fn commit_or_rollback_while_another_request_has_unsent_output_fails_with_3
             if info.is_some() {
                 expected.insert(0, "INFO 50010");
             }
-            assert_eq!(
-                token_names(&message_payload(&answer)),
-                expected,
-                "request {request}"
-            );
+            let payload = message_payload(&answer);
+            assert_eq!(token_names(&payload), expected, "request {request}");
+            assert_tm_refusal_class(&payload);
             assert!(!delayed || waited >= delay, "answered after {waited:?}");
 
             drop(client_io);
@@ -928,15 +939,20 @@ async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fai
             if with_info {
                 expected.insert(0, "INFO 50010");
             }
+            let payload = message_payload(&answer);
             assert_eq!(
-                token_names(&message_payload(&answer)),
+                token_names(&payload),
                 expected,
                 "descriptor {descriptor:#x}"
             );
+            if refused {
+                assert_tm_refusal_class(&payload);
+            }
 
             drop(client_io);
-            let (result, _) = server_task.await.unwrap();
+            let (result, details) = server_task.await.unwrap();
             result.unwrap();
+            assert!(details.protocol_violations.is_empty(), "{details:?}");
         }
     }
 }
@@ -5878,7 +5894,7 @@ async fn closing_session_flush_stops_before_draining_other_sessions_held_eom() {
 
 /// Every defined `TransactionManager` `RequestType` (`MS-TDS 2.2.6.9`) validates
 /// its full `RequestPayload`: valid payloads succeed with zero violations, while
-/// truncated, out-of-range, odd-UTF-16LE, reserved-flag, or trailing-byte
+/// truncated, out-of-range, odd-UTF-16LE, or trailing-byte
 /// payloads record a violation and close the connection instead of emitting a
 /// successful `ENVCHANGE`/`DONE`.
 #[tokio::test]

@@ -69,7 +69,8 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
    leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
    full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
-   field independently.
+   field independently. Can a wire error keep its number and token order but change severity?
+   Assert the measured class too and mutate it independently of the number.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
