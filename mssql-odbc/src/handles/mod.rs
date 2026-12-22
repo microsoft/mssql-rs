@@ -12,6 +12,7 @@ pub(crate) use dbc::DbcHandle;
 pub(crate) use desc::DescHandle;
 pub(crate) use env::EnvHandle;
 pub(crate) use env::OdbcVersion;
+pub(crate) use runtime::ConnectionRuntime;
 pub(crate) use runtime::new_connection_runtime;
 pub(crate) use runtime::process_is_shutting_down;
 pub(crate) use stmt::StmtHandle;

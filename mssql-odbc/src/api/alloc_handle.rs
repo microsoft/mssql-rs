@@ -3,6 +3,7 @@
 
 //! Implementation of SQLAllocHandle — the ODBC handle allocation entry point.
 
+use std::io;
 use std::sync::Arc;
 
 use tracing::{debug, error};
@@ -17,8 +18,8 @@ use crate::conversion::client_encoding::ClientEncoding;
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::desc::DescKind;
 use crate::handles::{
-    DbcHandle, DescHandle, EnvHandle, HandleType, OdbcVersion, StmtHandle, handle_from_raw,
-    handle_to_raw,
+    ConnectionRuntime, DbcHandle, DescHandle, EnvHandle, HandleType, OdbcVersion, StmtHandle,
+    handle_from_raw, handle_to_raw, new_connection_runtime,
 };
 
 /// Implementation of [`SQLAllocHandle`](super::exports::SQLAllocHandle).
@@ -97,23 +98,26 @@ unsafe fn alloc_env(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
 /// `input_handle` must be a live `EnvHandle` created by `alloc_env`.
 unsafe fn alloc_dbc(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> SqlReturn {
     unsafe {
-        alloc_dbc_with_encoding(
+        alloc_dbc_with(
             input_handle,
             output_handle,
             ClientEncoding::for_new_connection,
+            |env| new_connection_runtime(Arc::downgrade(&env.reaper)),
         )
     }
 }
 
-/// [`alloc_dbc`] with the client-encoding source injected, so tests can reach
-/// the invalid-override failure without mutating the process environment.
+/// [`alloc_dbc`] with the client-encoding source and the runtime builder
+/// injected, so tests can reach the invalid-override and runtime failures
+/// without mutating the process environment or exhausting its resources.
 ///
 /// # Safety
 /// Same as [`alloc_dbc`].
-unsafe fn alloc_dbc_with_encoding(
+unsafe fn alloc_dbc_with(
     input_handle: SqlHandle,
     output_handle: *mut SqlHandle,
     resolve_encoding: impl FnOnce() -> Result<ClientEncoding, String>,
+    build_runtime: impl FnOnce(&EnvHandle) -> io::Result<ConnectionRuntime>,
 ) -> SqlReturn {
     if input_handle.is_null() {
         error!("SQLAllocHandle(DBC): input_handle (ENV) must not be null");
@@ -130,7 +134,7 @@ unsafe fn alloc_dbc_with_encoding(
 
     // Built before the ENV lock is taken: runtime setup is several syscalls,
     // and concurrent DBC allocations on one ENV would serialize behind it.
-    let runtime = crate::handles::new_connection_runtime(Arc::downgrade(&env.reaper));
+    let runtime = build_runtime(env);
 
     let Ok(mut env_state) = env.inner.lock() else {
         error!("SQLAllocHandle(DBC): env mutex poisoned");
@@ -173,6 +177,11 @@ unsafe fn alloc_dbc_with_encoding(
     };
     let runtime = match runtime {
         Ok(runtime) => runtime,
+        // Divergence: msodbcsql's `SQLAllocConnect` allocates no OS resources
+        // beyond memory and critical sections, so it fails only there, with
+        // `HY001` or no record (`sqlcconn.cpp:560-719`, `sqlcfunc.cpp:1297-1300`).
+        // A runtime can also fail on descriptor or thread exhaustion, which is
+        // not a memory error, so this reports `HY000`.
         Err(e) => {
             post_sql_error(
                 &mut env_state,
@@ -376,7 +385,12 @@ mod tests {
         let mut dbc: SqlHandle = ptr::null_mut();
         assert_eq!(
             unsafe {
-                alloc_dbc_with_encoding(h.env, &mut dbc, || Err("unsupported code page".into()))
+                alloc_dbc_with(
+                    h.env,
+                    &mut dbc,
+                    || Err("unsupported code page".into()),
+                    |env| new_connection_runtime(Arc::downgrade(&env.reaper)),
+                )
             },
             SQL_ERROR
         );
@@ -388,6 +402,38 @@ mod tests {
             let diag = state.diag_records.last().expect("expected a diagnostic");
             assert_eq!(diag.sql_state, *b"HY000");
             assert!(diag.message.contains("unsupported code page"));
+        }
+
+        assert_eq!(
+            unsafe { sql_alloc_handle(SQL_HANDLE_DBC, h.env, &mut dbc) },
+            SQL_SUCCESS
+        );
+        h.dbc = dbc;
+    }
+
+    /// A runtime that cannot be built (descriptor or thread exhaustion) fails
+    /// the allocation with `HY000` on the ENV, and the ENV still allocates once
+    /// resources return.
+    #[test]
+    fn alloc_dbc_reports_runtime_failure_and_keeps_env_usable() {
+        let mut h = TestHandles::with_env();
+        let mut dbc: SqlHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                alloc_dbc_with(h.env, &mut dbc, ClientEncoding::for_new_connection, |_| {
+                    Err(io::Error::other("too many open files"))
+                })
+            },
+            SQL_ERROR
+        );
+        assert!(dbc.is_null(), "no connection handle may be handed back");
+        let env = unsafe { handle_from_raw::<EnvHandle>(h.env) };
+        {
+            let state = env.inner.lock().expect("ENV lock must not be poisoned");
+            assert!(state.connections.is_empty());
+            let diag = state.diag_records.last().expect("expected a diagnostic");
+            assert_eq!(diag.sql_state, *b"HY000");
+            assert!(diag.message.contains("too many open files"));
         }
 
         assert_eq!(

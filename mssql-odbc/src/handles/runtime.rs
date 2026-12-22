@@ -60,8 +60,8 @@ pub(crate) fn process_is_shutting_down() -> bool {
 /// How `ConnectionRuntime` lets go of its runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleasePolicy {
-    /// Drop the runtime normally, waiting for its worker and blocking-pool
-    /// threads to exit before returning. Required whenever the process is
+    /// Drop the runtime normally, waiting for its blocking-pool threads to
+    /// exit before returning. Required whenever the process is
     /// alive: `SQLFreeHandle(SQL_HANDLE_ENV)` returning is the host's signal
     /// that it may unload `mssqlodbc.dll`, and a runtime thread still running
     /// Tokio, mio, or driver code from this module when it does is a
@@ -86,9 +86,10 @@ fn release_policy(process_is_shutting_down: bool) -> ReleasePolicy {
 
 fn release(runtime: Runtime, policy: ReleasePolicy) {
     match policy {
-        // Joining blocks until the runtime's worker and blocking-pool threads
-        // exit, so a hang in SQLFreeHandle(ENV) stops here. Tracing is safe on
-        // this arm: the process is alive by construction.
+        // Joining blocks until the runtime's blocking-pool threads exit. Only
+        // a free with no reaper to take the runtime reaches this, so a hang
+        // here is in `SQLFreeHandle(DBC)`. Tracing is safe on this arm: the
+        // process is alive by construction.
         ReleasePolicy::Join => {
             debug!("ConnectionRuntime: joining runtime threads");
             drop(runtime)
@@ -167,19 +168,36 @@ impl Drop for ConnectionRuntime {
         // Taking it by value is what lets `release` choose between dropping the
         // `Runtime` and forgetting it; the default drop glue would always join.
         let runtime = unsafe { ManuallyDrop::take(&mut self.runtime) };
-        let policy = release_policy(process_is_shutting_down());
-        // Checked first: upgrading touches the reaper's reference count and
-        // retiring takes its lock, neither of which `Leak` may do.
-        if policy == ReleasePolicy::Join
-            && let Some(reaper) = self.reaper.upgrade()
-        {
-            match reaper.retire(runtime) {
-                Ok(()) => return,
-                Err(runtime) => return release(runtime, policy),
-            }
-        }
-        release(runtime, policy);
+        release_connection_runtime(
+            runtime,
+            &self.reaper,
+            release_policy(process_is_shutting_down()),
+            RuntimeReaper::retire,
+        );
     }
+}
+
+/// Hands a freed connection's runtime to its ENV's reaper, or releases it
+/// inline when there is none or the reaper cannot take it. `policy` and
+/// `retire` are arguments so tests can reach the `Leak` arm and a failed
+/// retirement.
+fn release_connection_runtime(
+    runtime: Runtime,
+    reaper: &Weak<RuntimeReaper>,
+    policy: ReleasePolicy,
+    retire: impl FnOnce(&RuntimeReaper, Runtime) -> Result<(), Runtime>,
+) {
+    // Checked first: upgrading touches the reaper's reference count and
+    // retiring takes its lock, neither of which `Leak` may do.
+    if policy == ReleasePolicy::Join
+        && let Some(reaper) = reaper.upgrade()
+    {
+        match retire(&reaper, runtime) {
+            Ok(()) => return,
+            Err(runtime) => return release(runtime, policy),
+        }
+    }
+    release(runtime, policy);
 }
 
 /// Builds the runtime a DBC owns. `current_thread` lets the thread inside
@@ -284,22 +302,26 @@ impl Drop for RuntimeReaper {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        match release_policy(process_is_shutting_down()) {
-            ReleasePolicy::Join => {
-                if !threads.is_empty() {
-                    debug!(
-                        count = threads.len(),
-                        "RuntimeReaper: joining retired connection runtimes"
-                    );
-                }
-                for thread in threads {
-                    let _ = thread.join();
-                }
+        release_threads(threads, release_policy(process_is_shutting_down()));
+    }
+}
+
+/// Joins retired runtimes' threads, or leaks them once the loader may already
+/// have terminated them. `policy` is an argument so a test can reach `Leak`.
+fn release_threads(threads: Vec<thread::JoinHandle<()>>, policy: ReleasePolicy) {
+    match policy {
+        ReleasePolicy::Join => {
+            if !threads.is_empty() {
+                debug!(
+                    count = threads.len(),
+                    "RuntimeReaper: joining retired connection runtimes"
+                );
             }
-            // The loader may already have terminated these threads, so
-            // nothing is waited on.
-            ReleasePolicy::Leak => std::mem::forget(threads),
+            for thread in threads {
+                let _ = thread.join();
+            }
         }
+        ReleasePolicy::Leak => std::mem::forget(threads),
     }
 }
 
@@ -518,6 +540,103 @@ pub(crate) mod tests {
             task.finished(),
             "dropping a poisoned reaper returned while a retired runtime was running"
         );
+    }
+
+    /// Each retirement joins the threads that have finished, so a long-lived
+    /// ENV that keeps freeing connections holds one handle per runtime still
+    /// being dropped, not one per connection it ever freed.
+    #[test]
+    fn finished_reaper_threads_are_joined_at_the_next_retirement() {
+        let reaper = Arc::new(RuntimeReaper::default());
+        for _ in 0..3 {
+            drop(connection_runtime(&reaper));
+            let deadline = std::time::Instant::now() + SETTLE;
+            while !reaper
+                .threads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(thread::JoinHandle::is_finished)
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            reaper.threads.lock().unwrap().len(),
+            1,
+            "finished reaper threads were kept instead of joined"
+        );
+    }
+
+    /// When the reaper hands the runtime back, the free itself must wait for
+    /// it, or nothing joins it before an unload (AB#47831).
+    #[test]
+    fn a_runtime_the_reaper_hands_back_is_joined_before_the_free_returns() {
+        let reaper = Arc::new(RuntimeReaper::default());
+        let runtime = multi_thread_runtime();
+        let task = park_blocking_task(&runtime);
+        task.release();
+
+        release_connection_runtime(
+            runtime,
+            &Arc::downgrade(&reaper),
+            ReleasePolicy::Join,
+            |_, runtime| Err(runtime),
+        );
+
+        assert!(
+            task.finished(),
+            "a runtime the reaper handed back was not joined before the free returned"
+        );
+    }
+
+    /// `Leak` must not reach the reaper, whose lock a terminated thread may
+    /// hold, and must leave the runtime running (AB#47510).
+    #[test]
+    fn the_leak_policy_neither_retires_nor_releases_a_connection_runtime() {
+        let reaper = Arc::new(RuntimeReaper::default());
+        let runtime = multi_thread_runtime();
+        let handle = runtime.handle().clone();
+        let retired = AtomicBool::new(false);
+
+        release_connection_runtime(
+            runtime,
+            &Arc::downgrade(&reaper),
+            ReleasePolicy::Leak,
+            |_, runtime| {
+                retired.store(true, Ordering::SeqCst);
+                Err(runtime)
+            },
+        );
+
+        assert!(
+            !retired.load(Ordering::SeqCst),
+            "Leak handed the runtime to the reaper"
+        );
+        assert!(
+            scheduler_still_runs_tasks(&handle),
+            "Leak released the runtime"
+        );
+    }
+
+    /// Dropping the reaper during loader shutdown must not wait for threads
+    /// the loader may already have terminated (AB#47510).
+    #[test]
+    fn the_leak_policy_does_not_wait_for_retired_threads() {
+        let (release, release_rx) = mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let thread = thread::spawn(move || {
+            let _ = release_rx.recv_timeout(HOLD);
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        release_threads(vec![thread], ReleasePolicy::Leak);
+
+        let waited = finished.load(Ordering::SeqCst);
+        let _ = release.send(());
+        assert!(!waited, "Leak waited for a retired thread");
     }
 
     /// The mapping `Drop` relies on. Guards the condition itself: dropping it

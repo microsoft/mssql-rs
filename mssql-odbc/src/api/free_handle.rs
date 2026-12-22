@@ -495,8 +495,9 @@ fn best_effort_unprepare_on_free_inner(
     // Same trade as the skip above, on a harder deadline. During
     // `DLL_PROCESS_DETACH` a thread the OS terminated inside `block_on` may
     // still own the runtime's core, so `block_on` here would never return,
-    // hanging a process that has finished its work. Reached whenever a host frees its handles from an `onexit` handler
-    // with a prepared statement still outstanding (AB#47510).
+    // hanging a process that has finished its work. Reached whenever a host
+    // frees its handles from an `onexit` handler with a prepared statement
+    // still outstanding (AB#47510).
     if process_is_shutting_down {
         debug!(
             "SQLFreeHandle(STMT): process is exiting — leaving handles for the server to reclaim"

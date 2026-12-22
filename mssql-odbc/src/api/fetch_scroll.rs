@@ -8433,11 +8433,7 @@ mod tests {
         }
     }
 
-    /// `write_bytes` copies a binary value straight into a `SQL_C_BINARY`
-    /// slot: an exact fit, truncation (the full length is still reported), an
-    /// empty value and the `BufferLength` 0 length probe, through a split
-    /// octet-length pointer whose stale NULL indicator must be cleared. Other
-    /// targets keep the established conversion.
+    /// Fit, truncation, empty and length-probe cases through split length pointers.
     #[test]
     fn bound_binary_writes_borrowed_bytes_with_lengths_and_truncation() {
         let truncated = RowOutcome::Info(RowIssue::StringTruncated);

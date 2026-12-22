@@ -116,10 +116,10 @@ impl AzureTokenFactory {
     /// principal the server-provided STS URL selects the authority host; managed
     /// identity resolves via IMDS and ignores it.
     fn build_credential(&self, sts_url: &str) -> TdsResult<Arc<dyn TokenCredential>> {
-        let client_options = self.client_options(sts_url)?;
         match &self.config {
             CredentialConfig::ServicePrincipalSecret { client_id, secret } => {
-                let (_, tenant_id) = split_sts_url(sts_url)?;
+                let (authority_host, tenant_id) = split_sts_url(sts_url)?;
+                let client_options = client_options(Some(authority_host))?;
                 let credential: Arc<dyn TokenCredential> = ClientSecretCredential::new(
                     &tenant_id,
                     client_id.clone(),
@@ -142,7 +142,7 @@ impl AzureTokenFactory {
                 let credential: Arc<dyn TokenCredential> =
                     ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions {
                         user_assigned_id,
-                        client_options,
+                        client_options: client_options(None)?,
                     }))
                     .map_err(|e| {
                         Error::ConnectionError(format!(
@@ -153,31 +153,27 @@ impl AzureTokenFactory {
             }
         }
     }
+}
 
-    /// Every method sends token requests through [`token_http_client`]; a
-    /// service principal also takes its authority host from the STS URL.
-    fn client_options(&self, sts_url: &str) -> TdsResult<ClientOptions> {
-        let options = ClientOptions {
-            transport: Some(Transport::new(Arc::new(token_http_client()?))),
-            ..Default::default()
-        };
-        match &self.config {
-            CredentialConfig::ServicePrincipalSecret { .. } => {
-                let (authority_host, _) = split_sts_url(sts_url)?;
-                // `CustomConfiguration` is `#[non_exhaustive]`, so it must be
-                // built by mutating a default (a struct literal cannot name a
-                // non_exhaustive foreign type); the field-reassign lint does not
-                // fire on it.
-                let mut custom = CustomConfiguration::default();
-                custom.authority_host = authority_host;
-                Ok(ClientOptions {
-                    cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
-                    ..options
-                })
-            }
-            CredentialConfig::ManagedIdentity { .. } => Ok(options),
-        }
-    }
+/// Every credential sends token requests through [`token_http_client`]; a
+/// service principal also names the authority host from the STS URL.
+fn client_options(authority_host: Option<String>) -> TdsResult<ClientOptions> {
+    let options = ClientOptions {
+        transport: Some(Transport::new(Arc::new(token_http_client()?))),
+        ..Default::default()
+    };
+    let Some(authority_host) = authority_host else {
+        return Ok(options);
+    };
+    // `CustomConfiguration` is `#[non_exhaustive]`, so it must be built by
+    // mutating a default (a struct literal cannot name a non_exhaustive foreign
+    // type); the field-reassign lint does not fire on it.
+    let mut custom = CustomConfiguration::default();
+    custom.authority_host = authority_host;
+    Ok(ClientOptions {
+        cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
+        ..options
+    })
 }
 
 #[async_trait]
@@ -701,28 +697,25 @@ mod tests {
         drop(first);
     }
 
-    /// The SDK's default transport (`None`) pools, so a credential built
-    /// without [`token_http_client`] reintroduces the stall pinned above.
+    /// The SDK's default transport (`None`) pools, so options built without
+    /// [`token_http_client`] reintroduce the stall pinned above.
     #[test]
     fn every_credential_sends_through_the_unpooled_token_client() {
-        let sts = "https://login.microsoftonline.com/tenant-a";
-        let factories = [
-            AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
-                client_id: "transport-client".to_string(),
-                secret: Secret::from("transport-secret".to_string()),
-            }),
-            AzureTokenFactory::new(CredentialConfig::ManagedIdentity { client_id: None }),
-        ];
-        for factory in &factories {
-            let options = factory.client_options(sts).unwrap();
+        let service_principal = client_options(Some("https://login.microsoftonline.com".into()));
+        let managed_identity = client_options(None);
+        for options in [&service_principal, &managed_identity] {
             assert!(
-                options.transport.is_some(),
+                options.as_ref().unwrap().transport.is_some(),
                 "a credential fell back to the SDK's pooling transport"
             );
         }
         assert!(
-            factories[0].client_options(sts).unwrap().cloud.is_some(),
+            service_principal.unwrap().cloud.is_some(),
             "a service principal must keep the authority host from the STS URL"
+        );
+        assert!(
+            managed_identity.unwrap().cloud.is_none(),
+            "managed identity must keep the SDK's default cloud"
         );
     }
 }
