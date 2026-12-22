@@ -58,7 +58,9 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
 - Byte-level constants, endianness choices, and protocol branches cite a verified section number or
   reference source.
 - Every cited `MS-TDS` / `MC-SMP` section number is verified against
-  `docs/protocols/.local/section-index.md` (when present) or the official specification.
+  `docs/protocols/.local/section-index.md` (when present) or the official specification, and its
+  text states the claim the comment cites it for, not only the topic: a message's section can
+  leave a field of the token that answers it to that token's own section.
 - Every `docs/protocols/spec-ambiguities.md` citation in the diff resolves to an existing
   `## <Doc> <Section>` heading in `docs/protocols/spec-ambiguities.md` at this commit, with zero
   unlanded files or test names in its `Pinned by` list.

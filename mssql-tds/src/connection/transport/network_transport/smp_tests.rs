@@ -1473,7 +1473,7 @@ async fn settle_in_background(
 
 /// A request may still run when its parser state is lost: it is cancelled
 /// with ATTENTION, and the drain stops only at a message whose last token is
-/// a DONE with ATTN and without MORE (`MS-TDS 2.2.1.7`), the acknowledgement,
+/// a DONE with ATTN and without MORE (`MS-TDS 2.2.7.6`), the acknowledgement,
 /// whose 13 bytes may straddle packets.
 #[tokio::test(start_paused = true)]
 async fn a_smp_session_owed_a_response_is_settled_with_attention() {
@@ -2670,10 +2670,12 @@ async fn a_smp_attention_acknowledgement_is_read_to_its_last_packet() {
     assert!(!transport.attention_outstanding());
 }
 
-/// Every DONE-family token an ATTENTION drain accepts as its acknowledgement:
-/// with ATTN and without MORE (`MS-TDS 2.2.1.7`), whichever kind and whether or
-/// not it would end an ordinary response.
-fn attention_acks() -> [(&'static str, [u8; 13]); 4] {
+/// An ATTENTION's acknowledgement of each kind an ATTENTION drain accepts, with
+/// and without RPC_IN_BATCH: the drains take any DONE-family token with ATTN and
+/// without MORE, though `MS-TDS 2.2.7.6` defines ATTN on DONE only and
+/// `2.2.7.8` RPC_IN_BATCH on DONEPROC only. The parser records a response's end
+/// only for a DONE or DONEPROC without MORE or RPC_IN_BATCH, so these cross it.
+fn attention_acks() -> [(&'static str, [u8; 13]); 6] {
     [
         ("DONE", done_of(TokenType::Done, 0x0020)),
         ("DONEPROC", done_of(TokenType::DoneProc, 0x0020)),
@@ -2681,6 +2683,14 @@ fn attention_acks() -> [(&'static str, [u8; 13]); 4] {
         (
             "DONE in an RPC batch",
             done_of(TokenType::Done, 0x0020 | 0x0080),
+        ),
+        (
+            "DONEPROC in an RPC batch",
+            done_of(TokenType::DoneProc, 0x0020 | 0x0080),
+        ),
+        (
+            "DONEINPROC in an RPC batch",
+            done_of(TokenType::DoneInProc, 0x0020 | 0x0080),
         ),
     ]
 }
@@ -5334,7 +5344,8 @@ async fn write_smp_frame_if_open(
 /// A request start queued behind another session's frame is checked again when
 /// the driver stamps it, as response data dispatched while it waited would be
 /// read as its response. Only the transport dies, with nothing of the request
-/// written, the facts it recorded undone, the send credit returned and the
+/// written, the facts it recorded undone, a reset's dispatch included, the send
+/// credit returned and the
 /// connection kept for other sessions, unless the server still awaits a bulk
 /// load's data, which retires it.
 #[tokio::test(start_paused = true)]
@@ -5369,6 +5380,11 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
         let mut transport = NetworkTransport::from_smp_session(ours, &template);
         transport.smp_request.pending_bulk_load_preamble = case == "bulk load preamble";
         transport.smp_request.awaiting_bulk_load = case == "bulk load data";
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&hook_hits);
+        transport.set_on_reset_enqueued(Some(Arc::new(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+        })));
         // Stamped and being written, so the request waits behind it in the queue.
         let mut sibling_header = [0u8; SMP_HEADER_SIZE];
         server.read_exact(&mut sibling_header).await.unwrap();
@@ -5376,6 +5392,7 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
             panic!("an SMP transport");
         };
         let mut request = tabular_packet(b"request", eom);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
         if case == "bulk load data" {
             request[0] = PacketType::BulkLoad as u8;
         }
@@ -5419,6 +5436,15 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
         assert!(
             !NetworkWriter::take_last_send_committed(&mut transport),
             "{case}"
+        );
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{case}: the reset never reached the server"
+        );
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "{case}: the hook reports the reset queued"
         );
         assert!(TdsTransport::connection_known_dead(&transport), "{case}");
         if !eom {

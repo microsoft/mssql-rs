@@ -785,16 +785,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   retires the shared connection although the request has ended. Once it is recorded, ask what a
   wait dropped during the tail loses: what the token settled, held only by that future, must not
   leave the session usable. Ask too whether every token the path accepts as terminal records the
-  end, or only those a parser also counts as ending an ordinary response. Require missing-tail,
-  invalid-tail and dropped-wait tests through every entry that reads the token, for every token
-  kind and status its acceptance check admits.
+  end, or only those a parser also counts as ending an ordinary response, and whether the docs of
+  the fact and of each reader still name every writer. Require missing-tail, invalid-tail and
+  dropped-wait tests through every entry that reads the token, for every token kind its
+  acceptance check admits, with and without each status bit a narrower check tests.
 - **A check made when a frame is queued is stale by the time the writer stamps it.** When a send
   checks shared state and queues the frame for another task to write, ask what can change before
   that task stamps it, including in a batch with the frame ahead or in bytes the stamping holder
   has read but not dispatched, and whether the comments claim more than the queuing point; ask
-  what a refusal at the stamp undoes for a sender still waiting, and what a sender gone by then
-  records. Require a test that queues behind a write in progress, and one whose sender drops once
-  queued.
+  what a refusal at the stamp undoes for a sender still waiting (every fact its commit callback
+  wrote, records other layers read included), and what a sender gone by then records. Require a
+  test that queues behind a write in progress, and one whose sender drops once queued.
 - **A cancel-aware wrapper that polls its future first lets a cancellation lose to work that
   became ready with it.** When cancellation and the awaited resource (credit, a lock) can both
   arrive before one poll, ask which branch is polled first and whether the work can still be

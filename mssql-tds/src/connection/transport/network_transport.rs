@@ -1326,7 +1326,9 @@ struct SmpTransportIo {
     pending_offset: usize,
     /// Optional hook fired synchronously whenever a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
-    /// until `set_on_reset_enqueued` clears it.
+    /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
+    /// request's first packet when it stamps it; the send then fails and the
+    /// transport is dead, so a call means queued, not written.
     on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
@@ -1644,9 +1646,9 @@ struct AttentionDrainContext {
 #[derive(Debug, Default, Clone, Copy)]
 struct SmpRequestFacts {
     /// A DONE or DONEPROC that ends the response
-    /// ([`crate::token::tokens::DoneToken::ends_response`]) was read since the
-    /// last message started: the server has finished the response, whatever
-    /// packets still frame it.
+    /// ([`crate::token::tokens::DoneToken::ends_response`]), or an ATTENTION's
+    /// acknowledgement, was read since the last message started: the server has
+    /// finished the response, whatever packets still frame it.
     response_done: bool,
     /// The last message was withdrawn with `EOM | IGNORE` and its answer (see
     /// [`answers_withdrawal`]) has not been read.
@@ -1705,7 +1707,8 @@ pub(crate) enum SmpSettlement {
     /// was read whole: nothing is outstanding or skipped, and the session is
     /// closed rather than cached.
     Ended,
-    /// The response's final DONE was read; only packets framing it remain.
+    /// The response's final DONE, or an ATTENTION's acknowledgement, was read;
+    /// only packets framing it remain.
     Tail,
     /// A message is partly sent, or was withdrawn and its DONE_ERROR is owed.
     Withdrawal,
@@ -1942,6 +1945,7 @@ impl NetworkTransport {
                     self.smp_request,
                     self.smp_mid_message,
                     self.smp_response_owed,
+                    self.reset_dispatched,
                 );
                 let reset_dispatched = &mut self.reset_dispatched;
                 let committed = &mut self.smp_send_committed;
@@ -2008,9 +2012,13 @@ impl NetworkTransport {
                     Err(err) => {
                         // Response data found queued as a request starts ends this
                         // transport, before or as its packet is stamped, so nothing
-                        // reached the wire and the facts it recorded are undone: a
-                        // bulk load's data still owed retires the connection. Other
-                        // session errors leave it to the dead check.
+                        // reached the wire and the facts it recorded are undone, a
+                        // reset's dispatch included, though not the reset hook's
+                        // call: a bulk load's data still owed retires the connection.
+                        // A sender dropped by then undoes nothing: its start stays
+                        // recorded as sent, and a reset it carried as dispatched,
+                        // though the server got neither. Other session errors leave
+                        // it to the dead check.
                         let refused =
                             message_start && matches!(err, crate::error::Error::ProtocolError(_));
                         if refused {
@@ -2019,6 +2027,7 @@ impl NetworkTransport {
                                 self.smp_request,
                                 self.smp_mid_message,
                                 self.smp_response_owed,
+                                self.reset_dispatched,
                             ) = before;
                         }
                         if session.is_dead() || refused {
@@ -2240,7 +2249,8 @@ impl NetworkTransport {
     }
 
     /// Installs a hook called immediately when an SMP packet carrying
-    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
+    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`:
+    /// queued, not necessarily written (see `SmpTransportIo::on_reset_enqueued`).
     #[allow(dead_code)]
     pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
@@ -2306,8 +2316,9 @@ impl NetworkTransport {
 
     /// An ATTENTION's acknowledgement was read: the request it cancelled is over,
     /// a bulk load it cancelled included, and so is its response, whichever
-    /// DONE-family token acknowledged it (`MS-TDS 2.2.1.7`). The parser records
-    /// that only for a DONE or DONEPROC that would end an ordinary response.
+    /// DONE-family token acknowledged it: `MS-TDS 2.2.7.6` defines ATTN on DONE,
+    /// but DONEPROC and DONEINPROC are accepted too. The parser records the end
+    /// only for a DONE or DONEPROC that would end an ordinary response.
     fn note_attention_acknowledged(&mut self) {
         if let Some(session) = self.smp_session() {
             session.set_attention_outstanding(false);
@@ -2318,9 +2329,9 @@ impl NetworkTransport {
 
     /// A request on this `[MC-SMP]` session may still be running on the server,
     /// which a `FIN` would put in the kill state (`docs/protocols/spec-ambiguities.md`,
-    /// `MC-SMP 3.1.4.4`): part of a message is sent, a response whose final DONE
-    /// was not read is owed, bulk data is awaited, or an ATTENTION is
-    /// unacknowledged.
+    /// `MC-SMP 3.1.4.4`): part of a message is sent, a response is owed whose
+    /// final DONE, or an ATTENTION's acknowledgement, was not read, bulk data is
+    /// awaited, or an ATTENTION is unacknowledged.
     fn smp_request_may_be_active(&self) -> bool {
         self.smp_mid_message
             || (self.smp_response_owed && !self.smp_request.response_done)
@@ -2427,8 +2438,9 @@ impl NetworkTransport {
             || self.attention_settlement.is_some();
         let unframed = self.has_unframed_smp_bytes();
         if !self.smp_request_may_be_active() {
-            // Owed with nothing active means the response's final DONE was read:
-            // whatever is unframed is its framing, which the tail read checks.
+            // Owed with nothing active means the response's final DONE, or an
+            // ATTENTION's acknowledgement, was read: whatever is unframed is its
+            // framing, which the tail read checks.
             return if self.known_dead {
                 SmpSettlement::Close
             } else if self.smp_response_owed {
@@ -2887,9 +2899,10 @@ impl NetworkTransport {
     /// [`answers_withdrawal`].
     ///
     /// For an ATTENTION, the unread bytes of the current packet are skipped. Its
-    /// acknowledgement is a DONE with ATTN and without MORE, the last token of its
-    /// message (`MS-TDS 2.2.1.7`); all of its bytes arrive after the ATTENTION was
-    /// sent, which no earlier ATTENTION preceded, so it is never partly read.
+    /// acknowledgement is a DONE-family token with ATTN and without MORE, the last
+    /// token of its message (`MS-TDS 2.2.7.6`); all of its bytes arrive after the
+    /// ATTENTION was sent, which no earlier ATTENTION preceded, so it is never
+    /// partly read.
     async fn drain_unparsed(&mut self, deadline: Instant, end: UnparsedEnd) -> TdsResult<()> {
         /// Invalidates the transport if this drain future is dropped after
         /// consuming a complete packet into local validation state (`answer`,

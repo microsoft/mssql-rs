@@ -303,9 +303,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   tail must end the session. *Required test shape:* send the token in a packet without end of
   message, then a missing and an invalid tail, and drop the wait during the tail, through every
   entry that reads it (a cancellation with a timeout, an interrupted read) and for every token
-  kind and status the acceptance check admits. Assert the error or the refused next send, that
-  the transport is dead and that the shared connection stays up, and falsify by recording the
-  fact after the drain, by arming no drop guard and by recording it only where the parser does.
+  kind the acceptance check admits, with and without each status bit a narrower check tests.
+  Assert the error or the refused next send, that the transport is dead and that the shared
+  connection stays up, and falsify by recording the fact after the drain, by arming no drop guard
+  and by recording it only where the parser does.
 - Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
   (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
   data itself. Check again on every commit path, under the lock that orders inbound dispatch and
@@ -321,10 +322,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   writer that stamps before it reads narrows the gap, it does not close it). Test on each
   stamping path with stale data dispatched while the request waits behind a write in progress,
   and with stale data left in the read buffer (a frame still arriving, or one a read's frame
-  budget left over). A sender that hears the refusal must undo exactly the facts it recorded,
-  including an obligation that predates the request, such as bulk data still owed. A refusal at
-  the stamp reaches only a sender still waiting, so also test a sender dropped once queued: its
-  settlement must be that of a start that went out.
+  budget left over). A sender that hears the refusal must undo exactly the facts it recorded:
+  every fact its commit callback wrote, including a record another layer reads, such as a reset's
+  dispatch, and an obligation that predates the request, such as bulk data still owed. A call the
+  callback made cannot be undone, so its contract must say queued, not written. Assert each of
+  those facts against its value before the send. A refusal at the stamp reaches only a sender
+  still waiting, so also test a sender dropped once queued: its settlement must be that of a
+  start that went out.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

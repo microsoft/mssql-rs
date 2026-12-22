@@ -278,7 +278,8 @@ completes later on a live connection.
 `NetworkTransport` records four facts (`smp_request_may_be_active`) that say whether a request may
 still be active:
 - part of a message is sent (`smp_mid_message`);
-- a response is owed whose final `DONE` has not been read (`smp_response_owed && !response_done`);
+- a response is owed whose final `DONE`, or an `ATTENTION` acknowledgement, has not been read
+  (`smp_response_owed && !response_done`);
 - an `INSERT BULK` preamble awaits its data (`awaiting_bulk_load`);
 - an `ATTENTION` is unacknowledged (`attention_outstanding`).
 
