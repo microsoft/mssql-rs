@@ -261,9 +261,8 @@ fn sql_get_connect_attr_w_safe(
         | SQL_COPT_SS_TXN_ISOLATION => {
             let value = match attribute {
                 SQL_ATTR_CONNECTION_TIMEOUT => dbc.connection_timeout(),
-                // Read from the cached value rather than the server: msodbcsql
-                // does the same for both (`sqlcmisc.cpp:3413-3439, 3489-3496`),
-                // so a get never costs a round trip.
+                // msodbcsql reads autocommit and isolation from `dwOptions`
+                // in `sqlcmisc.cpp` (`SQLGetConnectAttrW`), without a round trip.
                 SQL_ATTR_AUTOCOMMIT => {
                     if state.autocommit {
                         SQL_AUTOCOMMIT_ON
@@ -373,10 +372,10 @@ fn sql_get_connect_attr_w_safe(
             SQL_SUCCESS
         }
         SQL_COPT_SS_CONNECT_RETRY_COUNT | SQL_COPT_SS_CONNECT_RETRY_INTERVAL => {
-            // msodbcsql (`sqlcmisc.cpp:3327-3347`): 08003 without a live
-            // connection; otherwise a 16-bit write via `GetParamValue<SQLSMALLINT>`
-            // that also sets `*StringLength = 2`. A null `ValuePtr` is not an
-            // error there -- only the length is reported -- so it is not here.
+            // The retry cases in msodbcsql's `sqlcmisc.cpp` (`SQLGetConnectAttrW`)
+            // return 08003 without a live connection. Otherwise
+            // `GetParamValue<SQLSMALLINT>` writes 16 bits when `ValuePtr` is
+            // non-null and sets `*StringLength = 2` either way.
             let Some(settings) = state
                 .connect_retry
                 .filter(|_| state.connection_state == ConnectionState::Connected)

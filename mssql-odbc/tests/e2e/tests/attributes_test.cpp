@@ -2243,32 +2243,37 @@ bool IsConnectRetryKeyword(std::string_view key) {
 }
 
 // Keep braced values intact while removing configured retry overrides.
-std::string WithoutConnectRetryKeywords(const std::string& connstr) {
+std::string WithoutConnectRetryKeywords(std::string_view connstr) {
     std::string result;
     size_t start = 0;
+    size_t equals = std::string_view::npos;
     bool in_braces = false;
     for (size_t i = 0; i <= connstr.size(); ++i) {
         if (i < connstr.size()) {
-            if (connstr[i] == '{' && !in_braces) {
-                in_braces = true;
-            } else if (connstr[i] == '}' && in_braces) {
-                if (i + 1 < connstr.size() && connstr[i + 1] == '}') {
-                    ++i;
-                    continue;
+            if (in_braces) {
+                if (connstr[i] == '}') {
+                    if (i + 1 < connstr.size() && connstr[i + 1] == '}') {
+                        ++i;
+                    } else {
+                        in_braces = false;
+                    }
                 }
-                in_braces = false;
+                continue;
             }
-            if (connstr[i] != ';' || in_braces) continue;
+            if (connstr[i] == '=' && equals == std::string_view::npos) {
+                equals = i;
+                in_braces = i + 1 < connstr.size() && connstr[i + 1] == '{';
+            }
+            if (connstr[i] != ';') continue;
         }
 
-        const std::string_view attribute(connstr.data() + start, i - start);
-        const size_t equals = attribute.find('=');
         if (equals == std::string_view::npos ||
-            !IsConnectRetryKeyword(attribute.substr(0, equals))) {
-            result.append(connstr, start, i - start);
+            !IsConnectRetryKeyword(connstr.substr(start, equals - start))) {
+            result.append(connstr.substr(start, i - start));
             if (i < connstr.size()) result.push_back(';');
         }
         start = i + 1;
+        equals = std::string_view::npos;
     }
     return result;
 }
@@ -2281,10 +2286,24 @@ SqlTString ConnectRetryConnStrWith(const std::string& extra) {
 
 TEST(ConnectRetryConnectionString, RemovesOverridesAndPreservesBracedValues) {
     EXPECT_EQ(
-        "Server={host;label=ConnectRetryCount=5};Database=master;",
+        "Server={host;ConnectRetryCount=5};Database=master;",
         WithoutConnectRetryKeywords(
-            "Server={host;label=ConnectRetryCount=5};"
+            "Server={host;ConnectRetryCount=5};"
             "CONNECTRETRYCOUNT=7;ConnectRetryInterval=2;Database=master;"));
+    EXPECT_EQ(
+        "Server={a}};ConnectRetryInterval=5};Database=master;",
+        WithoutConnectRetryKeywords(
+            "Server={a}};ConnectRetryInterval=5};Database=master;"
+            "ConnectRetryInterval=2"));
+}
+
+TEST(ConnectRetryConnectionString, TreatsBracesInPlainValuesAsLiteral) {
+    EXPECT_EQ("APP=client{tag;",
+              WithoutConnectRetryKeywords(
+                  "APP=client{tag;ConnectRetryCount=7;ConnectRetryInterval=2;"));
+    EXPECT_EQ("APP=client={tag;",
+              WithoutConnectRetryKeywords(
+                  "APP=client={tag;ConnectRetryCount=7;ConnectRetryInterval=2"));
 }
 
 SQLRETURN ConnectWithRetrySettings(SQLHDBC dbc, const std::string& extra) {
