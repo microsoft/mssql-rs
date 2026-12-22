@@ -1773,12 +1773,12 @@ impl PreparedPlans {
         let response = if proc_id == Some(SP_PREPARE)
             && let (Some(name), Some(handle)) = (parsed.first_output_name, return_handle)
         {
-            let columns = if following.is_empty() {
-                &registered.columns[..]
+            let (columns, status) = if following.is_empty() {
+                (&registered.columns[..], 0)
             } else {
-                &[]
+                (&[][..], 8182)
             };
-            build_procedure_prepare_response(columns, name, handle)
+            build_procedure_prepare_response(columns, status, name, handle)
         } else {
             build_procedure_results(
                 registered,
@@ -2567,7 +2567,11 @@ mod tests {
                 ResultSetResponse::new(rows("b", 2), vec![]),
             ],
         );
-        for sql in ["SET NOCOUNT ON", "SELECT 1 AS a; SELECT 2 AS b"] {
+        // LocalDB 17.0.4025.3 returned 8182 for two SELECTs (docs/protocols/spec-ambiguities.md).
+        for (sql, status) in [
+            ("SET NOCOUNT ON", [0, 0]),
+            ("SELECT 1 AS a; SELECT 2 AS b", [0xf6, 0x1f]),
+        ] {
             for option in [vec![], int_param(1)] {
                 let mut body = stmt_rpc_body(SP_PREPARE, sql);
                 body.extend_from_slice(&option);
@@ -2576,9 +2580,10 @@ mod tests {
                 assert_eq!(
                     payload(&answer.response),
                     &[
-                        0x79, 0, 0, 0, 0, 0xac, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4, 1, 0, 0,
-                        0, 0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    ]
+                        0x79, status[0], status[1], 0, 0, 0xac, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26,
+                        4, 4, 1, 0, 0, 0, 0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ],
+                    "{sql}"
                 );
             }
         }
@@ -2844,7 +2849,7 @@ mod tests {
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
                 let expected = |r: &QueryResponse, handle| match proc_id {
-                    SP_PREPARE => build_procedure_prepare_response(&r.columns, &[0], handle),
+                    SP_PREPARE => build_procedure_prepare_response(&r.columns, 0, &[0], handle),
                     SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
                     _ => build_procedure_results(r, &[], &[], &[], None),
                 };
@@ -4269,7 +4274,7 @@ mod tests {
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
                 let expected = |r: &QueryResponse, handle| match proc_id {
-                    SP_PREPARE => build_procedure_prepare_response(&r.columns, &[0], handle),
+                    SP_PREPARE => build_procedure_prepare_response(&r.columns, 0, &[0], handle),
                     SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
                     _ => build_procedure_results(r, &[], &[], &[], None),
                 };

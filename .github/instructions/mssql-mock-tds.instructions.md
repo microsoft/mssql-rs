@@ -81,7 +81,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
   protocol phases (such as `PRELOGIN` → `LOGIN7` or
   `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), reassemble multi-packet `LOGIN7` and `FedAuthToken`
-  through `EOM` before replying or switching phases, never discard bytes already read into the
+  through `EOM` before replying or switching phases, enforce a message's spec maximum (such as
+  `LOGIN7`'s 128K-1 bytes, `MS-TDS 2.2.6.4`) on each buffered packet rather than at `EOM`,
+  never discard bytes already read into the
   previous phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
   MARS-negotiated connection), recognize `Attention` by type and header-only length (MS-TDS 4.10),
   leaving every other buffered byte (valid or malformed `[MC-SMP]` framing) to the next phase:

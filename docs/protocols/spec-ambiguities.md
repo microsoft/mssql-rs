@@ -30,6 +30,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length and checks the unscaled magnitude against precision, not the nominal storage width. |
+| `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue` |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -163,6 +164,28 @@ values and columns; outer maximum 8,009 for `sql_variant`.
 `decimal_unscaled_magnitude_must_fit_precision`; `mssql-mock-tds/src/smp/tests.rs` +
 `bulk_load_validates_token_stream_and_rejects_malformed_payloads`.
 
+## MS-TDS 2.2.6.4 — `LOGIN7` length limit
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.6.4` says a `LOGIN7` "MUST NOT be longer
+than 128K-1 bytes". It names no lower limit and does not say what the server does with a longer
+message.
+
+**What really happens.** An integrated-authentication `LOGIN7` padded with unreferenced zero bytes
+after its data got `LOGINACK` at 48,353 bytes. At 48,354 bytes or more, SQL Server closed the
+connection without a token, whether it was sent in 1,024-byte or 4,096-byte packets. At 131,071
+bytes and above, the pipe broke after about 57 KB had been written. The cause of the lower
+threshold is unknown.
+
+**Resolution (what we do).** The mock closes the connection once the reassembled `LOGIN7` exceeds
+131,071 bytes, checking each packet as it is buffered, so it never answers a message the spec
+forbids or buffers one without bound. It enforces only the spec's limit, not the unexplained lower
+threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server closed.
+
+**Authoritative source.** Raw TDS 7.4 probes over named pipes against SQL Server 2025 LocalDB
+17.0.4025.3 only, a fresh connection per length.
+
+**Pinned by.** `mssql-mock-tds/src/server.rs` + `multi_packet_login7_is_capped_at_128k_minus_one`.
+
 ## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.6.6` assigns `sp_prepare` ProcID 11.
@@ -185,11 +208,12 @@ with `DONE_ERROR`, even with an invalid option.
 executing the query. Only success allocates a handle. It uses the registered shape, not SQL
 analysis: the example above uses the mock's nullable `INTN` and `nvarchar(4000)` rather than
 the server's computed `INT4` and `nvarchar(1)`. Zero columns or multiple registered sets omit
-metadata. A second statement without its own registered result cannot be detected.
+metadata. Multiple registered sets return `RETURNSTATUS` 8182, as two `SELECT`s did. A second
+statement without its own registered result cannot be detected.
 
-The mock uses deterministic `RETURNSTATUS` 0 on success, not the observed 8182 for two
-`SELECT`s or `SET`/`DECLARE` followed by a `SELECT`, nor the last error (e.g. 214) repeated
-on a reused connection. It omits statement-specific `DONEINPROC` for zero-column registrations
+Otherwise the mock returns `RETURNSTATUS` 0 on success. It doesn't return the observed 8182 for
+`SET`/`DECLARE` followed by a `SELECT` (registered as one rowset), nor the last error (e.g. 214)
+repeated on a reused connection. It omits statement-specific `DONEINPROC` for zero-column registrations
 (`SET NOCOUNT ON`: 0x01/0xB9; `DECLARE @i int = 1`: 0x11/0xC1). It leaves missing required
 arguments or an unregistered statement as a lookup miss, not a SQL compiler or arity check
 (the server returned 201 for fewer than three arguments). The mock's ERROR server name is empty.

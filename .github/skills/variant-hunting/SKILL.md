@@ -90,7 +90,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        cancellation detection, cross a real cancellation with a malformed next-phase prefix
        matching only its type or only its length. For multi-packet request reassemblers, cross
        every unfinished request type interrupted by every other packet type (including `ATTENTION`
-       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
+       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths. For a reassembled
+       message with a spec maximum, cross exactly the maximum (accepted), one byte over at `EOM`,
+       and one byte over with no `EOM` ever sent, which must close without waiting.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against

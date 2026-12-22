@@ -513,6 +513,16 @@ impl ConnectionProcessor {
                     let done = crate::protocol::build_done_token_with_status(0x0002, 0); // DONE_ERROR
                     return Ok(Some(frame_message(PacketType::TabularResult, done)));
                 }
+                // Checked before buffering, so a LOGIN7 without EOM can't grow unbounded.
+                let login_len = self.pending_batch.len().saturating_sub(PACKET_HEADER_SIZE)
+                    + packet_data.len()
+                    - PACKET_HEADER_SIZE;
+                if header.packet_type == PacketType::Login7 && login_len > MAX_LOGIN7_SIZE {
+                    self.pending_batch.clear();
+                    return Err(ProtocolError::Protocol(format!(
+                        "LOGIN7 exceeds {MAX_LOGIN7_SIZE} bytes (MS-TDS 2.2.6.4)"
+                    )));
+                }
                 if !header.status.is_end_of_message() {
                     if self.pending_batch.is_empty() {
                         self.pending_batch.extend_from_slice(&packet_data);
@@ -1566,6 +1576,10 @@ async fn handle_connection_with_tls(
 /// `PL_OPTION_LENGTH` are big-endian `u16` (`MS-TDS 2.2.6.5`), so the farthest
 /// reachable option byte is `u16::MAX + u16::MAX` (131,070 bytes).
 const MAX_PRELOGIN_BODY_SIZE: usize = (u16::MAX as usize) + (u16::MAX as usize);
+
+/// `MS-TDS 2.2.6.4`: a LOGIN7 "MUST NOT be longer than 128K-1 bytes". SQL Server
+/// closes some shorter ones too (docs/protocols/spec-ambiguities.md).
+const MAX_LOGIN7_SIZE: usize = 128 * 1024 - 1;
 
 /// Validates a `PRELOGIN` packet header (`MS-TDS 2.2.3.1.2` / `2.2.6.5`),
 /// returning `Ok(true)` on `EOM` (`0x01`), `Ok(false)` on a multi-packet
@@ -3847,6 +3861,48 @@ mod tests {
             .expect("server must close on interrupted LOGIN7")
             .unwrap();
         assert_eq!(n, 0, "interrupted LOGIN7 must close without a reply");
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+    }
+
+    /// MS-TDS 2.2.6.4 caps LOGIN7 at 128K-1 bytes. The cap applies while packets
+    /// accumulate, so a client that never sends EOM is closed rather than buffered.
+    #[tokio::test]
+    async fn multi_packet_login7_is_capped_at_128k_minus_one() {
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        for (len, eom, accepted) in [
+            (131_071, true, true),
+            (131_072, true, false),
+            (131_072, false, false),
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
+            read_tds_reply(&mut client).await;
+            let login = vec![0u8; len];
+            let chunks: Vec<_> = login.chunks(4088).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let status = u8::from(eom && i + 1 == chunks.len());
+                client
+                    .write_all(&packet(PacketType::Login7, status, chunk))
+                    .await
+                    .unwrap();
+            }
+            if accepted {
+                assert_eq!(read_tds_reply(&mut client).await[0], 0xad, "{len} bytes");
+                continue;
+            }
+            let mut reply = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("{len} bytes (EOM {eom}) must close the connection"))
+                .unwrap();
+            assert_eq!(n, 0, "{len} bytes (EOM {eom}) must close without a reply");
+        }
 
         shutdown_tx.send(()).unwrap();
         let _ = task.await;

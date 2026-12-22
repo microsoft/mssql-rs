@@ -1629,9 +1629,10 @@ pub fn build_procedure_done_response() -> BytesMut {
 }
 
 /// Describes columns without executing the statement or emitting rows.
-/// See `docs/protocols/spec-ambiguities.md` (MS-TDS 2.2.6.6).
+/// `status` is 8182 for several result sets. See `docs/protocols/spec-ambiguities.md` (MS-TDS 2.2.6.6).
 pub(crate) fn build_procedure_prepare_response(
     columns: &[ColumnDefinition],
+    status: i32,
     name: &[u8],
     handle: i32,
 ) -> BytesMut {
@@ -1645,7 +1646,7 @@ pub(crate) fn build_procedure_prepare_response(
             0,
         ));
     }
-    result.extend_from_slice(&build_return_status_token(0));
+    result.extend_from_slice(&build_return_status_token(status));
     append_handle(&mut result, Some(name), Some(handle));
     finish_procedure(result, false)
 }
