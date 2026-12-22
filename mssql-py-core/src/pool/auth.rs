@@ -169,7 +169,7 @@ impl ConnectionFactory for OperationAuth {
         self.check_binding()
             .map_err(|error| OpenError::Provider(Box::new(error)))?;
         if spec
-            .managed_identity_tenant()
+            .entra_tenant()
             .is_some_and(|tenant| !tenant.eq_ignore_ascii_case(&self.retained.tenant))
         {
             return Err(OpenError::Provider(Box::new(PoolError::IdentityMismatch)));
@@ -195,6 +195,15 @@ impl ConnectionFactory for OperationAuth {
             context.tds_authentication_method.clone(),
             Box::new(self.retained.clone()),
         );
+        if matches!(
+            context.tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryMSI
+                | TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+                | TdsAuthenticationMethod::ActiveDirectoryServicePrincipal
+        ) {
+            context.user_name.clear();
+            context.password.clear();
+        }
         let client = TdsConnectionProvider {}
             .create_client(context, &spec.context().data_source, Some(cancel))
             .await

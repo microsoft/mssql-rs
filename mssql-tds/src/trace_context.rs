@@ -18,6 +18,7 @@ pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+#[inline]
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -113,7 +114,7 @@ impl ConnectionTrace {
     fn set_current(&self, id: Option<Uuid>) {
         self.current.store(id);
         if enabled() {
-            CURRENT.with(|current| {
+            let _ = CURRENT.try_with(|current| {
                 let mut context = current.borrow_mut();
                 if context
                     .connection
@@ -170,20 +171,22 @@ impl StatementTrace {
     /// starter uses its reserved ID before it accepts the execution claim;
     /// continuations refresh their ID after waiting for a previous call.
     pub fn operation_execution(&self) -> Option<u64> {
-        CURRENT.with(|current| {
-            let mut context = current.borrow_mut();
-            if context
-                .statement
-                .as_ref()
-                .is_none_or(|statement| statement.id != self.id)
-            {
-                return self.last_execution();
-            }
-            if !context.new_execution {
-                context.execution = self.active_execution.load(Ordering::Relaxed);
-            }
-            (context.execution != 0).then_some(context.execution)
-        })
+        CURRENT
+            .try_with(|current| {
+                let mut context = current.borrow_mut();
+                if context
+                    .statement
+                    .as_ref()
+                    .is_none_or(|statement| statement.id != self.id)
+                {
+                    return self.last_execution();
+                }
+                if !context.new_execution {
+                    context.execution = self.active_execution.load(Ordering::Relaxed);
+                }
+                (context.execution != 0).then_some(context.execution)
+            })
+            .unwrap_or_else(|_| self.last_execution())
     }
 
     pub fn last_execution(&self) -> Option<u64> {
@@ -194,7 +197,7 @@ impl StatementTrace {
     /// Bind the current cancel scope to the operation selected under the
     /// cancellation lock without publishing it as an accepted execution.
     pub fn correlate_cancellation(&self, execution: Option<u64>) {
-        CURRENT.with(|current| {
+        let _ = CURRENT.try_with(|current| {
             let mut context = current.borrow_mut();
             if context
                 .statement
@@ -226,6 +229,11 @@ pub struct Snapshot {
     pub exec: Option<u64>,
 }
 
+// A host can call into the driver after the C runtime has destroyed the calling
+// thread's thread-locals: glibc's `exit` runs `__call_tls_dtors` before the
+// `atexit` handlers and C++ static destructors that free a host's ENV (glibc
+// 2.35 `stdlib/exit.c`). Every access therefore uses `try_with` and degrades to
+// "no context" rather than panicking at the FFI boundary (AB#50473).
 thread_local! {
     static CURRENT: RefCell<Context> = RefCell::new(Context::default());
 }
@@ -266,22 +274,23 @@ impl Context {
 
     pub fn capture() -> Self {
         if enabled() {
-            CURRENT.with(|current| {
-                let current = current.borrow();
-                let mut captured = current.clone();
-                captured.fallback_id = current.snapshot().cid;
-                captured.follow_connection = false;
-                captured
-            })
+            CURRENT
+                .try_with(|current| {
+                    let current = current.borrow();
+                    let mut captured = current.clone();
+                    captured.fallback_id = current.snapshot().cid;
+                    captured.follow_connection = false;
+                    captured
+                })
+                .unwrap_or_default()
         } else {
             Self::default()
         }
     }
 
     pub fn enter(self) -> Guard {
-        let previous = CURRENT.with(|current| current.replace(self));
         Guard {
-            previous,
+            previous: CURRENT.try_with(|current| current.replace(self)).ok(),
             not_send: PhantomData,
         }
     }
@@ -305,30 +314,33 @@ impl Context {
 
 /// A synchronous scope: never move it to another thread or hold it across an
 /// independently scheduled async task. Worker closures capture and enter their
-/// own context instead.
+/// own context instead. A scope entered after thread-local teardown is inert.
 pub struct Guard {
-    previous: Context,
+    previous: Option<Context>,
     not_send: PhantomData<Rc<()>>,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let previous = std::mem::take(&mut self.previous);
-        CURRENT.with(|current| {
-            current.replace(previous);
-        });
+        if let Some(previous) = self.previous.take() {
+            let _ = CURRENT.try_with(|current| {
+                current.replace(previous);
+            });
+        }
     }
 }
 
 pub fn snapshot() -> Snapshot {
-    CURRENT.with(|current| current.borrow().snapshot())
+    CURRENT
+        .try_with(|current| current.borrow().snapshot())
+        .unwrap_or_default()
 }
 
 /// Called only after the statement accepts a new execution. A rejected
 /// concurrent execution must not relabel the active request's later fetches.
 pub fn activate_execution() {
     if enabled() {
-        CURRENT.with(|current| {
+        let _ = CURRENT.try_with(|current| {
             let context = current.borrow();
             if context.new_execution
                 && let Some(statement) = &context.statement
@@ -367,7 +379,7 @@ pub fn propagate_future<F: std::future::Future>(
             };
             let scope = std::mem::take(context).enter();
             let result = future.as_mut().poll(cx);
-            *context = CURRENT.with(RefCell::take);
+            *context = CURRENT.try_with(RefCell::take).unwrap_or_default();
             drop(scope);
             result
         })
@@ -679,5 +691,84 @@ mod tests {
         }
         let _fetch = Context::default().statement(statement, false).enter();
         assert_eq!(snapshot().exec, Some(1));
+    }
+
+    struct LateHook(Option<Box<dyn FnOnce()>>);
+
+    impl Drop for LateHook {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.take() {
+                hook();
+            }
+        }
+    }
+
+    thread_local! {
+        static LATE_HOOK: RefCell<LateHook> = const { RefCell::new(LateHook(None)) };
+    }
+
+    /// Runs the closure `live` returns from a thread-local destructor registered
+    /// before `live` touches `CURRENT`. Destructors run in reverse registration
+    /// order, so `CURRENT` is already destroyed when it runs.
+    fn after_thread_teardown(live: impl FnOnce() -> Box<dyn FnOnce()> + Send + 'static) -> bool {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            LATE_HOOK.with(|_| ());
+            let late = live();
+            LATE_HOOK.with(|hook| {
+                hook.borrow_mut().0 = Some(Box::new(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(late));
+                    let _ = sender.send(outcome.is_ok());
+                }));
+            });
+        })
+        .join()
+        .unwrap();
+        receiver.recv().unwrap()
+    }
+
+    #[test]
+    fn correlation_after_thread_teardown_degrades_to_no_context() {
+        use std::future::Future;
+        use std::task::{Context as TaskContext, Poll, Waker};
+
+        enable();
+        let completed = after_thread_teardown(|| {
+            let connection = Arc::new(ConnectionTrace::default());
+            let statement = Arc::new(StatementTrace::default());
+            let outer = Context::connection(Arc::clone(&connection)).enter();
+            {
+                let _scope = Context::connection(Arc::clone(&connection))
+                    .statement(Arc::clone(&statement), true)
+                    .enter();
+                activate_execution();
+            }
+            assert_eq!(statement.last_execution(), Some(1));
+            Box::new(move || {
+                assert!(CURRENT.try_with(|_| ()).is_err());
+                assert_eq!(snapshot(), Snapshot::default());
+                assert_eq!(Context::capture().snapshot(), Snapshot::default());
+                let scope = Context::connection(Arc::clone(&connection))
+                    .statement(Arc::clone(&statement), true)
+                    .enter();
+                activate_execution();
+                assert_eq!(statement.operation_execution(), Some(1));
+                statement.correlate_cancellation(None);
+                let id = Uuid::new_v4();
+                connection.begin_attempt(id);
+                assert_eq!(connection.current.load(), Some(id));
+                drop(scope);
+                drop(outer);
+                assert_eq!(propagate(snapshot)(), Snapshot::default());
+                let mut future = Box::pin(propagate_future(async { snapshot() }));
+                assert_eq!(
+                    future
+                        .as_mut()
+                        .poll(&mut TaskContext::from_waker(Waker::noop())),
+                    Poll::Ready(Snapshot::default())
+                );
+            })
+        });
+        assert!(completed);
     }
 }

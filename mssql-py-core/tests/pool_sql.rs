@@ -144,6 +144,7 @@ async fn mock_recovery_on_small_stack() {
         let registry = server.query_registry();
         let mut registry = registry.lock().await;
         registry.set_session_recovery(true);
+        registry.set_reset_connection_ack(false);
         registry.register("SELECT 1", QueryResponse::select_one());
     }
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();

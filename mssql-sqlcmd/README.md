@@ -67,6 +67,9 @@ sharing it. The checks that connect use `mssql-tds`, which is 64-bit only, so
 `win-x86` builds leave diagnose out: there `mssql_sqlcmd_diagnostics_run`
 returns `MSSQL_SQLCMD_UNSUPPORTED`.
 
+Unix Kerberos diagnostics preserve the SPN's TCP port and match cached service
+tickets without discarding port or instance suffixes.
+
 See the [diagnose reference](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/diagnose.md)
 for the depths, the report, the exit codes and what is shown or labelled.
 

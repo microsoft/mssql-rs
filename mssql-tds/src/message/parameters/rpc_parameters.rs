@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use bitflags::bitflags;
 
 use crate::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
-use crate::datatypes::encoder::SqlValueEncoder;
+use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::sql_string::{EncodingType, SqlString};
 use crate::datatypes::sql_tvp::{
     TvpColumnDef, TvpTypeName, validate_tvp_columns, write_tvp_column_metadata,
@@ -1009,12 +1009,12 @@ impl RpcParameter {
     /// The `db_collation` is used for string types to determine the collation.
     /// The `is_positional` flag indicates whether the parameter is positional or named.
     #[inline]
-    pub(crate) async fn serialize<T: SqlValueEncoder>(
+    pub(crate) async fn serialize(
         &self,
         packet_writer: &mut PacketWriter<'_>,
         db_collation: &SqlCollation,
         is_positional: bool,
-        encoder: &T,
+        encoder: &GenericEncoder,
     ) -> TdsResult<()> {
         debug_assert!(
             !matches!(self.value, RpcValue::Text(_))

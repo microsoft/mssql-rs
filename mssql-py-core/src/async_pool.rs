@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mssql_tds::connection::client_context::TdsAuthenticationMethod;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCFunction, PyDict};
@@ -388,7 +389,9 @@ pub(crate) fn connect<'py>(
     timeout: Option<&Bound<'_, PyAny>>,
     level: Option<&str>,
     token_provider: bool,
+    entra_tenant: Option<&str>,
     managed_identity_tenant: Option<&str>,
+    managed_identity_principal_id: Option<&str>,
     autocommit: bool,
     dispatch: Option<tracing::Dispatch>,
     started: Instant,
@@ -401,7 +404,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password or user-assigned managed identity authentication",
+            "Pooled connections support only SQL password, managed identity, or client-secret service principal authentication",
         ));
     }
     let options = options.copy()?;
@@ -429,34 +432,55 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_connection(&options, managed_identity_tenant)
-        .map_err(|error| {
-            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-                InterfaceError::new_err("Invalid or unsupported pooled connection options")
-            } else {
-                InternalError::new_err("Failed to prepare pooled connection options")
-            }
-        })?;
+    let prepared = crate::connection_key::prepare_connection(
+        &options,
+        entra_tenant,
+        managed_identity_tenant,
+        managed_identity_principal_id,
+    )
+    .map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+            InterfaceError::new_err("Invalid or unsupported pooled connection options")
+        } else {
+            InternalError::new_err("Failed to prepare pooled connection options")
+        }
+    })?;
     let (key, spec) = prepared.into_parts();
     let mut auth_cancellation_callback = None;
     // Build on the caller's running loop; the per-key manager never stores it.
-    let factory: Box<dyn ConnectionFactory> = match spec.managed_identity_tenant() {
-        None => Box::new(SqlConnectionFactory),
-        Some(tenant) => {
-            let adapter = AsyncPythonEntraIdTokenFactory::built_in(
-                py,
+    let factory: Box<dyn ConnectionFactory> = match spec.context().tds_authentication_method {
+        TdsAuthenticationMethod::Password => Box::new(SqlConnectionFactory),
+        TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+        | TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
+            let tenant = spec.entra_tenant().ok_or_else(|| {
+                InterfaceError::new_err("Invalid or unsupported pooled connection options")
+            })?;
+            let credential = if matches!(
+                spec.context().tds_authentication_method,
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+            ) {
+                let client_id = (!spec.context().user_name.is_empty())
+                    .then(|| spec.context().user_name.clone());
+                let exclude_workload_identity = client_id.is_none();
                 BuiltInEntraCredential::ManagedIdentity {
-                    client_id: Some(spec.context().user_name.clone()),
-                },
-            )?
-            // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
-            .with_cleanup_guard(Arc::new(pool.inner.register()?));
+                    client_id,
+                    exclude_workload_identity,
+                }
+            } else {
+                BuiltInEntraCredential::ClientSecret {
+                    client_id: spec.context().user_name.clone(),
+                    secret: spec.context().password.clone(),
+                }
+            };
+            let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
+                // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
+                .with_cleanup_guard(Arc::new(pool.inner.register()?));
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
             let binding = spec.expected_auth().clone();
             let retained =
                 RecoveryAuth::new(binding.clone(), tenant.to_owned()).map_err(map_pool_error)?;
-            // The explicit selector is immutable configuration, so its prepared
-            // binding is the current identity epoch for this call.
+            // The built-in mode is immutable configuration, so its
+            // prepared binding is the current identity epoch for this call.
             Box::new(
                 retained
                     .activate(
@@ -466,6 +490,11 @@ pub(crate) fn connect<'py>(
                     )
                     .map_err(map_pool_error)?,
             )
+        }
+        _ => {
+            return Err(InterfaceError::new_err(
+                "Invalid or unsupported pooled connection options",
+            ));
         }
     };
     let attempt = pool.inner.register()?;

@@ -53,6 +53,20 @@ on the `master` branch.
   the Driver Manager prevents the claim from being measured through a normal
   application path, a source citation alone is admissible if the entry states
   its evidence level and names the measurement that would close it.
+- Measure every arm of the claim, not only the single-threaded case of a
+  populated result. A state selector's expected SQLSTATE is a parity claim for
+  each state it distinguishes, and an existing unit test's expectation is no
+  evidence on its own. Cross the result's shape (with columns, without columns,
+  an error result) with how the statement got there (fresh, prepared, executed,
+  closed or cancelled). Treat a call made while another thread is inside the
+  statement as its own arm. Driver Managers serialize same-handle calls (the
+  Windows DM, and unixODBC at `Threading` 1-3), so measure that arm with the
+  driver DLL loaded directly. A unit test that sets a state flag proves this
+  driver's branch, not the reference's behavior. Likewise, an e2e expectation
+  for what a Driver Manager answers itself needs a run under that DM, not a
+  source reading: default unixODBC builds leave NR_PROBE off, so every
+  successfully executed statement is in S5 and its metadata calls reach the
+  driver.
 - CI compares against the version pinned by `msodbcsqlVersion` in
   `.pipeline/validation-pipeline.yml`. Use the e2e runner's
   `--compare-with-msodbcsql` mode for observable parity checks.
@@ -145,6 +159,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- For best-effort cleanup before another command, did the connection check admit
+  the cleanup? Propagate pre-admission failures by phase, not by an error list.
+  Reject a recovery login and assert one attempt, the original diagnostic, a
+  retained handle and no command. Contrast an admitted cleanup RPC failure.
 - All fallible internal functions should return `Result<T, E>` — never panic on
   failure.
 - Map errors early: convert `Result` from external crates into the crate's own
@@ -543,7 +561,48 @@ on; these guarantees were verified against msodbcsql's behavior.
   boundary.
 - Never call `std::panic::catch_unwind` directly in this crate; always go
   through `ffi_entry!` so the panic-log message, return-code mapping, and
-  trailing trace are uniform.
+  trailing trace are uniform. Trace work that must not unwind outside a call,
+  such as in a thread-local destructor, goes through `report_guarded`.
+- **Entry points must work on a thread whose thread-locals are destroyed.**
+  Hosts call the driver from `atexit` handlers and C++ static destructors,
+  and `exit` on glibc and macOS destroys the calling thread's thread-locals
+  first.
+  `LocalKey::with` panics there, and a panic while reporting the result
+  escapes `catch_unwind` and aborts the process. Use `LocalKey::try_with`
+  and degrade on `AccessError`. Report every result through
+  `report_guarded`, including on the call whose `init_tracing` installs the
+  sink. Install trace subscribers only through `install_subscriber`, whose
+  `ThreadTeardownGate` stops dependency thread-locals (fmt buffers, registry
+  span stacks, slab thread IDs) from being touched after teardown. A new
+  layer with its own thread-locals needs a sentinel armed right after the
+  call that first registers them. When the gate drops one half of a paired
+  subscriber call, such as a span exit, the other half's per-thread state
+  must still be unwound: `thread_local` crate storage passes, uncleared, to
+  the next thread that reuses the id. Forward that half while the state it
+  unwinds is still alive rather than deferring it: a call forwarded in
+  between, such as the span's close, can turn a deferred exit into a no-op.
+  A sentinel only covers state the gated path registered first: state that
+  other code registered before the thread's first trace is destroyed with no
+  sentinel fired. Trace paths must therefore not read such state; std's
+  thread handle (`std::thread::current`) is the common case, destroyed
+  before `atexit` handlers on macOS and by std's pthread-key cleanup on
+  Linux.
+  Audit question: can this run after the thread's TLS is destroyed, and does
+  every thread-local it reaches — ours or a dependency's — tolerate that?
+  Test shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink and each host cleanup order (every
+  handle closed early; the connection and open cursor left for the handler;
+  the handler freeing them child-first, statement then connection then
+  environment, including each state whose free needs a server round trip
+  through the async runtime: a result not yet fully read, and an executed
+  prepared statement with its cursor closed), including a thread whose first
+  driver call is that one; a
+  thread-local destructor that calls the driver during thread teardown; a
+  pthread-key destructor that runs after std's cleanup key, on a thread that
+  never traced; a span held in a thread-local registered at each position
+  between the sentinels, checked from inside the holder and followed by a
+  fresh thread; and a panicking sink on the call that enables tracing.
+  Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
@@ -562,6 +621,14 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 ## 10. Testing
 
+- When conversion drops or normalizes input, ask whether declared-length checks
+  count application bytes or retained bytes. Cross odd per-call WCHAR lengths
+  with exact, short and excess declared totals through the exported DAE calls;
+  assert payload bytes, error timing and SQLSTATE independently.
+- Platform codec success and error recovery are distinct contracts. Ask whether
+  each backend reports the same invalid sequence as an error before sharing an
+  expected replacement. Pin fixed input/output bytes per backend and retain
+  separate recovery cases; a Linux-only run does not establish Darwin behavior.
 - Unit tests for pure logic go in `#[cfg(test)]` modules inside the source file.
 - Cover the exported entry point as the application calls it; an inner-function
   test alone does not prove that production traffic reaches the tested branch.
@@ -578,6 +645,10 @@ on; these guarantees were verified against msodbcsql's behavior.
 - End-to-end tests that exercise the loadable `.so`/`.dll` through a real
   Driver Manager live in `tests/e2e/` as a CMake-built C++ suite (run via
   `tests/e2e/run_e2e.sh` / `.ps1`).
+- An e2e file's header comment lists the tests it verifies and the outcome each
+  expects. Add a new test to that list, and when a change alters an outcome that
+  sibling files repeat (such as the fresh-statement row each metadata API's file
+  carries), grep the siblings and update every copy in the same change.
 - Tag any live e2e test that can only assert the observable *outcome* (a value
   round-trips, the connection stays healthy) and cannot see the underlying TDS
   RPC sequence with a `Benefits-from-mock-tds:` comment above the `TEST_F`,
@@ -687,6 +758,13 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
+  scope each call enters) runs on every API call, so anything added there,
+  including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.
+  Before and after the change, time a trivial entry point such as
+  `SQLGetEnvAttr` through a directly loaded release DLL, with tracing off and
+  with tracing on at the default level, and state both deltas in the PR. The
+  perf-lab pipelines run with tracing off, so they cannot show the traced cost.
 - Treat these as data-path contracts. Preserve them when changing the owning
   path, or update this section and its tests or parity entry in the same change:
   - `SQLExecDirect`, `SQLExecute`, and `SQLMoreResults` wait for the first row,

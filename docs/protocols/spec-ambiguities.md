@@ -26,6 +26,10 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
+| `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
+| `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
+| `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
 ## Entry template
 
@@ -45,3 +49,211 @@ and pin them with a unit test rather than adding ledger noise.
 
 Keep entries sorted by document (`MS-TDS`, then `MC-SMP`) and then numerically by section number.
 Mirror each entry's one-line resolution into the index table above.
+
+## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
+
+**What the spec says / leaves open.** The `ENVCHANGE` type table in `[MS-TDS] 2.2.7.9` specifies
+type 17 (`Transaction Ended`) with `NEWVALUE = %x00` (empty `B_VARBYTE`) and `OLDVALUE = B_VARBYTE`
+(8-byte little-endian `ULONGLONG`), identical to types 9 (`Commit Transaction`) and 10 (`Rollback
+Transaction`). However, the closing note in the same section ("The payload of NEWVALUE for ENVCHANGE
+types 8, 11, and 17 and the payload of OLDVALUE for ENVCHANGE types 9, 10, and 12 is a ULONGLONG")
+places the descriptor in `NEWVALUE` instead, contradicting the table (the table and note also
+disagree on types 11 and 12).
+
+**What really happens.** Production reference drivers handle type 17 differently and no live SQL
+Server wire capture of type 17 is recorded in this repository yet:
+
+- `msodbcsql` (`Sql/Ntdbms/sqlncli/tds/tds.h:452`, `Sql/Ntdbms/sqlncli/tds/Parse.cpp:4129-4146`,
+  `485-491`) strictly requires `cbNewLen == 0` and `cbOldLen == sizeof(ULONGLONG)` for
+  `ENV_XACTEND` (`0x11`) — raising a protocol error otherwise — and clears `m_ulXactID` in
+  `FinishConnXact`.
+- `Microsoft.Data.SqlClient`
+  (`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs:3510-3561`,
+  `2923-2945`) reads all six transaction `ENVCHANGE` subtypes tolerantly in `TryProcessEnvChange`
+  (`0` or `8` bytes on either side) and clears `_currentTransaction` / `_retainedTransactionId` on
+  `ENV_TRANSACTIONENDED` regardless of which side carried the descriptor.
+- `microsoft/go-mssqldb` (`token.go:93,371-379`) defines `envTranEnded = 17` and reads/discards two
+  length-prefixed values without validating which side carries the descriptor; `FreeTDS`
+  (`include/freetds/proto.h:119-128`) defines no type-17 constant and skips unknown `ENVCHANGE`
+  types by length.
+
+**Resolution (what we do).** In `EnvChangeTokenParser::parse`, require outer `token_length == 11`
+(`TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN`) and accept either `(new_len = 0, old_len = 8)` (table /
+`msodbcsql`) or `(new_len = 8, old_len = 0)` (note / `SqlClient`), validating each 1-byte inner
+length prefix *before* reading the 8-byte LE `u64` descriptor via `read_uint64()` and rejecting all
+other outer or inner lengths with `Error::ProtocolError`. In
+`ExecutionContext::capture_change_property`, always clear `transaction_descriptor` to `0` for
+`EnvChangeTokenSubType::TransactionEnded` whichever side carried the ended descriptor.
+
+**Authoritative source.** `[MS-TDS] 2.2.7.9` (`ENVCHANGE` table vs. closing note); `msodbcsql`
+(`Sql/Ntdbms/sqlncli/tds/tds.h:452`, `Sql/Ntdbms/sqlncli/tds/Parse.cpp:485-491,4129-4146`);
+`Microsoft.Data.SqlClient`
+(`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs:2923-2945,3510-3561`).
+
+**Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
+`test_parse_transaction_ended_fixed_bytes`,
+`test_parse_transaction_ended_accepts_descriptor_in_new_value`,
+`test_parse_transaction_ended_rejects_invalid_descriptor_lengths`,
+`test_parse_transaction_envchanges_reject_invalid_token_length`,
+`test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
+`mssql-tds/src/connection/execution_context.rs` +
+`test_transaction_ended_env_change_clears_descriptor`.
+
+## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
+
+**What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
+mechanisms", TCP and named pipes among them (SQL Server supports both, footnote <1>), and defines it
+as transport-independent, so a peer should parse frames out of a byte stream. With `[MS-TDS]`
+encryption the stream under SMP is TLS, and neither spec says how SMP frames may fall across TLS
+records or named-pipe messages.
+
+**What really happens.** SQL Server parses each TLS record on its own. A record must hold whole SMP
+frames, at most the negotiated packet size plus the 16-byte SMP header in total. Otherwise SQL Server
+resets the connection (`WSAECONNRESET`):
+- A frame split across records fails, even when it is written alone.
+- A record holding more than one packet of whole frames fails. At packet size 8,000, records of whole
+  frames up to 8,016 bytes work and 8,032 bytes fail; at 4,096, 4,112 work and 4,128 fail.
+
+Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
+or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
+works. A frame longer than 16,384 bytes cannot fit in one TLS record. Resets once blamed on any
+record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
+
+SQL Server's named pipes are message-type: each client write is one message, which it reads on its
+own under the same limit, without TLS too. At packet size 8,000, messages of whole frames up to
+8,016 bytes work and 8,032 bytes fail: SQL Server closes the pipe, and the client's next read fails
+with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames work, for example a
+`SYN` and a `DATA` frame with a 136-byte payload (168 bytes total: `16 + 16 + 136`), or two `FIN`s
+(32 bytes).
+
+**Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
+`Stream::delimits_writes()` is false (`SmpReadCell::coalesce_writes()`), as for a TCP stream. Over
+TLS and over named pipes every frame, including graceful-shutdown `FIN`s, is written alone. That
+holds for a pipe that login-only TLS leaves in the TDS 7.4 handshake wrapper too: the method has no
+default, and every wrapper reports the stream it holds.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
+Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
+a byte limit or records capped below a frame, at packet sizes 4,096 and 8,000; tcpdump captures of
+the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) over its
+`\\.\pipe\LOCALDB#…\tsql\query` pipe, unencrypted throughout since LocalDB does not support encryption:
+live MARS requests with coalesced writes capped at 8,016, 8,032 and 8,040 bytes and uncapped.
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
+`tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
+`queued_frames_share_one_write_and_one_flush`, `named_pipes_never_share_a_message_between_frames`
+(a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
+it); `mssql-tds/src/connection/transport/smp/io.rs` +
+`read_cell_reports_delimits_writes_and_coalesce_writes_from_stream`;
+`mssql-tds/src/connection/transport/network_transport.rs` +
+`every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`).
+
+## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
+
+**What the spec says / leaves open.** `[MC-SMP] 3.1.3.1` initializes `HighWaterForRecv` to 4, and
+`3.1.5.2.2` advances it by one per packet the higher layer retrieves, so the receive window stays
+at four packets. The `4.1` SYN example calls `WNDW = 4` "the default of 4 receive buffers posted",
+`3.1.5.2.1` notes a maximum send window of 4 "for the implementation described in this document",
+and `3.1.5.2.3` leaves the ACK algorithm to the implementation (Appendix A `<3>`: Microsoft ACKs
+every other retrieved packet). The spec does not say whether a peer honors a larger window.
+
+**What really happens.** With four packets of credit and an ACK every two, a session receives two to
+four packets per round trip: a 4 MiB MARS result ran at 57 MiB/s against 747 MiB/s over plain TDS
+on the same connection path. Advertising a larger initial `WNDW` (and therefore a larger
+`HighWaterForRecv` thereafter) works on SQL Server 2017 (`14.x`), 2019, 2022 and 2025 (Linux
+containers): the server streams up to the advertised credit with no error, up to a 1024-packet
+`SYN` window, and accepts a `WNDW` that jumps by hundreds of packets in one ACK, on every one of
+these versions.
+
+Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
+credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
+bursts start about 150 µs after each client ACK, and each ACK costs it about 140 µs of sending time.
+On 16 MiB `GENERATE_SERIES` reads (SQL Server 2025, median of 3 rotated repetitions, MiB/s with
+TLS off / on; plain TDS ~700 / 485):
+- `64 / 16` (base): `373 / 252`; `64 / 48` (too little headroom): `264 / 218`.
+- `256 / 64`: `553 / 342`; **`256 / 128` (intermediate grown step)**: `488 / 373` (TLS on beats
+  `256 / 64` with reps `368.4 / 372.6 / 414.0` MiB/s; TLS off showed wide run-to-run spread across
+  the three reps, `480.1 / 487.5 / 608.1` MiB/s, with the top rep exceeding `256 / 64`'s median).
+- `512 / 128`: `645 / 401`; `512 / 256`: `667 / 382`.
+- `1024 / 16`: `454 / 257`; `1024 / 256`: `604 / 389`; **`1024 / 512` (max grown step)**:
+  `634 / 410` (beats `1024 / 256` on both TLS off and on and sits near `1024 / 768` at `644 / 424`
+  while retaining 512 packets of credit headroom).
+
+On 32 MiB reads (SQL Server 2025, median of 3 rotated repetitions, TLS off / on), the full adaptive
+policy (`auto`: `64/16 -> 256/128 -> 1024/512`) ran at `717 / 477` MiB/s vs fixed `1024/512` at
+`714 / 444`, non-growing `64/16` (`nogrow`) at `500 / 245`, and plain TDS at `783 / 465`. In the
+paired server-CPU sweep on the same workload, `auto` cut SQL Server CPU per MiB by ~47% vs `nogrow`
+(`1.67 / 2.71` vs `3.13 / 5.08` ms/MiB), matching fixed `1024/512` (`1.66 / 2.71` ms/MiB; plain
+TDS `1.50 / 2.16` ms/MiB).
+
+At the base `64/16` window, measured workload rates separate by an order of magnitude: CPU-paced
+queries ran at `14.2–16.3` MiB/s (~`15` MiB/s), cross-join sources at `175–220` MiB/s, and fast
+`GENERATE_SERIES` streaming at `230–376 / 189–261` MiB/s (TLS off / on). Analytically, per-ACK
+server cost is roughly `rate / (T · P) × 140 µs`: at `T = 16`, `P = 8000` bytes, `32` MiB/s
+corresponds to ~`3.7%` ACK overhead (vs ~`34%` at `300` MiB/s) while still letting credit-limited
+links up to ~`15–16` ms RTT (`512 KiB / 32 MiB/s`) grow. The `32 MiB/s` trigger was chosen from these
+measured workload endpoints and the ACK-cost derivation rather than from a sweep over intermediate
+trigger values.
+
+**Resolution (what we do).** `SmpSessionCore` accepts a `SmpRecvWindow { base, max }` clamped to
+`4..=64` base and `base..=1024` max (`INITIAL_SMP_WINDOW`, `MAX_SMP_RECV_WINDOW`,
+`MAX_GROWN_SMP_RECV_WINDOW`). At the spec default (`base = max = 4`), it ACKs every 2 packets and
+never grows. For wider windows, it ACKs every quarter window (`max(2, base / 4)`), and when a
+reader retrieves a full window of the current response at 32 MiB/s or faster, it grows the window
+×4 up to `max`, advertises the growth immediately, and ACKs every half window thereafter
+(`max(base_threshold, window / 2)`). Growth beyond `base` is borrowed from a shared
+`SmpRecvGrowthPool` so sessions sharing a pool cannot exceed its bounded credit, and is returned
+once the session is past `FIN` with nothing left queued (or dropped). At most one `ACK` per session
+is queued at a time and stamped with the latest `high_water_for_recv` via `stamp_ack_if_needed` (or
+elided when an intervening `DATA` already piggybacked it).
+
+**Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
+`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`.
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/session.rs` +
+`wide_window_admits_full_credit_and_acks_every_quarter`,
+`retrieving_everything_sent_always_leaves_peer_credit`,
+`one_queued_ack_per_session_carries_the_latest_window`,
+`fast_reader_grows_its_window_and_acks_less_often`, `growth_needs_32_mib_per_second_of_payload`,
+`growth_is_advertised_at_once_even_off_the_ack_schedule`,
+`growth_pool_is_conserved_across_sessions`,
+`state_machine_invariants_hold_under_interleaved_traffic_and_wraparound`.
+
+## MC-SMP 3.3.2.2 — SID of a new session
+
+**What the spec says / leaves open.** `[MC-SMP] 3.3.2.2` tells the client to "choose a unique
+session identifier (SID)" for each new session, and `2.2.1` only requires the SID to be unique
+among the sessions of the connection. `3.1.4.4` lets a SID be reused once both sides have sent
+`FIN`. Nothing constrains which unused SID a client picks, or the order of `SYN`s.
+
+**What really happens.** SQL Server accepts a `SYN` only for the SID one above the highest SID opened
+so far on the connection (SID 0 first) or for a closed SID below it. It closes the connection on a
+`SYN` that skips ahead, without logging anything (a TCP reset when client data is still unread). A
+first `SYN` for SID 1, 5, 100 or 65,530, a `SYN` for SID 2 after only SID 0, and `SYN`s for SIDs 13,
+14 and 15 sent before 12 all close the connection. Reusing closed lower SIDs works, and so does
+wrapping from SID 65,535 back to 0.
+`Microsoft.Data.SqlClient` increments `_nextSessionId` and sends the `SYN` under one lock, so its
+`SYN`s never skip ahead.
+
+**Resolution (what we do).** `SessionTable::allocate_sid` hands out SIDs in sequence from 0 and, after
+they wrap, the next free SID. `SmpShared::open_session_entry` allocates the SID and runs the caller's
+`SYN`-enqueue closure under the same session-table lock, so `SmpDriver` stamps and writes `SYN`s to
+the wire in SID order. Queuing the `SYN` after releasing that lock let concurrent opens overtake each
+other (for example `SYN` 1 ahead of `SYN` 0), and SQL Server closed up to one connection in three
+that opened four sessions at once, with or without TLS.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest`, plaintext and
+TLS: tcpdump captures of the resets; SID allocation forced to start at 5, 65,530 or 100 counting
+down, to step by 2, and to reuse the lowest free SID; 99,000 sessions on one connection across the
+wrap. Reference driver: `dotnet/SqlClient`
+`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/ManagedSni/SniMarsConnection.netcore.cs`
+(`CreateMarsSession`) and `SniMarsHandle.netcore.cs` (its constructor sends `SMUX_SYN`).
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/shared.rs` +
+`session_table_allocates_monotonically_wraps_skips_occupied_and_detects_exhaustion`,
+`open_session_entry_registers_and_rolls_back_atomically_on_failure`;
+`mssql-tds/src/connection/transport/smp/driver.rs` +
+`contended_opens_send_their_syns_in_sid_order`; `mssql-mock-tds/src/smp/tests.rs` +
+`syn_skipping_ahead_of_the_next_new_sid_is_rejected`. The mock enforces the rule for every MARS
+test.

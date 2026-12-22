@@ -3,6 +3,7 @@
 
 //! SQLGetData implementation with incremental row materialization.
 
+use tokio::io::ReadBuf;
 use tracing::{debug, error, trace};
 
 use std::sync::MutexGuard;
@@ -2503,11 +2504,6 @@ fn stream_active_plp_chunk_once<'a>(
     let mut chunk_indicator: SqlLen = 0;
     let strlen_or_ind_ptr = &mut chunk_indicator as *mut SqlLen;
 
-    // The first binary read, or a switch from a text conversion with carry,
-    // may find no wire bytes. Stage those reads so an empty result leaves the
-    // caller's buffer untouched.
-    let staged_binary_read =
-        target_type == SQL_C_BINARY && (starting_new_stream || carried_bytes > 0);
     // Whether the wire bytes are already in the shape the caller asked for, so
     // the read can land straight in their buffer. A transcoding read never can:
     // the wire bytes are the decoder's input, not its output, so they need
@@ -2523,20 +2519,17 @@ fn stream_active_plp_chunk_once<'a>(
             )
             | (SQL_C_BINARY, Some(_))
     ) && !transcode_narrow_to_utf8;
-    let read_ahead =
-        max_read > 0 && !target_value_ptr.is_null() && !staged_binary_read && wire_shaped_output;
-    // A direct read zeroes its whole window first, so a final short read would
-    // leave zeros after the terminator. msodbcsql's same-code-page copy leaves
-    // those bytes untouched, so verbatim narrow text is staged and copied with
-    // its terminator only. It keeps read-ahead: its bytes are still the output.
-    let direct_wire_output = read_ahead && !(narrow_verbatim && target_type == SQL_C_CHAR);
+    let direct_wire_output = max_read > 0 && !target_value_ptr.is_null() && wire_shaped_output;
+    // Keep binary read-ahead limited to continuations without text carry.
+    let read_ahead = direct_wire_output
+        && !(target_type == SQL_C_BINARY && (starting_new_stream || carried_bytes > 0));
     let mut inline_payload = [0_u8; 256];
     let mut heap_payload = if typed_target {
         std::mem::take(&mut progress.typed_scratch)
     } else {
         Vec::new()
     };
-    let payload = if typed_target {
+    let mut payload = if typed_target {
         if heap_payload.is_empty()
             && progress
                 .typed_error
@@ -2553,36 +2546,28 @@ fn stream_active_plp_chunk_once<'a>(
         }
         if heap_payload.is_empty() {
             // Allocation failure must still drain without allocating again.
-            inline_payload.as_mut_slice()
+            ReadBuf::new(&mut inline_payload)
         } else {
-            heap_payload.as_mut_slice()
+            ReadBuf::new(&mut heap_payload)
         }
     } else if direct_wire_output {
-        // The application owns this writable buffer for the duration of the ODBC
-        // call. Initialize it before forming a byte slice because ODBC output
-        // buffers may contain uninitialized storage; `max_read` reserves the
-        // required terminator bytes.
-        //
-        // SAFETY: `direct_wire_output` required a non-null `target_value_ptr`,
-        // which the DM guarantees is writable for `buffer_length` bytes, and
-        // `max_read <= buffer_length - terminator_bytes`. The zeroing above
-        // initializes every byte the slice exposes, and the slice is the only
-        // live reference to that range for its lifetime.
-        unsafe {
-            std::ptr::write_bytes(target_value_ptr.cast::<u8>(), 0, max_read);
-            std::slice::from_raw_parts_mut(target_value_ptr.cast::<u8>(), max_read)
-        }
+        // SAFETY: the caller lends this non-null, writable range exclusively
+        // for the call. `max_read` excludes any prefix and terminator. The
+        // byte-aligned storage need not be initialized, even on a short read.
+        ReadBuf::uninit(unsafe {
+            std::slice::from_raw_parts_mut(target_value_ptr.cast(), max_read)
+        })
     } else if max_read <= inline_payload.len() {
-        &mut inline_payload[..max_read]
+        ReadBuf::new(&mut inline_payload[..max_read])
     } else {
         heap_payload.resize(max_read, 0);
-        heap_payload.as_mut_slice()
+        ReadBuf::new(&mut heap_payload)
     };
     let (prefetch_error, prefetched_read) = if let Some(stmt_state) = retained_stmt_state.as_mut() {
         if let Some(stream) = stmt_state.active_plp.as_mut() {
             (
                 stream.take_prefetch_error(),
-                stream.read_prefetched_wire(payload),
+                stream.read_prefetched_wire(&mut payload),
             )
         } else {
             (None, None)
@@ -2595,7 +2580,7 @@ fn stream_active_plp_chunk_once<'a>(
         if let Some(stream) = stmt_state.active_plp.as_mut() {
             (
                 stream.take_prefetch_error(),
-                stream.read_prefetched_wire(payload),
+                stream.read_prefetched_wire(&mut payload),
             )
         } else {
             (None, None)
@@ -2605,7 +2590,7 @@ fn stream_active_plp_chunk_once<'a>(
     let read_result = if let Some(error) = prefetch_error {
         Err(error)
     } else if let Some((read, reached_end, known_total, total_read)) = prefetched_read
-        && (reached_end || read == payload.len())
+        && (reached_end || payload.remaining() == 0)
     {
         Ok(PlpChunk {
             read,
@@ -2617,10 +2602,9 @@ fn stream_active_plp_chunk_once<'a>(
         drop(retained_stmt_state.take());
         // Read-ahead that ran dry short of the budget is topped up from the wire,
         // as an unbuffered read would have been.
-        let buffered = prefetched_read.map_or(0, |(read, ..)| read);
-        match read_plp_wire(stmt, statement_handle, &mut payload[buffered..], read_ahead) {
+        match read_plp_wire(stmt, statement_handle, &mut payload, read_ahead) {
             Ok(Ok(chunk)) => Ok(PlpChunk {
-                read: buffered + chunk.read,
+                read: payload.filled().len(),
                 ..chunk
             }),
             Ok(Err(error)) => Err(error),
@@ -2651,6 +2635,7 @@ fn stream_active_plp_chunk_once<'a>(
         }
     };
 
+    let payload = payload.filled();
     if typed_target {
         let mut state = match retained_stmt_state.take() {
             Some(state) => state,
@@ -2926,22 +2911,12 @@ fn stream_active_plp_chunk_once<'a>(
             );
         }
     } else if target_type == SQL_C_BINARY {
-        // Binary delivery is a straight byte copy with no terminator, whatever
-        // the column's encoding. The first chunk uses temporary storage so an
-        // empty value leaves the caller's buffer untouched; subsequent chunks
-        // are read directly into that buffer.
+        // Binary payload lands directly in the caller's buffer without a terminator.
         debug_assert!(
-            direct_wire_output || (staged_binary_read && !target_value_ptr.is_null()) || read == 0,
+            direct_wire_output || read == 0,
             "binary chunk read {read} bytes without a caller buffer to put them in"
         );
         unsafe {
-            if !direct_wire_output && !target_value_ptr.is_null() {
-                std::ptr::copy_nonoverlapping(
-                    payload.as_ptr(),
-                    target_value_ptr.cast::<u8>(),
-                    read,
-                );
-            }
             write_if_some(strlen_or_ind_ptr, read as SqlLen);
         }
     } else if transcode_narrow_to_utf8 {
@@ -3287,7 +3262,7 @@ fn stream_active_plp_chunk_once<'a>(
 fn read_plp_wire(
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
-    payload: &mut [u8],
+    payload: &mut ReadBuf<'_>,
     read_ahead: bool,
 ) -> Result<TdsResult<PlpChunk>, SqlReturn> {
     #[cfg(test)]
@@ -3305,7 +3280,7 @@ fn read_plp_wire(
         .wire
         .parked_client_mut(owner, ClaimPolicy::IdleOrOwn)
     {
-        Ok(client) => client.try_read_active_plp_chunk(payload),
+        Ok(client) => client.try_read_active_plp_chunk_into(payload),
         Err(claim_error) => {
             post_claim_error(dbc_state, stmt, claim_error);
             return Err(SQL_ERROR);
@@ -3338,7 +3313,7 @@ fn read_plp_wire(
                 std::mem::take(&mut stmt_state.plp_prefetch_scratch)
             };
             let result = dbc.runtime.block_on(async {
-                let chunk = client.read_active_plp_chunk(payload).await?;
+                let chunk = client.read_active_plp_chunk_into(payload).await?;
                 let remaining = chunk
                     .known_total
                     .and_then(|total| total.checked_sub(chunk.total_read as u64))
@@ -6154,33 +6129,80 @@ mod tests {
 
     /// msodbcsql checks the conversion and the vector buffer size from the
     /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
-    /// so a NULL row fails exactly as a value would.
+    /// so a non-variant NULL row fails exactly as a value would. Variants defer
+    /// validation until the value is known (`sqlcresl.cpp:389-391`).
     #[test]
     fn vector_get_data_checks_a_null_row_from_column_metadata() {
         use crate::api::sqlstate::SQLSTATE_07006;
         use crate::conversion::vector::{buffer_size, vector_column};
-        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
-        let cases: [(_, SqlUSmallInt, SqlSmallInt, usize, Option<[u8; 5]>); 6] = [
-            ("vector as char", 1, SQL_C_CHAR, 64, Some(SQLSTATE_07006)),
-            ("undersized vector", 1, SQL_C_SS_VECTOR, 4, Some(*b"22027")),
-            ("binary probe", 1, SQL_C_BINARY, 0, Some(*b"22027")),
+        use mssql_tds::datatypes::sqldatatypes::{TdsDataType, TypeInfo, VectorBaseType};
+        let cases = [
+            (
+                "vector as char",
+                1,
+                SQL_C_CHAR,
+                64,
+                ColumnValues::Null,
+                Some(SQLSTATE_07006),
+            ),
+            (
+                "undersized vector",
+                1,
+                SQL_C_SS_VECTOR,
+                4,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
+            (
+                "binary probe",
+                1,
+                SQL_C_BINARY,
+                0,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
             (
                 "int as vector",
                 2,
                 SQL_C_SS_VECTOR,
                 64,
+                ColumnValues::Null,
                 Some(SQLSTATE_07006),
             ),
-            ("vector", 1, SQL_C_SS_VECTOR, buffer_size(3), None),
+            (
+                "vector",
+                1,
+                SQL_C_SS_VECTOR,
+                buffer_size(3),
+                ColumnValues::Null,
+                None,
+            ),
             (
                 "float16 sized by its wire length",
                 1,
                 SQL_C_SS_VECTOR,
                 22,
+                ColumnValues::Null,
                 None,
             ),
+            (
+                "NULL variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Null,
+                None,
+            ),
+            (
+                "int variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Int(42),
+                Some(SQLSTATE_07006),
+            ),
         ];
-        for (name, column, target, length, expected) in cases {
+        for (name, column, target, length, value, expected) in cases {
             let h = TestHandles::with_env_dbc_stmt();
             let base = if length == 22 {
                 VectorBaseType::Float16
@@ -6189,10 +6211,14 @@ mod tests {
             };
             let mut columns = vec![vector_column(3, base)];
             columns.extend(int_columns(1));
-            stmt_with_captured_columns(&h, columns, ColumnValues::Null);
+            let mut variant = int_columns(1).remove(0);
+            variant.data_type = TdsDataType::SsVariant;
+            variant.type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+            columns.push(variant);
+            stmt_with_captured_columns(&h, columns, value.clone());
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            stmt.inner.lock().unwrap().last_captured = Some((column.into(), ColumnValues::Null));
-            let mut buffer = [0u8; 64];
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), value));
+            let mut buffer = [0xccu8; 64];
             let mut indicator: SqlLen = -7;
             let rc = unsafe {
                 crate::api::exports::SQLGetData(
@@ -6219,6 +6245,7 @@ mod tests {
                     assert_eq!(indicator, SQL_NULL_DATA, "{name}");
                 }
             }
+            assert_eq!(buffer, [0xcc; 64], "{name}: nothing is written");
         }
     }
 
@@ -13771,8 +13798,8 @@ mod tests {
         assert_eq!(&binary[..source.len() - consumed], &source[consumed..]);
     }
 
-    /// One `SQLGetData` call: return code, indicator, the output buffer (only
-    /// through the terminator for the final chunk), and the posted SQLSTATEs.
+    /// One `SQLGetData` call: return code, indicator, the full output buffer
+    /// including its guard byte, and the posted SQLSTATEs.
     type PlpTraceCall = (
         SqlReturn,
         SqlLen,
@@ -13837,16 +13864,6 @@ mod tests {
                 stream.pending_units.extend_from_slice(wide_carry);
             }
             drop(state);
-            if rc == SQL_SUCCESS && target != SQL_C_CHAR {
-                // Direct wide and binary reads zero their window, so bytes past
-                // the final terminator differ by path there. Narrow text keeps
-                // them untouched, as msodbcsql does.
-                let terminator = match target {
-                    SQL_C_WCHAR => 2,
-                    _ => 0,
-                };
-                output.truncate(usize::try_from(indicator).unwrap() + terminator);
-            }
             if target_value.is_null() {
                 assert!(output.iter().all(|&byte| byte == 0xcc));
             }
@@ -14078,6 +14095,24 @@ mod tests {
                 "transcode {transcode}"
             );
         }
+    }
+
+    #[test]
+    fn plp_utf8_short_read_preserves_buffer_tail() {
+        let (h, _server) = open_mock_utf8_plp(vec![vec![b'A', 0xc3], vec![0xa9]]);
+        client_code_page(&h, 65001, false);
+        let mut first = [0xcc; 2];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut first),
+            (SQL_SUCCESS_WITH_INFO, 3)
+        );
+        assert_eq!(first, [b'A', 0]);
+        let mut last = [0xcc; 8];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut last),
+            (SQL_SUCCESS, 2)
+        );
+        assert_eq!(last, [0xc3, 0xa9, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
     }
 
     /// msodbcsql leaves the caller's buffer past the terminator untouched; pinned

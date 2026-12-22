@@ -1016,11 +1016,14 @@ fn fetch_scroll_operation(
         release_fetch_claim(stmt, Some("Internal error reading column bindings"));
         return SQL_ERROR;
     };
-    let default_columns: Vec<SqlUSmallInt> = bindings
-        .iter()
-        .filter(|binding| binding.target_type == SQL_C_DEFAULT)
-        .map(|binding| binding.column_number)
-        .collect();
+    let mut default_columns: Vec<SqlUSmallInt> = Vec::new();
+    let mut has_vector_target = false;
+    for binding in bindings.iter() {
+        if binding.target_type == SQL_C_DEFAULT {
+            default_columns.push(binding.column_number);
+        }
+        has_vector_target |= binding.target_type == SQL_C_SS_VECTOR;
+    }
     if !default_columns.is_empty() {
         let Ok(stmt_state) = stmt.inner.lock() else {
             // Clearing the fetch flag or posting a diagnostic requires this poisoned lock.
@@ -1051,6 +1054,7 @@ fn fetch_scroll_operation(
         stmt,
         &bindings,
         &default_columns,
+        has_vector_target,
         row_array_size,
         column_count,
         rows_fetched_ptr,
@@ -1072,12 +1076,50 @@ fn fetch_scroll_operation(
     rc
 }
 
+/// The binding checks msodbcsql runs before reading a row (`sqlccurs.cpp:1453`,
+/// `:1643-1653`): JSON 07006, vector 07006 and 22027. `Ok(Some(column))` is the
+/// first undersized vector column.
+///
+/// Neither check can fail unless the result has a JSON or vector column or a
+/// binding targets `SQL_C_SS_VECTOR` (07006 on any other column type), so
+/// both are skipped otherwise.
+fn check_restricted_bindings(
+    stmt_state: &StmtState,
+    bindings: &[ColumnBinding],
+    default_columns: &[SqlUSmallInt],
+    has_vector_target: bool,
+) -> Result<Option<usize>, DiagMsg> {
+    debug_assert_eq!(
+        stmt_state.result_has_json_or_vector,
+        crate::handles::stmt::has_json_or_vector(&stmt_state.column_metadata),
+        "column_metadata replaced without refresh_metadata_caches"
+    );
+    if !stmt_state.result_has_json_or_vector && !has_vector_target {
+        return Ok(None);
+    }
+    if bindings.iter().any(|binding| {
+        !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+            && stmt_state
+                .column_metadata
+                .get(usize::from(binding.column_number).saturating_sub(1))
+                .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    }) {
+        return Err(ERR_RESTRICTED_DATA_TYPE);
+    }
+    crate::conversion::vector::first_undersized_column(
+        &stmt_state.column_metadata,
+        bindings,
+        default_columns,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rowset(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
     bindings: &[ColumnBinding],
     default_columns: &[SqlUSmallInt],
+    has_vector_target: bool,
     row_array_size: SqlULen,
     column_count: usize,
     rows_fetched_ptr: *mut SqlULen,
@@ -1110,48 +1152,18 @@ fn fill_rowset(
             debug!("SQLFetchScroll: SQL_ATTR_MAX_ROWS reached; returning SQL_NO_DATA");
             return SQL_NO_DATA;
         }
-        if bindings.iter().any(|binding| {
-            !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
-                && stmt_state
-                    .column_metadata
-                    .get(usize::from(binding.column_number).saturating_sub(1))
-                    .is_some_and(|meta| meta.data_type == TdsDataType::Json)
-        }) {
-            post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
-            return SQL_ERROR;
-        }
-        // msodbcsql validates every binding's conversion before reading a row
-        // (`sqlccurs.cpp:1453`), so even a NULL row cannot get past it. It
-        // checks a vector buffer's size per row before reading the column and
-        // stops delivering that row there (`:1643-1653`). Both test the C type
-        // as bound, so a `SQL_C_DEFAULT` binding skips them: a NULL is
-        // delivered, and an undersized value fails in the row's conversion.
-        let mut first_undersized_vector = None;
-        for binding in bindings.iter() {
-            if default_columns.contains(&binding.column_number) {
-                continue;
+        let first_undersized_vector = match check_restricted_bindings(
+            &stmt_state,
+            bindings,
+            default_columns,
+            has_vector_target,
+        ) {
+            Ok(column) => column,
+            Err(diagnostic) => {
+                post_diag(&mut stmt_state, diagnostic);
+                return SQL_ERROR;
             }
-            let column = usize::from(binding.column_number);
-            let Some(meta) = stmt_state.column_metadata.get(column.saturating_sub(1)) else {
-                continue;
-            };
-            match crate::conversion::vector::column_target_error(
-                meta,
-                binding.target_type,
-                binding.buffer_length,
-            ) {
-                Some(diagnostic) if diagnostic == ERR_RESTRICTED_DATA_TYPE => {
-                    post_diag(&mut stmt_state, diagnostic);
-                    return SQL_ERROR;
-                }
-                Some(_) => {
-                    first_undersized_vector = Some(
-                        first_undersized_vector.map_or(column, |first: usize| first.min(column)),
-                    );
-                }
-                None => {}
-            }
-        }
+        };
         (
             row_budget(
                 stmt_state.max_rows,
@@ -2189,7 +2201,7 @@ unsafe fn deliver_bound_plp(
         let mut bytes = Vec::new();
         let mut materializing = true;
         loop {
-            let chunk = runtime.block_on(client.read_active_plp_chunk(scratch))?;
+            let chunk = read_plp_chunk(client, runtime, scratch)?;
             if materializing {
                 materializing = typed_plp_chunk_fits(bytes.len(), chunk.read, chunk.known_total)
                     && bytes.try_reserve(chunk.read).is_ok();
@@ -2338,7 +2350,7 @@ unsafe fn deliver_bound_plp(
         } else {
             scratch.len()
         };
-        let chunk = runtime.block_on(client.read_active_plp_chunk(&mut scratch[..read_limit]))?;
+        let chunk = read_plp_chunk(client, runtime, &mut scratch[..read_limit])?;
         wire_total = chunk.known_total;
 
         if truncated {
@@ -2644,7 +2656,7 @@ unsafe fn deliver_bound_client_plp(
         } else {
             scratch.len()
         };
-        let chunk = runtime.block_on(client.read_active_plp_chunk(&mut scratch[..read_limit]))?;
+        let chunk = read_plp_chunk(client, runtime, &mut scratch[..read_limit])?;
         wire_total = chunk.known_total;
         if !truncated && conversion_error.is_none() {
             decoded.clear();
@@ -2750,6 +2762,31 @@ unsafe fn deliver_bound_client_plp(
     Ok(client_text_outcome(truncated, loss))
 }
 
+/// [`TdsClient::read_active_plp_chunk`], served from the read buffer when the
+/// whole chunk is already there, so a buffered chunk does not pay a runtime
+/// entry. `Pending` consumes nothing and both paths fill `out` to the same
+/// boundary, so the application sees identical chunks either way.
+///
+/// [`TdsClient::read_active_plp_chunk`]: mssql_tds::connection::tds_client::TdsClient::read_active_plp_chunk
+fn read_plp_chunk(
+    client: &mut mssql_tds::connection::tds_client::TdsClient,
+    runtime: &tokio::runtime::Runtime,
+    out: &mut [u8],
+) -> Result<mssql_tds::connection::tds_client::PlpChunk, TdsError> {
+    match client.try_read_active_plp_chunk(out)? {
+        CursorPoll::Ready(chunk) => {
+            #[cfg(test)]
+            tests::count_plp_read(false);
+            Ok(chunk)
+        }
+        CursorPoll::Pending => {
+            #[cfg(test)]
+            tests::count_plp_read(true);
+            runtime.block_on(client.read_active_plp_chunk(out))
+        }
+    }
+}
+
 /// Consumes whatever is left of the active PLP stream and discards it.
 fn drain_plp_to_end(
     client: &mut mssql_tds::connection::tds_client::TdsClient,
@@ -2757,10 +2794,7 @@ fn drain_plp_to_end(
     scratch: &mut [u8],
 ) -> Result<(), TdsError> {
     loop {
-        if runtime
-            .block_on(client.read_active_plp_chunk(scratch))?
-            .reached_end
-        {
+        if read_plp_chunk(client, runtime, scratch)?.reached_end {
             return Ok(());
         }
     }
@@ -3327,6 +3361,50 @@ mod tests {
             assert_eq!(headers[0].base_type, subtype);
             assert_eq!(headers[2].dimensions, 2);
         }
+    }
+
+    /// FLOAT16 is 2 bytes per element on the wire but a 4-byte float in the
+    /// client buffer. The pre-row check uses the wire size, as msodbcsql's
+    /// `VerifyUserVectorBufferSize` does (`sqlcfunc.cpp:4005-4012`), so a buffer
+    /// between the two passes it and delivery reports 22027 without writing.
+    #[test]
+    fn bound_float16_buffer_between_wire_and_client_size_fails_in_delivery() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::{VectorError, buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let wire_sized = (size_of::<SqlSsVectorLayout>() + 3 * 2) as SqlLen;
+        assert!(wire_sized < buffer_size(3) as SqlLen);
+        let mut elements = [99.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut length: SqlLen = -99;
+        let binding = binding(
+            1,
+            SQL_C_SS_VECTOR,
+            (&raw mut header).cast(),
+            wire_sized,
+            &raw mut length,
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.begin_result_set(vec![vector_column(3, VectorBaseType::Float16)]);
+            assert_eq!(
+                check_restricted_bindings(&state, std::slice::from_ref(&binding), &[], true),
+                Ok(None)
+            );
+        }
+        let value = ColumnValues::Vector(SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap());
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &value, client_output(1252, false)) },
+            RowOutcome::Error(RowIssue::Vector(VectorError::BufferSize))
+        );
+        assert_eq!((header.dimensions, length, elements), (-1, -99, [99.0; 3]));
     }
 
     #[test]
@@ -4640,6 +4718,306 @@ mod tests {
         assert!(!dbc.runtime.block_on(client.next_row_cursor()).unwrap());
     }
 
+    thread_local! {
+        /// `read_plp_chunk` calls served from the read buffer, and through the runtime.
+        static PLP_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn count_plp_read(through_runtime: bool) {
+        PLP_READS.with(|reads| {
+            let (buffered, runtime) = reads.get();
+            reads.set(if through_runtime {
+                (buffered, runtime + 1)
+            } else {
+                (buffered + 1, runtime)
+            });
+        });
+    }
+
+    fn plp_reads() -> (usize, usize) {
+        PLP_READS.with(std::cell::Cell::get)
+    }
+
+    /// `INT 7, NVARCHAR(MAX) text, VARBINARY(MAX) bytes, INT 42`, with each MAX
+    /// value split into wire chunks of at most 4,000 elements.
+    fn bound_plp_response(text: &[u16], bytes: &[u8]) -> mssql_mock_tds::QueryResponse {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        QueryResponse::new(
+            vec![
+                ColumnDefinition::new("id", SqlDataType::Int),
+                ColumnDefinition::new("text", SqlDataType::NVarCharMax),
+                ColumnDefinition::new("bytes", SqlDataType::VarBinaryMax),
+                ColumnDefinition::new("tail", SqlDataType::Int),
+            ],
+            vec![Row::new(vec![
+                ColumnValue::Int(7),
+                ColumnValue::NVarCharMax(text.chunks(4_000).map(<[u16]>::to_vec).collect()),
+                ColumnValue::VarBinaryMax(bytes.chunks(4_000).map(<[u8]>::to_vec).collect()),
+                ColumnValue::Int(42),
+            ])],
+        )
+    }
+
+    fn fetch_bound_plp_row(
+        h: TestHandles,
+        connect: fn(
+            &DbcHandle,
+            &str,
+            mssql_mock_tds::QueryResponse,
+        ) -> crate::test_support::MockServer,
+        response: mssql_mock_tds::QueryResponse,
+        status: &mut SqlUSmallInt,
+        bind: impl FnOnce(SqlHandle),
+    ) -> (TestHandles, crate::test_support::MockServer, SqlReturn) {
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let server = connect(dbc, "SELECT bound_plp", response);
+        let sql: Vec<u16> = "SELECT bound_plp\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    h.stmt,
+                    sql.as_ptr(),
+                    crate::api::odbc_types::SQL_NTS as _,
+                )
+            },
+            SQL_SUCCESS
+        );
+        bind(h.stmt);
+        set_row_status_ptr(&h, status);
+        PLP_READS.with(|reads| reads.set((0, 0)));
+        let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+        (h, server, rc)
+    }
+
+    fn bind_ok(
+        stmt: SqlHandle,
+        column: SqlUSmallInt,
+        target: SqlSmallInt,
+        value: SqlPointer,
+        length: SqlLen,
+        indicator: &mut SqlLen,
+    ) {
+        assert_eq!(
+            unsafe { sql_bind_col(stmt, column, target, value, length, indicator) },
+            SQL_SUCCESS
+        );
+    }
+
+    fn text_cycle(units: usize) -> Vec<u16> {
+        "abcdefghij".encode_utf16().cycle().take(units).collect()
+    }
+
+    #[test]
+    fn bound_plp_typed_client_text_and_drain_paths_read_buffered_chunks_without_the_runtime() {
+        let text: Vec<u16> = "42".encode_utf16().collect();
+        // SQL_C_SLONG reads text through the typed loop; on binary it is refused
+        // and the value is drained.
+        for (column, rc, row_status, expected) in [
+            (2, SQL_SUCCESS, SQL_ROW_SUCCESS, 42),
+            (3, SQL_ERROR, SQL_ROW_ERROR, 0),
+        ] {
+            let (mut id, mut value, mut tail) = (0_i32, 0_i32, 0_i32);
+            let mut lengths = [-99 as SqlLen; 3];
+            let mut status = SQL_ROW_NOROW;
+            let [id_len, value_len, tail_len] = &mut lengths;
+            let (_h, _server, fetched) = fetch_bound_plp_row(
+                TestHandles::with_env_dbc_stmt(),
+                crate::test_support::connect_mock_server,
+                bound_plp_response(&text, &[1, 2, 3]),
+                &mut status,
+                |stmt| {
+                    bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                    bind_ok(
+                        stmt,
+                        column,
+                        SQL_C_SLONG,
+                        (&raw mut value).cast(),
+                        4,
+                        value_len,
+                    );
+                    bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+                },
+            );
+            assert_eq!((fetched, status), (rc, row_status), "column {column}");
+            assert_eq!(plp_reads(), (1, 0), "column {column}");
+            assert_eq!((id, value, tail), (7, expected, 42), "column {column}");
+        }
+
+        let text_output = client_output(1252, false);
+        let (mut id, mut tail) = (0_i32, 0_i32);
+        let mut narrow = [0xcc_u8; 8];
+        let mut lengths = [-99 as SqlLen; 3];
+        let mut status = SQL_ROW_NOROW;
+        let [id_len, narrow_len, tail_len] = &mut lengths;
+        let (_h, _server, rc) = fetch_bound_plp_row(
+            TestHandles::with_env_dbc_stmt_encoding(text_output.encoding),
+            crate::test_support::connect_mock_server,
+            bound_plp_response(&text_cycle(5), &[1]),
+            &mut status,
+            |stmt| {
+                bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                bind_ok(
+                    stmt,
+                    2,
+                    SQL_C_CHAR,
+                    narrow.as_mut_ptr().cast(),
+                    8,
+                    narrow_len,
+                );
+                bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+            },
+        );
+        assert_eq!((rc, status), (SQL_SUCCESS, SQL_ROW_SUCCESS));
+        assert_eq!(plp_reads(), (1, 0));
+        assert_eq!((id, tail), (7, 42));
+        assert_eq!(lengths, [4, 5, 4]);
+        assert_eq!(&narrow[..6], b"abcde\0");
+    }
+    #[test]
+    fn bound_plp_reads_buffered_chunks_without_the_runtime() {
+        let text = text_cycle(10);
+        let bytes: Vec<u8> = (0..300_u32).map(|i| (i % 251) as u8).collect();
+        let (mut id, mut tail) = (0_i32, 0_i32);
+        let mut wide = [0xcccc_u16; 16];
+        let mut binary = [0xcc_u8; 512];
+        let mut lengths = [-99 as SqlLen; 4];
+        let mut status = SQL_ROW_NOROW;
+        let [id_len, wide_len, binary_len, tail_len] = &mut lengths;
+        let (_h, _server, rc) = fetch_bound_plp_row(
+            TestHandles::with_env_dbc_stmt(),
+            crate::test_support::connect_mock_server,
+            bound_plp_response(&text, &bytes),
+            &mut status,
+            |stmt| {
+                bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                bind_ok(stmt, 2, SQL_C_WCHAR, wide.as_mut_ptr().cast(), 32, wide_len);
+                bind_ok(
+                    stmt,
+                    3,
+                    SQL_C_BINARY,
+                    binary.as_mut_ptr().cast(),
+                    512,
+                    binary_len,
+                );
+                bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+            },
+        );
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(status, SQL_ROW_SUCCESS);
+        assert_eq!(
+            plp_reads(),
+            (2, 0),
+            "both values were already in the read buffer"
+        );
+        assert_eq!((id, tail), (7, 42));
+        assert_eq!(lengths, [4, 20, 300, 4]);
+        assert_eq!(&wide[..10], text.as_slice());
+        assert_eq!(wide[10], 0);
+        assert_eq!(&binary[..300], bytes.as_slice());
+        assert_eq!(binary[300], 0xcc);
+    }
+
+    #[test]
+    fn bound_plp_finishes_a_chunk_split_across_packets_through_the_runtime() {
+        // The relay sends 4 KiB packets and the read buffer holds two, so an
+        // 8 KiB bound chunk is never complete there and must report Pending.
+        let text = text_cycle(12_000);
+        let bytes: Vec<u8> = (0..20_000_u32).map(|i| (i % 251) as u8).collect();
+        let (mut id, mut tail) = (0_i32, 0_i32);
+        let mut wide = vec![0xcccc_u16; 12_002];
+        let mut binary = vec![0xcc_u8; 20_001];
+        let mut lengths = [-99 as SqlLen; 4];
+        let mut status = SQL_ROW_NOROW;
+        let [id_len, wide_len, binary_len, tail_len] = &mut lengths;
+        let (_h, _server, rc) = fetch_bound_plp_row(
+            TestHandles::with_env_dbc_stmt(),
+            crate::test_support::connect_mock_server_in_packets,
+            bound_plp_response(&text, &bytes),
+            &mut status,
+            |stmt| {
+                bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                bind_ok(
+                    stmt,
+                    2,
+                    SQL_C_WCHAR,
+                    wide.as_mut_ptr().cast(),
+                    24_002,
+                    wide_len,
+                );
+                bind_ok(
+                    stmt,
+                    3,
+                    SQL_C_BINARY,
+                    binary.as_mut_ptr().cast(),
+                    20_000,
+                    binary_len,
+                );
+                bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+            },
+        );
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(status, SQL_ROW_SUCCESS);
+        // The four full 8 KiB reads always go through the runtime. Each value's
+        // last read is buffered only if the relay's next packet has arrived.
+        let (buffered, runtime) = plp_reads();
+        assert!(
+            runtime >= 4 && buffered + runtime == 6,
+            "{buffered} buffered, {runtime} runtime"
+        );
+        assert_eq!((id, tail), (7, 42));
+        assert_eq!(lengths, [4, 24_000, 20_000, 4]);
+        assert_eq!(&wide[..12_000], text.as_slice());
+        assert_eq!(wide[12_000..], [0, 0xcccc]);
+        assert_eq!(&binary[..20_000], bytes.as_slice());
+        assert_eq!(binary[20_000], 0xcc);
+    }
+
+    #[test]
+    fn bound_plp_truncation_reports_01004_and_the_full_length_on_both_paths() {
+        // A full 8 KiB read spans a chunk header, so it never fits the
+        // two-packet read buffer and goes through the runtime; only a value's
+        // shorter last read can be buffered. At 10 units that is the only read.
+        // At 4,098 units the truncating read pulls in the final packet, which
+        // also holds the last four bytes and the terminator. At 12,000 units
+        // the last read is buffered only if the relay's final packet has
+        // already arrived, which the test does not control.
+        for (units, reads) in [
+            (10, &[(1, 0)][..]),
+            (4_098, &[(1, 1)]),
+            (12_000, &[(1, 2), (0, 3)]),
+        ] {
+            let text = text_cycle(units);
+            let (mut id, mut tail) = (0_i32, 0_i32);
+            let mut wide = [0xcccc_u16; 5];
+            let mut lengths = [-99 as SqlLen; 3];
+            let mut status = SQL_ROW_NOROW;
+            let [id_len, wide_len, tail_len] = &mut lengths;
+            let (h, _server, rc) = fetch_bound_plp_row(
+                TestHandles::with_env_dbc_stmt(),
+                crate::test_support::connect_mock_server_in_packets,
+                bound_plp_response(&text, &[1]),
+                &mut status,
+                |stmt| {
+                    bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                    // Room for three units and the terminator.
+                    bind_ok(stmt, 2, SQL_C_WCHAR, wide.as_mut_ptr().cast(), 8, wide_len);
+                    bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+                },
+            );
+
+            assert_eq!(rc, SQL_SUCCESS_WITH_INFO, "{units} units");
+            assert_eq!(last_state(&h), SQLSTATE_01004);
+            assert_eq!(status, SQL_ROW_SUCCESS_WITH_INFO);
+            let actual = plp_reads();
+            assert!(reads.contains(&actual), "{units} units: {actual:?}");
+            assert_eq!((id, tail), (7, 42), "the rest of the value was drained");
+            assert_eq!(lengths, [4, units as SqlLen * 2, 4]);
+            assert_eq!(wide, [0x61, 0x62, 0x63, 0, 0xcccc]);
+        }
+    }
+
     /// The `uniqueidentifier` SQL type, the only default-resolved target wide
     /// enough to overrun a plausibly-sized application slot.
     fn guid_columns(n: usize) -> Vec<SqlSmallInt> {
@@ -4817,6 +5195,201 @@ mod tests {
     fn null_handle_returns_invalid_handle() {
         let rc = unsafe { sql_fetch_scroll(ptr::null_mut(), SQL_FETCH_NEXT, 0) };
         assert_eq!(rc, SQL_INVALID_HANDLE);
+    }
+
+    // ---- JSON and vector binding checks ------------------------------------
+
+    /// Opens a cursor on `columns` through `begin_result_set`, the path that
+    /// derives `result_has_json_or_vector`, with `rows` of ints on the wire.
+    fn stmt_on_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        rows: Vec<Vec<i32>>,
+    ) {
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(columns);
+        }
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_int_rows(rows);
+        dbc.runtime
+            .block_on(client.execute("SELECT rows".to_string(), ()))
+            .unwrap();
+        let mut state = dbc.inner.lock().unwrap();
+        state.wire.put_client_for_test(client);
+        state.wire.set_owner_for_test(Some(h.stmt));
+    }
+
+    #[test]
+    fn json_column_bound_to_a_typed_target_fails_the_fetch_with_07006() {
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+        let h = TestHandles::with_env_dbc_stmt();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::Json;
+        columns[0].type_info = TypeInfo::partial_len(TdsDataType::Json, 0, None).unwrap();
+        stmt_on_columns(&h, columns, vec![vec![7]]);
+        let mut value = -1_i32;
+        let mut indicator: SqlLen = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&raw mut value).cast(),
+                    0,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        assert_eq!((value, indicator), (-1, -7));
+    }
+
+    /// The result has no vector column, so only the binding can reveal this
+    /// 07006 before the row is read: a check gated on result metadata alone
+    /// would consume the row and fail it during delivery instead.
+    #[test]
+    fn vector_target_on_a_non_vector_column_fails_the_fetch_with_07006() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_on_columns(&h, int_columns(1), vec![vec![7]]);
+        let mut elements = [99.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    (&raw mut header).cast(),
+                    buffer_size(3) as SqlLen,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        assert_eq!((header.dimensions, indicator), (-1, -7));
+
+        // Rejected before the row was read, so it is still there to fetch.
+        let mut value = 0_i32;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&raw mut value).cast(),
+                    0,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_SUCCESS
+        );
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn undersized_vector_binding_fails_the_row_with_22027() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::api::sqlstate::ERR_VECTOR_BUFFER_SIZE;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_on_columns(
+            &h,
+            vec![vector_column(3, VectorBaseType::Float32)],
+            vec![vec![7]],
+        );
+        let mut elements = [99.0f32; 2];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = -7;
+        let mut status = SQL_ROW_NOROW;
+        set_row_status_ptr(&h, &raw mut status);
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    (&raw mut header).cast(),
+                    buffer_size(2) as SqlLen,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+        assert_eq!(status, SQL_ROW_ERROR);
+        assert_eq!(
+            (header.dimensions, indicator, elements),
+            (-1, -7, [99.0; 2])
+        );
+    }
+
+    #[test]
+    fn result_json_or_vector_flag_follows_every_metadata_transition() {
+        use crate::conversion::vector::vector_column;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut state = stmt.inner.lock().unwrap();
+        let mut mixed = int_columns(1);
+        mixed.push(vector_column(2, VectorBaseType::Float16));
+        state.begin_batch(mixed);
+        assert!(state.result_has_json_or_vector);
+        state.begin_result_set(int_columns(2));
+        assert!(!state.result_has_json_or_vector);
+        state.begin_result_set(vec![vector_column(2, VectorBaseType::Float32)]);
+        assert!(state.result_has_json_or_vector);
+        state.clear_result_metadata();
+        assert!(!state.result_has_json_or_vector);
     }
 
     // ---- SQL_ATTR_MAX_ROWS ------------------------------------------------
@@ -5029,6 +5602,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn variant_vector_bindings_defer_validation_until_a_value_is_read() {
+        use crate::api::odbc_types::SQL_C_SS_VECTOR;
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+        use mssql_tds::test_client_support::col_metadata;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::SsVariant;
+        columns[0].type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client =
+            tds_client_from_tokens(vec![col_metadata(columns.clone()), done_select_no_more()]);
+        dbc.runtime
+            .block_on(client.execute("SELECT CAST(NULL AS sql_variant) WHERE 1=0".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(columns);
+        }
+        let mut output = [0xcc_u8; 16];
+        let mut indicator = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    output.as_mut_ptr().cast(),
+                    output.len() as SqlLen,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_NO_DATA
+        );
+        assert_eq!(indicator, -7);
+        assert_eq!(output, [0xcc; 16]);
+
+        let ard = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ard()) };
+        let binding = ColumnBinding::from_record(1, &ard.inner.lock().unwrap().records[0]).unwrap();
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Null, TextOutput::UTF8) },
+            RowOutcome::Success
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Int(42), TextOutput::UTF8) },
+            RowOutcome::Error(RowIssue::Restricted)
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(output, [0xcc; 16]);
     }
 
     #[test]

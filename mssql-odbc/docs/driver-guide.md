@@ -99,10 +99,8 @@ decoder is not incremental; a partial terminal code-page character also returns
 (`HYC00`). Materialized truncated outputs report the complete converted length;
 native unknown-length PLP output's `SQL_NO_TOTAL` behavior is not yet preserved.
 These are implementation gaps for tasks 50720/50721, not deliberate deviations.
-JSON TVP columns remain unsupported (`HYC00`) until their separate text
-transport is implemented under
-[task 50723](https://sqlclientdrivers.visualstudio.com/msodbcsql/_workitems/edit/50723);
-they are never sent with native JSON TVP metadata.
+JSON TVP columns use a separate [text transport](#json-table-valued-parameter-columns),
+never native JSON TVP metadata.
 Unsupported numeric and temporal C-type bindings retain the existing `HYC00`
 conversion policy.
 Selected reference scenarios are ported from msodbcsql `feature/JsonFeature`
@@ -112,12 +110,12 @@ JSON-enabled reference driver and SQL Server. No retail parity is claimed.
 ### Catalog discovery
 
 `SQLColumns` and `SQLGetTypeInfo` select `sp_columns_170` and
-`sp_datatype_info_170` only when the current session negotiated VECTOR support.
-JSON acknowledgement alone does not select these procedures. Otherwise they
-use the existing `_100` procedures. VECTOR is off by default, as in msodbcsql,
-so a default connection uses `_100` and its catalogs can omit native JSON
-rows; set `VectorTypeSupport=v1` or `v2` to select `_170` (see
-[Vectors](#vectors)).
+`sp_datatype_info_170` when the current session acknowledged JSON or negotiated
+VECTOR support, matching msodbcsql `feature/JsonFeature`'s
+`sqlcdd.cpp::UseKauaiCatalogProcedures`. Without either acknowledgement they
+use the existing `_100` procedures. VECTOR remains off by default, but JSON
+acknowledgement alone selects `_170`; requesting a feature without its server
+acknowledgement does not.
 
 A missing modern procedure (server error 2812) retries its `_100` counterpart.
 The negative cache is independent for columns and type information, keyed by
@@ -143,9 +141,52 @@ catalog dispatch remain outside the implemented catalog surface.
 This follows the procedure selection and 2812 fallback in msodbcsql's
 `sqlcdd.cpp` (`DoDD`, `SQLGetTypeInfoW`, `CatalogProcedureIsMissing`) on
 `feature/JsonFeature`, read at commit
-`f112bcf703ff64cd2e46c9bee606e50289980ea5`. Source evidence is not a measured
+`3f85a26073051fe14fb1c1da19d18211d1bdb95e`. Source evidence is not a measured
 retail-driver parity claim. Native JSON comparison requires a JSON-enabled
 reference build; retail Driver 18 is not a substitute.
+
+Negotiated native JSON support and JSON TVP transport are distinct: TVP
+columns always use the text representation described below.
+
+## JSON table-valued parameter columns
+
+Bind JSON columns as `SQL_SS_JSON` while the TVP is the parameter focus.
+Their descriptors retain that type; the TVP wire metadata and values use
+`nvarchar(max)`, including NULLs, regardless of JSON negotiation,
+`ColumnSize`, or `LongAsMax`.
+
+`SQL_C_CHAR` uses the connection's client encoding, `SQL_C_WCHAR` uses
+UTF-16LE, and `SQL_C_BINARY` uses UTF-8, not UTF-16LE or the client code page.
+`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`. Like ordinary TVP text, CHAR input
+uses non-strict client decoding, preserving the platform codec's output and
+substituting its default character when it reports invalid input. WCHAR input
+copies complete UTF-16 code units, including unmatched surrogates, and drops
+an odd trailing byte from a bound value or each `SQLPutData` contribution.
+`SQL_LEN_DATA_AT_EXEC(n)` still counts all application-supplied bytes, including
+those dropped trailing bytes; a total other than `n` fails with `22026`.
+Invalid binary UTF-8 fails with
+`22018`. SQL Server validates JSON syntax.
+
+Unix legacy-code-page recovery follows the native converter: when iconv
+reports an invalid sequence, recovery can consume the following non-NUL byte,
+even in a single-byte code page. For example, on glibc CP1253 bytes `D2 78`
+become `?`, not `?x`. Darwin's system codec can instead discard an invalid
+sequence without reporting an error: CP932 bytes `61 82 20 62` produce `ab`.
+Do not rely on malformed CHAR input preserving subsequent bytes.
+
+These rules follow the descriptor rewrite in native `feature/JsonFeature`'s
+`sqlcmisc.cpp` and `sqlccmd.cpp`, at the revision cited above, rather than
+scalar JSON validation. They are source-aligned, not measured retail parity;
+the comparison requirements are in the [testing guide](testing.md).
+
+Column-wise and row-wise bindings share the existing TVP layout rules.
+Each JSON DAE cell is buffered until complete, then converted and written into
+the streaming table. A deferred execution can collect the table before opening
+its RPC. Narrow characters and surrogate pairs may be split across
+`SQLPutData` calls, but individual WCHAR code units must remain whole.
+Wide DAE input
+transfers its existing UTF-16LE allocation to the table value without an
+intermediate UTF-8 representation.
 
 ## Connection-operation timeouts
 
@@ -157,6 +198,30 @@ Zero leaves request I/O unlimited and uses the default cancellation budget.
 Cancellation settlement and a pool's replacement login can add time; this is not
 an end-to-end pool-checkout deadline. A connection that cannot finish cancellation
 is retired rather than returned with an unsynchronized response stream.
+
+## Idle session recovery diagnostics
+
+When the driver detects a broken connection before sending a statement, read
+all records with `SQLGetDiagRec`. Within one second of a server response the
+driver skips the idle probe, so a new disconnect can surface as `08S01` before
+the next command attempts recovery. Exhausting transient retries reports `08S01`
+(communication link failure) followed by `IMC01`. If the recovery deadline
+expires or leaves too little time for the next retry interval, the driver
+reports `HYT00` alone. A later command can try recovery again.
+
+The driver does not retry permanent login errors. For example, SQL Server
+error 18456 returns `28000` rather than `IMC01` (see
+[parity deviations](parity-deviations.md), entry 56).
+
+If a replacement login fails validation, the record after `08S01` identifies
+a missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),
+a changed server major version (`IMC04`) or a changed encryption level (`IMC07`).
+A MARS mismatch reports only `08S01`. In all five cases, subsequent commands
+that require recovery return `IMC06` alone without another login. Reconnect
+before issuing more commands.
+
+An active transaction, an open batch or server state that prevents recovery
+leaves the communication failure at `08S01` without a recovery detail.
 
 ## Descriptors
 
@@ -343,6 +408,14 @@ Successful getters report a four-byte value length when requested, except
 `SQL_COPT_SS_WARN_ON_CP_ERROR`, which writes the length only when the value
 pointer is non-NULL.
 
+## Chunked SQLGetData output
+
+When the requested representation matches the wire bytes, `SQLGetData`
+streams PLP data directly into the application buffer. A short read leaves
+bytes after the character terminator (or after the binary payload) untouched.
+Use the indicator and return code to determine the amount returned, not the
+contents of unused buffer space.
+
 ## Character encoding
 
 Narrow character results (`SQL_C_CHAR`) use the platform client encoding:
@@ -441,6 +514,21 @@ system temporary directory. Configuration is captured on the first ODBC call: a
 relative directory is resolved to an absolute path at that point, and the
 settings cannot be changed while the driver stays loaded.
 
+Calls made on a thread whose thread-local storage has already been destroyed
+behave normally but may emit no trace events. This includes calls from
+`atexit` handlers and C++ static destructors on glibc-based Linux and macOS,
+where `exit` destroys the calling thread's thread-locals first. A trace can
+therefore end before the application's final `SQLFreeHandle` calls.
+
+Freeing a statement there returns `SQL_ERROR`, with or without tracing, when
+the free must talk to the server: its result has not been fully read, or it was
+prepared and executed, so the free releases the server's prepared statement.
+That needs the driver's async runtime, whose per-thread context is already
+destroyed, and the runtime prints a panic message to stderr. Nothing aborts,
+and `SQLDisconnect` and the DBC and ENV frees that follow succeed. Free
+statement handles before exit to avoid it; closing the cursor is not enough for
+a prepared statement. AB#52257 tracks making this free succeed.
+
 ### Correlation
 
 Connection-scoped events include `dbc` (process-local connection handle ID) and
@@ -453,7 +541,8 @@ For example:
 ```
 
 Filter by `cid` to find the connection directly, or by `dbc`, `stmt`, and `exec`
-to isolate an execution. Local IDs are scoped to one driver load/process; retain
+to isolate an execution. The field after the timestamp numbers the calling
+thread within the process. Local IDs are scoped to one driver load/process; retain
 the process-identifying filenames when combining captures. A reconnect changes
 `cid` but retains `dbc`. Pool reset without reconnect retains `cid`. Startup,
 environment-wide calls, invalid handles, and connection attempts before PRELOGIN

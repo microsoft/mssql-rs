@@ -1,0 +1,119 @@
+# Template: vpn-signer-template.yml
+#
+# Signs the per-run VPN client certificate for one macOS job on the ACES pool.
+# The macOS job (added in #1068) generates its own key and publishes only a
+# CSR; this job, on a trusted x64 agent that Key Vault's firewall admits,
+# checks the CSR's CN, signs a 24h clientAuth certificate with the P2S root,
+# and publishes it with the OpenVPN profile. The macOS job never
+# reads Key Vault and this job never sees the client key.
+#
+# Caller contract:
+#   * Same stage as the macOS job, no dependsOn either way (they rendezvous
+#     through artifacts, like sql-host-template.yml).
+#   * `clientId` matches the clientId the macOS job uses for its CSR.
+#   * The stage depends directly on InitializeValidation.
+
+parameters:
+  - name: clientId
+    type: string
+  # Teardown sentinel of the macOS job; lets this job stop waiting if the macOS
+  # job ends before requesting a certificate.
+  - name: consumerSentinel
+    type: string
+  # Stage-relative timeline id of the macOS job (e.g. Test_MacOS.__default).
+  # This job stays running until it finishes and fails when it fails, so
+  # "retry failed jobs" also reruns the signer for the new CSR.
+  - name: consumerJob
+    type: string
+  - name: poolName
+    type: string
+  - name: poolImageOverride
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: keyVault
+    type: string
+  - name: rootCertName
+    type: string
+  - name: rootActiveSecret
+    type: string
+  - name: profileSecret
+    type: string
+  - name: jobTimeoutMinutes
+    type: number
+    default: 240
+  - name: jobCondition
+    type: string
+    default: succeeded()
+
+jobs:
+  - job: Vpn_Signer_${{ parameters.clientId }}
+    displayName: 'VPN signer (${{ parameters.clientId }})'
+    condition: ${{ parameters.jobCondition }}
+    # Covers setup, the 90-minute CSR wait, signing and the consumer job.
+    timeoutInMinutes: ${{ parameters.jobTimeoutMinutes }}
+    pool:
+      name: ${{ parameters.poolName }}
+      demands:
+        - ${{ parameters.poolImageOverride }}
+    variables:
+      SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
+      Codeql.SkipTaskAutoInjection: true
+    steps:
+      - checkout: self
+        fetchDepth: 1
+
+      - template: install-host-dependency.yaml
+        parameters:
+          installAzCli: true
+
+      # The CSR wait needs only System.AccessToken and can take over an hour,
+      # longer than a workload-identity service connection's ID token lives,
+      # so it runs outside AzureCLI@2 (see sign-csr.sh).
+      - bash: bash .pipeline/scripts/vpn/sign-csr.sh wait
+        displayName: 'Wait for VPN CSR'
+        env:
+          CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          ABORT_ARTIFACT_NAME: '${{ parameters.consumerSentinel }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          EXPECTED_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+      - task: AzureCLI@2
+        displayName: 'Sign VPN client certificate'
+        condition: and(succeeded(), eq(variables['VPN_CSR_READY'], 'true'))
+        inputs:
+          azureSubscription: ${{ parameters.serviceConnection }}
+          scriptType: bash
+          scriptLocation: scriptPath
+          scriptPath: .pipeline/scripts/vpn/sign-csr.sh
+          arguments: sign
+        env:
+          CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          CERT_ARTIFACT_NAME: 'vpn-cert-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          EXPECTED_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+          KEY_VAULT: ${{ parameters.keyVault }}
+          ROOT_CERT_NAME: ${{ parameters.rootCertName }}
+          ROOT_ACTIVE_SECRET: ${{ parameters.rootActiveSecret }}
+          PROFILE_SECRET: ${{ parameters.profileSecret }}
+          AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+      - bash: bash .pipeline/scripts/vpn/watch-consumer.sh
+        displayName: 'Wait for the macOS job'
+        condition: and(succeeded(), ne(variables['VPN_CONSUMER_ALREADY_DONE'], 'true'))
+        env:
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          MAX_LIFETIME_MINUTES: '220'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

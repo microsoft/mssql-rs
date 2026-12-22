@@ -32,7 +32,8 @@ use crate::api::odbc_types::{
 };
 use crate::api::sqlstate::{
     ERR_FUNCTION_SEQUENCE, ERR_INVALID_DESCRIPTOR_FIELD, ERR_INVALID_DESCRIPTOR_INDEX,
-    ERR_NOT_VARIANT_COLUMN, WARN_STRING_TRUNCATION, post_diag,
+    ERR_NOT_CURSOR_SPECIFICATION, ERR_NOT_VARIANT_COLUMN, ERR_STATEMENT_NOT_PREPARED,
+    WARN_STRING_TRUNCATION, post_diag,
 };
 use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::free_errors;
@@ -173,7 +174,8 @@ fn sql_col_attribute_w_safe(
     };
 
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
-        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+        let diag = super::ird::missing_result_diag(&stmt_state, ERR_STATEMENT_NOT_PREPARED);
+        post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
     }
 
@@ -183,6 +185,16 @@ fn sql_col_attribute_w_safe(
         let count = SqlLen::try_from(stmt_state.column_metadata.len()).unwrap_or(SqlLen::MAX);
         unsafe { write_if_some(numeric_attribute_ptr, count) };
         return SQL_SUCCESS;
+    }
+
+    // Every other field of a result without columns is 07005, whatever the
+    // column number: `GetIRDField` finds no selection and `SQLColAttributeW`
+    // posts 07005 when there is no column info (`sqlcdesc.cpp:5371-5395`;
+    // measured directly on 18.6.2.1 for columns 0, 1 and 2 after DML and on
+    // the error result of a failed parameter set).
+    if stmt_state.column_metadata.is_empty() {
+        post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
+        return SQL_ERROR;
     }
 
     if column_number == 0 || column_number as usize > stmt_state.column_metadata.len() {
@@ -874,27 +886,75 @@ mod tests {
     }
 
     #[test]
-    fn fresh_stmt_returns_sequence_error() {
+    fn stmt_without_result_reports_not_prepared_unless_prepared_or_executing() {
+        use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED};
+        for (flags, expected) in [
+            (0, ERR_STATEMENT_NOT_PREPARED),
+            (STMT_STATE_PREPARED, ERR_FUNCTION_SEQUENCE),
+            (STMT_STATE_EXEC_STARTED, ERR_FUNCTION_SEQUENCE),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            sh.inner.lock().unwrap().set_state(flags);
+            for (column, field) in [(1, SQL_DESC_CONCISE_TYPE), (0, SQL_DESC_COUNT)] {
+                let mut out: SqlLen = -1;
+                let rc = unsafe {
+                    sql_col_attribute_w(
+                        h.stmt,
+                        column,
+                        field,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut out,
+                    )
+                };
+                assert_eq!(rc, SQL_ERROR, "flags {flags:#x} field {field}");
+                assert_eq!(out, -1, "flags {flags:#x} field {field}");
+                let s = sh.inner.lock().unwrap();
+                let [record] = s.diag_records.as_slice() else {
+                    panic!("flags {flags:#x} field {field}: expected one record");
+                };
+                assert_eq!(record.sql_state, expected.state, "flags {flags:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn result_without_columns_is_not_a_cursor_specification() {
         let h = TestHandles::with_env_dbc_stmt();
-        let mut out: SqlLen = 0;
-        let rc = unsafe {
-            sql_col_attribute_w(
-                h.stmt,
-                1,
-                SQL_DESC_CONCISE_TYPE,
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                &mut out,
-            )
-        };
-        assert_eq!(rc, SQL_ERROR);
-        let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let s = sh.inner.lock().unwrap();
-        assert_eq!(
-            s.diag_records.last().unwrap().sql_state,
-            ERR_FUNCTION_SEQUENCE.state
-        );
+        stmt_with_columns(&h, Vec::new());
+        assert_eq!(numeric(&h, 1, SQL_DESC_COUNT), 0);
+        for (col, field) in [
+            (0, SQL_DESC_CONCISE_TYPE),
+            (1, SQL_DESC_CONCISE_TYPE),
+            (2, SQL_DESC_CONCISE_TYPE),
+            (1, SQL_DESC_NAME),
+        ] {
+            let mut out: SqlLen = -1;
+            let rc = unsafe {
+                sql_col_attribute_w(
+                    h.stmt,
+                    col,
+                    field,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut out,
+                )
+            };
+            assert_eq!(rc, SQL_ERROR, "column {col} field {field}");
+            assert_eq!(out, -1, "column {col} field {field}");
+            let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let s = sh.inner.lock().unwrap();
+            let [record] = s.diag_records.as_slice() else {
+                panic!("column {col} field {field}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_NOT_CURSOR_SPECIFICATION.state,
+                "column {col} field {field}"
+            );
+        }
     }
 
     #[test]
