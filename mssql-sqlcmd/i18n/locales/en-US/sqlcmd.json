@@ -6454,6 +6454,44 @@
       "message": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
       "translation": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
       "placeholders": []
+    },
+    {
+      "id": "modern.sql.connect_timed_out",
+      "message": "SQL Server at {server} did not answer within {seconds} seconds",
+      "translation": "SQL Server at {server} did not answer within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "seconds",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.query_timed_out",
+      "message": "SQL Server did not finish the batch within {seconds} seconds",
+      "translation": "SQL Server did not finish the batch within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
     }
   ]
 }
