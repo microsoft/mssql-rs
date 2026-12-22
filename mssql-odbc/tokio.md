@@ -40,12 +40,15 @@ To answer it we need to understand, in order (click to jump):
 >   so a round trip costs one wakeup instead of a worker hop.
 > - Reactor affinity holds: a connection is pinned to its DBC's runtime, which
 >   any thread can drive.
-> - It gives up the background-progress async design below, which the driver
->   does not implement: `SQL_ATTR_ASYNC_ENABLE` is only stored, and no function
->   returns `SQL_STILL_EXECUTING`. Revisit this choice if that design is built.
-> - Costs: a reactor per connection (extra file descriptors on Linux), a
->   blocking-pool thread on each connection's first DNS lookup, and a reaper
->   thread per freed connection.
+> - It gives up progress between calls without an extra thread: a
+>   `current_thread` runtime runs spawned tasks only inside `block_on`. The
+>   driver implements no async ODBC today (`SQL_ATTR_ASYNC_ENABLE` is only
+>   stored, and no function returns `SQL_STILL_EXECUTING`); building it on this
+>   design needs a driver thread per connection with async work in flight (§6).
+> - Costs: a reactor per connection (extra file descriptors on Linux),
+>   blocking-pool threads for blocking steps (DNS on each connect to a hostname,
+>   SSPI/Kerberos, LocalDB, Entra auth steps; §2), each reused for 10 s once
+>   idle, and a reaper thread per freed connection.
 
 **Original decision, superseded by the above.** Kept for its reasoning, which
 still applies if async ODBC is implemented:
@@ -117,7 +120,7 @@ Key facts that matter for the runtime decision:
 | **Never builds a runtime** | The crate `.await`s and calls `spawn_blocking`, assuming an ambient runtime exists. The *consumer* owns the runtime. |
 | **Half-duplex per connection** | TDS is request → full response → next request. One `TdsClient` does one thing at a time. No parallelism *within* a connection. (The MARS/MC-SMP driver, not yet reachable from ODBC, is a background full-duplex task; revisit the runtime choice when it is.) |
 | **Concurrency scales across connections** | Multiple `TdsClient`s on separate connections can progress concurrently on the runtime. The one-at-a-time rule is per connection, not process-wide. |
-| **No spawned tasks on the ODBC path** | `parallel_connect` races up to 64 IPs (MultiSubnetFailover) with `FuturesUnordered` on the calling task, and SSRP awaits `recv_from` on the calling task. DNS resolution (`tokio::net::lookup_host`) and the Windows named-pipe open use `spawn_blocking`. The only `tokio::spawn` is in the diagnostic connect path (sqlcmd), which awaits its tasks before returning. The steady-state query path is a single linear chain of `.await`s. |
+| **No mssql-tds-spawned tasks on the ODBC path** | `parallel_connect` races up to 64 IPs (MultiSubnetFailover) with `FuturesUnordered` on the calling task, and SSRP awaits `recv_from` on the calling task. `spawn_blocking` runs the blocking steps: DNS (`tokio::net::lookup_host` on every connect to a hostname; an IP literal skips it), the Windows named-pipe open, SSPI/Kerberos handler steps (`handler_factory.rs`, `sspi_handler.rs`), LocalDB, and Entra's federated, integrated and interactive steps. The one spawner on the ODBC path is reqwest: every Entra token request runs its HTTP connection as a `tokio::spawn`ed task (hyper-util's `TokioExecutor`), which a `current_thread` runtime drives only inside the requesting `block_on`; that is why the shared token client does not pool connections. mssql-tds's own `tokio::spawn` is only in `diagnose_client` (sqlcmd, not ODBC), which waits at most the connect timeout and aborts the rest. The steady-state query path is a single linear chain of `.await`s. |
 
 **Implication:** the runtime's job for `mssql-odbc` is overwhelmingly
 *non-blocking I/O + cancellation + timeouts for one operation at a time per
@@ -193,12 +196,16 @@ ways:
   latency; needs a worker thread (the design this document favors — see §6).
 - **Foreground progress** — keep the in-flight future on the statement and
   advance it a little *during* each poll call, making no progress between polls.
-  Needs no worker; this is what msodbcsql does.
+  Needs no worker; this is msodbcsql's polling mode.
 
-Both are spec-compliant — they differ in latency, not correctness. The ODBC
-contract only requires that re-polling *eventually* returns the result; it does
-**not** mandate progress between polls. The rest of this document evaluates the
-runtime through the background-progress lens, since that is the design we favor.
+Both are spec-compliant for **polling** — they differ in latency, not
+correctness: re-polling only has to *eventually* return the result. ODBC 3.80
+**notification** mode (`SQL_ATTR_ASYNC_DBC_EVENT` / `SQL_ATTR_ASYNC_STMT_EVENT`,
+which msodbcsql implements on Windows) is different: the driver signals the
+event when the work completes, while the application is outside the driver, so
+it does need progress between calls (§6). The rest of this document evaluates
+the runtime through the background-progress lens, since that is the design we
+favor.
 
 ### 3c. The threading reality we cannot change
 
@@ -256,9 +263,11 @@ for that — you need 4 callers, which you already have.
 a worker immediately and independently — it progresses even while no one is
 inside `block_on`.
 
-**`current_thread`** has **zero** worker threads. The *only* driver is whatever
-thread is currently inside `block_on`. A spawned task therefore progresses
-**only when both** of these hold:
+**`current_thread`** has **zero** worker threads. The *only* driver is the
+thread inside `block_on` that holds the runtime's core; other threads inside
+`block_on` on the same runtime only poll their own root future until the core
+is free (§5). A spawned task therefore progresses **only when both** of these
+hold:
 
 1. A thread is inside `block_on` on that runtime, **and**
 2. the root future *yields* (hits an `.await` that returns `Pending`), handing
@@ -316,28 +325,33 @@ With these two facts, the comparisons below are almost mechanical.
 
 Recall the sync path is `runtime.block_on(one_operation)`. By Fact 1 the work
 runs on the calling thread regardless of flavor. The differences are who turns
-the reactor, what happens to `tokio::spawn`'d sub-tasks (none on the ODBC path
-today, §2), and how many threads the process pays for.
+the reactor, what happens to `tokio::spawn`'d sub-tasks (on the ODBC path, only
+reqwest's HTTP connection tasks for Entra token requests, §2), and how many
+threads the process pays for.
 
 | Aspect | `multi_thread` | `current_thread` |
 | --- | --- | --- |
 | Root future (the query) runs on | Calling thread (Fact 1) | Calling thread (Fact 1) |
 | Reactor turned by | A worker, which then wakes the calling thread | The calling thread itself, inside `block_on` |
 | `parallel_connect` IP race | Concurrent on the calling task (`FuturesUnordered`); workers do not change it | Same |
-| OS threads added by driver | N workers, plus on-demand blocking-pool threads | 0 workers, plus on-demand blocking-pool threads (DNS lookups, the named-pipe open) |
+| OS threads added by driver | N workers, plus on-demand blocking-pool threads | 0 workers, plus on-demand blocking-pool threads (the blocking steps in §2) |
 | Multiple app threads calling `block_on` | Each drives its own future; workers shared (mostly idle) | Supported: the first caller turns the drivers, the others hook into it and take over when it returns ([`Runtime::block_on`](https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#method.block_on)) |
 | Footprint | Heavier (worker pool per runtime) | Minimal |
 | Behavior correctness | Correct | Correct |
 
 ### Reading of the sync case
 
-- For pure sync ODBC, the worker pool buys nothing: no ODBC path spawns a task,
-  and `parallel_connect` is concurrent on the calling task on either flavor.
+- For pure sync ODBC, the worker pool buys nothing: the only spawned tasks on
+  the ODBC path are reqwest's HTTP connection tasks, which the requesting
+  `block_on` drives to completion, and `parallel_connect` is concurrent on the
+  calling task on either flavor.
 - Sharing one `current_thread` runtime across threads is correct. Its cost is
   that one thread turns the drivers at a time, so a second thread's I/O
   progresses only while the owner is inside `block_on` or after it takes over.
-  With one runtime per connection this does not arise in practice, because
-  calls on one connection are serialized anyway.
+  With one runtime per connection it is rare: the DBC lock serializes most
+  calls on a connection, but secondary-route lookups (alias types, read-only
+  routing) enter `block_on` without it, and the core hand-off covers that
+  overlap.
 - `multi_thread` with a small worker count "just works" for any number of
   application threads, at the cost of a cross-thread wakeup per wait.
 
@@ -350,7 +364,7 @@ query, returns `SQL_STILL_EXECUTING`, and a worker advances it between the app's
 polls. By Fact 2, driving a spawned task between `block_on` calls needs a runtime
 with its own worker — i.e. `multi_thread`. (The poll-on-caller alternative needs
 no worker and works on any flavor, but forfeits between-poll progress; that is
-msodbcsql's model.)
+msodbcsql's polling mode. Its notification mode needs between-call progress.)
 
 ```rust
 // SQLExecDirect (async path):
@@ -373,13 +387,18 @@ Comparing the flavors **for that spawn-and-return design**:
 | Concurrent async statements across handles | Real parallelism (N>1) | N/A | Serialized on the one helper |
 | Net assessment | **Works out of the box** | **Does not work** (for the spawn model) | Works, but you have hand-built `multi_thread` worker_threads(1), worse |
 
+This table assumes one runtime per ENV, as the original decision did. With a
+runtime per connection (the adopted design), a helper thread would also be per
+connection, so async statements on different connections would not serialize;
+the cost becomes one helper thread per connection with async work in flight.
+
 ### Reading of the async case
 
 - For the **spawn-and-return** design, `current_thread` cannot advance the query
   between polls without bolting on a dedicated thread — and once you do that, you
   have re-implemented `multi_thread` with one worker, just with more code.
-  (`current_thread` *can* run the poll-on-caller model, but that is the msodbcsql
-  approach with no between-poll progress.)
+  (`current_thread` *can* run the poll-on-caller model, but that is msodbcsql's
+  polling mode, with no between-poll progress.)
 - `multi_thread` is the only flavor that supports the spawn-based async design
   naturally. `worker_threads(1)` is the correctness floor; bump to 2–4 if
   applications actually run multiple async statements concurrently (SQL Server is
@@ -466,8 +485,8 @@ ODBC handles form a hierarchy: **ENV → DBC → STMT**.
 2. The async ODBC design we favor (`SQL_STILL_EXECUTING` with background
    progress) **requires** live workers (Fact 2). A poll-on-caller design would
    not, but it forfeits between-poll progress.
-3. `mssql-tds` needs Tokio specifically (`net`, `time`, `spawn_blocking`), though no
-   ODBC path spawns a task (§2).
+3. `mssql-tds` needs Tokio specifically (`net`, `time`, `spawn_blocking`), and
+   reqwest spawns HTTP connection tasks for Entra token requests (§2).
 
 ### Recommendation
 
