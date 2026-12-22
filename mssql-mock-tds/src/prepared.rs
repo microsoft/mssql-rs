@@ -613,17 +613,6 @@ impl TdsTypeSpec {
     }
 }
 
-/// Minimum declared capacity including sign, not the actual value length (MS-TDS 2.2.5.5.1.6).
-fn min_decimal_byte_len(precision: u8) -> Option<u8> {
-    match precision {
-        1..=9 => Some(5),
-        10..=19 => Some(9),
-        20..=28 => Some(13),
-        29..=38 => Some(17),
-        _ => None,
-    }
-}
-
 /// SQL Server accepts zero padding beyond the precision's nominal width
 /// (MS-TDS 2.2.5.5.1.6; see docs/protocols/spec-ambiguities.md).
 fn valid_decimal_value(precision: u8, value: &[u8]) -> bool {
@@ -708,7 +697,7 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
         }
         DECIMALN | NUMERICN => {
             prop_len == 2
-                && min_decimal_byte_len(props[0]).is_some()
+                && (1..=38).contains(&props[0])
                 && props[1] <= props[0]
                 && valid_decimal_value(props[0], val_bytes)
         }
@@ -1128,8 +1117,10 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             let &[max_len, precision, scale, ref next @ ..] = rest else {
                 return Err(rpc_error("Truncated DECIMALN/NUMERICN metadata"));
             };
+            // A maximum below the precision's width is valid; values must fit it
+            // (MS-TDS 2.2.5.5.1.6, docs/protocols/spec-ambiguities.md).
             if !matches!(max_len, 5 | 9 | 13 | 17)
-                || min_decimal_byte_len(precision).is_none_or(|min_len| max_len < min_len)
+                || !(1..=38).contains(&precision)
                 || scale > precision
             {
                 return Err(rpc_error(format!(
@@ -3373,10 +3364,6 @@ mod tests {
                 ],
             ),
             (
-                "DECIMALN non-variant max_len=5 too narrow for precision=38",
-                vec![0, 0, 0x6A, 5, 38, 0, 5, 0x01, 1, 0, 0, 0],
-            ),
-            (
                 "DECIMALN invalid declared width with NULL value",
                 vec![0, 0, 0x6A, 10, 10, 2, 0],
             ),
@@ -4675,9 +4662,9 @@ mod tests {
 
     // MS-TDS 2.2.5.5.1.6: the sign and magnitude are the same in all four
     // containers; sql_variant (2.2.5.5.4) has no inner length prefix.
-    fn check_decimal_forms(id: u8, precision: u8, value: &[u8], valid: bool) {
+    fn check_decimal_forms(id: u8, max_len: u8, precision: u8, value: &[u8], valid: bool) {
         let len = u8::try_from(value.len()).unwrap();
-        let meta = [id, 17, precision, 2];
+        let meta = [id, max_len, precision, 2];
         let rpc = |param: &[u8]| {
             let mut body = stmt_rpc_body(10, "SELECT 1");
             body.extend_from_slice(param);
@@ -4753,21 +4740,35 @@ mod tests {
                 let mut value = [0; 17];
                 value[..2].copy_from_slice(&[1, 123]);
                 for len in [5, 9, 13, 17] {
-                    check_decimal_forms(id, precision, &value[..len], true);
+                    check_decimal_forms(id, 17, precision, &value[..len], true);
                 }
             }
-            check_decimal_forms(id, 10, &[2, 123, 0, 0, 0], false);
-            check_decimal_forms(id, 10, &[1, 123, 0, 0, 0, 0], false);
-            check_decimal_forms(id, 10, &[1, 123, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], false);
-            check_decimal_forms(id, 39, &[1, 123, 0, 0, 0], false);
+            // Declared maximums below the precision's width, also accepted.
+            for (max_len, precision) in [(5, 10), (5, 19), (5, 38), (9, 20), (9, 38), (13, 38)] {
+                let mut value = [0; 13];
+                value[..2].copy_from_slice(&[1, 123]);
+                for len in [5, 9, 13].into_iter().filter(|&len| len <= max_len) {
+                    check_decimal_forms(id, max_len, precision, &value[..len.into()], true);
+                }
+            }
+            check_decimal_forms(id, 17, 10, &[2, 123, 0, 0, 0], false);
+            check_decimal_forms(id, 17, 10, &[1, 123, 0, 0, 0, 0], false);
+            check_decimal_forms(
+                id,
+                17,
+                10,
+                &[1, 123, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+                false,
+            );
+            check_decimal_forms(id, 17, 39, &[1, 123, 0, 0, 0], false);
         }
     }
 
     #[test]
     fn decimal_unscaled_magnitude_must_fit_precision() {
         for id in [0x6A, 0x6C] {
-            check_decimal_forms(id, 2, &[1, 99, 0, 0, 0], true);
-            check_decimal_forms(id, 2, &[1, 100, 0, 0, 0], false);
+            check_decimal_forms(id, 17, 2, &[1, 99, 0, 0, 0], true);
+            check_decimal_forms(id, 17, 2, &[1, 100, 0, 0, 0], false);
         }
         // First rejected magnitudes and widths measured on both signs, scale 2.
         for (precision, limit, widths) in [
@@ -4786,7 +4787,7 @@ mod tests {
                             let mut value = [0; 17];
                             value[0] = sign;
                             value[1..].copy_from_slice(&magnitude.to_le_bytes());
-                            check_decimal_forms(id, precision, &value[..len], valid);
+                            check_decimal_forms(id, 17, precision, &value[..len], valid);
                         }
                     }
                 }

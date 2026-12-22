@@ -29,7 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. With pending work on another session it refuses `TM_COMMIT` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`); it models unmeasured `TM_ROLLBACK` like `TM_COMMIT`. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
-| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length and checks the unscaled magnitude against precision, not the nominal storage width. |
+| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue` |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
@@ -149,16 +149,23 @@ widths, including a 13-byte `decimal(10,2)` value with sign. This held for preci
 19, 20, 28, 29 and 38 at scale 2 in RPC parameters, TVP cells, BulkLoad rows and `sql_variant`.
 At precisions 5, 10 and 38, for both signs and every width that could hold the boundary,
 unscaled `10^p - 1` succeeded and `10^p` failed (8023 for RPC and `sql_variant`, 8043 for
-TVP, 9803 for BulkLoad). Even 9 bytes can hold an invalid `decimal(10,2)`.
+TVP, 9803 for BulkLoad). Even 9 bytes can hold an invalid `decimal(10,2)`. A declared maximum
+below the precision's width (5 at precisions 10, 19 and 38; 9 at 20 and 38; 13 at 38) was
+accepted in RPC, TVP and BulkLoad for every value width it could hold. A value longer than
+its declared maximum failed in RPC (8016) and TVP (8037) but was stored by BulkLoad, which
+also stored over-long values of the other length-prefixed types tried.
 
 **Resolution (what we do).** The mock checks the full little-endian magnitude independently
-of width. It honors the declared maximum where present; `sql_variant` carries only precision
-and scale for these base types (`2.2.5.5.4`). A range violation is `Protocol`, not a simulated
-server diagnostic. A valid TVP or `sql_variant` remains `UnsupportedByMock` after validation.
+of width. It accepts any declared maximum of 5, 9, 13 or 17 with precision 1 to 38 and
+rejects a longer value in every container, including BulkLoad; `sql_variant` carries only
+precision and scale for these base types (`2.2.5.5.4`). A range violation is `Protocol`, not
+a simulated server diagnostic. A valid TVP or `sql_variant` remains `UnsupportedByMock` after
+validation.
 
 **Authoritative source.** Raw TDS 7.4 probes against SQL Server 2025 LocalDB 17.0.4025.3 only,
-using `sp_executesql` and `INSERT BULK` with value readback. Declared maximum 17 for direct
-values and columns; outer maximum 8,009 for `sql_variant`.
+using `sp_executesql` and `INSERT BULK` with value readback. Declared maximums 17, and 5, 9 or
+13 where narrower or exceeded, for direct values and columns; outer maximum 8,009 for
+`sql_variant`.
 
 **Pinned by.** `mssql-mock-tds/src/prepared.rs` + `decimal_padding_is_independent_of_precision`,
 `decimal_unscaled_magnitude_must_fit_precision`; `mssql-mock-tds/src/smp/tests.rs` +
