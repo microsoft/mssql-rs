@@ -35,8 +35,10 @@ modern command is not the sqlcmd application, and Ctrl+C must end it.
 
 Everything a command reaches outside the process for is behind a trait in
 `modern::environment::Environment` (`RuntimeResolver`, `SqlConnector`,
-`UrlProbe`, `Prompt`, and a port check), so `modern::testing::Harness` runs the
-commands against fakes.
+`UrlProbe`, `Prompt`, `Clock`, and a port check), so `modern::testing::Harness`
+runs the commands against fakes, and a wait takes no time in a test.
+`modern/ready.rs` is the one place that waits for SQL Server, and
+`modern/shell.rs` writes the commands the messages tell the user to type.
 
 ## What is the same as go-sqlcmd
 
@@ -49,12 +51,33 @@ commands against fakes.
   backup.
 - The messages and the exit codes: 0, or 1 with `Error: <message>` on standard
   error and the hints before it.
-- go-sqlcmd's behaviour that is probably a bug (plan decision D9): `create`
-  waits for SQL Server without a time limit, and `delete` looks for the
-  container among the running ones only, so a stopped container is left behind
-  with a warning, while its context is removed.
 
 ## What differs
+
+- **Waiting for SQL Server is bounded.** go-sqlcmd's `create` waits for the
+  `The default language` log line with no time limit, and logs in once. Here one
+  deadline of 5 minutes covers the wait for the line and the logins that follow,
+  which are tried again every 2 seconds (each given no more than 30 seconds, and
+  no more than what is left). It ends sooner when the container stops. When it
+  runs out, the error says so, and the hints say how to look at the container
+  (`<tool> logs <id>`) and how to remove it. The context is kept, as before, so
+  `delete` can find the container. `start`, which go-sqlcmd does not make wait,
+  waits in the same way, with the context's saved login, and says `Waiting for
+  SQL Server to accept connections` once (a context with no saved login is
+  started without the wait, and a warning says so). The code is
+  [`modern/ready.rs`](../src/modern/ready.rs), shared by `create`, `start` and
+  `delete`; its clock is in `Environment`, so the tests wait no time.
+- **`delete` and a container that is not running.** go-sqlcmd looks for the
+  container among the running ones only, so a stopped container is left behind
+  with a warning, while its context, the only record of the container and of the
+  runtime it is in, is removed, and the command reports success. Here `delete`
+  without `--force` stops with an error, before it asks or touches anything, and
+  suggests starting the container (`sqlcmd start`) and deleting again, or
+  `--force`. With `--force` only the context is removed and the container is
+  left in place, and the warning names the container, the runtime's address and
+  the command to remove it (`docker rm <id>`, `podman rm <id>`), and says the
+  saved login and runtime are gone. A container the runtime no longer has is
+  not an error: its context is removed, as in go-sqlcmd.
 
 - **Secrets.** A container's environment goes to the runtime in the body of the
   request to its API, on this computer, so the SQL Server passwords are never
@@ -71,11 +94,36 @@ commands against fakes.
   commands run at the same time do not lose each other's contexts.
 - **`delete`** keeps the endpoint and user another context uses, and leaves the
   container alone while another context uses its endpoint or the same
-  container. It asks SQL Server, with the context's saved login, for databases
-  other than its own, whatever their files are called, and then searches for
-  `.mdf` files. It waits for a SQL Server that is still starting, and stops
-  until `--force` when it cannot ask or the search fails or does not list SQL
-  Server's own databases. go-sqlcmd only searches.
+  container. It checks the container for user databases, with the context's
+  saved login, and stops until `--force` when it cannot be sure there are none:
+  1. it waits (up to a minute) for a SQL Server that is still starting;
+  2. it asks whether the login sees every database, as a member of `sysadmin`
+     or with `ALTER ANY DATABASE`, because the catalog of a login that sees
+     fewer is missing databases, and does not trust it if not;
+  3. it lists the databases other than SQL Server's own, whatever their files
+     are called;
+  4. it searches for `.mdf` files. The search's output has to be all there:
+     output that ends in the middle of a frame, or that is longer than 16 MiB,
+     is an error, never a shorter list, and a search that does not list SQL
+     Server's own `master.mdf` proves nothing either.
+
+  go-sqlcmd only searches. The runtime is asked and the check made before the
+  `sqlconfig` file is locked; under the lock `delete` only checks that the
+  context is still the one that was checked (same container, runtime, endpoint
+  and login), and then stops and removes the container and the context, each
+  call with a deadline of its own (the runtime answers within a minute, a stop
+  within 150 seconds), so that a runtime that stalls cannot hold up the other
+  commands for long.
+- **Nothing waits for ever.** A connection to SQL Server is given 30 seconds, and
+  a batch 30 seconds (a session whose batch timed out is not used again). A
+  request to the container runtime is given a minute to answer, and a minute to
+  send an answer that has an end (JSON and errors); the download's progress and
+  a container's log are streams, and end with their work, or with the time that
+  `create` gives the log.
+- **Commands to paste** are quoted for the shell they will go to. On Windows a
+  value that cmd or PowerShell expands inside double quotes (`%`, `$`, `` ` ``,
+  `"`, `^`, `&`, `|`, `<`, `>`, `!`) cannot be written for both, so the command
+  is written for PowerShell, in single quotes, and the hint says `(PowerShell)`.
 - **Next steps** printed by `create` connect with this sqlcmd
   (`sqlcmd -S 127.0.0.1,<port> -U <user>`), and say which hints are
   go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
@@ -120,8 +168,18 @@ What answers at an address says what it is: the `Server` header of
 `GET /version` is `Docker/...` for Docker and `Libpod/...` for Podman. The name
 is never taken from the address, because it can mislead: a Podman machine
 answers on the default Docker pipe, and Docker Desktop keeps its engine on a
-pipe of its own, so with both running the default pipe is Podman's. One engine
-found at two addresses is listed once.
+pipe of its own, so with both running the default pipe is Podman's.
+
+What a runtime is, is where it is. The address is its identity: the socket path
+with its links followed (`/var/run/docker.sock` and `/run/docker.sock` are one
+runtime when one is a link to the other), the pipe name without regard to case.
+The name and version a runtime reports only label it. Two daemons that answer
+alike at two addresses, as a rootful and a rootless Podman do, are two runtimes;
+so is a Podman machine's engine reached on both the default Docker pipe and its
+own, which is listed at both. Where more than one found runtime has a name, or
+the name is not one `--runtime` accepts, the hint to choose one gives its
+address (`--runtime unix:///run/podman/podman.sock`) and not the name. The
+address saved with a container is this canonical one.
 
 A runtime that cannot be reached is not replaced by another one. If the
 configured runtime is down, `create` says so and names the others that are
@@ -167,7 +225,8 @@ with `tests/container_runtimes_live.rs` and `tests/modern_live.rs` (both
 
 - Docker Desktop and Podman on Windows, through their pipes, by name, by
   address and with `auto`: the whole of `create` (with `--user-database` and
-  `--using`), `stop`, `start` and `delete`.
+  `--using`), `stop`, `start` and `delete`, including `delete` of a container
+  that is not running, with and without `--force`.
 - Docker on Linux, through `/var/run/docker.sock`.
 
 Not run yet: Podman on Linux, anything on macOS, and the sockets listed for them.

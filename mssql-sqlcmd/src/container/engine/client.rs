@@ -18,6 +18,11 @@ use super::version::{ApiVersion, Incompatible, NEWEST, OLDEST, negotiate};
 /// How long an engine has to answer a request with its status and headers.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long reading a body that ends, a JSON answer or an error, may take once
+/// the status and headers are in. A body that goes on as long as its work
+/// does, such as a download's progress or a log, is not read within it.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long asking an engine what it is may take, all of it.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,16 +79,18 @@ impl EngineClient {
         Err(refusal(operation, sent).await)
     }
 
-    /// The body of `response` as JSON.
+    /// The body of `response` as JSON, read within [`BODY_TIMEOUT`].
     pub async fn json<T: DeserializeOwned>(
         &self,
         operation: &'static str,
         response: &mut Response,
     ) -> Result<T, ContainerError> {
-        let bytes = response
-            .body
-            .bytes(ANSWER_LIMIT)
+        let bytes = tokio::time::timeout(BODY_TIMEOUT, response.body.bytes(ANSWER_LIMIT))
             .await
+            .map_err(|_| ContainerError::TimedOut {
+                operation,
+                after: BODY_TIMEOUT,
+            })?
             .map_err(|error| read_error(&self.endpoint(), operation, error))?;
         serde_json::from_slice(&bytes).map_err(|error| ContainerError::Unexpected {
             endpoint: self.endpoint(),
@@ -139,7 +146,11 @@ fn read_error(endpoint: &str, operation: &'static str, error: ReadError) -> Cont
 /// The engine's refusal, with what it said.
 async fn refusal(operation: &'static str, mut response: Response) -> ContainerError {
     let status = response.status;
-    let body = response.body.bytes(ERROR_LIMIT).await.unwrap_or_default();
+    // A body that does not end in time is not read further; the status is
+    // what the engine said.
+    let body = tokio::time::timeout(BODY_TIMEOUT, response.body.bytes(ERROR_LIMIT))
+        .await
+        .map_or_else(|_| Vec::new(), Result::unwrap_or_default);
     let message = match serde_json::from_slice::<ErrorBody>(&body) {
         Ok(error) if !error.message.is_empty() => error.message,
         _ => String::from_utf8_lossy(&body).trim().to_string(),
@@ -353,6 +364,54 @@ mod tests {
 
     fn client_with_empty_refusal() -> EngineClient {
         client([Script::empty(500)])
+    }
+
+    #[test]
+    fn an_answer_whose_body_stalls_times_out_instead_of_hanging() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let stalled =
+            || Script::bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"Id\":").then_hang();
+
+        // The headers came; the JSON never finishes.
+        let stalled_json = client([stalled()]);
+        let error = runtime.block_on(async {
+            let mut response = stalled_json
+                .call("create", Request::post("/x"), &[200], ANSWER_TIMEOUT)
+                .await
+                .unwrap();
+            stalled_json
+                .json::<super::super::api::Created>("create", &mut response)
+                .await
+                .unwrap_err()
+        });
+        assert!(
+            matches!(
+                error,
+                ContainerError::TimedOut {
+                    operation: "create",
+                    after: BODY_TIMEOUT
+                }
+            ),
+            "{error}"
+        );
+
+        // A refusal whose message never finishes is still a refusal.
+        let stalled_refusal = client([Script::bytes(
+            b"HTTP/1.1 409 Conflict\r\nContent-Length: 40\r\n\r\n{\"message\"",
+        )
+        .then_hang()]);
+        let error = runtime
+            .block_on(stalled_refusal.call("create", Request::post("/x"), &[201], ANSWER_TIMEOUT))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, ContainerError::Refused { status: 409, .. }),
+            "{error}"
+        );
     }
 
     #[test]

@@ -32,6 +32,10 @@ pub trait Host {
     fn read(&self, path: &Path) -> Option<String>;
     fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
     fn exists(&self, path: &Path) -> bool;
+    /// `path` with the links in it followed, so that every way of reaching
+    /// one socket gives the same path. A path that cannot be followed is its
+    /// own.
+    fn resolve(&self, path: &Path) -> PathBuf;
     /// A way to connect to `endpoint`.
     fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport>;
 }
@@ -73,6 +77,10 @@ impl Host for SystemHost {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn resolve(&self, path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
     fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {
@@ -235,6 +243,8 @@ pub(crate) mod tests {
         pub vars: HashMap<String, String>,
         pub files: HashMap<PathBuf, String>,
         pub existing: HashSet<PathBuf>,
+        /// Paths that are links, and where they lead.
+        pub links: HashMap<PathBuf, PathBuf>,
         /// What each address answers: the scripts of the connections made to it.
         pub engines: RefCell<HashMap<Endpoint, Vec<Script>>>,
     }
@@ -246,6 +256,7 @@ pub(crate) mod tests {
                 vars: HashMap::new(),
                 files: HashMap::new(),
                 existing: HashSet::new(),
+                links: HashMap::new(),
                 engines: RefCell::default(),
             }
         }
@@ -262,6 +273,13 @@ pub(crate) mod tests {
 
         pub(crate) fn socket(mut self, path: &str) -> Self {
             self.existing.insert(PathBuf::from(path));
+            self
+        }
+
+        /// `path` is a link to `target`.
+        pub(crate) fn link(mut self, path: &str, target: &str) -> Self {
+            self.links
+                .insert(PathBuf::from(path), PathBuf::from(target));
             self
         }
 
@@ -302,6 +320,13 @@ pub(crate) mod tests {
 
         fn exists(&self, path: &Path) -> bool {
             self.existing.contains(path)
+        }
+
+        fn resolve(&self, path: &Path) -> PathBuf {
+            self.links
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf())
         }
 
         fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {

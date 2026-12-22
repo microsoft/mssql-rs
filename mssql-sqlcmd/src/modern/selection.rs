@@ -4,13 +4,12 @@
 //! Which container runtime a command works with, said to the user, and what
 //! is said when there is none.
 
-use std::rc::Rc;
-
 use super::config::RuntimeDetails;
 use super::environment::Environment;
 use super::error::CommandError;
 use super::output::Output;
-use crate::container::{ContainerRuntime, Found, RuntimeRequest, SelectError, Selected};
+use super::shell::CommandLine;
+use crate::container::{Found, RuntimeRequest, SelectError, Selected};
 use crate::i18n::tr;
 
 /// An address of a runtime to show where `--runtime` takes one.
@@ -27,7 +26,11 @@ pub fn choose(
     request: &RuntimeRequest,
     out: &mut Output,
 ) -> Result<Selected, CommandError> {
-    let selected = env.runtimes.select(request).map_err(runtime_error)?;
+    let known = env.runtimes.names();
+    let selected = env
+        .runtimes
+        .select(request)
+        .map_err(|error| runtime_error(error, &known))?;
     out.info(&tr(
         "modern.runtime.using",
         &[
@@ -36,13 +39,19 @@ pub fn choose(
         ],
     ));
     if let Some(first) = selected.others.first() {
-        out.info(&tr(
+        let chosen = Found {
+            identity: selected.identity.clone(),
+            destination: selected.destination.clone(),
+        };
+        let everyone: Vec<&Found> = std::iter::once(&chosen).chain(&selected.others).collect();
+        let option = choose_option(first, &everyone, &known);
+        out.info(&option.introduced_by(tr(
             "modern.runtime.also_found",
             &[
                 ("others", &describe_all(&selected.others)),
-                ("option", &choose_option(first)),
+                ("option", &option.text()),
             ],
-        ));
+        )));
     }
     Ok(selected)
 }
@@ -54,16 +63,16 @@ pub fn of_container(
     env: &Environment<'_>,
     saved: Option<&RuntimeDetails>,
     out: &mut Output,
-) -> Result<Rc<dyn ContainerRuntime>, CommandError> {
+) -> Result<Selected, CommandError> {
     let Some(saved) = saved else {
-        return Ok(choose(env, &RuntimeRequest::Auto, out)?.runtime);
+        return choose(env, &RuntimeRequest::Auto, out);
     };
     let destination = crate::container::Destination {
         provider: saved.provider.clone(),
         address: saved.address.clone(),
     };
     match env.runtimes.reopen(&destination) {
-        Ok(selected) => Ok(selected.runtime),
+        Ok(selected) => Ok(selected),
         Err(SelectError::SavedUnreachable { error, .. }) => Err(CommandError::new(tr(
             "modern.runtime.saved_unreachable",
             &[
@@ -73,7 +82,7 @@ pub fn of_container(
             ],
         ))
         .with_suggestions(vec![tr("modern.runtime.hint_start", &[])])),
-        Err(other) => Err(runtime_error(other)),
+        Err(other) => Err(runtime_error(other, &env.runtimes.names())),
     }
 }
 
@@ -102,25 +111,39 @@ fn describe_all(found: &[Found]) -> String {
     found.iter().map(describe).collect::<Vec<_>>().join("; ")
 }
 
-/// How the user asks for `found` next time.
-fn choose_option(found: &Found) -> String {
-    format!("--runtime {}", found.identity.name)
+/// How the user asks for `found` next time. Its name does it when `--runtime`
+/// takes that name and no other runtime of those that were found has it;
+/// otherwise the name would not pick `found`, or would not be accepted, and the
+/// address does.
+fn choose_option(found: &Found, everyone: &[&Found], known: &[String]) -> CommandLine {
+    let name = &found.identity.name;
+    let only_one = everyone
+        .iter()
+        .filter(|other| other.identity.name == *name)
+        .count()
+        == 1;
+    let option = CommandLine::new("--runtime");
+    if only_one && known.contains(name) {
+        option.word(name)
+    } else {
+        option.value(&found.destination.address)
+    }
 }
 
-fn found_hint(found: &[Found]) -> Option<String> {
+fn found_hint(found: &[Found], known: &[String]) -> Option<String> {
     found.first().map(|first| {
-        tr(
+        let everyone: Vec<&Found> = found.iter().collect();
+        let option = choose_option(first, &everyone, known);
+        option.introduced_by(tr(
             "modern.runtime.hint_found",
-            &[
-                ("found", &describe_all(found)),
-                ("option", &choose_option(first)),
-            ],
-        )
+            &[("found", &describe_all(found)), ("option", &option.text())],
+        ))
     })
 }
 
-/// What stopped a runtime from being chosen, and what to do about it.
-pub fn runtime_error(error: SelectError) -> CommandError {
+/// What stopped a runtime from being chosen, and what to do about it. `known`
+/// are the names `--runtime` takes.
+pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
     let address_hint = || {
         tr(
             "modern.runtime.hint_address",
@@ -160,7 +183,7 @@ pub fn runtime_error(error: SelectError) -> CommandError {
             found,
         } => {
             let mut suggestions = vec![start_hint()];
-            suggestions.extend(found_hint(&found));
+            suggestions.extend(found_hint(&found, known));
             CommandError::new(tr("modern.runtime.name_not_found", &[("name", &name)]))
                 .with_suggestions(suggestions)
         }
@@ -171,7 +194,7 @@ pub fn runtime_error(error: SelectError) -> CommandError {
             alternatives,
         } => {
             let mut suggestions = vec![start_hint()];
-            suggestions.extend(found_hint(&alternatives));
+            suggestions.extend(found_hint(&alternatives, known));
             CommandError::new(tr(
                 "modern.runtime.configured_unreachable",
                 &[
@@ -222,6 +245,14 @@ mod tests {
         }
     }
 
+    fn known() -> Vec<String> {
+        vec!["docker".into(), "podman".into()]
+    }
+
+    fn error_of(error: SelectError) -> CommandError {
+        runtime_error(error, &known())
+    }
+
     fn suggestions(error: &CommandError) -> Vec<String> {
         match error.hints() {
             Hints::Suggestions(suggestions) => suggestions.clone(),
@@ -236,8 +267,121 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_is_chosen_by_its_name_only_when_the_name_picks_it() {
+        let other_podman = Found {
+            destination: Destination {
+                provider: "engine".into(),
+                address: "unix:///run/user/1000/podman/podman.sock".into(),
+            },
+            ..podman()
+        };
+        let moby = Found {
+            identity: Identity {
+                name: "moby-lite".into(),
+                display: "Moby Lite".into(),
+            },
+            destination: Destination {
+                provider: "engine".into(),
+                address: "unix:///run/moby.sock".into(),
+            },
+        };
+        let option = |found: &Found, everyone: &[&Found]| {
+            choose_option(found, everyone, &known()).text().to_string()
+        };
+
+        // A name that is alone and that `--runtime` takes.
+        assert_eq!(option(&podman(), &[&podman()]), "--runtime podman");
+        // Two runtimes that say they are Podman: the name would pick either.
+        assert_eq!(
+            option(&other_podman, &[&podman(), &other_podman]),
+            "--runtime unix:///run/user/1000/podman/podman.sock"
+        );
+        // A runtime that says it is another one is no better off, even when
+        // the one with the same name is the chosen one.
+        assert_eq!(
+            option(&podman(), &[&other_podman, &podman()]),
+            "--runtime npipe:////./pipe/podman-machine-default"
+        );
+        // A name `--runtime` does not take.
+        assert_eq!(option(&moby, &[&moby]), "--runtime unix:///run/moby.sock");
+    }
+
+    #[test]
+    fn the_hints_of_a_choice_name_an_address_where_a_name_would_not_work() {
+        let other_podman = Found {
+            destination: Destination {
+                provider: "engine".into(),
+                address: "unix:///run/podman/podman.sock".into(),
+            },
+            ..podman()
+        };
+        let error = error_of(SelectError::NotFound {
+            wanted: Some("docker".into()),
+            found: vec![podman(), other_podman],
+        });
+        assert_eq!(
+            suggestions(&error)[1],
+            "Running now: Podman 5.8.11 (npipe:////./pipe/podman-machine-default); Podman 5.8.11 (unix:///run/podman/podman.sock). Choose one with --runtime npipe:////./pipe/podman-machine-default"
+        );
+
+        // Also found, when the chosen runtime has the name of the other.
+        let mut harness = Harness::new();
+        *harness.runtimes.others.borrow_mut() = vec![Found {
+            identity: Identity {
+                name: "docker".into(),
+                display: "Docker Engine".into(),
+            },
+            destination: Destination {
+                provider: "engine".into(),
+                address: "unix:///var/run/docker.sock".into(),
+            },
+        }];
+        harness
+            .run(|env, _, out| choose(env, &RuntimeRequest::Auto, out).map(|_| ()))
+            .unwrap();
+        assert!(
+            harness.printed().contains(
+                "Also found: Docker Engine (unix:///var/run/docker.sock). Use --runtime unix:///var/run/docker.sock to choose another one\n"
+            ),
+            "{}",
+            harness.printed()
+        );
+    }
+
+    #[test]
+    fn a_runtime_with_a_name_of_its_own_is_chosen_by_name() {
+        let mut harness = Harness::new();
+        *harness.runtimes.others.borrow_mut() = vec![podman()];
+        harness
+            .run(|env, _, out| choose(env, &RuntimeRequest::Auto, out).map(|_| ()))
+            .unwrap();
+        assert!(
+            harness
+                .printed()
+                .contains("Use --runtime podman to choose another one\n"),
+            "{}",
+            harness.printed()
+        );
+    }
+
+    #[test]
+    fn an_address_the_shell_would_expand_says_it_is_for_powershell() {
+        let odd = Found {
+            destination: Destination {
+                provider: "engine".into(),
+                address: "unix:///run/my$socket".into(),
+            },
+            ..podman()
+        };
+        let line = CommandLine::for_dialect("--runtime", super::super::shell::Dialect::Windows)
+            .value(&odd.destination.address);
+        assert!(line.powershell_only());
+        assert_eq!(line.text(), "--runtime 'unix:///run/my$socket'");
+    }
+
+    #[test]
     fn a_name_nobody_answers_to_lists_the_names_and_offers_an_address() {
-        let error = runtime_error(SelectError::UnknownName {
+        let error = error_of(SelectError::UnknownName {
             name: "wslc".into(),
             known: vec!["docker".into(), "podman".into()],
         });
@@ -250,7 +394,7 @@ mod tests {
 
     #[test]
     fn an_address_that_cannot_be_used_says_why() {
-        let error = runtime_error(SelectError::BadAddress {
+        let error = error_of(SelectError::BadAddress {
             address: "tcp://10.0.0.1:2375".into(),
             reason: "`10.0.0.1` is not on this computer".into(),
         });
@@ -258,7 +402,7 @@ mod tests {
             error.message(),
             "tcp://10.0.0.1:2375 cannot be used: `10.0.0.1` is not on this computer"
         );
-        let error = runtime_error(SelectError::AddressUnreachable {
+        let error = error_of(SelectError::AddressUnreachable {
             address: "unix:///gone.sock".into(),
             reason: "no such file".into(),
         });
@@ -271,7 +415,7 @@ mod tests {
 
     #[test]
     fn no_runtime_at_all_says_how_to_get_one_and_how_to_point_at_one() {
-        let error = runtime_error(SelectError::NotFound {
+        let error = error_of(SelectError::NotFound {
             wanted: None,
             found: Vec::new(),
         });
@@ -284,7 +428,7 @@ mod tests {
 
     #[test]
     fn a_name_nothing_running_answers_to_offers_what_is_running() {
-        let error = runtime_error(SelectError::NotFound {
+        let error = error_of(SelectError::NotFound {
             wanted: Some("docker".into()),
             found: vec![podman()],
         });
@@ -296,7 +440,7 @@ mod tests {
             "Running now: Podman 5.8.11 (npipe:////./pipe/podman-machine-default). Choose one with --runtime podman"
         );
         // Nothing else is running: nothing to offer.
-        let error = runtime_error(SelectError::NotFound {
+        let error = error_of(SelectError::NotFound {
             wanted: Some("docker".into()),
             found: Vec::new(),
         });
@@ -305,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_configured_runtime_that_is_down_is_named_with_where_it_was_configured() {
-        let error = runtime_error(SelectError::ConfiguredUnreachable {
+        let error = error_of(SelectError::ConfiguredUnreachable {
             source: "the Docker context desktop-linux".into(),
             address: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
             reason: "the pipe is not there".into(),
@@ -325,12 +469,12 @@ mod tests {
 
     #[test]
     fn a_runtime_this_sqlcmd_does_not_have_and_one_that_will_not_open_are_reported() {
-        let error = runtime_error(SelectError::UnknownProvider("wslc".into()));
+        let error = error_of(SelectError::UnknownProvider("wslc".into()));
         assert_eq!(
             error.message(),
             "This context was created in a container runtime this sqlcmd does not support (wslc)"
         );
-        let error = runtime_error(SelectError::Open(ContainerError::EmptyId));
+        let error = error_of(SelectError::Open(ContainerError::EmptyId));
         assert_eq!(error.message(), "a container id must not be empty");
         assert!(suggestions(&error)[0].contains("Start it and try again"));
     }

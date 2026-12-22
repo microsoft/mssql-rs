@@ -89,6 +89,14 @@ pub enum ContainerError {
         message: String,
     },
 
+    /// The output of a command is not all there, so what was read cannot be
+    /// taken for all of it: it was cut short, or it is longer than is kept.
+    #[error("the output of `{operation}` is incomplete: {fault}")]
+    IncompleteOutput {
+        operation: &'static str,
+        fault: OutputFault,
+    },
+
     /// The runtime's API and the client share no version.
     #[error(
         "the container runtime at {endpoint} speaks API version {engine}, and sqlcmd needs {needed}"
@@ -98,6 +106,18 @@ pub enum ContainerError {
         engine: String,
         needed: String,
     },
+}
+
+/// How the output of a command is incomplete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OutputFault {
+    /// The runtime's answer ended in the middle of a frame of output.
+    #[error("the runtime's answer ended in the middle of a frame")]
+    EndedInFrame,
+
+    /// More came than the {limit} bytes that are kept of each stream.
+    #[error("it is longer than the {limit} bytes that are kept")]
+    TooLong { limit: usize },
 }
 
 fn exit_suffix(code: Option<i32>) -> String {

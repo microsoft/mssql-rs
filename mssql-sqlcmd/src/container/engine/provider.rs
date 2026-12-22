@@ -80,36 +80,39 @@ impl<H: Host> EngineProvider<H> {
         }
     }
 
-    fn candidate(&self, endpoint: &Endpoint, origin: Origin) -> (Candidate, Option<String>) {
-        let probed = self.probe(endpoint);
-        let fingerprint = probed.as_ref().ok().map(|info| info.fingerprint.clone());
-        let candidate = Candidate {
+    /// `endpoint` as one runtime is reached however it was written: a socket
+    /// by the path its links lead to.
+    fn canonical(&self, endpoint: &Endpoint) -> Endpoint {
+        match endpoint {
+            Endpoint::Unix(path) => Endpoint::Unix(self.host.resolve(path)),
+            other => other.clone(),
+        }
+    }
+
+    fn candidate(&self, endpoint: &Endpoint, origin: Origin) -> Candidate {
+        Candidate {
             destination: Self::destination(endpoint),
             origin,
-            state: probed
+            state: self
+                .probe(endpoint)
                 .map(|info| info.identity)
                 .map_err(|error| error.to_string()),
-        };
-        (candidate, fingerprint)
+        }
     }
 
     /// Asks the engine at `endpoint` what it is and adds it to `found`, unless
-    /// it was already asked there, or it is an engine already found at another
-    /// address, as a Podman machine on Windows answers the default Docker pipe
-    /// and its own.
-    fn add(&self, found: &mut Found, endpoint: Endpoint, origin: Origin) {
-        if found.endpoints.contains(&endpoint) {
+    /// an engine was already asked at the same address. What a runtime is
+    /// is where it is: two daemons that answer alike, as a rootful and a
+    /// rootless one do, are two runtimes, and the name and version they give
+    /// only label them.
+    fn add(&self, found: &mut Found, endpoint: &Endpoint, origin: Origin) {
+        let endpoint = self.canonical(endpoint);
+        let identity = endpoint.identity();
+        if found.addresses.contains(&identity) {
             return;
         }
-        let (candidate, fingerprint) = self.candidate(&endpoint, origin);
-        found.endpoints.push(endpoint);
-        if let Some(fingerprint) = fingerprint {
-            if found.engines.contains(&fingerprint) {
-                return;
-            }
-            found.engines.push(fingerprint);
-        }
-        found.candidates.push(candidate);
+        found.addresses.push(identity);
+        found.candidates.push(self.candidate(&endpoint, origin));
     }
 }
 
@@ -117,8 +120,8 @@ impl<H: Host> EngineProvider<H> {
 #[derive(Default)]
 struct Found {
     candidates: Vec<Candidate>,
-    endpoints: Vec<Endpoint>,
-    engines: Vec<String>,
+    /// The identities of the addresses asked.
+    addresses: Vec<String>,
 }
 
 impl<H: Host> RuntimeProvider for EngineProvider<H> {
@@ -135,7 +138,7 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
 
         if let Some(setting) = configured(&self.host) {
             match setting.endpoint {
-                Ok(endpoint) => self.add(&mut found, endpoint, Origin::Configured(setting.source)),
+                Ok(endpoint) => self.add(&mut found, &endpoint, Origin::Configured(setting.source)),
                 // A setting that points nowhere is still the user's choice,
                 // and is reported as one.
                 Err(reason) => found.candidates.push(Candidate {
@@ -149,7 +152,7 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
             }
         }
         for endpoint in well_known(&self.host) {
-            self.add(&mut found, endpoint, Origin::Detected);
+            self.add(&mut found, &endpoint, Origin::Detected);
         }
         found.candidates
     }
@@ -162,9 +165,10 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
             return None;
         }
         Some(match Endpoint::parse(address) {
-            Ok(endpoint) => Ok(self
-                .candidate(&endpoint, Origin::Configured("--runtime".to_string()))
-                .0),
+            Ok(endpoint) => Ok(self.candidate(
+                &self.canonical(&endpoint),
+                Origin::Configured("--runtime".to_string()),
+            )),
             Err(error) => Err(AddressRefused(error.to_string())),
         })
     }
@@ -254,7 +258,8 @@ mod tests {
             })
             .collect();
         // The context's pipe is also on the well-known list and is listed
-        // once; the Podman machine's own pipe is the engine already found.
+        // once. The Podman machine answers the default Docker pipe and its
+        // own: two addresses, two runtimes that say they are the same.
         assert_eq!(
             summary,
             [
@@ -268,12 +273,85 @@ mod tests {
                     "podman".to_string(),
                     false
                 ),
+                (
+                    "npipe:////./pipe/podman-machine-default".to_string(),
+                    "podman".to_string(),
+                    false
+                ),
             ]
         );
         assert_eq!(
             found[0].origin,
             Origin::Configured("the Docker context desktop-linux".into())
         );
+    }
+
+    #[test]
+    fn daemons_that_answer_alike_at_different_sockets_are_different_runtimes() {
+        // A rootful and a rootless Podman report the same version and commit.
+        let host = FakeHost::new(HostOs::Linux)
+            .var("XDG_RUNTIME_DIR", "/run/user/1000")
+            .socket("/run/podman/podman.sock")
+            .socket("/run/user/1000/podman/podman.sock")
+            .engine("unix:///run/podman/podman.sock", vec![podman()])
+            .engine("unix:///run/user/1000/podman/podman.sock", vec![podman()]);
+        let found = EngineProvider::with_host(host).discover();
+        // (Paths are joined with the separator of the machine the test runs on.)
+        let addresses: Vec<String> = found
+            .iter()
+            .map(|candidate| candidate.destination.address.replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                "unix:///run/user/1000/podman/podman.sock",
+                "unix:///run/podman/podman.sock"
+            ]
+        );
+        assert!(found.iter().all(|c| c.state.is_ok()));
+    }
+
+    #[test]
+    fn one_address_reached_two_ways_is_one_runtime_at_its_resolved_address() {
+        // /var/run is a link to /run, and DOCKER_HOST names the link.
+        let host = FakeHost::new(HostOs::Linux)
+            .var("DOCKER_HOST", "unix:///var/run/docker.sock")
+            .socket("/var/run/docker.sock")
+            .link("/var/run/docker.sock", "/run/docker.sock")
+            .engine("unix:///run/docker.sock", vec![docker()]);
+        let found = EngineProvider::with_host(host).discover();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].destination.address, "unix:///run/docker.sock");
+        assert_eq!(found[0].origin, Origin::Configured("DOCKER_HOST".into()));
+
+        // Windows does not tell the pipe's spellings apart.
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/Docker_Engine")
+            .engine("npipe:////./pipe/Docker_Engine", vec![docker()]);
+        let found = EngineProvider::with_host(host).discover();
+        let at_docker_engine = found
+            .iter()
+            .filter(|c| {
+                c.destination
+                    .address
+                    .to_lowercase()
+                    .ends_with("docker_engine")
+            })
+            .count();
+        assert_eq!(at_docker_engine, 1);
+    }
+
+    #[test]
+    fn an_address_the_user_types_is_canonical_too() {
+        let host = FakeHost::new(HostOs::Linux)
+            .link("/var/run/docker.sock", "/run/docker.sock")
+            .engine("unix:///run/docker.sock", vec![docker()]);
+        let candidate = EngineProvider::with_host(host)
+            .candidate_at("/var/run/docker.sock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.destination.address, "unix:///run/docker.sock");
+        assert!(candidate.state.is_ok());
     }
 
     #[test]

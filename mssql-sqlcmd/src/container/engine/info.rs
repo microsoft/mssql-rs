@@ -14,9 +14,6 @@ pub struct EngineInfo {
     /// The newest and the oldest API version the engine speaks.
     pub newest: ApiVersion,
     pub oldest: ApiVersion,
-    /// What tells two engines apart when they are reached at two addresses: a
-    /// Podman machine answers on the default Docker pipe and on its own.
-    pub fingerprint: String,
 }
 
 impl EngineInfo {
@@ -31,10 +28,6 @@ impl EngineInfo {
             identity: identify(server, version),
             newest,
             oldest,
-            fingerprint: format!(
-                "{server}|{}|{}|{}",
-                version.version, version.git_commit, version.kernel_version
-            ),
         })
     }
 }
@@ -156,20 +149,5 @@ mod tests {
             EngineInfo::read("Docker/1", &version(r#"{"ApiVersion":"x"}"#)),
             None
         );
-    }
-
-    #[test]
-    fn the_same_engine_at_two_addresses_has_one_fingerprint() {
-        let json =
-            r#"{"Version":"5.8.11","ApiVersion":"1.44","GitCommit":"2fe8","KernelVersion":"6.18"}"#;
-        let a = EngineInfo::read("Libpod/5.8.11 (linux)", &version(json)).unwrap();
-        let b = EngineInfo::read("Libpod/5.8.11 (linux)", &version(json)).unwrap();
-        let other = EngineInfo::read(
-            "Docker/29.10.1 (linux)",
-            &version(r#"{"Version":"29.10.1","ApiVersion":"1.57"}"#),
-        )
-        .unwrap();
-        assert_eq!(a.fingerprint, b.fingerprint);
-        assert_ne!(a.fingerprint, other.fingerprint);
     }
 }

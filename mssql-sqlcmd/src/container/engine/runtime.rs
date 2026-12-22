@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::super::error::ContainerError;
+use super::super::error::{ContainerError, OutputFault};
 use super::super::provider::Identity;
 use super::super::runtime::{
     ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait, Platform, RunSpec,
@@ -35,6 +35,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(150);
 const LINE_LIMIT: usize = 64 * 1024;
 
 /// The most of a command's output that is kept, of each of stdout and stderr.
+/// More than that is an error, not a shorter output.
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// How long a command that has ended is waited for to report its exit code,
@@ -46,6 +47,7 @@ pub struct EngineRuntime {
     client: EngineClient,
     runtime: Rc<tokio::runtime::Runtime>,
     tool: &'static str,
+    output_limit: usize,
 }
 
 impl EngineRuntime {
@@ -66,6 +68,7 @@ impl EngineRuntime {
             client,
             runtime,
             tool,
+            output_limit: OUTPUT_LIMIT,
         }
     }
 
@@ -245,6 +248,12 @@ impl EngineRuntime {
                     complete
                 }
                 None => {
+                    decoder
+                        .finish()
+                        .map_err(|_| ContainerError::IncompleteOutput {
+                            operation: OPERATION,
+                            fault: OutputFault::EndedInFrame,
+                        })?;
                     let last: Vec<String> = lines.finish().into_iter().collect();
                     return Ok(if last.iter().any(|line| line.contains(text)) {
                         LogWait::Found
@@ -319,10 +328,25 @@ impl EngineRuntime {
                     Channel::Stdout => &mut stdout,
                     Channel::Stderr => &mut stderr,
                 };
-                let room = OUTPUT_LIMIT.saturating_sub(kept.len());
-                kept.extend_from_slice(&frame.data[..frame.data.len().min(room)]);
+                // Output that does not fit is an error, not a shorter output:
+                // a search that reads it would take it for all there was.
+                if kept.len() + frame.data.len() > self.output_limit {
+                    return Err(ContainerError::IncompleteOutput {
+                        operation: OPERATION,
+                        fault: OutputFault::TooLong {
+                            limit: self.output_limit,
+                        },
+                    });
+                }
+                kept.extend_from_slice(&frame.data);
             }
         }
+        decoder
+            .finish()
+            .map_err(|_| ContainerError::IncompleteOutput {
+                operation: OPERATION,
+                fault: OutputFault::EndedInFrame,
+            })?;
 
         let exit_code = self.exec_exit_code(&exec).await?;
         Ok(ExecOutput {
@@ -904,6 +928,75 @@ mod tests {
             "POST /v1.45/exec/e1/start HTTP/1.1"
         );
         assert_eq!(request(&transport, 3).0, "GET /v1.45/exec/e1/json HTTP/1.1");
+    }
+
+    #[test]
+    fn exec_output_past_the_limit_is_an_error_not_a_shorter_output() {
+        let mut output = frame(1, b"0123456");
+        output.extend(frame(1, b"789"));
+        let (mut runtime, _) = engine(exec_scripts(output, r#"{"Running":false,"ExitCode":0}"#));
+        runtime.output_limit = 10;
+        // Exactly the limit is kept.
+        assert_eq!(runtime.exec(&id(), &["true"]).unwrap().stdout, "0123456789");
+
+        let mut output = frame(1, b"0123456");
+        output.extend(frame(1, b"7890"));
+        let (mut runtime, _) = engine(exec_scripts(output, r#"{"Running":false,"ExitCode":0}"#));
+        runtime.output_limit = 10;
+        let error = runtime.exec(&id(), &["true"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "exec",
+                    fault: OutputFault::TooLong { limit: 10 }
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn exec_output_that_ends_inside_a_frame_is_an_error() {
+        let whole = frame(1, b"/var/opt/mssql/data/master.mdf\n");
+        for cut in [3, 8, whole.len() - 1] {
+            let (runtime, transport) = engine(exec_scripts(
+                whole[..cut].to_vec(),
+                r#"{"Running":false,"ExitCode":0}"#,
+            ));
+            let error = runtime.exec(&id(), &["find"]).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ContainerError::IncompleteOutput {
+                        operation: "exec",
+                        fault: OutputFault::EndedInFrame
+                    }
+                ),
+                "cut at {cut}: {error}"
+            );
+            // The exit code of a command whose output is not known is not asked.
+            assert_eq!(transport.requests().len(), 3, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_framed_log_that_ends_inside_a_frame_is_an_error() {
+        let (runtime, _) = engine(vec![
+            Script::json(200, r#"{"State":{"Running":true},"Config":{"Tty":false}}"#),
+            Script::stream(200, &frame(1, b"starting\n")[..11]),
+        ]);
+        let error = runtime.wait_for_log(&id(), "ready", None).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "logs",
+                    fault: OutputFault::EndedInFrame
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

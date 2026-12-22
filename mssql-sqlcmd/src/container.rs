@@ -25,7 +25,7 @@ pub mod runtime;
 pub mod select;
 
 pub use cli::CliRuntime;
-pub use error::ContainerError;
+pub use error::{ContainerError, OutputFault};
 pub use provider::{Candidate, Destination, Identity, Opened, Origin, RuntimeProvider};
 pub use runtime::{
     ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait, Platform,

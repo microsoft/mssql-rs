@@ -20,8 +20,10 @@ pub mod environment;
 pub mod error;
 pub mod lifecycle;
 pub mod output;
+pub mod ready;
 pub mod secret;
 pub mod selection;
+pub mod shell;
 pub mod sql;
 pub mod tags;
 pub mod trace;
@@ -32,7 +34,7 @@ mod testing;
 pub use cli::is_modern_command;
 
 use cli::{Cli, dispatch};
-use environment::{Environment, HttpProbe, StdinPrompt, is_local_port_free, os_user};
+use environment::{Environment, HttpProbe, StdinPrompt, SystemClock, is_local_port_free, os_user};
 use output::{Output, Verbosity};
 use sql::TdsConnector;
 
@@ -64,11 +66,13 @@ where
         let mut out = Output::stdout(verbosity);
         let runtimes = RuntimeCatalog::standard();
         let user = os_user();
+        let clock = SystemClock::new();
         let environment = Environment {
             runtimes: &runtimes,
             sql: &TdsConnector,
             web: &HttpProbe,
             prompt: &StdinPrompt,
+            clock: &clock,
             is_port_free: &is_local_port_free,
             eula_accepted: std::env::var_os("SQLCMD_ACCEPT_EULA").is_some_and(|v| !v.is_empty()),
             os_user: &user,
