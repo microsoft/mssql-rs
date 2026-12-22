@@ -3910,8 +3910,9 @@ mod tests {
         let _ = task.await;
     }
 
-    /// Only LOGIN7 is capped. SQL Server 2025 LocalDB ran a 2,097,188-byte batch and an
-    /// RPC carrying an 8 MiB value, so longer batches and RPCs are reassembled and answered.
+    /// LOGIN7 is the only message this reassembly caps. SQL Server 2025 LocalDB ran a
+    /// 2,097,188-byte batch and an RPC carrying an 8 MiB value, so longer batches and RPCs
+    /// are reassembled and answered.
     #[tokio::test]
     async fn batches_and_rpcs_longer_than_the_login7_cap_are_answered() {
         let sql = format!("SELECT 1 /*{}*/", "x".repeat(MAX_LOGIN7_SIZE));

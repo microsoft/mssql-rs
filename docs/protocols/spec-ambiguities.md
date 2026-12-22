@@ -30,7 +30,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
-| `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it caps no other message |
+| `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -175,8 +175,9 @@ using `sp_executesql` and `INSERT BULK` with value readback. Declared maximums 1
 ## MS-TDS 2.2.6.4 — `LOGIN7` length limit
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.6.4` says a `LOGIN7` "MUST NOT be longer
-than 128K-1 bytes". It names no lower limit and does not say what the server does with a longer
-message.
+than 128K-1 bytes". It names no lower limit. `[MS-TDS] 3.3.5.5` has the server close the
+connection without a response when a `LOGIN7` isn't structurally valid, but doesn't say whether
+an over-long one counts.
 
 **What really happens.** An integrated-authentication `LOGIN7` padded with unreferenced zero bytes
 after its data got `LOGINACK` at 48,353 bytes. At 48,354 bytes or more, SQL Server closed the
@@ -187,9 +188,10 @@ threshold is unknown.
 **Resolution (what we do).** The mock closes the connection once the reassembled `LOGIN7` exceeds
 131,071 bytes, checking each packet as it is buffered, so it never answers a message the spec
 forbids or buffers one without bound. It enforces only the spec's limit, not the unexplained lower
-threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server closed. It caps no
-other message: the spec gives batches and RPCs no length limit, SQL Server's documented batch
-limit is 65,536 network packets, and LocalDB ran a 2,097,188-byte batch and an RPC carrying an
+threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server closed. Apart from
+`PRELOGIN`, which its `u16` offsets bound to 131,070 bytes, it caps no other message: the spec
+gives `FEDAUTH_TOKEN` and requests no length limit, SQL Server's documented batch limit is
+65,536 × the network packet size, and LocalDB ran a 2,097,188-byte batch and an RPC carrying an
 8,388,608-byte `nvarchar(max)` value.
 
 **Authoritative source.** Raw TDS 7.4 probes over named pipes against SQL Server 2025 LocalDB
