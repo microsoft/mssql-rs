@@ -562,20 +562,32 @@ impl ConnectionProcessor {
 
         // MS-TDS 2.2.5.3.3: reject Trace Activity headers when negotiated TDS < 7.4,
         // matching smp/dispatch.rs while preserving any owed RESETCONNECTION ENVCHANGE.
-        let trace_rejection = (self.is_authenticated
+        // Like smp/dispatch.rs, close on a malformed transaction manager payload
+        // before it changes transaction state; `PreparedPlans::answer` closes on a
+        // malformed RPC.
+        let mut trace_rejection = None;
+        if self.is_authenticated
             && matches!(
                 header.packet_type,
                 PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
-            ))
-        .then(|| {
-            check_request_body(
+            )
+        {
+            let mut check = check_request_body(
                 header.packet_type,
                 &packet_data[PACKET_HEADER_SIZE..],
                 self.smp_config.login_ack_tds_version,
-            )
-            .rejection
-        })
-        .flatten();
+            );
+            trace_rejection = check.rejection;
+            if trace_rejection.is_none()
+                && check.tm_payload_invalid
+                && let Some(breach) = check.breaches.pop()
+            {
+                return Err(ProtocolError::Protocol(format!(
+                    "{:?} message {breach}",
+                    header.packet_type
+                )));
+            }
+        }
 
         // Process the packet and build response
         let response = if let Some(rejection) = trace_rejection {
@@ -2472,6 +2484,12 @@ mod tests {
             ("SAVE sp", TM_SAVE_XACT, name("sp", &[]), &["DONE"]),
             ("ROLLBACK sp", TM_ROLLBACK_XACT, name("sp", &[0]), &["DONE"]),
             (
+                "ROLLBACK sp again",
+                TM_ROLLBACK_XACT,
+                name("sp", &[0]),
+                &["ERROR 6401", "DONE"],
+            ),
+            (
                 "ROLLBACK zz",
                 TM_ROLLBACK_XACT,
                 name("zz", &[0]),
@@ -2498,7 +2516,63 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(token_names(&message_payload(&reply)), expected, "{step}");
+            // MS-TDS 2.2.7.6: Status, CurCmd 0xFD as SQL Server 2025 sends it, no rows.
+            let status = if expected[0].starts_with("ERROR") {
+                2
+            } else {
+                0
+            };
+            assert!(
+                message_payload(&reply)
+                    .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                "{step}"
+            );
         }
+    }
+
+    /// Like the SMP path, a transaction manager request whose RequestPayload
+    /// breaks MS-TDS 2.2.6.9 closes the connection before it changes the
+    /// transaction's names.
+    #[tokio::test]
+    async fn malformed_transaction_manager_payload_closes_without_mars() {
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::protocol::{TM_BEGIN_XACT, TM_ROLLBACK_XACT, TM_SAVE_XACT};
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        // ALL_HEADERS with a Transaction Descriptor header (MS-TDS 2.2.5.3.2).
+        let request = |request_type: u16, payload: &[u8]| {
+            let mut body = 22u32.to_le_bytes().to_vec();
+            body.extend_from_slice(&18u32.to_le_bytes());
+            body.extend_from_slice(&2u16.to_le_bytes());
+            body.extend_from_slice(&1u64.to_le_bytes());
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&request_type.to_le_bytes());
+            body.extend_from_slice(payload);
+            packet(PacketType::TransactionManager, 0x01, &body)
+        };
+        let sp = [4, b's', 0, b'p', 0];
+        let mut ask = async |bytes: Vec<u8>| {
+            processor.buffer_mut().extend_from_slice(&bytes);
+            processor.process_packet(&mut tokio::io::empty()).await
+        };
+        let begun = ask(request(TM_BEGIN_XACT, &[0, 0])).await.unwrap().unwrap();
+        assert_eq!(
+            token_names(&message_payload(&begun)),
+            ["ENVCHANGE 8", "DONE"]
+        );
+        let trailing = ask(request(TM_SAVE_XACT, &[&sp[..], &[0xEE]].concat())).await;
+        assert!(
+            matches!(&trailing, Err(ProtocolError::Protocol(m)) if m.contains("2.2.6.9")),
+            "{trailing:?}"
+        );
+        let back = ask(request(TM_ROLLBACK_XACT, &[&sp[..], &[0]].concat()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token_names(&message_payload(&back)), ["ERROR 6401", "DONE"]);
     }
 
     fn packet(packet_type: PacketType, status: u8, body: &[u8]) -> Vec<u8> {
@@ -2695,6 +2769,7 @@ mod tests {
                     processor.is_authenticated = true;
                     let mut body = Vec::from(4u32.to_le_bytes());
                     body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+                    body.extend_from_slice(&[0, 0]); // ISOLATION_LEVEL, empty BEGIN_XACT_NAME
                     processor.buffer_mut().extend_from_slice(&packet(
                         PacketType::TransactionManager,
                         0x01 | reset_status,
@@ -3011,6 +3086,7 @@ mod tests {
         // 5. TM_COMMIT_ERROR_KEY + TM_INFO_KEY + RESETCONNECTION combination.
         let mut commit_body = Vec::from(4u32.to_le_bytes());
         commit_body.extend_from_slice(&TM_COMMIT_XACT.to_le_bytes());
+        commit_body.extend_from_slice(&[0, 0]); // empty XACT_NAME, no fBeginXact
         processor.buffer_mut().extend_from_slice(&packet(
             PacketType::TransactionManager,
             0x01 | 0x08,
@@ -3140,6 +3216,7 @@ mod tests {
 
             let mut body = Vec::from(4u32.to_le_bytes());
             body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+            body.extend_from_slice(&[0, 0]); // ISOLATION_LEVEL, empty BEGIN_XACT_NAME
             processor.buffer_mut().extend_from_slice(&packet(
                 PacketType::TransactionManager,
                 0x01 | 0x08, // EOM | RESETCONNECTION
@@ -3277,6 +3354,7 @@ mod tests {
         };
         let mut begin_body = Vec::from(4u32.to_le_bytes());
         begin_body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+        begin_body.extend_from_slice(&[0, 0]); // ISOLATION_LEVEL, empty BEGIN_XACT_NAME
 
         let cases = [
             (

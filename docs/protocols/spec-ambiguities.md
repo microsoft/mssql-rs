@@ -32,7 +32,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
-| `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest savepoint of a name matches in any case and wins over the exact transaction name; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
+| `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -311,10 +311,16 @@ and UTF-16LE names. Every `DONE` below has `CurCmd` 0xFD.
 - A rollback by empty name, or by the transaction's name, answered `ENVCHANGE` 10 and `DONE`.
 - Savepoint names matched in any case (`SAVE sp`, `ROLLBACK SP`). The transaction's name matched
   exactly: after `BEGIN t`, `ROLLBACK T` failed with `6401`.
-- A reused name rolled back to its latest savepoint, which survived. Savepoints before it survived
-  too (`SAVE sp`, `SAVE b`, `SAVE sp`, `ROLLBACK sp`, `ROLLBACK b`: both `DONE`); later ones were
-  discarded (`SAVE a`, `SAVE b`, `ROLLBACK a`, then `ROLLBACK b` failed with `6401`).
-- A savepoint named like the transaction won: `BEGIN t`, `SAVE t`, `ROLLBACK t` answered `DONE`.
+- A savepoint rollback used up the savepoint it reached: `SAVE sp`, `ROLLBACK sp`, `ROLLBACK sp`
+  answered `DONE`, then `6401`, and the transaction continued. A `SAVE TRAN sp` and two
+  `ROLLBACK TRAN sp` batches did the same. With a reused name, each rollback reached the latest
+  remaining savepoint (`SAVE sp` twice, then `ROLLBACK sp` three times: `DONE`, `DONE`, `6401`).
+  Savepoints before it survived (`SAVE sp`, `SAVE b`, `SAVE sp`, `ROLLBACK sp`, `ROLLBACK b`,
+  `ROLLBACK sp`: all `DONE`); later ones were discarded (`SAVE a`, `SAVE b`, `ROLLBACK a`, then
+  `ROLLBACK b` failed with `6401`).
+- A savepoint named like the transaction won until used up: `BEGIN t`, `SAVE t`, `ROLLBACK t`
+  answered `DONE`; a second `ROLLBACK t` answered `ENVCHANGE` 10 and `DONE` and ended the
+  transaction (`@@TRANCOUNT` 0).
 - A savepoint set by a `SAVE TRAN sp` batch was found.
 - A name matching nothing answered `ERROR` 6401 (`class 16`, "Cannot roll back zz. No transaction
   or savepoint of that name was found.") and `DONE` with `DONE_ERROR`; the transaction continued.
@@ -334,14 +340,18 @@ measured above. It lowercases savepoint names for the case-insensitive match. It
 when a transaction ends, including by `3981` or `3978`. Not modelled: names set by `SAVE TRAN` or
 `BEGIN TRAN` text, which the mock doesn't run, so a rollback to one fails with `6401`; a
 `TM_BEGIN_XACT` inside a transaction, which resets the names; case-sensitive collations;
-`RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Like other
-mock errors, the `DONE` after `6401` and `3978` carries `CurCmd` 0xC1.
+`RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Every
+`DONE` it sends for a transaction manager request, success or error, carries `CurCmd` 0xFD as
+measured; for `3981` and `3988`, whose tokens weren't captured (`2.2.5.3.2` above), that is
+assumed.
 
 **Authoritative source.** The raw TDS 7.4 measurement on SQL Server 2025 LocalDB described above.
 
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` (`TransactionNames::decide`,
-`answer_transaction_manager_request`) + `transaction_names_resolve_rollbacks_as_sql_server_2025`;
-`mssql-mock-tds/src/server.rs` + `rollback_to_a_savepoint_keeps_the_transaction_without_mars`;
+`answer_transaction_manager_request`) + `transaction_names_resolve_rollbacks_as_sql_server_2025`,
+`transaction_manager_keys_shape_only_the_requests_they_name`;
+`mssql-mock-tds/src/server.rs` + `rollback_to_a_savepoint_keeps_the_transaction_without_mars`,
+`malformed_transaction_manager_payload_closes_without_mars`;
 `mssql-mock-tds/src/smp/tests.rs` + `beside_unsent_output_only_a_full_rollback_ends_the_transaction`,
 `malformed_transaction_manager_payloads_record_violation_and_close` (its "TM_ROLLBACK_XACT with
 name + fBeginXact=0" row).

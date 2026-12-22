@@ -859,6 +859,12 @@ async fn tm_ask<S: AsyncRead + AsyncWrite + Unpin>(
     (token_names(&payload), payload, sent.elapsed())
 }
 
+/// The `DONE` SQL Server 2025 ends a transaction manager answer with: `CurCmd`
+/// 0xFD and no rows, after success or with `DONE_ERROR` (MS-TDS 2.2.7.6,
+/// docs/protocols/spec-ambiguities.md).
+const TM_DONE: [u8; 13] = [0xFD, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const TM_DONE_ERROR: [u8; 13] = [0xFD, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
 /// Inside transaction `t` with savepoint `sp`, while another session's
 /// output is unsent, each request gets what SQL Server 2025 LocalDB answered
 /// over MARS, including the request's INFO and delay
@@ -938,9 +944,18 @@ async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
             let (begun, _, _) = tm_ask(&mut client_io, &mut seq, begin).await;
             assert_eq!(begun[begun.len() - 2..], ["ENVCHANGE 8", "DONE"], "{case}");
             let save = tm_request(TM_SAVE_XACT, 0x55, &tm_name("sp"));
-            let (saved, _, _) = tm_ask(&mut client_io, &mut seq, save).await;
+            let (saved, saved_payload, _) = tm_ask(&mut client_io, &mut seq, save).await;
             assert_eq!(saved[saved.len() - 1..], ["DONE"], "{case}");
             assert_eq!(saved.len(), 1 + usize::from(info.is_some()), "{case}");
+            assert!(saved_payload.ends_with(&TM_DONE), "{case}");
+            // Nothing pending yet, so the savepoint rollback runs; it uses up `sp`,
+            // so save it again for the case under test.
+            let back = tm_request(TM_ROLLBACK_XACT, 0x55, &named("sp"));
+            let (_, back_payload, _) = tm_ask(&mut client_io, &mut seq, back).await;
+            assert!(back_payload.ends_with(&TM_DONE), "{case}");
+            let save = tm_request(TM_SAVE_XACT, 0x55, &tm_name("sp"));
+            let (_, saved_again, _) = tm_ask(&mut client_io, &mut seq, save).await;
+            assert!(saved_again.ends_with(&TM_DONE), "{case}");
             // SID 0's result outgrows the client's window of four frames and stalls.
             let big = build_sql_batch_packet("SELECT BIG");
             write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
@@ -958,6 +973,9 @@ async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
             assert_eq!(names, expected, "{case}");
             if outcome.starts_with("ERROR") {
                 assert_tm_refusal_class(&payload);
+                assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
+            } else {
+                assert!(payload.ends_with(&TM_DONE), "{case}");
             }
             assert!(
                 delayed.is_none() || waited >= delay,

@@ -1381,7 +1381,31 @@ pub fn build_transaction_manager_response_for(request_type: u16, begin_next: boo
         }
     }
 
-    tokens.extend_from_slice(&build_done_token(0));
+    tokens.extend_from_slice(&build_transaction_manager_done(0));
+    tokens
+}
+
+/// `CurCmd` of every `DONE` answering a transaction manager request, success or
+/// error, as SQL Server 2025 sends it (MS-TDS 2.2.6.9 and 2.2.7.6;
+/// `docs/protocols/spec-ambiguities.md`).
+const TM_DONE_CUR_CMD: u16 = 0x00FD;
+
+fn build_transaction_manager_done(status: u16) -> BytesMut {
+    build_done_token_for_command(status, TM_DONE_CUR_CMD, 0)
+}
+
+/// An ERROR token and the `DONE_ERROR` that ends a refused transaction manager
+/// request; `rolled_back` puts the rollback ENVCHANGE between them.
+fn build_transaction_manager_error_tokens(
+    error: &crate::query_response::TerminalError,
+    rolled_back: bool,
+) -> BytesMut {
+    let mut tokens = build_error_token(error.number, error.severity, &error.message);
+    if rolled_back {
+        let rollback = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
+        tokens.extend_from_slice(&rollback[..rollback.len() - build_done_token(0).len()]);
+    }
+    tokens.extend_from_slice(&build_transaction_manager_done(DONE_ERROR));
     tokens
 }
 
@@ -1472,11 +1496,14 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
 
 /// Tokens SQL Server answers a COMMIT with when no transaction is active.
 pub fn build_commit_without_transaction_tokens() -> BytesMut {
-    build_terminal_error_tokens(&crate::query_response::TerminalError::new(
-        3902,
-        16,
-        "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
-    ))
+    build_transaction_manager_error_tokens(
+        &crate::query_response::TerminalError::new(
+            3902,
+            16,
+            "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
+        ),
+        false,
+    )
 }
 
 /// Prefixes a transaction manager response's `tokens` with INFO tokens.
@@ -1604,7 +1631,7 @@ impl TransactionNames {
             )
         } else if let Some(at) = savepoint {
             if !begin_next {
-                self.savepoints.truncate(at + 1);
+                self.savepoints.truncate(at);
                 return TmAnswer::ToSavepoint;
             }
             // MS-TDS 2.2.6.9 says fBeginXact is ignored here; SQL Server fails the
@@ -1654,16 +1681,9 @@ pub(crate) fn answer_transaction_manager_request(
         .and_then(|response| response.delay);
     let outcome = match how {
         TmAnswer::Fail { error, rolled_back } => {
-            let mut tokens = build_terminal_error_tokens(error);
-            if *rolled_back {
-                let done = tokens.split_off(tokens.len() - build_done_token(0).len());
-                let rollback = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
-                tokens.extend_from_slice(&rollback[..rollback.len() - done.len()]);
-                tokens.extend_from_slice(&done);
-            }
-            tokens
+            build_transaction_manager_error_tokens(error, *rolled_back)
         }
-        TmAnswer::ToSavepoint => build_done_token(0),
+        TmAnswer::ToSavepoint => build_transaction_manager_done(0),
         TmAnswer::Run
             if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() =>
         {
@@ -4031,6 +4051,13 @@ mod tests {
             let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
             assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
             assert_eq!(answer.completion_delay, completion_delay, "{case}");
+            let status = if names[0].starts_with("ERROR") { 2 } else { 0 };
+            assert!(
+                answer
+                    .tokens
+                    .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                "{case}"
+            );
         }
     }
 
@@ -4089,22 +4116,25 @@ mod tests {
         let registry = QueryRegistry::new();
         for (case, steps) in [
             (
-                "rollback to a savepoint keeps the transaction",
+                "rollback to a savepoint keeps the transaction and uses up the savepoint",
                 &[
                     ("BEGIN", BEGUN),
                     ("SAVE sp", KEPT),
                     ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", UNKNOWN),
                     ("ROLLBACK", ENDED),
                 ][..],
             ),
             (
-                "a reused name rolls back to the latest, which survives",
+                "a reused name rolls back to the latest, then the one before",
                 &[
                     ("BEGIN", BEGUN),
                     ("SAVE sp", KEPT),
                     ("SAVE sp", KEPT),
                     ("ROLLBACK sp", KEPT),
                     ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
                 ],
             ),
             (
@@ -4116,6 +4146,7 @@ mod tests {
                     ("SAVE sp", KEPT),
                     ("ROLLBACK sp", KEPT),
                     ("ROLLBACK b", KEPT),
+                    ("ROLLBACK sp", KEPT),
                     ("ROLLBACK", ENDED),
                 ],
             ),
@@ -4151,12 +4182,12 @@ mod tests {
                 ],
             ),
             (
-                "a savepoint wins over the transaction's name",
+                "a savepoint wins over the transaction's name until used up",
                 &[
                     ("BEGIN t", BEGUN),
                     ("SAVE t", KEPT),
                     ("ROLLBACK t", KEPT),
-                    ("ROLLBACK", ENDED),
+                    ("ROLLBACK t", ENDED),
                 ],
             ),
             (
@@ -4279,6 +4310,14 @@ mod tests {
                 assert_eq!(
                     test_oracle::token_names(&answer.tokens).join(", "),
                     *expected,
+                    "{case}: {step}"
+                );
+                // MS-TDS 2.2.7.6: Status, CurCmd 0xFD as SQL Server 2025 sends it, no rows.
+                let status = if expected.starts_with("ERROR") { 2 } else { 0 };
+                assert!(
+                    answer
+                        .tokens
+                        .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
                     "{case}: {step}"
                 );
             }
