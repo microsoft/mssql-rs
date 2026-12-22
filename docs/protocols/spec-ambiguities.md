@@ -150,9 +150,10 @@ widths, including a 13-byte `decimal(10,2)` value with sign. This held for preci
 At precisions 5, 10 and 38, for both signs and every width that could hold the boundary,
 unscaled `10^p - 1` succeeded and `10^p` failed (8023 for RPC and `sql_variant`, 8043 for
 TVP, 9803 for BulkLoad). Even 9 bytes can hold an invalid `decimal(10,2)`. A declared maximum
-below the precision's width (5 at precisions 10, 19 and 38; 9 at 20 and 38; 13 at 38) was
-accepted in RPC, TVP and BulkLoad for every value width it could hold. A value longer than
-its declared maximum failed in RPC (8016) and TVP (8037) but was stored by BulkLoad, which
+below the precision's width was accepted in RPC, TVP and BulkLoad for every value width it
+could hold: 5 at precisions 10, 19, 20, 25, 28, 29 and 38; 9 at 20, 28, 29 and 38; 13 at 29
+and 38, so each narrower maximum at both edges of every wider precision band. A value longer
+than its declared maximum failed in RPC (8016) and TVP (8037) but was stored by BulkLoad, which
 also stored over-long values of the other length-prefixed types tried.
 
 **Resolution (what we do).** The mock checks the full little-endian magnitude independently

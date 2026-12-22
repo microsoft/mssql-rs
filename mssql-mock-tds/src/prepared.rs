@@ -4762,8 +4762,23 @@ mod tests {
                     check_decimal_forms(id, 17, precision, &value[..len], true);
                 }
             }
-            // Declared maximums below the precision's width, also accepted.
-            for (max_len, precision) in [(5, 10), (5, 19), (5, 38), (9, 20), (9, 38), (13, 38)] {
+            // Declared maximums below the precision's width, also accepted: each
+            // narrower maximum at both edges of every wider precision band.
+            for (max_len, precision) in [
+                (5, 10),
+                (5, 19),
+                (5, 20),
+                (5, 25),
+                (5, 28),
+                (5, 29),
+                (5, 38),
+                (9, 20),
+                (9, 28),
+                (9, 29),
+                (9, 38),
+                (13, 29),
+                (13, 38),
+            ] {
                 let mut value = [0; 13];
                 value[..2].copy_from_slice(&[1, 123]);
                 for len in [5, 9, 13].into_iter().filter(|&len| len <= max_len) {

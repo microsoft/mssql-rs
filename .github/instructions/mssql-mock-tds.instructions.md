@@ -59,8 +59,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   on encoded width, valid even below the precision's usual width, and accept compact
   and zero-padded 5/9/13/17-byte values including sign (see `docs/protocols/spec-ambiguities.md`,
   `MS-TDS 2.2.5.5.1.6`). Cross both signs and every fitting width with unscaled magnitudes
-  `10^p - 1` and `10^p` across RPC, TVP, BulkLoad and `sql_variant`; test excess width and
-  declared maximums below the precision's width separately.
+  `10^p - 1` and `10^p` across RPC, TVP, BulkLoad and `sql_variant`; test excess width
+  separately, and each declared maximum below the precision's width at both edges of every
+  wider precision band rather than a sample of bands.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:

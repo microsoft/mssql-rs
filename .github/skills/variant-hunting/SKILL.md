@@ -62,7 +62,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
        Does a width check stand in for a digit limit? Vary declared capacity, encoded width and
        unscaled magnitude independently, including a declared capacity below the type's usual
-       width for its precision. Cross both signs at and one above the largest magnitude
+       width for its precision. When one axis maps onto bands of another (precision onto
+       storage width), test each setting at both edges of every band, not a sample of bands.
+       Cross both signs at and one above the largest magnitude
        in each container, including nonzero high bytes where padding would otherwise be valid.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
