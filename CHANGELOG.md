@@ -325,6 +325,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
+  unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
+  `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
+  `sp_prepare` and `sp_prepexec` answers echo the request's name.
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
   vector v1, as a parameter or by bulk copy, returns the new
   `Error::VectorVersionUnsupported { version, operation }` instead of
