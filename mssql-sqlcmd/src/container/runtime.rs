@@ -7,22 +7,6 @@ use std::time::Duration;
 
 use super::error::ContainerError;
 
-/// The container tools [`CliRuntime`](super::CliRuntime) drives through their
-/// command lines. A runtime with an API of its own does not need one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RuntimeKind {
-    Docker,
-}
-
-impl RuntimeKind {
-    /// The command that starts the tool.
-    pub fn program(self) -> &'static str {
-        match self {
-            Self::Docker => "docker",
-        }
-    }
-}
-
 /// Where SQL Server in a container is reached from this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqlEndpoint {

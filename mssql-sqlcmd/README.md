@@ -84,14 +84,15 @@ classic options never reach this crate. They keep their state in
 `~/.sqlcmd/sqlconfig` in go-sqlcmd's format, so either tool can manage the
 containers the other made. They use the container runtime they find, or the one
 `--runtime` names or gives the address of: Docker, Podman and any engine with
-the Docker Engine API, and runtimes with an API of their own through an adapter
-each. A container keeps the runtime it was made in. Like
+the Docker Engine API (a runtime with an API of its own plugs in through an
+adapter). A container keeps the runtime it was made in. Like
 diagnose, the modern commands need `mssql-tds` and are left out of `win-x86`
 builds.
 
 See the [modern commands guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/modern-commands.md)
-for how a runtime is chosen, how they differ from go-sqlcmd and how to add a
-runtime.
+for how they differ from go-sqlcmd and what they wait for, and the
+[container runtimes guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/container-runtimes.md)
+for how a runtime is chosen and how to add one.
 
 ## Localization
 
