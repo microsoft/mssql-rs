@@ -1003,6 +1003,24 @@ fn integrated_keys_and_bindings_partition_by_identity() {
         }
         assert_ne!(session.key, other_session.key);
 
+        // One principal's tickets in two credential caches are two contexts.
+        let cache = |name: &str| {
+            prepare_integrated_connection(&integrated_options(py))
+                .unwrap()
+                .bind(&as_principal("alice@EXAMPLE.LOCAL").with_credential_cache(name.to_string()))
+                .unwrap()
+        };
+        let first_cache = cache("FILE:/tmp/krb5cc_a");
+        let second_cache = cache("FILE:/tmp/krb5cc_b");
+        for other in [&alice, &second_cache] {
+            assert_ne!(first_cache.key, other.key);
+            assert_ne!(first_cache.spec.expected_auth(), other.spec.expected_auth());
+        }
+        assert_eq!(
+            first_cache.spec.integrated_credential_cache(),
+            "FILE:/tmp/krb5cc_a"
+        );
+
         let database = integrated_options(py);
         database.set_item("database", "other").unwrap();
         let spn = integrated_options(py);
@@ -1067,6 +1085,12 @@ fn integrated_preparation_fails_closed() {
             assert!(error.is_instance_of::<PyValueError>(py));
         }
 
+        let cache_with_nul = prepare_integrated_connection(&integrated_options(py))
+            .unwrap()
+            .bind(&as_principal("alice@EXAMPLE.LOCAL").with_credential_cache("FILE:\0".to_string()))
+            .unwrap_err();
+        assert!(cache_with_nul.is_instance_of::<PyValueError>(py));
+
         for principal in ["", "alice\0@EXAMPLE.LOCAL"] {
             let error = prepare_integrated_connection(&integrated_options(py))
                 .unwrap()
@@ -1082,8 +1106,14 @@ fn integrated_principal_is_redacted_from_diagnostics() {
     Python::attach(|py| {
         let pending = prepare_integrated_connection(&integrated_options(py)).unwrap();
         assert_eq!(format!("{pending:?}"), "PendingIntegrated([REDACTED])");
-        let prepared = pending.bind(&as_principal("alice@EXAMPLE.LOCAL")).unwrap();
+        let prepared = pending
+            .bind(
+                &as_principal("alice@EXAMPLE.LOCAL")
+                    .with_credential_cache("FILE:/tmp/cc".to_string()),
+            )
+            .unwrap();
         let rendered = format!("{prepared:?} {:?}", prepared.spec.expected_auth());
         assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("tmp"), "{rendered}");
     });
 }

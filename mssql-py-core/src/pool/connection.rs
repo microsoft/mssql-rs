@@ -130,6 +130,7 @@ pub(crate) struct ConnectSpec {
     entra_tenant: Option<String>,
     managed_identity_principal_id: Option<String>,
     integrated_principal: Option<String>,
+    integrated_credential_cache: String,
 }
 
 impl ConnectSpec {
@@ -141,15 +142,17 @@ impl ConnectSpec {
             entra_tenant: None,
             managed_identity_principal_id: None,
             integrated_principal: None,
+            integrated_credential_cache: String::new(),
         }
     }
 
-    /// The principal is the caller's integrated identity, read before lookup;
-    /// a physical login must authenticate as it.
+    /// The principal and credential cache are the caller's integrated
+    /// identity, read before lookup; a physical login must use them.
     pub(crate) fn integrated(
         context: ClientContext,
         expected_auth: AuthBinding,
         principal: String,
+        credential_cache: String,
     ) -> Self {
         Self {
             context,
@@ -157,6 +160,7 @@ impl ConnectSpec {
             entra_tenant: None,
             managed_identity_principal_id: None,
             integrated_principal: Some(principal),
+            integrated_credential_cache: credential_cache,
         }
     }
 
@@ -173,6 +177,7 @@ impl ConnectSpec {
             entra_tenant: Some(tenant),
             managed_identity_principal_id: principal_id,
             integrated_principal: None,
+            integrated_credential_cache: String::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl ConnectSpec {
             entra_tenant: Some(tenant),
             managed_identity_principal_id: None,
             integrated_principal: None,
+            integrated_credential_cache: String::new(),
         }
     }
 
@@ -200,6 +206,10 @@ impl ConnectSpec {
 
     pub(crate) fn integrated_principal(&self) -> Option<&str> {
         self.integrated_principal.as_deref()
+    }
+
+    pub(crate) fn integrated_credential_cache(&self) -> &str {
+        &self.integrated_credential_cache
     }
 
     pub(crate) fn context(&self) -> &ClientContext {

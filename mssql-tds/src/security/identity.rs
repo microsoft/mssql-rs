@@ -9,20 +9,39 @@ use std::fmt;
 
 use super::SecurityError;
 
-/// Who integrated authentication from a thread logs in as. On Windows, the
-/// user's SID and logon session; elsewhere, the Kerberos principal of the
-/// default credentials (`user@REALM`). Compared by value; `Debug` never
-/// shows it.
+/// Who integrated authentication from a thread logs in as, and from which
+/// credentials. On Windows, the user's SID and logon session; elsewhere, the
+/// Kerberos principal of the default credentials (`user@REALM`) and the
+/// credential cache holding them. Compared by value; `Debug` never shows it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct IntegratedIdentity {
     principal: String,
+    credential_cache: String,
 }
 
 impl IntegratedIdentity {
     /// An identity named by `principal`, in the form
-    /// [`principal`](Self::principal) returns.
+    /// [`principal`](Self::principal) returns, with no credential cache.
     pub fn new(principal: String) -> Self {
-        Self { principal }
+        Self {
+            principal,
+            credential_cache: String::new(),
+        }
+    }
+
+    /// The identity with its credentials held in `credential_cache`, as
+    /// [`current_credential_cache`] names it.
+    pub fn with_credential_cache(mut self, credential_cache: String) -> Self {
+        self.credential_cache = credential_cache;
+        self
+    }
+
+    /// The credential cache the identity's credentials were read from: the
+    /// `KRB5CCNAME` value, empty for the library default. Two caches holding
+    /// one principal's tickets are distinct credential contexts. Empty on
+    /// Windows, where the logon session is part of the principal.
+    pub fn credential_cache(&self) -> &str {
+        &self.credential_cache
     }
 
     /// The identity's name: on Windows `sid:<hex>;logon:<hex>`, so two logon
@@ -46,6 +65,16 @@ impl fmt::Debug for IntegratedIdentity {
 /// credential cache can block, so call this off an async runtime's threads.
 pub fn current_integrated_identity() -> Result<IntegratedIdentity, SecurityError> {
     platform::current_integrated_identity()
+}
+
+/// The credential cache a GSSAPI login uses now: the `KRB5CCNAME` value, or
+/// empty for the library default. Always empty on Windows.
+pub fn current_credential_cache() -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        std::env::var("KRB5CCNAME").unwrap_or_default()
+    }
 }
 
 /// Whether the current thread impersonates another identity (Windows). A
@@ -193,7 +222,12 @@ mod platform {
     use super::{IntegratedIdentity, SecurityError};
 
     pub(super) fn current_integrated_identity() -> Result<IntegratedIdentity, SecurityError> {
-        super::super::unix::default_principal_name().map(IntegratedIdentity::new)
+        // The cache first: if it changes before the principal is read, the
+        // login's own check against this cache refuses the mismatch.
+        let credential_cache = super::current_credential_cache();
+        super::super::unix::default_principal_name().map(|principal| {
+            IntegratedIdentity::new(principal).with_credential_cache(credential_cache)
+        })
     }
 
     pub(super) fn current_thread_impersonates() -> Result<bool, SecurityError> {
@@ -228,13 +262,25 @@ mod tests {
     }
 
     #[test]
-    fn identities_compare_by_principal() {
+    fn identities_compare_by_principal_and_credential_cache() {
         let alice = IntegratedIdentity::new("alice@EXAMPLE.LOCAL".to_string());
         assert_eq!(alice, alice.clone());
         assert_ne!(
             alice,
             IntegratedIdentity::new("bob@EXAMPLE.LOCAL".to_string())
         );
+        let cached = alice
+            .clone()
+            .with_credential_cache("FILE:/tmp/a".to_string());
+        assert_eq!(cached.credential_cache(), "FILE:/tmp/a");
+        assert_ne!(alice, cached);
+        assert_ne!(
+            cached,
+            alice
+                .clone()
+                .with_credential_cache("FILE:/tmp/b".to_string())
+        );
+        assert!(!format!("{cached:?}").contains("tmp"));
     }
 
     #[cfg(windows)]

@@ -803,8 +803,20 @@ mod e2e {
         }
         let first =
             mssql_tds::security::current_integrated_identity().expect("the first principal");
-        // SAFETY: nextest runs this test alone in its process, and no other
-        // thread has started yet.
+        // SAFETY (for each set_var below): nextest runs this test alone in its
+        // process, and no other thread has started yet.
+        if let Ok(copy_cache) = env::var("KERBEROS_SAME_PRINCIPAL_CCACHE") {
+            let default_cache = env::var("KRB5CCNAME").unwrap_or_default();
+            unsafe { env::set_var("KRB5CCNAME", copy_cache) };
+            let copy = mssql_tds::security::current_integrated_identity()
+                .expect("the first principal from its second cache");
+            assert_eq!(copy.principal(), first.principal());
+            assert_ne!(
+                copy, first,
+                "one principal's tickets in two caches are two credential contexts"
+            );
+            unsafe { env::set_var("KRB5CCNAME", default_cache) };
+        }
         unsafe { env::set_var("KRB5CCNAME", second_cache) };
         let second =
             mssql_tds::security::current_integrated_identity().expect("the second principal");

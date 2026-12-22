@@ -186,7 +186,7 @@ For SDK authors integrating the native runtime:
   cause; SDK exception messages, tracebacks and notes are not exposed.
   Cancellation and driver-generated tenant diagnostics remain distinct.
   Integrated sessions are keyed by the caller's OS identity (Windows user and
-  logon session, or Kerberos principal), read before lookup, and each login is
+  logon session, or Kerberos principal and credential cache), read before lookup, and each login is
   bound to it; an impersonating thread and macOS are rejected.
   It does not enable a public pooling API or change
   the sync pool. Certificate credentials, other Entra pooling, MARS

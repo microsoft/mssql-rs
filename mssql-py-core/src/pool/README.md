@@ -251,7 +251,7 @@ and PWD, as ODBC does. The key waits for the caller's identity, which
 | Platform | Identity in the key and binding | How each login is held to it |
 |----------|---------------------------------|------------------------------|
 | Windows (SSPI) | User SID and logon session ID, so `runas /netonly` sessions differ | The login thread's identity must equal it, or the security context is refused |
-| Linux (GSSAPI) | Default credentials' Kerberos principal | Credentials are acquired for that principal (`IntegratedAuthConfig::initiator`), so a cache switched to another principal fails the login instead of authenticating as it |
+| Linux (GSSAPI) | Default credentials' Kerberos principal and credential cache (`KRB5CCNAME`), so one principal's tickets in two caches are two contexts | The login refuses a switched cache, then acquires credentials for that principal (`IntegratedAuthConfig::initiator`), so a cache switched to another principal fails the login instead of authenticating as it |
 
 A thread that impersonates another identity is rejected before I/O: pool logins
 run on other threads, which would not log in as it. A login that never created
@@ -259,7 +259,8 @@ its context through the bound provider reports a binding that fails
 verification, so the client is discarded. The identity is redacted from
 diagnostics. Live coverage: Windows CI logs in to its local SQL Server; the
 Kerberos container matrix checks the bound login, a principal without a ticket,
-and a credential cache switched to a second principal.
+a second cache holding the same principal, and a credential cache switched to a
+second principal.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a

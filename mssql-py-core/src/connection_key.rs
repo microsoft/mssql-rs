@@ -95,6 +95,7 @@ enum PooledAuth {
     /// read before lookup; each login is bound to it.
     Integrated {
         principal: String,
+        credential_cache: String,
     },
 }
 
@@ -117,10 +118,15 @@ impl PendingIntegrated {
         if principal.is_empty() || principal.contains('\0') {
             return Err(invalid_options());
         }
+        let credential_cache = identity.credential_cache();
+        if credential_cache.contains('\0') {
+            return Err(invalid_options());
+        }
         fingerprint(
             self.context,
             PooledAuth::Integrated {
                 principal: principal.to_owned(),
+                credential_cache: credential_cache.to_owned(),
             },
             process_key()?,
         )
@@ -373,7 +379,13 @@ fn fingerprint(
             Some(tenant.as_str()),
             None,
         ),
-        PooledAuth::Integrated { principal } => ("integrated", None, Some(principal.as_str())),
+        PooledAuth::Integrated { principal, .. } => ("integrated", None, Some(principal.as_str())),
+    };
+    let credential_cache = match &auth {
+        PooledAuth::Integrated {
+            credential_cache, ..
+        } => Some(credential_cache.as_str()),
+        _ => None,
     };
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
         .then(|| std::mem::take(&mut context.password));
@@ -407,7 +419,11 @@ fn fingerprint(
             &context.server_spn,
             &context.login_server_name,
         ),
-        ("credential", credential_fingerprint.as_ref()),
+        (
+            "credential",
+            credential_fingerprint.as_ref(),
+            credential_cache,
+        ),
         (
             "tls",
             encryption,
@@ -480,10 +496,14 @@ fn fingerprint(
             &context.user_name,
             credential_fingerprint.as_ref(),
         )),
-        PooledAuth::Integrated { principal } => serde_json::to_vec(&(
+        PooledAuth::Integrated {
+            principal,
+            credential_cache,
+        } => serde_json::to_vec(&(
             "mssql-python/integrated/v1",
             if cfg!(windows) { "sspi" } else { "gssapi" },
             principal,
+            credential_cache,
         )),
     }
     .map_err(|_| invalid_options())?;
@@ -511,9 +531,10 @@ fn fingerprint(
             context.password = client_secret.take().ok_or_else(invalid_options)?;
             ConnectSpec::service_principal(context, binding, tenant)
         }
-        PooledAuth::Integrated { principal } => {
-            ConnectSpec::integrated(context, binding, principal)
-        }
+        PooledAuth::Integrated {
+            principal,
+            credential_cache,
+        } => ConnectSpec::integrated(context, binding, principal, credential_cache),
     };
     Ok(PreparedSqlConnection { key, spec })
 }
