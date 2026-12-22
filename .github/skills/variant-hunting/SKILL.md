@@ -107,6 +107,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        malformed inputs return a distinct parse error without mutating state rather than a
        lookup-miss response. Cross ignored padding bits with each meaningful flag and its
        dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
+       When modelling a measured server outcome, cross it with every sibling request type and
+       argument form that could share it (e.g. `ROLLBACK` by empty, transaction, savepoint,
+       reused, case-differing and unknown name) and measure each; one left unmeasured is listed
+       as not modelled, never answered like its sibling.
        Is omission equivalent to an explicit default? Cross omission, `DEFAULT`, `NULL`, zero,
        documented values and alternate wire types with single and multiple result sets and
        siblings using the same slot for user data. Vary default flags independently of payloads,

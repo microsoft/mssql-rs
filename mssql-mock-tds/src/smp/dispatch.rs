@@ -12,15 +12,15 @@ use tracing::warn;
 
 use crate::prepared::{PreparedPlans, validate_bulk_load_stream};
 use crate::protocol::{
-    MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, TM_ROLLBACK_XACT, answer_transaction_manager_request,
-    build_attention_ack_packet_from, build_done_token, build_done_token_with_status,
-    build_error_response, build_query_results, build_reset_connection_envchange_token,
-    build_update_count_response, check_request_body, frame_message, frame_packets, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TransactionNames,
+    answer_transaction_manager_request, build_attention_ack_packet_from, build_done_token,
+    build_done_token_with_status, build_error_response, build_query_results,
+    build_reset_connection_envchange_token, build_update_count_response, check_request_body,
+    frame_message, frame_packets, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
+    prepend_reset_connection_ack,
 };
-use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
+use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry};
 
 use super::codec::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord};
 use super::engine::{AfterResponse, CompletedResponse, InFlight, ServerSmpSession};
@@ -51,6 +51,7 @@ pub(super) async fn process_session_tds_packets(
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
     prepared: &mut PreparedPlans,
+    transaction_names: &mut TransactionNames,
     requests_pending_elsewhere: bool,
     outbound_data_pending: bool,
 ) -> Result<(), ProtocolError> {
@@ -350,34 +351,13 @@ pub(super) async fn process_session_tds_packets(
                 if requests_pending_elsewhere {
                     details.tm_requests_beside_pending.push(request_type);
                 }
-                // Model ROLLBACK like COMMIT; only COMMIT (3981) and outer BEGIN (3988)
-                // were measured (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2).
-                let refusal = match request_type {
-                    _ if !requests_pending_elsewhere => None,
-                    TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some(TerminalError::new(
-                        3981,
-                        16,
-                        "The transaction operation cannot be performed because there are \
-                         pending requests working on this transaction.",
-                    )),
-                    TM_BEGIN_XACT
-                        if parse_transaction_descriptor_header(packet_body)
-                            .is_some_and(|(d, _)| d == 0) =>
-                    {
-                        Some(TerminalError::new(
-                            3988,
-                            16,
-                            "New transaction is not allowed because there are other threads \
-                             running in the session.",
-                        ))
-                    }
-                    _ => None,
-                };
+                let how =
+                    transaction_names.decide(request_type, packet_body, requests_pending_elsewhere);
                 let answer = answer_transaction_manager_request(
                     &*query_registry.lock().await,
                     request_type,
                     flags,
-                    refusal.as_ref(),
+                    &how,
                 );
                 match answer.completion_delay {
                     Some(completion_delay) => dispatch_begun_then_done(

@@ -1244,6 +1244,7 @@ pub(crate) fn build_attention_ack_packet_from(first_id: u8) -> BytesMut {
 pub const TM_BEGIN_XACT: u16 = 5;
 pub const TM_COMMIT_XACT: u16 = 7;
 pub const TM_ROLLBACK_XACT: u16 = 8;
+pub const TM_SAVE_XACT: u16 = 9;
 
 /// Parse the RequestType field from a TransactionManager (0x0E) packet body.
 ///
@@ -1295,10 +1296,38 @@ pub fn parse_transaction_manager_flags(packet_body: &[u8]) -> Option<u8> {
     if request_type != TM_COMMIT_XACT && request_type != TM_ROLLBACK_XACT {
         return None;
     }
+    let (_, end) = transaction_manager_name(packet_body)?;
+    packet_body.get(end).copied()
+}
+
+/// The B_VARBYTE at `at` and the offset past it.
+fn b_varbyte(body: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let end = at + 1 + usize::from(*body.get(at)?);
+    Some((body.get(at + 1..end)?, end))
+}
+
+/// Where a transaction manager request's RequestPayload starts (MS-TDS 2.2.6.9).
+fn transaction_manager_payload_at(packet_body: &[u8]) -> Option<usize> {
     let all_headers_len = u32::from_le_bytes(packet_body.get(..4)?.try_into().ok()?) as usize;
-    let name_at = all_headers_len + 2;
-    let name_len = usize::from(*packet_body.get(name_at)?);
-    packet_body.get(name_at + 1 + name_len).copied()
+    all_headers_len.checked_add(2)
+}
+
+/// A commit or rollback's `XACT_NAME`, or a save's `XACT_SAVEPOINT_NAME`, and the
+/// offset past it (MS-TDS 2.2.6.9).
+fn transaction_manager_name(packet_body: &[u8]) -> Option<(&[u8], usize)> {
+    b_varbyte(packet_body, transaction_manager_payload_at(packet_body)?)
+}
+
+/// The `BEGIN_XACT_NAME` of a BEGIN, or of a commit or rollback with `fBeginXact`,
+/// which may omit it (MS-TDS 2.2.6.9).
+fn begun_transaction_name(request_type: u16, packet_body: &[u8]) -> &[u8] {
+    let at = if request_type == TM_BEGIN_XACT {
+        transaction_manager_payload_at(packet_body).map(|at| at + 1)
+    } else {
+        transaction_manager_name(packet_body).map(|(_, end)| end + 2)
+    };
+    at.and_then(|at| b_varbyte(packet_body, at))
+        .map_or(&[], |(name, _)| name)
 }
 
 /// [`build_transaction_manager_response`]; with `begin_next`, a commit or
@@ -1478,14 +1507,141 @@ pub(crate) struct TransactionManagerAnswer {
     pub(crate) completion_delay: Option<Duration>,
 }
 
-/// Answers a transaction manager request, or refuses it with `refusal`. Every
-/// outcome takes its delay and [`TM_INFO_KEY`]'s INFO from `registry`, as
-/// those keys promise for failures too.
+/// How the mock answers a transaction manager request.
+pub(crate) enum TmAnswer {
+    /// Do what the request asks (MS-TDS 2.2.6.9).
+    Run,
+    /// Roll back to a savepoint: the transaction continues, so no ENVCHANGE.
+    ToSavepoint,
+    /// Fail with `error`; `rolled_back` sends the rollback ENVCHANGE before DONE.
+    Fail {
+        error: TerminalError,
+        rolled_back: bool,
+    },
+}
+
+impl TmAnswer {
+    fn fail(number: u32, message: impl Into<String>, rolled_back: bool) -> Self {
+        Self::Fail {
+            error: TerminalError::new(number, 16, message),
+            rolled_back,
+        }
+    }
+}
+
+/// UTF-16LE `name` as text.
+fn utf16_name(name: &[u8]) -> String {
+    let units: Vec<u16> = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// What a `TM_ROLLBACK_XACT` name can refer to on one connection, and the
+/// transaction outcomes SQL Server 2025 gives TM requests
+/// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2 and 2.2.6.9). Only names
+/// set by TM requests are known: the mock runs no `SAVE TRAN` or `BEGIN TRAN` text.
+#[derive(Debug, Default)]
+pub(crate) struct TransactionNames {
+    /// The `BEGIN_XACT_NAME` that began the transaction, matched exactly.
+    transaction: Vec<u8>,
+    /// Savepoint names, lowercased because they match case-insensitively.
+    savepoints: Vec<String>,
+}
+
+impl TransactionNames {
+    /// How to answer `packet_body`, a request of `request_type`, given whether
+    /// another MARS session has a `pending` request or unsent output; tracks the
+    /// names the answer leaves.
+    pub(crate) fn decide(
+        &mut self,
+        request_type: u16,
+        packet_body: &[u8],
+        pending: bool,
+    ) -> TmAnswer {
+        let name = transaction_manager_name(packet_body).map_or(&[][..], |(name, _)| name);
+        let begin_next = parse_transaction_manager_flags(packet_body)
+            .is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0);
+        let named_rollback = request_type == TM_ROLLBACK_XACT && !name.is_empty();
+        let key = utf16_name(name).to_lowercase();
+        // The latest savepoint of that name wins over the transaction's own name.
+        let savepoint = self
+            .savepoints
+            .iter()
+            .rposition(|saved| named_rollback && *saved == key);
+        if named_rollback && savepoint.is_none() && name != self.transaction {
+            let name = utf16_name(name);
+            return TmAnswer::fail(
+                6401,
+                format!(
+                    "Cannot roll back {name}. No transaction or savepoint of that name was found."
+                ),
+                false,
+            );
+        }
+        if pending
+            && request_type == TM_BEGIN_XACT
+            && parse_transaction_descriptor_header(packet_body).is_some_and(|(d, _)| d == 0)
+        {
+            return TmAnswer::fail(
+                3988,
+                "New transaction is not allowed because there are other threads running in the \
+                 session.",
+                false,
+            );
+        }
+        let ended = if pending
+            && (savepoint.is_some() || matches!(request_type, TM_COMMIT_XACT | TM_SAVE_XACT))
+        {
+            TmAnswer::fail(
+                3981,
+                "The transaction operation cannot be performed because there are pending \
+                 requests working on this transaction.",
+                false,
+            )
+        } else if let Some(at) = savepoint {
+            if !begin_next {
+                self.savepoints.truncate(at + 1);
+                return TmAnswer::ToSavepoint;
+            }
+            // MS-TDS 2.2.6.9 says fBeginXact is ignored here; SQL Server fails the
+            // request and ends the transaction (docs/protocols/spec-ambiguities.md).
+            TmAnswer::fail(
+                3978,
+                "Beginning a new transaction after rollback to save point is not allowed.",
+                true,
+            )
+        } else {
+            match request_type {
+                TM_SAVE_XACT => self.savepoints.push(key),
+                TM_BEGIN_XACT | TM_COMMIT_XACT | TM_ROLLBACK_XACT => {
+                    self.savepoints.clear();
+                    self.transaction = if request_type == TM_BEGIN_XACT || begin_next {
+                        begun_transaction_name(request_type, packet_body).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                _ => {}
+            }
+            return TmAnswer::Run;
+        };
+        *self = Self::default();
+        ended
+    }
+}
+
+/// Answers a transaction manager request as `how` says. Every outcome takes its
+/// delay and [`TM_INFO_KEY`]'s INFO from `registry`, as those keys promise for
+/// failures too.
 pub(crate) fn answer_transaction_manager_request(
     registry: &QueryRegistry,
     request_type: u16,
     flags: Option<u8>,
-    refusal: Option<&TerminalError>,
+    how: &TmAnswer,
 ) -> TransactionManagerAnswer {
     let delay_key = match request_type {
         TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
@@ -1496,12 +1652,24 @@ pub(crate) fn answer_transaction_manager_request(
     let delay = delay_key
         .and_then(|key| registry.get(key))
         .and_then(|response| response.delay);
-    let outcome = match refusal {
-        Some(error) => build_terminal_error_tokens(error),
-        None if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() => {
+    let outcome = match how {
+        TmAnswer::Fail { error, rolled_back } => {
+            let mut tokens = build_terminal_error_tokens(error);
+            if *rolled_back {
+                let done = tokens.split_off(tokens.len() - build_done_token(0).len());
+                let rollback = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
+                tokens.extend_from_slice(&rollback[..rollback.len() - done.len()]);
+                tokens.extend_from_slice(&done);
+            }
+            tokens
+        }
+        TmAnswer::ToSavepoint => build_done_token(0),
+        TmAnswer::Run
+            if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() =>
+        {
             build_commit_without_transaction_tokens()
         }
-        None => build_transaction_manager_response_for(
+        TmAnswer::Run => build_transaction_manager_response_for(
             request_type,
             flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
         ),
@@ -1511,7 +1679,7 @@ pub(crate) fn answer_transaction_manager_request(
         None => outcome,
     };
     // A refused BEGIN begins nothing, so it has no ENVCHANGE to send early.
-    let completion_delay = (request_type == TM_BEGIN_XACT && refusal.is_none())
+    let completion_delay = (request_type == TM_BEGIN_XACT && matches!(how, TmAnswer::Run))
         .then(|| registry.get(TM_BEGIN_COMPLETION_DELAY_KEY))
         .flatten()
         .and_then(|response| response.delay);
@@ -3825,7 +3993,6 @@ mod tests {
             TM_BEGIN_COMPLETION_DELAY_KEY,
             QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
         );
-        let refusal = TerminalError::new(3988, 16, "refused");
         for (case, request_type, refused, names, completion_delay) in [
             (
                 "COMMIT",
@@ -3856,14 +4023,284 @@ mod tests {
                 None,
             ),
         ] {
-            let answer = answer_transaction_manager_request(
-                &registry,
-                request_type,
-                None,
-                refused.then_some(&refusal),
-            );
+            let how = if refused {
+                TmAnswer::fail(3988, "refused", false)
+            } else {
+                TmAnswer::Run
+            };
+            let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
             assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
             assert_eq!(answer.completion_delay, completion_delay, "{case}");
+        }
+    }
+
+    /// A step `"[!]VERB [NAME] [+NEXT]"`: `!` sends it beside another MARS
+    /// session's pending request, `+NEXT` sets `fBeginXact` with that
+    /// `BEGIN_XACT_NAME`. A BEGIN carries descriptor 0, anything else 1.
+    fn tm_step(step: &str) -> (bool, u16, Vec<u8>) {
+        let b_varbyte = |text: &str| {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            [vec![bytes.len() as u8], bytes].concat()
+        };
+        let mut words = step.trim_start_matches('!').split(' ');
+        let verb = words.next().unwrap();
+        let (mut name, mut next) = ("", None);
+        for word in words {
+            match word.strip_prefix('+') {
+                Some(begun) => next = Some(begun),
+                None => name = word,
+            }
+        }
+        let (request_type, payload) = match verb {
+            "BEGIN" => (TM_BEGIN_XACT, [vec![0], b_varbyte(name)].concat()),
+            "SAVE" => (TM_SAVE_XACT, b_varbyte(name)),
+            "COMMIT" | "ROLLBACK" => {
+                let flags = next.map_or(vec![0], |begun| [vec![1, 0], b_varbyte(begun)].concat());
+                let request_type = if verb == "COMMIT" {
+                    TM_COMMIT_XACT
+                } else {
+                    TM_ROLLBACK_XACT
+                };
+                (request_type, [b_varbyte(name), flags].concat())
+            }
+            _ => unreachable!("{step}"),
+        };
+        let mut body = [22u32.to_le_bytes(), 18u32.to_le_bytes()].concat();
+        body.extend(2u16.to_le_bytes());
+        body.extend(u64::from(request_type != TM_BEGIN_XACT).to_le_bytes());
+        body.extend(1u32.to_le_bytes());
+        body.extend(request_type.to_le_bytes());
+        body.extend(payload);
+        (step.starts_with('!'), request_type, body)
+    }
+
+    /// Each sequence replays a probe against SQL Server 2025 LocalDB 17.0.4025.3
+    /// over raw TDS 7.4 without MARS, and each step expects the tokens it answered
+    /// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.6.9 and 2.2.5.3.2). For `!`
+    /// steps, `System.Data.SqlClient` over MARS showed only the error number or
+    /// success, so their tokens follow the raw answers.
+    #[test]
+    fn transaction_names_resolve_rollbacks_as_sql_server_2025() {
+        const BEGUN: &str = "ENVCHANGE 8, DONE";
+        const ENDED: &str = "ENVCHANGE 10, DONE";
+        const KEPT: &str = "DONE";
+        const UNKNOWN: &str = "ERROR 6401, DONE";
+        const PENDING: &str = "ERROR 3981, DONE";
+        let registry = QueryRegistry::new();
+        for (case, steps) in [
+            (
+                "rollback to a savepoint keeps the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK", ENDED),
+                ][..],
+            ),
+            (
+                "a reused name rolls back to the latest, which survives",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                ],
+            ),
+            (
+                "a reused name keeps the savepoints before its latest",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("SAVE b", KEPT),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK b", KEPT),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "later savepoints are discarded",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE a", KEPT),
+                    ("SAVE b", KEPT),
+                    ("ROLLBACK a", KEPT),
+                    ("ROLLBACK b", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "savepoints match in any case",
+                &[("BEGIN", BEGUN), ("SAVE sp", KEPT), ("ROLLBACK SP", KEPT)],
+            ),
+            (
+                "the transaction's name matches exactly",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("ROLLBACK T", UNKNOWN),
+                    ("ROLLBACK t", ENDED),
+                ],
+            ),
+            (
+                "an unknown name keeps the transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("ROLLBACK zz", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "a savepoint wins over the transaction's name",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("SAVE t", KEPT),
+                    ("ROLLBACK t", KEPT),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "COMMIT forgets savepoints",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("COMMIT +nt", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "a full ROLLBACK forgets savepoints",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK +nt", "ENVCHANGE 10, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "COMMIT with fBeginXact names the next transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("COMMIT +nt", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK t", UNKNOWN),
+                    ("ROLLBACK nt", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact with an empty name leaves the next transaction unnamed",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("COMMIT +", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK t", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact after a savepoint rollback fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp +nt", "ERROR 3978, ENVCHANGE 10, DONE"),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK sp", UNKNOWN),
+                ],
+            ),
+            (
+                "fBeginXact after a full rollback names the next transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK +nt", "ENVCHANGE 10, ENVCHANGE 8, DONE"),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK nt", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact does not rescue an unknown name",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK zz +nt", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "beside a pending request, a savepoint rollback fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("!ROLLBACK sp", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK sp", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, SAVE fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE a", KEPT),
+                    ("!SAVE b", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK a", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, COMMIT fails",
+                &[("BEGIN", BEGUN), ("!COMMIT", PENDING)],
+            ),
+            (
+                "beside a pending request, a full ROLLBACK runs",
+                &[("BEGIN", BEGUN), ("SAVE sp", KEPT), ("!ROLLBACK", ENDED)],
+            ),
+            (
+                "beside a pending request, ROLLBACK naming the transaction runs",
+                &[("BEGIN t", BEGUN), ("!ROLLBACK t", ENDED)],
+            ),
+            (
+                "beside a pending request, an unknown name still gets 6401",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("!ROLLBACK T", UNKNOWN),
+                    ("!ROLLBACK zz", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, an outer BEGIN fails",
+                &[("!BEGIN", "ERROR 3988, DONE")],
+            ),
+        ] {
+            let mut names = TransactionNames::default();
+            for (step, expected) in steps {
+                let (pending, request_type, body) = tm_step(step);
+                let how = names.decide(request_type, &body, pending);
+                let flags = parse_transaction_manager_flags(&body);
+                let answer =
+                    answer_transaction_manager_request(&registry, request_type, flags, &how);
+                assert_eq!(
+                    test_oracle::token_names(&answer.tokens).join(", "),
+                    *expected,
+                    "{case}: {step}"
+                );
+            }
+        }
+
+        // 3981 and 3978 end the transaction, after which SQL Server answers a
+        // rollback with 3903, which the mock doesn't model; it still must not
+        // roll back to a savepoint of the ended transaction.
+        for ending in ["!ROLLBACK sp", "ROLLBACK sp +nt"] {
+            let mut names = TransactionNames::default();
+            for step in ["BEGIN", "SAVE sp", ending] {
+                let (pending, request_type, body) = tm_step(step);
+                names.decide(request_type, &body, pending);
+            }
+            let (_, request_type, body) = tm_step("ROLLBACK sp");
+            assert!(
+                matches!(
+                    names.decide(request_type, &body, false),
+                    TmAnswer::Fail { .. }
+                ),
+                "after {ending}"
+            );
         }
     }
 

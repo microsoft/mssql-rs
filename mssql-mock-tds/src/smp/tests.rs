@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::protocol::{
     MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_query_results,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, TM_SAVE_XACT, build_query_results,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry};
 
@@ -829,16 +829,87 @@ fn assert_tm_refusal_class(payload: &[u8]) {
     );
 }
 
-/// The mock applies the observed COMMIT refusal to ROLLBACK too, including
-/// the request's INFO and delay (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2).
+/// A transaction manager request of `request_type` under `descriptor` with
+/// `payload` as its RequestPayload.
+fn tm_request(request_type: u16, descriptor: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = tm_body(request_type, descriptor);
+    body.truncate(body.len() - 2);
+    body.extend_from_slice(payload);
+    body
+}
+
+/// `text` as a UTF-16LE B_VARBYTE.
+fn tm_name(text: &str) -> Vec<u8> {
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [vec![bytes.len() as u8], bytes].concat()
+}
+
+/// Sends `body` as the next transaction manager request on SID 1 and returns
+/// the answer's token names, its payload and how long it took.
+async fn tm_ask<S: AsyncRead + AsyncWrite + Unpin>(
+    client_io: &mut S,
+    seq: &mut u32,
+    body: Vec<u8>,
+) -> (Vec<String>, Vec<u8>, Duration) {
+    let pkt = tds_packet(PacketType::TransactionManager as u8, 0x01, &body);
+    *seq += 1;
+    write_frame(client_io, SmpHeader::data(1, pkt.len(), *seq, 16), &pkt).await;
+    let sent = tokio::time::Instant::now();
+    let payload = message_payload(&message_on(client_io, 1).await);
+    (token_names(&payload), payload, sent.elapsed())
+}
+
+/// Inside transaction `t` with savepoint `sp`, while another session's
+/// output is unsent, each request gets what SQL Server 2025 LocalDB answered
+/// over MARS, including the request's INFO and delay
+/// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2 and 2.2.6.9).
 #[tokio::test]
-async fn commit_or_rollback_while_another_request_has_unsent_output_fails_with_3981() {
+async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
     let delay = Duration::from_millis(300);
-    for (request, delay_key) in [
-        (TM_COMMIT_XACT, TM_COMMIT_DELAY_KEY),
-        (TM_ROLLBACK_XACT, TM_ROLLBACK_DELAY_KEY),
+    let named = |name: &str| [tm_name(name), vec![0]].concat();
+    for (case, request, payload, outcome, delay_key) in [
+        (
+            "COMMIT",
+            TM_COMMIT_XACT,
+            named(""),
+            "ERROR 3981",
+            Some(TM_COMMIT_DELAY_KEY),
+        ),
+        ("SAVE sp2", TM_SAVE_XACT, tm_name("sp2"), "ERROR 3981", None),
+        (
+            "ROLLBACK sp",
+            TM_ROLLBACK_XACT,
+            named("sp"),
+            "ERROR 3981",
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK",
+            TM_ROLLBACK_XACT,
+            named(""),
+            "ENVCHANGE 10",
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK t",
+            TM_ROLLBACK_XACT,
+            named("t"),
+            "ENVCHANGE 10",
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK zz",
+            TM_ROLLBACK_XACT,
+            named("zz"),
+            "ERROR 6401",
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
     ] {
-        for (info, delayed) in [(None, false), (Some("x".repeat(3000)), false), (None, true)] {
+        let mut variants = vec![(None, None), (Some("x".repeat(3000)), None)];
+        if delay_key.is_some() {
+            variants.push((None, delay_key));
+        }
+        for (info, delayed) in variants {
             let registry = Arc::new(Mutex::new(QueryRegistry::new()));
             let rows: Vec<Row> = (0..10_000)
                 .map(|i| Row::new(vec![ColumnValue::Int(i)]))
@@ -852,48 +923,58 @@ async fn commit_or_rollback_while_another_request_has_unsent_output_fails_with_3
                 if let Some(info) = &info {
                     registry.register(TM_INFO_KEY, tm_info(info.clone()));
                 }
-                if delayed {
+                if let Some(key) = delayed {
                     registry.register(
-                        delay_key,
+                        key,
                         QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
                     );
                 }
             }
             let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
             write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-            write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+            write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+            let mut seq = 0;
+            let begin = tm_request(TM_BEGIN_XACT, 0, &[0, 2, b't', 0]);
+            let (begun, _, _) = tm_ask(&mut client_io, &mut seq, begin).await;
+            assert_eq!(begun[begun.len() - 2..], ["ENVCHANGE 8", "DONE"], "{case}");
+            let save = tm_request(TM_SAVE_XACT, 0x55, &tm_name("sp"));
+            let (saved, _, _) = tm_ask(&mut client_io, &mut seq, save).await;
+            assert_eq!(saved[saved.len() - 1..], ["DONE"], "{case}");
+            assert_eq!(saved.len(), 1 + usize::from(info.is_some()), "{case}");
             // SID 0's result outgrows the client's window of four frames and stalls.
             let big = build_sql_batch_packet("SELECT BIG");
             write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
 
-            let end = tds_packet(
-                PacketType::TransactionManager as u8,
-                0x01,
-                &tm_body(request, 0x55),
-            );
-            let sent = tokio::time::Instant::now();
-            write_frame(&mut client_io, SmpHeader::data(1, end.len(), 1, 4), &end).await;
-
-            let answer = message_on(&mut client_io, 1).await;
-            let waited = sent.elapsed();
-            let mut expected = vec!["ERROR 3981", "DONE"];
+            let (names, payload, waited) = tm_ask(
+                &mut client_io,
+                &mut seq,
+                tm_request(request, 0x55, &payload),
+            )
+            .await;
+            let mut expected = vec![outcome, "DONE"];
             if info.is_some() {
                 expected.insert(0, "INFO 50010");
             }
-            let payload = message_payload(&answer);
-            assert_eq!(token_names(&payload), expected, "request {request}");
-            assert_tm_refusal_class(&payload);
-            assert!(!delayed || waited >= delay, "answered after {waited:?}");
+            assert_eq!(names, expected, "{case}");
+            if outcome.starts_with("ERROR") {
+                assert_tm_refusal_class(&payload);
+            }
+            assert!(
+                delayed.is_none() || waited >= delay,
+                "{case}: answered after {waited:?}"
+            );
 
             drop(client_io);
             let (result, details) = server_task.await.unwrap();
             result.unwrap();
-            assert_eq!(details.tm_requests_beside_pending, [request]);
-            assert!(details.protocol_violations.is_empty(), "{details:?}");
+            assert_eq!(details.tm_requests_beside_pending, [request], "{case}");
+            assert!(
+                details.protocol_violations.is_empty(),
+                "{case}: {details:?}"
+            );
         }
     }
 }
-
 /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
 /// 3988 while another request has unsent output. One inside a transaction
 /// was not measured, so it is answered as usual. Either way
@@ -5976,10 +6057,11 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             &[7, 0, 0, 0x01],
             vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
         ),
+        // A name that is neither a savepoint nor the transaction's (MS-TDS 2.2.6.9).
         (
             "TM_ROLLBACK_XACT with name + fBeginXact=0",
             &[8, 0, 2, b'a', 0, 0x00],
-            vec!["ENVCHANGE 10", "DONE"],
+            vec!["ERROR 6401", "DONE"],
         ),
         (
             "TM_ROLLBACK_XACT with fBeginXact=1 and omitted optional BEGIN pair (MS-TDS 2.2.6.9)",

@@ -183,7 +183,8 @@ pub struct SmpMockConfig {
     /// Holds the payload-free end-of-message packet of
     /// `empty_eom_after_response` this long after its response, as a server that
     /// still owes a response's last packet; its request counts as pending
-    /// meanwhile, so a COMMIT or ROLLBACK from another session fails with 3981.
+    /// meanwhile, so another session's COMMIT, SAVE or rollback to a savepoint
+    /// fails with 3981.
     pub empty_eom_delay: Option<std::time::Duration>,
 }
 

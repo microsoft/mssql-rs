@@ -14,7 +14,9 @@ use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use crate::prepared::PreparedPlans;
-use crate::protocol::{PACKET_HEADER_SIZE, PacketType, ProtocolError, debug_assert_packets_fit};
+use crate::protocol::{
+    PACKET_HEADER_SIZE, PacketType, ProtocolError, TransactionNames, debug_assert_packets_fit,
+};
 use crate::query_response::QueryRegistry;
 
 use super::codec::{
@@ -452,6 +454,7 @@ where
         // or for a closed lower one, and closes the connection on any SID above it.
         let mut next_new_sid: u32 = 0;
         let mut prepared = PreparedPlans::default();
+        let mut transaction_names = TransactionNames::default();
 
         'conn: loop {
             if closing {
@@ -629,6 +632,7 @@ where
                             tx_headers,
                             tm_requests,
                             &mut prepared,
+                            &mut transaction_names,
                             pending_elsewhere,
                             outbound_pending,
                         )
@@ -686,6 +690,7 @@ where
                         tx_headers,
                         tm_requests,
                         &mut prepared,
+                        &mut transaction_names,
                         pending_elsewhere,
                         false,
                     )

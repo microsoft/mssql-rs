@@ -620,6 +620,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   separately, including output flags and names and a sibling using the same slot for user data.
   Does a wire-width check actually enforce numeric range? Compare a small value at every
   padded width with both signs at and just beyond the precision limit, directly and nested.
+  Does a doc or comment say the mock answers one request "like" another, or extend a measured
+  outcome by analogy? Ask for a server measurement of each sibling request type and argument
+  form, or for the unmeasured ones to be listed as not modelled.
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.

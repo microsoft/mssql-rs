@@ -7,7 +7,7 @@ use crate::prepared::{PreparedPlans, RpcProcCall};
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
     FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
-    answer_transaction_manager_request, build_attention_ack_packet,
+    TransactionNames, answer_transaction_manager_request, build_attention_ack_packet,
     build_attention_ack_packet_from, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
     build_login_ack_with_version, build_prelogin_response, build_prelogin_response_full,
@@ -150,6 +150,8 @@ pub struct ConnectionProcessor {
     transaction_manager_requests: Vec<(u16, Option<u8>)>,
     /// Statements `sp_prepexec` prepared on this connection.
     prepared: PreparedPlans,
+    /// The transaction and savepoint names TM requests set on this connection.
+    transaction_names: TransactionNames,
     login_details: LoginDetails,
     /// SMP / MARS configuration for this connection.
     smp_config: SmpMockConfig,
@@ -219,6 +221,7 @@ impl ConnectionProcessor {
             transaction_descriptor_headers: Vec::new(),
             transaction_manager_requests: Vec::new(),
             prepared: PreparedPlans::default(),
+            transaction_names: TransactionNames::default(),
             login_details: LoginDetails::default(),
             smp_config,
             smp_details: SmpConnectionDetails {
@@ -894,11 +897,14 @@ impl ConnectionProcessor {
                         .push((request_type, flags));
                     self.record_to_store().await;
 
+                    let how = self
+                        .transaction_names
+                        .decide(request_type, packet_body, false);
                     let answer = answer_transaction_manager_request(
                         &*self.query_registry.lock().await,
                         request_type,
                         flags,
-                        None,
+                        &how,
                     );
                     match self
                         .wait_out_delay_or_attention(socket, answer.delay, 1, false)
@@ -2439,6 +2445,60 @@ mod tests {
             .expect("mock server should bind to an ephemeral localhost port");
         let addr = server.local_addr();
         assert!(addr.port() > 0);
+    }
+
+    /// Without MARS too, a rollback resolves savepoint names as SQL Server 2025
+    /// LocalDB answered (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.6.9).
+    #[tokio::test]
+    async fn rollback_to_a_savepoint_keeps_the_transaction_without_mars() {
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::protocol::{TM_BEGIN_XACT, TM_ROLLBACK_XACT, TM_SAVE_XACT};
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        let name = |text: &str, flags: &[u8]| {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            [&[bytes.len() as u8][..], &bytes, flags].concat()
+        };
+        for (step, request_type, payload, expected) in [
+            (
+                "BEGIN",
+                TM_BEGIN_XACT,
+                vec![0, 0],
+                &["ENVCHANGE 8", "DONE"][..],
+            ),
+            ("SAVE sp", TM_SAVE_XACT, name("sp", &[]), &["DONE"]),
+            ("ROLLBACK sp", TM_ROLLBACK_XACT, name("sp", &[0]), &["DONE"]),
+            (
+                "ROLLBACK zz",
+                TM_ROLLBACK_XACT,
+                name("zz", &[0]),
+                &["ERROR 6401", "DONE"],
+            ),
+            (
+                "ROLLBACK",
+                TM_ROLLBACK_XACT,
+                name("", &[0]),
+                &["ENVCHANGE 10", "DONE"],
+            ),
+        ] {
+            let mut body = 4u32.to_le_bytes().to_vec();
+            body.extend_from_slice(&request_type.to_le_bytes());
+            body.extend_from_slice(&payload);
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::TransactionManager,
+                0x01,
+                &body,
+            ));
+            let reply = processor
+                .process_packet(&mut tokio::io::empty())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(token_names(&message_payload(&reply)), expected, "{step}");
+        }
     }
 
     fn packet(packet_type: PacketType, status: u8, body: &[u8]) -> Vec<u8> {

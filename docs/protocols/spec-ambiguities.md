@@ -26,12 +26,13 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. With pending work on another session it refuses `TM_COMMIT` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`); it models unmeasured `TM_ROLLBACK` like `TM_COMMIT`. |
+| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside pending work on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
+| `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest savepoint of a name matches in any case and wins over the exact transaction name; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -62,35 +63,54 @@ Mirror each entry's one-line resolution into the index table above.
 number of requests currently active on the connection, and says "The TransactionDescriptor MUST be
 0, and OutstandingRequestCount MUST be 1 if the connection is operating in AutoCommit mode." It does
 not say how the two combine under MARS, where several autocommit requests can be active at once, nor
-whether rejecting `TM_COMMIT`/`TM_ROLLBACK` while another MARS session still has a pending result
-leaves the transaction active or ends it.
+which transaction manager requests (`2.2.6.9`) the server refuses while another MARS session still
+has a pending result, or whether a refusal leaves the transaction active.
 
 **What really happens.** `Microsoft.Data.SqlClient` 8.0.0 writes its count of open results: under
 MARS, a second concurrent autocommit reader carries `2`, and a batch sent once both readers are
-closed carries `1` again. On live SQL Server 2025 (`17.0.4025.3`), `TM_COMMIT` while a sibling MARS
-session still has a pending multi-packet result fails with SQL Server error `3981` (`class 16`),
-ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a transaction-end `ENVCHANGE`; an
-outer `TM_BEGIN` in the same situation fails with error `3988` (`class 16`) and begins nothing.
+closed carries `1` again.
+
+On SQL Server 2025 LocalDB (`17.0.4025.3`, collation `SQL_Latin1_General_CP1_CI_AS`),
+`System.Data.SqlClient` 4.0.0.0 from Windows PowerShell 5.1 connected with
+`Data Source=(localdb)\MSSQLLocalDB;Integrated Security=true;Database=tempdb;MultipleActiveResultSets=true;Packet Size=4096`.
+Each case used a fresh connection. `BeginTransaction("t")` (or no name) began a transaction, and
+`Save` or a `SAVE TRAN` batch set savepoints. A reader inside the transaction ran
+`SELECT TOP (200000) a.object_id, a.name FROM sys.all_objects a CROSS JOIN sys.all_objects b`
+and read one row (or none). Then, on the same connection:
+
+- `Commit()`, `Save("sp2")` and `Rollback("sp")` to a savepoint failed with error `3981`
+  (`class 16`) and ended the transaction: `@@TRANCOUNT` was 0 and SqlClient treated it as ended.
+  The savepoint failed the same way when set by a `SAVE TRAN` batch, reused, named in another
+  case, or named like the transaction.
+- `Rollback()` and `Rollback("t")` succeeded.
+- `Rollback("zz")`, and `Rollback("T")` for transaction `t`, failed with `6401` (`class 16`)
+  and the transaction continued (`@@TRANCOUNT` 1).
+- An outer `BeginTransaction()` failed with `3988` (`class 16`) and began nothing.
+
+In every case the reader then returned all its remaining rows. SqlClient reports error numbers and
+outcomes, not tokens, so the tokens SQL Server sent with `3981` were not captured.
 
 **Resolution (what we do).** `mssql-mock-tds` records each request's `(TransactionDescriptor,
 OutstandingRequestCount)` in `transaction_descriptor_headers` and checks that the header is present,
 once, and 18 bytes long (`2.2.5.3`, `2.2.5.3.2`), without checking its values so a count above `1`
 in autocommit is tolerated (callers that expect particular values assert them directly). Over SMP,
-`mssql-mock-tds` refuses `TM_COMMIT`/`TM_ROLLBACK` with error `3981` and outer `TM_BEGIN` with
-error `3988` whenever another session still has a pending request or unsent output (including a held
-empty EOM configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`).
-The mock applies the `TM_COMMIT` rule to `TM_ROLLBACK` by analogy; no live `TM_ROLLBACK`
-measurement is recorded. For `3981` it sends `ERROR` and `DONE` without the transaction-end
-`ENVCHANGE` observed on SQL Server for `TM_COMMIT`.
+whenever another session still has a pending request or unsent output (including a held empty EOM
+configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`), the mock answers
+`TM_COMMIT`, `TM_SAVE` and `TM_ROLLBACK` to a savepoint with `ERROR` `3981` and `DONE` and forgets
+the transaction's names, refuses an outer `TM_BEGIN` with `3988`, and answers a full `TM_ROLLBACK`
+and an unmatched name as without pending work (`2.2.6.9` below). It sends no transaction-end
+`ENVCHANGE` with `3981`. A full `TM_ROLLBACK` with `fBeginXact` and a `TM_BEGIN` inside a
+transaction were not measured beside pending work and are answered as usual.
 
 **Authoritative source.** `Microsoft.Data.SqlClient` 8.0.0 (`TdsParser.cs` `WriteMarsHeaderData`,
-which writes `IncrementAndObtainOpenResultCount`), observed against `mssql-mock-tds`; empirical
-measurement on live SQL Server 2025 (`17.0.4025.3`).
+which writes `IncrementAndObtainOpenResultCount`), observed against `mssql-mock-tds`; the
+`System.Data.SqlClient` measurement on SQL Server 2025 LocalDB described above.
 
-**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`check_request_body`);
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`check_request_body`, `TransactionNames::decide`)
++ `transaction_names_resolve_rollbacks_as_sql_server_2025` (its "beside a pending request" rows);
 `mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked` (its "batch,
 OutstandingRequestCount 2" row),
-`commit_or_rollback_while_another_request_has_unsent_output_fails_with_3981`,
+`beside_unsent_output_only_a_full_rollback_ends_the_transaction`,
 `begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`.
 
 ## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4
@@ -262,6 +282,61 @@ OUTPUT, named empty, `@handle` and `@h`.
 `sp_prepare_skips_metadata_for_empty_or_multiple_result_sets`,
 `sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`,
 `prepexec_echoes_output_handle_and_refuses_by_value`.
+
+## MS-TDS 2.2.6.9 — `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.6.9` says "If XACT_NAME is nonempty, this
+request rolls back the named transaction. This implies that if XACT_NAME specifies a savepoint
+name, the rollback only goes back until the specified savepoint", and "If fBeginXact is 1, and the
+ROLLBACK only rolled back to a savepoint, the Begin_Xact operation is ignored and trancount remains
+unchanged." It doesn't say what a rollback to a savepoint returns, how names match (case, a reused
+name, a savepoint named like the transaction), or what a name matching nothing returns.
+
+**What really happens.** On SQL Server 2025 LocalDB (`17.0.4025.3`, collation
+`SQL_Latin1_General_CP1_CI_AS`), a raw TDS 7.4 client sent `TransactionManager` messages over the
+instance's named pipe, with integrated authentication, no encryption and no MARS. Each message
+carried the descriptor from the last `ENVCHANGE` 8 in its 18-byte Transaction Descriptor header
+and UTF-16LE names. Every `DONE` below has `CurCmd` 0xFD.
+
+- `TM_SAVE_XACT` `sp` answered `DONE`. `TM_ROLLBACK_XACT` `sp` answered `DONE` alone, without
+  `ENVCHANGE`, and the transaction continued (`@@TRANCOUNT` 1).
+- A rollback by empty name, or by the transaction's name, answered `ENVCHANGE` 10 and `DONE`.
+- Savepoint names matched in any case (`SAVE sp`, `ROLLBACK SP`). The transaction's name matched
+  exactly: after `BEGIN t`, `ROLLBACK T` failed with `6401`.
+- A reused name rolled back to its latest savepoint, which survived. Savepoints before it survived
+  too (`SAVE sp`, `SAVE b`, `SAVE sp`, `ROLLBACK sp`, `ROLLBACK b`: both `DONE`); later ones were
+  discarded (`SAVE a`, `SAVE b`, `ROLLBACK a`, then `ROLLBACK b` failed with `6401`).
+- A savepoint named like the transaction won: `BEGIN t`, `SAVE t`, `ROLLBACK t` answered `DONE`.
+- A savepoint set by a `SAVE TRAN sp` batch was found.
+- A name matching nothing answered `ERROR` 6401 (`class 16`, "Cannot roll back zz. No transaction
+  or savepoint of that name was found.") and `DONE` with `DONE_ERROR`; the transaction continued.
+- `COMMIT` or a full rollback forgot the savepoints and the transaction's name: with `fBeginXact`,
+  the next transaction took the `BEGIN_XACT_NAME` (none when it was empty), and rolling back to an
+  old savepoint or name failed with `6401`.
+- Contrary to the spec, a rollback to a savepoint with `fBeginXact` answered `ERROR` 3978
+  (`class 16`, "Beginning a new transaction after rollback to save point is not allowed."),
+  `ENVCHANGE` 10 and `DONE` with `DONE_ERROR`, and ended the transaction (`@@TRANCOUNT` 0).
+  `fBeginXact` on an unmatched name still answered `6401`.
+- Outside a transaction, every rollback failed with `3903`, `COMMIT` with `3902` and `TM_SAVE_XACT`
+  with `628`.
+
+**Resolution (what we do).** On both the SMP and non-SMP paths, the mock keeps the names that
+`TM_BEGIN_XACT`, `TM_SAVE_XACT` and `fBeginXact` set on the connection and answers rollbacks as
+measured above. It lowercases savepoint names for the case-insensitive match. It forgets the names
+when a transaction ends, including by `3981` or `3978`. Not modelled: names set by `SAVE TRAN` or
+`BEGIN TRAN` text, which the mock doesn't run, so a rollback to one fails with `6401`; a
+`TM_BEGIN_XACT` inside a transaction, which resets the names; case-sensitive collations;
+`RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Like other
+mock errors, the `DONE` after `6401` and `3978` carries `CurCmd` 0xC1.
+
+**Authoritative source.** The raw TDS 7.4 measurement on SQL Server 2025 LocalDB described above.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`TransactionNames::decide`,
+`answer_transaction_manager_request`) + `transaction_names_resolve_rollbacks_as_sql_server_2025`;
+`mssql-mock-tds/src/server.rs` + `rollback_to_a_savepoint_keeps_the_transaction_without_mars`;
+`mssql-mock-tds/src/smp/tests.rs` + `beside_unsent_output_only_a_full_rollback_ends_the_transaction`,
+`malformed_transaction_manager_payloads_record_violation_and_close` (its "TM_ROLLBACK_XACT with
+name + fBeginXact=0" row).
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

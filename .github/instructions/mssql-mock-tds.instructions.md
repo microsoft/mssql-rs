@@ -34,6 +34,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   procedure sharing the parameter, probed per procedure: a by-value output handle must not run or
   release anything, and error states differ. Validate the full request before reporting a
   procedure error; it must not allocate a handle or count as malformed framing.
+- **Measure each sibling request and argument form; never model one by analogy.** An outcome
+  SQL Server gave one request, such as a refusal beside pending MARS work, says nothing about its
+  siblings, and one request type can split on its arguments: a transaction-manager `ROLLBACK` to a
+  savepoint fails where a full one succeeds, and an unknown name fails with another error. Ask
+  which request types and argument forms a modelled rule covers, and which of them were measured.
+  Enumerate them by type and argument (empty, transaction, savepoint, reused, case-differing and
+  unknown names; each flag value; inside and outside the state that triggers the rule), measure
+  each against SQL Server, pin each with its own test row, and list the unmeasured ones as not
+  modelled. Check the spec's sentence against the server too: it can be wrong
+  ([`spec-ambiguities.md`](../../docs/protocols/spec-ambiguities.md), `MS-TDS 2.2.6.9`).
   When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
   parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
