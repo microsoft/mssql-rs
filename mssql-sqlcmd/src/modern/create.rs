@@ -282,29 +282,29 @@ impl CreateMssql {
         }
 
         let sqlconfig = |command: &str| with_sqlconfig(command, config.path());
+        let connect = connect_command(&sql_endpoint.address, sql_endpoint.port, username);
+        // Only go-sqlcmd has `config`, so those hints say so.
+        let go_sqlcmd = |hint: &str| tr("modern.hint.go_sqlcmd_only", &[("hint", &hint)]);
         let mut examples = vec![
             HintExample::new(
                 tr("modern.hint.run_query", &[]),
-                sqlconfig("sqlcmd query \"SELECT @@version\""),
+                format!("{connect} -Q \"SELECT @@version\""),
             ),
-            HintExample::new(
-                tr("modern.hint.interactive", &[]),
-                sqlconfig("sqlcmd query"),
-            ),
+            HintExample::new(tr("modern.hint.interactive", &[]), connect),
         ];
         if !previous_context.is_empty() {
             examples.push(HintExample::new(
-                tr("modern.hint.change_context", &[]),
+                go_sqlcmd(&tr("modern.hint.change_context", &[])),
                 sqlconfig(&format!("sqlcmd config use-context {previous_context}")),
             ));
         }
         examples.extend([
             HintExample::new(
-                tr("modern.hint.view_config", &[]),
+                go_sqlcmd(&tr("modern.hint.view_config", &[])),
                 sqlconfig("sqlcmd config view"),
             ),
             HintExample::new(
-                tr("modern.hint.connection_strings", &[]),
+                go_sqlcmd(&tr("modern.hint.connection_strings", &[])),
                 sqlconfig("sqlcmd config connection-strings"),
             ),
             HintExample::new(tr("modern.hint.remove", &[]), sqlconfig("sqlcmd delete")),
@@ -580,6 +580,16 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// The command that connects this native sqlcmd to the server, which asks for
+/// the password.
+pub(super) fn connect_command(address: &str, port: u16, username: &str) -> String {
+    format!(
+        "sqlcmd -S {} -U {}",
+        shell_quote(&format!("{address},{port}")),
+        shell_quote(username)
+    )
+}
+
 /// `command` with `--sqlconfig` naming `path`, unless that is where sqlcmd
 /// looks anyway.
 pub(super) fn with_sqlconfig(command: &str, path: &Path) -> String {
@@ -595,7 +605,7 @@ pub(super) fn with_sqlconfig(command: &str, path: &Path) -> String {
 /// `text` as one word of the command line the user will paste it into: left
 /// as it is when nothing in it means anything to the shell, else quoted so the
 /// shell passes it on as written.
-fn shell_quote(text: &str) -> String {
+pub(super) fn shell_quote(text: &str) -> String {
     #[cfg(windows)]
     const SAFE: &str = "_@+=:,./\\~-";
     #[cfg(not(windows))]
@@ -1556,16 +1566,35 @@ mod tests {
         run(&mut harness, &[]).unwrap();
         let printed = harness.printed();
         let path = harness.config.path().display().to_string();
-        for command in [
-            "sqlcmd query \"SELECT @@version\"",
-            "sqlcmd config view",
-            "sqlcmd delete",
-        ] {
+        for command in ["sqlcmd config view", "sqlcmd delete"] {
             assert!(
                 printed.contains(&format!("{command} --sqlconfig {path}\n")),
                 "{command} is not in:\n{printed}"
             );
         }
+    }
+
+    #[test]
+    fn the_next_steps_connect_with_the_native_sqlcmd_and_label_what_only_go_sqlcmd_has() {
+        let mut harness = accepted();
+        run(&mut harness, &[]).unwrap();
+        let printed = harness.printed();
+        let user = harness.os_user.clone();
+        assert!(
+            printed.contains(&format!(
+                "sqlcmd -S 127.0.0.1,1433 -U {user} -Q \"SELECT @@version\"\n"
+            )),
+            "{printed}"
+        );
+        assert!(!printed.contains("sqlcmd query"), "{printed}");
+        assert!(
+            printed.contains("View sqlcmd configuration (go-sqlcmd)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("See connection strings (go-sqlcmd)"),
+            "{printed}"
+        );
     }
 
     #[test]

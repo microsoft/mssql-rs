@@ -7041,6 +7041,56 @@
           "expr": "provider"
         }
       ]
+    },
+    {
+      "id": "modern.hint.go_sqlcmd_only",
+      "message": "{hint} (go-sqlcmd)",
+      "translation": "{hint} (go-sqlcmd)",
+      "placeholders": [
+        {
+          "id": "hint",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "hint"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.waiting_for_sql",
+      "message": "Waiting for SQL Server to accept connections",
+      "translation": "Waiting for SQL Server to accept connections",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.no_login",
+      "message": "the context has no saved SQL login to ask SQL Server with",
+      "translation": "the context has no saved SQL login to ask SQL Server with",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.login_failed",
+      "message": "unable to list the databases as {user}: {error}",
+      "translation": "unable to list the databases as {user}: {error}",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        },
+        {
+          "id": "error",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "error"
+        }
+      ]
     }
   ]
 }

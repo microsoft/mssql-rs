@@ -224,17 +224,36 @@ impl SqlConfig {
             .find(|endpoint| endpoint.name == context.context.endpoint)
     }
 
-    /// Another context that uses the endpoint the context called `name` does.
-    pub fn context_sharing_endpoint(&self, name: &str) -> Option<&str> {
-        let endpoint = &self
+    /// The user of the context called `name`, if it has one.
+    pub fn user_of(&self, name: &str) -> Option<&User> {
+        let user = self
             .contexts
             .iter()
             .find(|context| context.name == name)?
             .context
-            .endpoint;
+            .user
+            .as_deref()?;
+        self.users.iter().find(|candidate| candidate.name == user)
+    }
+
+    /// Another context that uses the endpoint the context called `name` does,
+    /// or another endpoint that runs in the same container.
+    pub fn context_sharing_container(&self, name: &str) -> Option<&str> {
+        let endpoint = self.endpoint_of(name)?;
+        let container = endpoint.container().map(|container| container.id.as_str());
         self.contexts
             .iter()
-            .find(|context| context.name != name && &context.context.endpoint == endpoint)
+            .filter(|context| context.name != name)
+            .find(|context| {
+                context.context.endpoint == endpoint.name
+                    || container.is_some_and(|id| {
+                        self.endpoints
+                            .iter()
+                            .find(|other| other.name == context.context.endpoint)
+                            .and_then(Endpoint::container)
+                            .is_some_and(|other| other.id == id)
+                    })
+            })
             .map(|context| context.name.as_str())
     }
 
@@ -391,6 +410,33 @@ mod tests {
     }
 
     #[test]
+    fn two_endpoints_of_one_container_share_it() {
+        let mut config = SqlConfig::default();
+        config
+            .add_container_context(container_context("one", 1433))
+            .unwrap();
+        config
+            .add_container_context(NewContainerContext {
+                container_id: "def456",
+                ..container_context("two", 1434)
+            })
+            .unwrap();
+        assert_eq!(config.context_sharing_container("one"), None);
+
+        let container = config.endpoints[0].container().unwrap().id.clone();
+        config.endpoints[1]
+            .asset
+            .as_mut()
+            .unwrap()
+            .container
+            .as_mut()
+            .unwrap()
+            .id = container;
+        assert_eq!(config.context_sharing_container("one"), Some("two"));
+        assert_eq!(config.context_sharing_container("two"), Some("one"));
+    }
+
+    #[test]
     fn removing_a_context_keeps_what_another_context_uses() {
         let mut config = SqlConfig::default();
         config
@@ -400,13 +446,13 @@ mod tests {
             context: config.contexts[0].context.clone(),
             name: "alias".into(),
         });
-        assert_eq!(config.context_sharing_endpoint("one"), Some("alias"));
-        assert_eq!(config.context_sharing_endpoint("missing"), None);
+        assert_eq!(config.context_sharing_container("one"), Some("alias"));
+        assert_eq!(config.context_sharing_container("missing"), None);
 
         config.remove_context("one");
         assert_eq!(config.endpoints.len(), 1);
         assert_eq!(config.users.len(), 1);
-        assert_eq!(config.context_sharing_endpoint("alias"), None);
+        assert_eq!(config.context_sharing_container("alias"), None);
         // Another context was current, so the current one does not change.
         config.current_context = "alias".into();
         config

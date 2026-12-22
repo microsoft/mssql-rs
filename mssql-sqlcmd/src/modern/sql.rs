@@ -9,6 +9,7 @@ use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMeth
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::error::Error;
 use tokio::runtime::{Builder, Runtime};
 
@@ -57,6 +58,10 @@ pub trait SqlSession {
     /// Runs `text` as one batch and prints what the server says about it, as
     /// sqlcmd does. The batches the modern commands run return no rows.
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError>;
+
+    /// Runs `text` as one batch and returns the first column of every row it
+    /// returns, as text.
+    fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError>;
 }
 
 pub trait SqlConnector {
@@ -126,11 +131,38 @@ impl SqlSession for TdsSession {
             .block_on(Box::pin(run_batch(&mut self.client, text, out)))
             .map_err(SqlError::from)
     }
+
+    fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError> {
+        self.runtime
+            .block_on(Box::pin(read_first_column(&mut self.client, text)))
+            .map_err(SqlError::from)
+    }
 }
 
 impl Drop for TdsSession {
     fn drop(&mut self) {
         let _ = self.runtime.block_on(self.client.close_connection());
+    }
+}
+
+/// Runs the batch to its end and collects the first column of its rows.
+async fn read_first_column(client: &mut TdsClient, text: &str) -> Result<Vec<String>, Error> {
+    let mut values = Vec::new();
+    let mut result = client.execute(text.to_string(), ()).await?;
+    loop {
+        if matches!(result, StatementResult::Rows) {
+            while let Some(row) = client.next_row().await? {
+                match row.first() {
+                    Some(ColumnValues::String(text)) => values.push(text.to_utf8_string()),
+                    Some(other) => values.push(format!("{other:?}")),
+                    None => {}
+                }
+            }
+        }
+        if matches!(result, StatementResult::End) {
+            return Ok(values);
+        }
+        result = client.advance().await?;
     }
 }
 
@@ -190,6 +222,16 @@ mod tests {
                             .with_info_tokens(vec![InfoMessage::new(0, 0, message)]),
                         );
                     }
+                    registry.register(
+                        "SELECT name FROM databases".to_string(),
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("name", SqlDataType::NVarChar)],
+                            vec![
+                                Row::new(vec![ColumnValue::NVarChar("Sales".into())]),
+                                Row::new(vec![ColumnValue::NVarChar("Ünïcode".into())]),
+                            ],
+                        ),
+                    );
                     drop(registry);
                     address.send(server.local_addr().port()).unwrap();
                     let _ = server.run_with_shutdown(stopped).await;
@@ -233,6 +275,16 @@ mod tests {
         session.query("PRINT 'restored'", &mut out).unwrap();
         // Each batch ran, in order, and the same session took the next.
         assert_eq!(printed.text(), "second\nrestored\n");
+    }
+
+    #[test]
+    fn the_first_column_of_every_row_comes_back_as_text() {
+        let server = MockServer::start();
+        let mut session = TdsConnector.connect(&login(server.port)).unwrap();
+        assert_eq!(
+            session.first_column("SELECT name FROM databases").unwrap(),
+            ["Sales", "Ünïcode"]
+        );
     }
 
     #[test]

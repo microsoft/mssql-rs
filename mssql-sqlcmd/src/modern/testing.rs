@@ -248,18 +248,27 @@ pub(crate) struct FakeSql {
     pub logins: RefCell<Vec<SqlLogin>>,
     pub queries: Rc<RefCell<Vec<String>>>,
     pub fail_on: RefCell<Option<&'static str>>,
+    /// What a batch that returns rows answers with.
+    pub rows: Rc<RefCell<Vec<String>>>,
+    /// Makes the next connections fail, one error each.
+    pub connect_errors: RefCell<Vec<SqlError>>,
 }
 
 struct FakeSession {
     queries: Rc<RefCell<Vec<String>>>,
+    rows: Rc<RefCell<Vec<String>>>,
     fail_on: Option<&'static str>,
 }
 
 impl SqlConnector for FakeSql {
     fn connect(&self, login: &SqlLogin) -> Result<Box<dyn SqlSession>, SqlError> {
         self.logins.borrow_mut().push(login.clone());
+        if let Some(error) = self.connect_errors.borrow_mut().pop() {
+            return Err(error);
+        }
         Ok(Box::new(FakeSession {
             queries: Rc::clone(&self.queries),
+            rows: Rc::clone(&self.rows),
             fail_on: *self.fail_on.borrow(),
         }))
     }
@@ -273,6 +282,14 @@ impl SqlSession for FakeSession {
         }
         out.line("(server message)");
         Ok(())
+    }
+
+    fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError> {
+        self.queries.borrow_mut().push(text.to_string());
+        if self.fail_on.is_some_and(|needle| text.contains(needle)) {
+            return Err(SqlError::Runtime(io::Error::other("the server said no")));
+        }
+        Ok(self.rows.borrow().clone())
     }
 }
 

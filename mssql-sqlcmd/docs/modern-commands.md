@@ -70,9 +70,15 @@ commands against fakes.
   that replaces the old one, and changes are made under a lock on the file, so
   commands run at the same time do not lose each other's contexts.
 - **`delete`** keeps the endpoint and user another context uses, and leaves the
-  container alone while another context uses its endpoint. A search for user
-  databases that fails or does not list SQL Server's own databases stops the
-  deletion until `--force`.
+  container alone while another context uses its endpoint or the same
+  container. It asks SQL Server, with the context's saved login, for databases
+  other than its own, whatever their files are called, and then searches for
+  `.mdf` files. It waits for a SQL Server that is still starting, and stops
+  until `--force` when it cannot ask or the search fails or does not list SQL
+  Server's own databases. go-sqlcmd only searches.
+- **Next steps** printed by `create` connect with this sqlcmd
+  (`sqlcmd -S 127.0.0.1,<port> -U <user>`), and say which hints are
+  go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
 - **A restored backup** gets its files under `/var/opt/mssql/data`, named after
   the database and the file id, whatever paths the backup came with.
 - **A download that fails inside the container** (`wget`) is reported as such,
