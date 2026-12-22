@@ -128,7 +128,8 @@ configured runtime is down, `create` says so and names the others that are
 running; if a name matches nothing running, it lists what is running. `create`
 prints which runtime it uses, and the others it found.
 
-The API version used is the newest both sides know, between 1.41 and 1.45. A
+The API version used is the newest both sides know, between 1.40 (Docker 19.03,
+Podman 3.4) and 1.45. A
 Docker rejects a version newer than its own; Podman answers any. An engine
 outside that range is refused with both versions in the message.
 

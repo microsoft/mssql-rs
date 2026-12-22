@@ -33,9 +33,11 @@ impl fmt::Display for ApiVersion {
     }
 }
 
-/// The oldest version the client can work with: 1.41 is the first whose
-/// container creation takes the image's platform.
-pub const OLDEST: ApiVersion = ApiVersion::new(1, 41);
+/// The oldest version the client can work with, which is what Docker 19.03 and
+/// Podman 3.4 (Ubuntu 22.04's) speak. Container creation takes the image's
+/// platform from 1.41; older engines ignore it, and the platform is already
+/// given when the image is pulled.
+pub const OLDEST: ApiVersion = ApiVersion::new(1, 40);
 
 /// The newest version the client knows, which is the one go-sqlcmd uses.
 pub const NEWEST: ApiVersion = ApiVersion::new(1, 45);
@@ -93,14 +95,15 @@ mod tests {
         // Docker 29 speaks up to 1.57, Podman 5.8 up to 1.44.
         assert_eq!(negotiate(v(1, 57), v(1, 40)), Ok(NEWEST));
         assert_eq!(negotiate(v(1, 44), v(1, 24)), Ok(v(1, 44)));
-        assert_eq!(negotiate(v(1, 41), v(1, 24)), Ok(v(1, 41)));
+        // Ubuntu 22.04's Podman 3.4 speaks 1.40.
+        assert_eq!(negotiate(v(1, 40), v(1, 24)), Ok(v(1, 40)));
     }
 
     #[test]
     fn an_engine_that_is_too_old_or_too_new_is_refused() {
         assert_eq!(
-            negotiate(v(1, 40), v(1, 12)),
-            Err(Incompatible::EngineTooOld(v(1, 40)))
+            negotiate(v(1, 39), v(1, 12)),
+            Err(Incompatible::EngineTooOld(v(1, 39)))
         );
         assert_eq!(
             negotiate(v(1, 80), v(1, 50)),
