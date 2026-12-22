@@ -37,9 +37,9 @@ const SP_CURSOROPTION: u16 = 8;
 /// `sp_cursorclose`'s `ProcID`.
 const SP_CURSORCLOSE: u16 = 9;
 /// `sp_executesql`'s `ProcID` (MS-TDS 2.2.6.6).
-pub const SP_EXECUTESQL: u16 = 10;
+const SP_EXECUTESQL: u16 = 10;
 /// `sp_prepare`'s `ProcID` (MS-TDS 2.2.6.6).
-pub const SP_PREPARE: u16 = 11;
+const SP_PREPARE: u16 = 11;
 /// `sp_execute`'s `ProcID` (MS-TDS 2.2.6.6).
 pub const SP_EXECUTE: u16 = 12;
 /// `sp_prepexec`'s `ProcID`.

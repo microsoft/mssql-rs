@@ -11,4 +11,4 @@ Protocol references: [`docs/protocols/README.md`](./protocols/README.md), [`docs
 
 | Layer | Purpose | Runner / Command |
 | --- | --- | --- |
-| Mock server protocol, fault-injection & reference-client tests | Server-side `[MC-SMP]` framing, multi-SID interleaving, flow-control stalls, split/empty/held-EOM output, prepared-handle RPC dispatch, raw-peer receive-rule matrix (`tests/raw_peer.rs`), and independent `Microsoft.Data.SqlClient` plaintext/TLS interoperability (`tests/sqlclient_reference.rs`) | `cargo nextest run --frozen -p mssql-mock-tds`, `cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only` (requires .NET 10 SDK + test certificates for TLS), and `cargo nextest run --frozen -p mssql-tds --test test_mock_server` |
+| Mock server protocol & fault-injection tests | Server-side `[MC-SMP]` framing, multi-SID interleaving, flow-control stalls, split/empty/held-EOM output, prepared-handle RPC dispatch, and the raw-peer receive-rule matrix and TDS 7.4 wrapped-TLS MARS login (`tests/raw_peer.rs`) | `cargo nextest run --frozen -p mssql-mock-tds` and `cargo nextest run --frozen -p mssql-tds --test test_mock_server` |

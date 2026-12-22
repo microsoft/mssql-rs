@@ -85,10 +85,7 @@ measurement on live SQL Server 2025 (`17.0.4025.3`).
 `mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked` (its "batch,
 OutstandingRequestCount 2" row),
 `commit_while_another_request_has_unsent_output_fails_with_3981`,
-`begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`;
-`mssql-mock-tds/tests/sqlclient_reference.rs` +
-`sqlclient_reads_plain_typed_error_and_mars_responses`, whose MARS connection carries `(0, 2)` and
-records no violation.
+`begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`.
 
 ## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4
 
@@ -133,9 +130,7 @@ uses a length-prefixed type and can carry `NULL`.
 `Microsoft.Data.SqlClient` 8.0.0 against `mssql-mock-tds`.
 
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
-`string_column_metadata_carries_the_sql_latin1_collation`;
-`mssql-mock-tds/tests/sqlclient_reference.rs` +
-`sqlclient_reads_plain_typed_error_and_mars_responses`.
+`string_column_metadata_carries_the_sql_latin1_collation`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

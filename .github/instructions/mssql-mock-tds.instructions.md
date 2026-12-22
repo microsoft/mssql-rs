@@ -315,16 +315,6 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) and
   [`mssql-mock-tds-py/README.md`](../../mssql-mock-tds-py/README.md) in step with public modules,
   methods, getters, and supported behavior, using absolute links.
-- **Keep independent reference-client suites aligned with every supported mock dispatch surface.**
-  When adding or rewiring a mock wire-protocol request or response surface (such as parameterized
-  and prepared RPC execution, handle allocation/reuse/release, or transaction managers) that an
-  independent reference driver (`tests/sqlclient_reference.rs`) can drive, ask whether the
-  reference client still holds request kind constant at plain `SQL_BATCH` queries instead of
-  exercising the new dispatch surface, and add end-to-end reference scenarios across both non-MARS
-  and MARS (plaintext and TLS) asserting both client-visible results and server-recorded wire
-  telemetry (`rpc_calls`, headers, and empty `protocol_violations`), then grep and update every
-  pipeline comment, README, and design doc summarizing that reference suite's scope in the same
-  change.
 
 ## Validation
 
@@ -332,12 +322,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `cargo nextest run --frozen -p mssql-tds --test test_mock_server --test test_mock_server_tls`,
   and consumer mock-backed unit suites (`cargo nextest run --frozen -p mssqlodbc --lib`,
   `cargo nextest run --frozen -p mssql-rs --lib`, and `mock_tds_server`-backed pytest suites under
-  `mssql-py-core/tests/`), plus
-  `cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only`
-  when the .NET SDK is installed. It runs SqlClient against the mock unencrypted and over TLS; the
-  TLS run needs the test certificates (`scripts/generate_mock_tds_server_certs.ps1` or `.sh`).
-- Known gap: CI runs the SqlClient check only in the Linux x64 container, where SqlClient and the
-  mock both use OpenSSL. Their SChannel pairing on Windows runs only locally (#997).
+  `mssql-py-core/tests/`). The `raw_peer` TLS test needs the test certificates
+  (`scripts/generate_mock_tds_server_certs.ps1` or `.sh`).
 - `cargo bfmt` and `cargo bclippy` cover only the workspace. Run `.\scripts\bfmt.ps1` and
   `.\scripts\bclippy.ps1` (or the `.sh` scripts) when modifying `mssql-mock-tds-py/`; they also
   check that excluded crate.

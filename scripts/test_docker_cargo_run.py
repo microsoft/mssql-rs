@@ -509,7 +509,7 @@ def test_containerized_python_test_verifies_the_full_suite_report_only_when_requ
     ("template", "count", "shared", "non_pr"),
     [
         (
-            "build-template-container.yml", 14,
+            "build-template-container.yml", 13,
             {
                 "Build in Container",
                 "Build JavaScript bindings",

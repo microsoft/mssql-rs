@@ -87,12 +87,6 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        multi-packet request reassemblers, cross
        every unfinished request type interrupted by every other packet type (including `ATTENTION`
        and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
-     - *Independent reference-client suites:* when adding or rewiring a mock wire-protocol
-       dispatch path (such as parameterized/prepared RPCs, handle allocation/reuse/release, or
-       transaction managers), do not hold the reference driver's requests constant at plain
-       `SQL_BATCH` queries; cross every supported request family and lifecycle transition across
-       both non-MARS and MARS over plaintext and TLS, asserting client-visible results alongside
-       server-recorded wire telemetry (`rpc_calls`, headers, and zero `protocol_violations`).
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against

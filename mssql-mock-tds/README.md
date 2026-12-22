@@ -330,23 +330,9 @@ cargo nextest run --frozen -p mssql-tds --test test_mock_server
 
 The mock crate includes fixed-byte TDS cases and a raw SMP peer independent of
 the mock's SMP encoder/decoder; no platform-specific database driver is needed.
-TLS tests in this integration target and `test_mock_server_tls` require
+The raw peer's TDS 7.4 TLS + MARS login test and `test_mock_server_tls` require
 [test certificates](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/tests/test_certificates/README.md).
 No live SQL Server is needed for the mock-server tests.
-
-`tests/sqlclient_reference.rs` also runs an independent client,
-[Microsoft.Data.SqlClient](https://www.nuget.org/packages/Microsoft.Data.SqlClient),
-through plain, typed, error, parameterized/prepared RPC (`sp_executesql`,
-`sp_prepexec`, `sp_prepare`, `sp_execute`, `sp_unprepare`), and MARS scenarios,
-once unencrypted and once over TLS. It forces SqlClient's managed networking, so
-every OS runs the same client code. The tests need the
-[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and NuGet
-access, and the TLS run also needs the test certificates, so they are ignored
-by default; CI runs them on Linux x64 pull requests:
-
-```sh
-cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only
-```
 
 | Module | Responsibility |
 |---|---|
