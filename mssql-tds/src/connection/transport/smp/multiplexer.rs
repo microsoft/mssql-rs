@@ -108,6 +108,7 @@ impl SmpMultiplexer {
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
+        require_drained: bool,
     ) -> InlineWrite {
         write_inline(
             &self.io,
@@ -117,6 +118,7 @@ impl SmpMultiplexer {
             payload,
             deadline,
             cancel,
+            require_drained,
         )
     }
 
@@ -497,13 +499,61 @@ impl SmpSession {
     /// the driver task would only add a thread wake per `ACK`. A wait that ends
     /// without suspending, on an `ACK` already read, or one for the local quota,
     /// does not count, so every frame written this way follows a yield.
-    pub(crate) async fn send_data_with_hook(
+    pub(crate) fn send_data_with_hook(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         await_write: bool,
         inline: bool,
+        on_enqueued: impl FnMut(),
+    ) -> impl Future<Output = TdsResult<bool>> {
+        self.send_data_gated(
+            payload,
+            deadline,
+            cancel,
+            await_write,
+            inline,
+            false,
+            on_enqueued,
+        )
+    }
+
+    /// As [`Self::send_data_with_hook`], for a frame that must not reach the
+    /// wire while received payload bytes are queued on the session, such as the
+    /// first packet of a request, which would take them for its response. They
+    /// may arrive while it waits for credit, after its caller last checked, so
+    /// both commit paths check again under the session's lock and fail with
+    /// `Error::ProtocolError` before reserving credit.
+    pub(crate) fn send_drained_data_with_hook(
+        &self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
+        await_write: bool,
+        inline: bool,
+        on_enqueued: impl FnMut(),
+    ) -> impl Future<Output = TdsResult<bool>> {
+        self.send_data_gated(
+            payload,
+            deadline,
+            cancel,
+            await_write,
+            inline,
+            true,
+            on_enqueued,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_data_gated(
+        &self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
+        await_write: bool,
+        inline: bool,
+        require_drained: bool,
         mut on_enqueued: impl FnMut(),
     ) -> TdsResult<bool> {
         // Whether the last wait suspended for the peer's credit, and whether any did.
@@ -528,7 +578,7 @@ impl SmpSession {
             if inline || promote {
                 match self
                     .mux
-                    .write_inline(&self.entry, payload, deadline, cancel)
+                    .write_inline(&self.entry, payload, deadline, cancel, require_drained)
                 {
                     InlineWrite::Written => {
                         #[cfg(test)]
@@ -556,9 +606,14 @@ impl SmpSession {
             }
 
             // Credit is usually available, so try before registering for a wakeup.
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, deadline, cancel, await_write, &mut on_enqueued)?
-            {
+            if let Enqueued::Committed(done_rx) = self.try_enqueue_data(
+                payload,
+                deadline,
+                cancel,
+                await_write,
+                require_drained,
+                &mut on_enqueued,
+            )? {
                 break done_rx;
             }
             let notified = self.entry.send_window_notify.notified();
@@ -570,6 +625,7 @@ impl SmpSession {
                 deadline,
                 cancel,
                 await_write,
+                require_drained,
                 &mut on_enqueued,
             )? {
                 Enqueued::Committed(done_rx) => break done_rx,
@@ -672,6 +728,7 @@ impl SmpSession {
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         await_write: bool,
+        require_drained: bool,
         on_enqueued: &mut impl FnMut(),
     ) -> TdsResult<Enqueued> {
         let mut core = self
@@ -695,6 +752,12 @@ impl SmpSession {
         if core.is_closing() || core.state() != SmpSessionState::Established {
             return Err(Error::ConnectionClosed(format!(
                 "SMP session {} is closing or closed",
+                self.entry.sid
+            )));
+        }
+        if require_drained && core.has_queued_recv_bytes() {
+            return Err(Error::ProtocolError(format!(
+                "SMP session {} received payload bytes before its next request was sent",
                 self.entry.sid
             )));
         }

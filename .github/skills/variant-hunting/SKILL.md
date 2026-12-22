@@ -114,8 +114,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Every emitting site:** each place that writes to the wire or the peer, timers and
      background tasks included, in every state (open, closing, after its own close, after an
      error).
-   - **Interleaving / concurrency:** a sibling request, cancellation or reconnect landing between
-     a check and the action that relies on it, and a hook installed after the event it observes
+   - **Interleaving / concurrency:** a sibling request, cancellation, reconnect or peer data landing
+     between a check and the action that relies on it (an await between them, such as a credit
+     wait, reopens the window), and a hook installed after the event it observes
      may already have fired. Another test on the same server counts too: nextest runs tests in
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`

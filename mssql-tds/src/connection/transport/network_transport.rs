@@ -1316,8 +1316,8 @@ enum AttentionSender {
     Smp(Arc<SmpSession>),
 }
 
-/// Heap-boxed SMP per-session transport state so `TransportIo` stays the same
-/// size as `SharedStream` and adds zero size overhead to non-MARS connections.
+/// Heap-boxed SMP per-session transport state, so `TransportIo` stays two words
+/// (one more than a bare `SharedStream`) instead of growing by this struct.
 struct SmpTransportIo {
     session: Arc<SmpSession>,
     /// Unread tail of an SMP `DATA` payload that did not fit in the
@@ -1926,56 +1926,72 @@ impl NetworkWriter for NetworkTransport {
                     None
                 };
                 let session: &SmpSession = session;
+                // A new request's first packet: response data queued meanwhile
+                // would be read as its response (see `frame_previous_response`).
+                let message_start =
+                    !self.smp_mid_message && packet_type != PacketType::Attention as u8;
                 let reset_dispatched = &mut self.reset_dispatched;
                 let committed = &mut self.smp_send_committed;
                 let mid_message = &mut self.smp_mid_message;
                 let response_owed = &mut self.smp_response_owed;
                 let request = &mut self.smp_request;
-                let res = session
-                    .send_data_with_hook(data, None, None, is_eom, inline, || {
-                        *committed = true;
-                        if !*mid_message {
-                            request.response_done = false;
-                        }
-                        *mid_message = !is_eom;
-                        if is_eom {
-                            // A message withdrawn with EOM | IGNORE is answered too, with
-                            // a DONE_ERROR (MS-TDS 2.2.1.7).
-                            *response_owed = true;
-                            request.withdrawal_owed = is_ignored;
-                            request.sent_packets = 0;
-                            request.window_bound = false;
-                            if request.pending_bulk_load_preamble {
-                                request.pending_bulk_load_preamble = false;
-                                if !is_ignored && packet_type != PacketType::Attention as u8 {
-                                    request.awaiting_bulk_load = true;
-                                }
-                            }
-                        } else {
-                            request.partial_type = packet_type;
-                            request.partial_next_id = packet_id.wrapping_add(1);
-                            request.sent_packets = request.sent_packets.saturating_add(1);
-                        }
-                        if packet_type == PacketType::BulkLoad as u8 {
-                            request.awaiting_bulk_load = false;
-                        } else if packet_type == PacketType::Attention as u8 {
-                            session.set_attention_outstanding(true);
-                        }
-                        if carries_reset {
-                            *reset_dispatched = true;
-                            if let Some(cb) = &hook {
-                                cb();
+                let on_enqueued = || {
+                    *committed = true;
+                    if !*mid_message {
+                        request.response_done = false;
+                    }
+                    *mid_message = !is_eom;
+                    if is_eom {
+                        // A message withdrawn with EOM | IGNORE is answered too, with
+                        // a DONE_ERROR (MS-TDS 2.2.1.7).
+                        *response_owed = true;
+                        request.withdrawal_owed = is_ignored;
+                        request.sent_packets = 0;
+                        request.window_bound = false;
+                        if request.pending_bulk_load_preamble {
+                            request.pending_bulk_load_preamble = false;
+                            if !is_ignored && packet_type != PacketType::Attention as u8 {
+                                request.awaiting_bulk_load = true;
                             }
                         }
-                    })
-                    .await;
+                    } else {
+                        request.partial_type = packet_type;
+                        request.partial_next_id = packet_id.wrapping_add(1);
+                        request.sent_packets = request.sent_packets.saturating_add(1);
+                    }
+                    if packet_type == PacketType::BulkLoad as u8 {
+                        request.awaiting_bulk_load = false;
+                    } else if packet_type == PacketType::Attention as u8 {
+                        session.set_attention_outstanding(true);
+                    }
+                    if carries_reset {
+                        *reset_dispatched = true;
+                        if let Some(cb) = &hook {
+                            cb();
+                        }
+                    }
+                };
+                let res = if message_start {
+                    session
+                        .send_drained_data_with_hook(data, None, None, is_eom, inline, on_enqueued)
+                        .await
+                } else {
+                    session
+                        .send_data_with_hook(data, None, None, is_eom, inline, on_enqueued)
+                        .await
+                };
                 match res {
                     Ok(waited_for_peer) => {
                         self.smp_request.window_bound = waited_for_peer && !is_eom;
                         Ok(())
                     }
                     Err(err) => {
-                        if session.is_dead() {
+                        // Response data found queued as a request starts ends this
+                        // transport; other session errors leave it to the dead check.
+                        if session.is_dead()
+                            || (message_start
+                                && matches!(err, crate::error::Error::ProtocolError(_)))
+                        {
                             self.set_known_dead();
                         }
                         Err(err)
@@ -2352,7 +2368,8 @@ impl NetworkTransport {
     /// True when any of the three `[MC-SMP]` inbound byte layers still holds
     /// unframed payload bytes: `tds_read_buffer.pending_bytes`, the unconsumed
     /// tail of the current SMP `DATA` payload (`smp.pending`), or a separate
-    /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`.
+    /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`. Frames the
+    /// multiplexer has read but not yet dispatched to the session are not seen.
     fn has_unframed_smp_bytes(&self) -> bool {
         self.tds_read_buffer.pending_bytes > 0
             || matches!(
@@ -2698,8 +2715,11 @@ impl NetworkTransport {
     /// still framing the previous response, whose final DONE was read: the end
     /// of message they carry would otherwise be taken for the new message's
     /// response. Also rejects stale unframed bytes left behind the previous
-    /// response's EOM so the next request cannot consume them. An ATTENTION,
-    /// which may cut into a response, is exempt.
+    /// response's EOM so the next request cannot consume them; the send checks
+    /// the session's receive queue again at commit, as more may be dispatched
+    /// while it waits for credit. Bytes the multiplexer has read but not yet
+    /// dispatched, like bytes still in flight, cannot be told from the next
+    /// response. An ATTENTION, which may cut into a response, is exempt.
     async fn frame_previous_response(&mut self, data: &[u8]) -> TdsResult<()> {
         if self.smp_mid_message || data.first() == Some(&(PacketType::Attention as u8)) {
             return Ok(());
@@ -2774,6 +2794,11 @@ impl NetworkTransport {
                 self.smp_request.partial_next_id,
                 0x00,
             ];
+            // `timeout_at` polls its future first, so an expired deadline would
+            // not stop a send that completes at once.
+            if Instant::now() >= deadline {
+                return Err(Self::unparsed_timeout("sending the withdrawal packet"));
+            }
             timeout_at(deadline, NetworkWriter::send(self, &terminator))
                 .await
                 .map_err(|_| Self::unparsed_timeout("sending the withdrawal packet"))??;
@@ -2794,6 +2819,9 @@ impl NetworkTransport {
             false,
             ResetConnectionMode::None,
         )?;
+        if Instant::now() >= deadline {
+            return Err(Self::unparsed_timeout("sending the attention packet"));
+        }
         timeout_at(deadline, NetworkWriter::send(self, &attention))
             .await
             .map_err(|_| Self::unparsed_timeout("sending the attention packet"))??;

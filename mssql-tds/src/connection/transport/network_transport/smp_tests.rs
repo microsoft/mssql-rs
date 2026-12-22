@@ -1590,6 +1590,32 @@ async fn settling_a_smp_session_ends_at_its_deadline_in_every_wait() {
     }
 }
 
+/// A settlement whose deadline has already passed sends neither its ATTENTION
+/// nor its withdrawal, though either would be written at once: the request it
+/// would settle may still run, so the connection is retired with nothing more
+/// on the wire.
+#[tokio::test(start_paused = true)]
+async fn a_settlement_past_its_deadline_writes_nothing() {
+    for packet in ["attention", "withdrawal"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let request = tabular_packet(b"request", packet == "attention");
+        transport.send(&request).await.unwrap();
+        assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+        let deadline = Instant::now();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let result = transport.settle_smp_session(deadline).await;
+        assert!(
+            matches!(&result, Err(TimeoutError(TimeoutErrorType::String(m)))
+                if *m == format!("Timed out sending the {packet} packet to settle a MARS session")),
+            "{packet}: {result:?}"
+        );
+        assert!(mux.is_dead(), "{packet}");
+        let next = read_peer_frame(&mut server).await;
+        assert!(next.is_none(), "{packet}: wrote {next:?}");
+    }
+}
+
 /// A settlement's drain stops at its deadline even while the server keeps
 /// packets ready, as rows of a cancelled response arriving as fast as they are
 /// read within the receive window: a ready read never parks, so no read timeout
@@ -1769,6 +1795,7 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
     ];
     for (answer, payload, accepted) in answers {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
         transport.send(&partial).await.unwrap();
         assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
         let settle = settle_in_background(transport).await;
@@ -1793,12 +1820,16 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
         let (transport, result) = settle.await.unwrap();
         assert_eq!(result.is_ok(), accepted, "{answer}: {result:?}");
         assert_eq!(transport.is_smp_clean(), accepted, "{answer}");
+        // An answer read to its end leaves no request running: a refused one
+        // ends this session only, not the connection its siblings share.
+        assert!(!mux.is_dead(), "{answer}");
     }
 }
 
 /// A withdrawal's answer is kept whole to be checked, so one larger than a
 /// few INFO tokens and a DONE ends the settlement instead of growing without
-/// bound.
+/// bound. Refused before its end, the withdrawn request may still be answered,
+/// so a MARS connection is retired with it.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_withdrawal_answer_is_refused() {
     let context = ClientContext {
@@ -1831,6 +1862,34 @@ async fn an_oversized_withdrawal_answer_is_refused() {
     );
     drop(transport);
     let _server = writer.await.unwrap();
+
+    let (mut transport, mut server) = create_smp_network_transport_with_window(512, 64).await;
+    let mux = transport.smp_session_for_test().multiplexer();
+    transport
+        .send(&[0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4])
+        .await
+        .unwrap();
+    let settle = settle_in_background(transport).await;
+    let _partial = read_peer_frame(&mut server).await.unwrap();
+    let _terminator = read_peer_frame(&mut server).await.unwrap();
+    let answer = [&info[..], &done_token(0x0002)].concat();
+    let chunks: Vec<&[u8]> = answer.chunks(400).collect();
+    for (seqnum, chunk) in (1..).zip(&chunks) {
+        let packet = tabular_packet(chunk, usize::try_from(seqnum).unwrap() == chunks.len());
+        let header = SmpHeader::data(0, packet.len(), seqnum, 64).unwrap();
+        if write_smp_frame_if_open(&mut server, header, &packet)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let (_transport, result) = settle.await.unwrap();
+    assert!(
+        matches!(&result, Err(crate::error::Error::ProtocolError(message)) if message.contains("more than")),
+        "{result:?}"
+    );
+    assert!(mux.is_dead(), "the withdrawn request may still be answered");
 }
 
 /// A session holding part of a message and response data the client has not
@@ -2870,7 +2929,8 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
 /// `enable_ssl_internal`/`disable_ssl_internal` non-direct rejection.
 #[tokio::test(start_paused = true)]
 async fn smp_transport_helpers_and_error_guards() {
-    let (mut transport, mut server) = create_smp_network_transport(512).await;
+    // Packets large enough for a reply that is copied into a receive arena.
+    let (mut transport, mut server) = create_smp_network_transport(2048).await;
     assert!(transport.atomic_packet_sends());
     assert_eq!(transport.channel_binding_token(), None);
 
@@ -2935,7 +2995,7 @@ async fn smp_transport_helpers_and_error_guards() {
     // Finish the partial message cleanly so we can verify `release_smp_recv_arena`.
     write_smp_frame(&mut server, SmpHeader::ack(0, 0, 16), &[]).await;
     transport.send(&tabular_packet(b"d", true)).await.unwrap();
-    let reply = tabular_packet(&done_token(0x0000), true);
+    let reply = tabular_packet(&[0x5A; 1024], true);
     write_smp_frame(
         &mut server,
         SmpHeader::data(0, reply.len(), 1, 16).unwrap(),
@@ -2944,6 +3004,7 @@ async fn smp_transport_helpers_and_error_guards() {
     .await;
     transport.read_tds_packet().await.unwrap();
     transport.discard_unread();
+    assert!(transport.smp_recv_arena_capacity().unwrap() > 0);
     transport.release_smp_recv_arena();
     assert_eq!(transport.smp_recv_arena_capacity(), Some(0));
 
@@ -3003,6 +3064,81 @@ async fn close_and_abort_retire_smp_connection_only_when_request_may_be_active()
             } else {
                 assert_eq!(next.unwrap().0.flags, SmpFlags::Fin, "abort={abort}");
             }
+        }
+    }
+}
+
+/// Each fact saying a request may still run (`smp_request_may_be_active`)
+/// keeps a FIN off the wire on its own, through every teardown: the connection
+/// is retired instead (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.4.4`).
+/// Only the first two were measured against SQL Server; the last two are
+/// treated alike, so a wrong guess costs a connection, never the kill state.
+#[tokio::test(start_paused = true)]
+async fn each_active_request_fact_alone_retires_the_connection_instead_of_a_fin() {
+    for fact in [
+        "mid_message",
+        "response_owed",
+        "awaiting_bulk_load",
+        "attention_outstanding",
+    ] {
+        for teardown in ["drop", "close", "abort"] {
+            let case = format!("{fact} then {teardown}");
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            match fact {
+                "mid_message" | "response_owed" => {
+                    let request = tabular_packet(b"request", fact == "response_owed");
+                    transport.send(&request).await.unwrap();
+                }
+                "awaiting_bulk_load" => transport.note_awaiting_bulk_load(),
+                _ => {
+                    // The response ends before the server sees the ATTENTION,
+                    // whose acknowledgement is still to come.
+                    transport
+                        .send(&tabular_packet(b"request", true))
+                        .await
+                        .unwrap();
+                    transport
+                        .send(&crate::test_packet_support::ATTENTION_PACKET)
+                        .await
+                        .unwrap();
+                    let done = tabular_packet(&done_token(0x0000), true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, done.len(), 1, 4).unwrap(),
+                        &done,
+                    )
+                    .await;
+                    transport.read_tds_packet().await.unwrap();
+                    transport.discard_unread();
+                }
+            }
+            assert_eq!(
+                [
+                    transport.smp_mid_message,
+                    transport.smp_response_owed() && !transport.smp_request.response_done,
+                    transport.awaiting_bulk_load(),
+                    transport.attention_outstanding(),
+                ],
+                [
+                    fact == "mid_message",
+                    fact == "response_owed",
+                    fact == "awaiting_bulk_load",
+                    fact == "attention_outstanding",
+                ],
+                "{case}: only this fact holds"
+            );
+            match teardown {
+                "drop" => drop(transport),
+                "close" => transport.close_transport().await.unwrap(),
+                _ => transport.abort_transport(),
+            }
+            assert!(mux.is_dead(), "{case}");
+            let mut flags = Vec::new();
+            while let Some((header, _)) = read_peer_frame(&mut server).await {
+                flags.push(header.flags);
+            }
+            assert!(!flags.contains(&SmpFlags::Fin), "{case}: {flags:?}");
         }
     }
 }
@@ -4307,6 +4443,104 @@ async fn send_and_read_response_tail_reject_trailing_unframed_smp_bytes() {
             !saw_data,
             "send must not emit second request over stale bytes"
         );
+    }
+}
+
+/// Response data the peer queues on a session while a request's first packet
+/// waits for send credit, in the very `DATA` frame that may grant it, would be
+/// read as that request's response; `frame_previous_response` checked before
+/// the wait. Both commit paths check again under the session's lock: an inline
+/// write, and a queued one when another holder has the stream. Only the
+/// transport dies, with nothing written and no credit spent; an `ACK` granting
+/// the same credit sends the request.
+#[tokio::test(start_paused = true)]
+async fn a_request_start_is_refused_over_response_data_queued_while_it_waits_for_credit() {
+    for (grant, path) in [("ack", "inline"), ("data", "queued"), ("data", "inline")] {
+        let case = format!("{grant} via {path}");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        for packet in 1..=INITIAL_SMP_WINDOW {
+            let request = tabular_packet(b"r", packet == INITIAL_SMP_WINDOW);
+            transport.send(&request).await.unwrap();
+            read_peer_frame(&mut server).await.unwrap();
+        }
+        let done = tabular_packet(&done_token(0x0000), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, done.len(), 1, 4).unwrap(),
+            &done,
+        )
+        .await;
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+        assert!(transport.is_smp_clean(), "{case}");
+
+        let request = tabular_packet(b"second", true);
+        let result = {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending(), "{case}: waits");
+            if grant == "ack" {
+                write_smp_frame(&mut server, SmpHeader::ack(0, 1, 8), &[]).await;
+            } else {
+                let stale = tabular_packet(b"stale", true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, stale.len(), 2, 8).unwrap(),
+                    &stale,
+                )
+                .await;
+            }
+            timeout(Duration::from_secs(5), async {
+                while session.peer_window() < 8 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver dispatches the grant");
+            assert_eq!(session.recv_queue_len(), usize::from(grant == "data"));
+            if path == "queued" {
+                let cell = mux.read_cell().expect("the stream");
+                let _held = cell.try_lock_io().expect("nothing else holds the stream");
+                send.as_mut().now_or_never()
+            } else {
+                timeout(Duration::from_secs(5), &mut send).await.ok()
+            }
+        };
+        if grant == "ack" {
+            result.expect("sent").unwrap();
+            assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+            let response = tabular_packet(b"response", true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, response.len(), 2, 8).unwrap(),
+                &response,
+            )
+            .await;
+            transport.read_tds_packet().await.unwrap();
+            assert_eq!(transport.tds_read_buffer.get_buffered_slice(), b"response");
+            continue;
+        }
+        assert!(
+            matches!(result, Some(Err(crate::error::Error::ProtocolError(_)))),
+            "{case}: {result:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        assert!(!mux.is_dead(), "{case}: siblings keep the connection");
+        let spare = (0..=4)
+            .take_while(|_| {
+                session
+                    .send_data_with_hook(b"x", None, None, false, false, || {})
+                    .now_or_never()
+                    .is_some_and(|sent| sent.is_ok())
+            })
+            .count();
+        assert_eq!(spare, 4, "{case}: the refused packet spent no credit");
+        let (_, first) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(first, b"x", "{case}: nothing of the request was written");
     }
 }
 

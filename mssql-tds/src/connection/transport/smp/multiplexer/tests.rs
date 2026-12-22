@@ -4568,10 +4568,16 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     // Exercise `try_enqueue_data` directly (as when `write_inline` returns `NotNow`
     // after time crosses `deadline` right before enqueue).
     let mut direct_called = false;
-    let direct_err =
-        session.try_enqueue_data(b"late-direct", Some(expired), None, true, &mut || {
+    let direct_err = session.try_enqueue_data(
+        b"late-direct",
+        Some(expired),
+        None,
+        true,
+        false,
+        &mut || {
             direct_called = true;
-        });
+        },
+    );
     assert!(
         matches!(direct_err, Err(Error::TimeoutError(_))),
         "direct try_enqueue_data must reject expired deadline"
@@ -4584,7 +4590,7 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     cancel.cancel();
     let mut cancel_called = false;
     let cancel_err =
-        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, &mut || {
+        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, false, &mut || {
             cancel_called = true;
         });
     assert!(

@@ -26,7 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens (at most 8 KiB), and any other answer fails settlement and retires the connection |
+| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens (at most 8 KiB); any other answer fails settlement and ends the session, retiring the connection only when refused before its end of message |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -70,8 +70,10 @@ DONE token ... that has a status of DONE_ERROR". It does not single out a bulk l
 `answers_withdrawal` accept as the answer to a withdrawal a `DONE` with `DONE_ERROR` and without
 `MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO` tokens, at most 8 KiB in all. Any
 other answer — including `ERROR`, `ENVCHANGE` or `SESSIONSTATE` tokens — fails settlement with
-`Error::ProtocolError` and marks the transport dead (retiring the connection while a request may
-still be active): nothing then shows the withdrawal left the session as it was.
+`Error::ProtocolError` and marks the transport dead: nothing then shows the withdrawal left the
+session as it was. An answer read to its end of message leaves no request running, so only the
+session ends and its siblings keep the connection; one refused before its end of message (larger
+than 8 KiB) may still be answered, so the connection is retired.
 
 **Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
 off and on: driver wire traces of a 16 MiB SQL batch withdrawn mid-send and a `BulkLoad` (`0x07`)
@@ -293,7 +295,10 @@ state.
 **Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
 off: empirical probe closing an active MARS session with `FIN` mid-batch (`WAITFOR DELAY`) and
 mid-send (8 MiB batch), then issuing `SELECT DB_NAME()` on a sibling session 2 ms and 5 s later
-(observing Msg 596 / Msg 3980 and connection reset).
+(observing Msg 596 / Msg 3980 and connection reset). That measures the first two facts only:
+`awaiting_bulk_load` and `attention_outstanding` were not probed live and are treated as active by
+extension, so a wrong guess costs an unneeded `ATTENTION` or a retired connection, never the kill
+state.
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`SmpSettlement`,
 `smp_settlement`, `settle_smp_session`, `retire_if_request_may_be_active`) +
@@ -301,6 +306,7 @@ mid-send (8 MiB batch), then issuing `SELECT DB_NAME()` on a sibling session 2 m
 (`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,
 `smp_retirement_after_eof_depends_on_active_work_at_drop_read_or_send`,
 `close_and_abort_retire_smp_connection_only_when_request_may_be_active`,
+`each_active_request_fact_alone_retires_the_connection_instead_of_a_fin`,
 `a_smp_session_owed_a_response_is_settled_with_attention`,
 `a_smp_session_holding_part_of_a_message_is_withdrawn`,
 `a_smp_session_awaiting_bulk_data_is_settled_with_attention`,

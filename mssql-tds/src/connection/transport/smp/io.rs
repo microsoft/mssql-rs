@@ -560,6 +560,12 @@ pub(crate) enum InlineWrite {
 /// that would block is left to the task as a write it started itself, and a
 /// failure is left for it to publish; the sender waits for either through the
 /// task, which is woken for it.
+///
+/// With `require_drained`, a session holding received payload bytes is not
+/// written, before any credit is reserved. Received frames are only dispatched
+/// by a holder of the stream, which this one is, so the check is exact up to
+/// the commit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
@@ -568,6 +574,7 @@ pub(crate) fn write_inline(
     payload: &[u8],
     deadline: Option<Instant>,
     cancel: Option<&CancelHandle>,
+    require_drained: bool,
 ) -> InlineWrite {
     if cancel.is_some_and(|c| c.cancel_token.is_cancelled())
         || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -599,6 +606,7 @@ pub(crate) fn write_inline(
             || shared.has_queued_cmds()
             || cancel.is_some_and(|c| c.cancel_token.is_cancelled())
             || deadline.is_some_and(|dl| Instant::now() >= dl)
+            || (require_drained && core.has_queued_recv_bytes())
         {
             return InlineWrite::NotNow;
         }
@@ -1245,7 +1253,16 @@ mod tests {
         let entry = open_session(&shared);
         let _ = entry.core.lock().unwrap().stamp_syn();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver_waker, &entry, b"x", None, None),
+            write_inline(
+                &weak,
+                &shared,
+                &driver_waker,
+                &entry,
+                b"x",
+                None,
+                None,
+                false
+            ),
             InlineWrite::NotNow
         ));
         assert!(!write_ack_inline(&weak, &shared, &driver_waker, &entry));
@@ -2084,13 +2101,22 @@ mod tests {
 
         // Guard 1: dropped cell Weak -> NotNow.
         assert!(matches!(
-            write_inline(&Weak::new(), &shared, &driver, &entry, b"x", None, None),
+            write_inline(
+                &Weak::new(),
+                &shared,
+                &driver,
+                &entry,
+                b"x",
+                None,
+                None,
+                false
+            ),
             InlineWrite::NotNow
         ));
 
         // Guard 2: !syn_stamped -> NotNow.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         assert!(log.lock().unwrap().written.is_empty());
@@ -2102,7 +2128,7 @@ mod tests {
         {
             let _guard = cell.try_lock_io().unwrap();
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+                write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
                 InlineWrite::NotNow
             ));
         }
@@ -2110,7 +2136,7 @@ mod tests {
         // Guard 4: queued commands -> NotNow.
         shared.cmd_queued();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         shared.cmd_taken();
@@ -2120,7 +2146,7 @@ mod tests {
             cell.try_lock_io().unwrap().write = WriteState::Flushing { deadline: None };
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         {
@@ -2132,7 +2158,7 @@ mod tests {
             cell.try_lock_io().unwrap().stopped = true;
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         {
@@ -2141,7 +2167,7 @@ mod tests {
             io.fatal = Some(FatalSmpError::Closed("err".to_string()));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         {
@@ -2151,7 +2177,7 @@ mod tests {
         // Guard 7: reserved_sends != 0 -> NotNow (does not overtake queued DATA).
         assert!(entry.core.lock().unwrap().try_reserve_send());
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 1);
@@ -2159,7 +2185,7 @@ mod tests {
 
         // Happy path: writes exact fixed-bytes MC-SMP DATA frame (SEQNUM=1, WNDW=4, LENGTH=21).
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"hello", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"hello", None, None, false),
             InlineWrite::Written
         ));
         let expected: [u8; 21] = [
@@ -2181,7 +2207,7 @@ mod tests {
 
         // Second inline write reuses coalesce_buf and stamps SEQNUM = 2.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"world", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"world", None, None, false),
             InlineWrite::Written
         ));
         assert_eq!(cell.try_lock_io().unwrap().coalesce_buf.as_ptr(), buf_ptr);
@@ -2189,12 +2215,12 @@ mod tests {
         // Exhaust remaining 2 credits of INITIAL_SMP_WINDOW (4), then 5th write returns NotNow.
         for payload in [b"333", b"444"] {
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, payload, None, None),
+                write_inline(&weak, &shared, &driver, &entry, payload, None, None, false),
                 InlineWrite::Written
             ));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"555", None, None),
+            write_inline(&weak, &shared, &driver, &entry, b"555", None, None, false),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
@@ -2207,7 +2233,16 @@ mod tests {
             assert!(core.mark_closing());
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &closing_entry, b"c", None, None),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &closing_entry,
+                b"c",
+                None,
+                None,
+                false
+            ),
             InlineWrite::NotNow
         ));
 
@@ -2225,7 +2260,16 @@ mod tests {
         }
         shared.request_abort();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &live_entry, b"z", None, None),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &live_entry,
+                b"z",
+                None,
+                None,
+                false
+            ),
             InlineWrite::NotNow
         ));
         assert!(!write_ack_inline(&weak, &shared, &driver, &live_entry));
@@ -2256,7 +2300,8 @@ mod tests {
                 &entry,
                 b"late",
                 Some(expired),
-                None
+                None,
+                false,
             ),
             InlineWrite::NotNow
         ));
@@ -2272,7 +2317,16 @@ mod tests {
         // Next valid send emits SEQNUM = 1 (sequence accounting remained untouched).
         let valid_dl = Instant::now() + Duration::from_secs(30);
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"ok", Some(valid_dl), None),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &entry,
+                b"ok",
+                Some(valid_dl),
+                None,
+                false
+            ),
             InlineWrite::Written
         ));
         let expected: [u8; 18] = [
@@ -2314,6 +2368,7 @@ mod tests {
                 b"payload",
                 Some(dl),
                 None,
+                false,
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2363,6 +2418,7 @@ mod tests {
                 b"hello",
                 Some(dl),
                 None,
+                false,
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2422,6 +2478,7 @@ mod tests {
                     b"err",
                     None,
                     None,
+                    false,
                 ),
                 InlineWrite::HandedOver(_)
             ));
@@ -2675,7 +2732,7 @@ mod tests {
         let driver = Waker::from(Arc::clone(&shared));
 
         let payload = [0x33u8; 32];
-        let outcome = write_inline(&weak, &shared, &driver, &entry, &payload, None, None);
+        let outcome = write_inline(&weak, &shared, &driver, &entry, &payload, None, None, false);
         assert!(
             matches!(outcome, InlineWrite::HandedOver(_)),
             "1-byte partial writes must hand over after MAX_INLINE_FRAMES"
@@ -2780,6 +2837,7 @@ mod tests {
                     b"late",
                     Some(deadline),
                     None,
+                    false,
                 )
             }
         });
@@ -2802,7 +2860,7 @@ mod tests {
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
 
         // Follow-up valid inline write emits unskipped SEQNUM = 1.
-        let valid = write_inline(&weak, &shared, &driver, &entry, b"ok", None, None);
+        let valid = write_inline(&weak, &shared, &driver, &entry, b"ok", None, None, false);
         assert!(matches!(valid, InlineWrite::Written));
         let raw = log.lock().unwrap().written.clone();
         let hdr = SmpHeader::decode(raw[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
@@ -2898,6 +2956,7 @@ mod tests {
                         b"after-abort",
                         None,
                         Some(cancel.as_ref()),
+                        false,
                     )
                 }
             });

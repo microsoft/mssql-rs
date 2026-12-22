@@ -147,7 +147,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   deadline or cancelled handle and under deterministic pre-lock contention that crosses the
   deadline or triggers cancel/abort/retire/death before the lock is acquired, assert zero bytes
   written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
-  sequence), and falsify each under-lock guard independently.
+  sequence), and falsify each under-lock guard independently. A side-effecting call that takes no
+  deadline is not bounded by wrapping it in `timeout_at`: the timeout polls its future first, so
+  an immediately ready write still lands after the deadline. Check the deadline before such a
+  call, and test it with a deadline already past at entry, asserting zero bytes written.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -263,16 +266,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   trailing payload frames (plus peer-termination and zero-byte-frame controls), assert rejection
   and known-dead marking with zero subsequent request bytes written and without retiring a healthy
   shared connection, and falsify every exit-path guard, every individual disjunct of a multi-clause
-  guard, and each inbound buffer-tier check independently. Never `||` a catch-all state check (such
-  as `Close`) into a specific `ProtocolError` branch where it can mislabel a clean transport close
-  or peer EOF as a server protocol violation; test peer EOF immediately after acknowledgement to
-  confirm it does not fabricate a `ProtocolError`. When an async drain accumulates multi-packet
-  validation state in future-local variables (`answer`, byte counts, or rolling trailers) across
-  `.await`s, arm an RAII drop guard as soon as a complete packet is consumed so dropping the future
-  mid-drain invalidates the transport (retiring the connection if a request may still run) instead
-  of letting a retry accept a valid trailing packet without the discarded disallowed prefix; test
-  consume-packet/drop/re-enter with disallowed prefixes plus a partial-first-packet control, and
-  falsify by disarming the drop guard.
+  guard, and each inbound buffer-tier check independently. For every refused settlement answer,
+  also assert whether the shared connection was retired: only while the request may still run.
+  Never `||` a catch-all state check (such as `Close`) into a specific `ProtocolError` branch where
+  it can mislabel a clean transport close or peer EOF as a server protocol violation; test peer
+  EOF immediately after acknowledgement to confirm it does not fabricate a `ProtocolError`. When
+  an async drain accumulates multi-packet validation state in future-local variables (`answer`,
+  byte counts, or rolling trailers) across `.await`s, arm an RAII drop guard as soon as a complete
+  packet is consumed so dropping the future mid-drain invalidates the transport (retiring the
+  connection if a request may still run) instead of letting a retry accept a valid trailing packet
+  without the discarded disallowed prefix; test consume-packet/drop/re-enter with disallowed
+  prefixes plus a partial-first-packet control, and falsify by disarming the drop guard.
+- Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
+  (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
+  data itself. Check again on every commit path, under the lock that orders inbound dispatch and
+  before reserving credit. *Audit question:* can response data arrive between the check and the
+  commit on any path that commits a request start? *Required test shape:* queue stale data during
+  the wait through each commit path (inline and queued), assert that only the transport dies, with
+  no credit spent and nothing written, keep a credit-only control, and falsify each commit-path
+  check. Bytes a multiplexer has read but not yet dispatched cannot be told from bytes in flight,
+  so document such checks as exact for dispatched bytes only.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local

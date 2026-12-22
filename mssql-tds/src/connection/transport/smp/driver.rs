@@ -2149,6 +2149,7 @@ mod tests {
             b"inline-msg",
             None,
             None,
+            false,
         );
         let mut rx = match handed {
             InlineWrite::HandedOver(rx) => rx,
@@ -2184,6 +2185,7 @@ mod tests {
             b"fail",
             None,
             None,
+            false,
         );
         let rx2 = match handed2 {
             InlineWrite::HandedOver(rx) => rx,

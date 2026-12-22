@@ -81,7 +81,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    the asserted result was captured is acceptable when a comment says why the cleanup's outcome
    does not matter.
 7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
-   or dead branches asserted as tautologies. *Fix:* replace with a falsifiable assertion.
+   or dead branches asserted as tautologies. A post-state the setup already satisfies is the same
+   smell: a release asserted to leave capacity `0` passes a no-op when capacity started at `0`.
+   *Fix:* replace with a falsifiable assertion, asserting the opposite pre-state first.
 8. **Fossilized disabled test.** Forgotten `#[ignore]` or commented-out assertions not tied to a
    documented opt-in test matrix (unlike documented `VECTOR16_TEST` / `KERBEROS_TEST` gates).
    *Fix:* re-enable with a real assertion or remove and track the gap in an issue.
