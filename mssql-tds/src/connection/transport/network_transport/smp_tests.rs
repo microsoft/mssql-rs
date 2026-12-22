@@ -1756,7 +1756,7 @@ const WITHDRAWN_BULK_LOAD_ANSWER: [u8; 106] = [
 #[tokio::test(start_paused = true)]
 async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
     let partial = [0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4];
-    let answers: [(&str, Vec<u8>, bool); 11] = [
+    let answers: [(&str, Vec<u8>, bool); 13] = [
         ("DONE_ERROR", done_token(0x0002).to_vec(), true),
         (
             "SQL Server's answer to a withdrawn bulk load",
@@ -1784,6 +1784,16 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
         (
             "an ERROR before the DONE_ERROR",
             [&[0xAA, 0, 0][..], &done_token(0x0002)].concat(),
+            false,
+        ),
+        (
+            "an ENVCHANGE before the DONE_ERROR",
+            [&[0xE3, 0, 0][..], &done_token(0x0002)].concat(),
+            false,
+        ),
+        (
+            "a SESSIONSTATE before the DONE_ERROR",
+            [&[0xE4, 0, 0, 0, 0][..], &done_token(0x0002)].concat(),
             false,
         ),
         (
@@ -4541,6 +4551,47 @@ async fn a_request_start_is_refused_over_response_data_queued_while_it_waits_for
         assert_eq!(spare, 4, "{case}: the refused packet spent no credit");
         let (_, first) = read_peer_frame(&mut server).await.unwrap();
         assert_eq!(first, b"x", "{case}: nothing of the request was written");
+    }
+}
+
+/// Only a request start needs an empty receive queue: the server may answer a
+/// request before its last packet, and unread response data is what an ATTENTION
+/// cuts short.
+#[tokio::test(start_paused = true)]
+async fn queued_response_data_refuses_neither_a_continuation_nor_an_attention() {
+    let attention = crate::test_packet_support::ATTENTION_PACKET.to_vec();
+    for (case, eom, next) in [
+        ("continuation", false, tabular_packet(b"rest", true)),
+        ("attention", true, attention),
+    ] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let request = tabular_packet(b"request", eom);
+        transport.send(&request).await.unwrap();
+        assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+        let early = tabular_packet(&done_token(0x0002), true);
+        let header = SmpHeader::data(0, early.len(), 1, 4).unwrap();
+        write_smp_frame(&mut server, header, &early).await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_session_for_test().has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(case);
+
+        let sent = transport.send(&next).await;
+        assert!(sent.is_ok(), "{case}: {sent:?}");
+        assert_eq!(
+            read_peer_frame(&mut server).await.unwrap().1,
+            next,
+            "{case}"
+        );
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(
+            transport.tds_read_buffer.get_buffered_slice(),
+            done_token(0x0002),
+            "{case}: the early answer is still read as the response"
+        );
     }
 }
 

@@ -283,9 +283,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   before reserving credit. *Audit question:* can response data arrive between the check and the
   commit on any path that commits a request start? *Required test shape:* queue stale data during
   the wait through each commit path (inline and queued), assert that only the transport dies, with
-  no credit spent and nothing written, keep a credit-only control, and falsify each commit-path
-  check. Bytes a multiplexer has read but not yet dispatched cannot be told from bytes in flight,
-  so document such checks as exact for dispatched bytes only.
+  no credit spent and nothing written, keep a credit-only control and a passing control for each
+  send exempt from the check, and falsify each commit-path check and each exemption. Bytes a
+  multiplexer has read but not yet dispatched cannot be told from bytes in flight, so document
+  such checks as exact for dispatched bytes only.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
   predicate. On a multiplexed transport whose background driver observes peer EOF or sibling
   connection retirement asynchronously, cached liveness checks cannot read only a per-handle local
