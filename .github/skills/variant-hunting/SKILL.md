@@ -43,7 +43,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
      - *Omission sentinels:* cross omitted, explicitly empty, and nonempty input on every request
-       where zero length can change the operation's meaning.
+       where zero length can change the operation's meaning, including public bindings that
+       can pass those forms through.
      - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
        supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
        code-unit count exceeds `max`.
