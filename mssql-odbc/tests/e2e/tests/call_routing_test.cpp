@@ -370,8 +370,11 @@ ODBC_TEST_F(CallRoutingTest, DataAtExecutionInputOutputPrecedesBoundAndOutputArg
     }
 }
 
-// AB#52250: re-executing a prepared {?=call} reuses its translated text, and
-// the return status still reaches the output binding on every execute.
+// A prepared {?=call} re-executed: the return status reaches the output binding
+// on every execute. The plan reuse of AB#52250 is pinned by the Rust unit tests.
+//
+// Benefits-from-mock-tds: assert the re-executes send sp_execute on the
+// retained handle rather than re-preparing translated text.
 ODBC_TEST_F(CallRoutingTest, PreparedReturnStatusCallReexecutes) {
     ExecDirect("CREATE PROCEDURE #route @v int AS RETURN @v");
     SQLINTEGER status = -1, input = 0;
@@ -393,6 +396,9 @@ ODBC_TEST_F(CallRoutingTest, PreparedReturnStatusCallReexecutes) {
 // msodbcsql UnitTests/PrepExecRPC Variation_4: several canonical calls in one
 // prepared statement, re-executed, then a re-prepare of different calls on the
 // same handle.
+//
+// Benefits-from-mock-tds: assert the second execute reuses the handle and the
+// re-prepare drops it.
 ODBC_TEST_F(CallRoutingTest, PreparedMultiCallStatementsReexecuteAndReprepare) {
     ExecDirect("CREATE PROCEDURE #route_one @a int AS SELECT @a*2");
     ExecDirect("CREATE PROCEDURE #route_two AS SELECT 7");
