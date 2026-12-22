@@ -4562,7 +4562,8 @@ async fn queued_response_data_refuses_neither_a_continuation_nor_an_attention() 
     let attention = crate::test_packet_support::ATTENTION_PACKET.to_vec();
     for (case, eom, next) in [
         ("continuation", false, tabular_packet(b"rest", true)),
-        ("attention", true, attention),
+        ("attention", true, attention.clone()),
+        ("attention_sender", true, attention),
     ] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let request = tabular_packet(b"request", eom);
@@ -4579,7 +4580,12 @@ async fn queued_response_data_refuses_neither_a_continuation_nor_an_attention() 
         .await
         .expect(case);
 
-        let sent = transport.send(&next).await;
+        let sent = if case == "attention_sender" {
+            let sender = transport.attention_sender().unwrap();
+            send_attention_packet(sender, Instant::now() + Duration::from_secs(5)).await
+        } else {
+            transport.send(&next).await
+        };
         assert!(sent.is_ok(), "{case}: {sent:?}");
         assert_eq!(
             read_peer_frame(&mut server).await.unwrap().1,
