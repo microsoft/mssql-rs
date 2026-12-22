@@ -33,11 +33,6 @@ impl ParameterName {
         }
     }
 
-    /// Case-insensitive comparison with a name as text, without allocating.
-    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
-        self.render().eq_ignore_ascii_case(other)
-    }
-
     /// Runs `f` on the name as text. Callers comparing one name against many
     /// render an ordinal once here instead of once per comparison.
     pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
