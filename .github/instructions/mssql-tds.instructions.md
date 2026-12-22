@@ -253,6 +253,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE,
+  retire the connection on every read, decode or unexpected-token failure, and, when it already
+  collected server ERRORs, return them as the primary error while the drain failure alone decides
+  the retirement remedy (as the drain after a statement error does). *Audit question:* what does
+  the caller see, and is the connection reusable, when the stream ends or desyncs *after* a
+  non-final DONE, with and without ERRORs before it? *Required test shape:* drive the public
+  request entry over `DONE_MORE` → end of stream (transport loss: dead, recovery still armed) and
+  ERROR → `DONE_MORE` → unexpected token (`SqlServerError` with the diagnostics, dead, recovery
+  disarmed); falsify by removing the retire call and by letting the drain error win.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

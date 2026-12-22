@@ -305,10 +305,17 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
-        let errors = self
-            .drain_transaction_response()
-            .await
-            .inspect_err(|error| self.retire_after_failed_drain(error))?;
+        let mut errors = Vec::new();
+        if let Err(error) = self.drain_transaction_response(&mut errors).await {
+            self.retire_after_failed_drain(&error);
+            if errors.is_empty() {
+                return Err(error);
+            }
+            // Same precedence as the drain after a statement error: the server's
+            // COMMIT/ROLLBACK failure reason outranks the drain failure, which has
+            // already decided how the connection is retired.
+            warn!(error = ?error, "Transaction response drain failed after server errors; retiring the connection");
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -316,8 +323,10 @@ impl TdsClient {
         }
     }
 
-    async fn drain_transaction_response(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
-        let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+    async fn drain_transaction_response(
+        &mut self,
+        collected_errors: &mut Vec<SqlErrorInfo>,
+    ) -> TdsResult<()> {
         loop {
             let token = self.next_response_token(&ParserContext::None(())).await?;
 
@@ -339,7 +348,7 @@ impl TdsClient {
                     // MS-TDS 2.2.7.6-2.2.7.8: DONE_MORE leaves response tokens unread.
                     if !done.has_more() {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
-                        return Ok(collected_errors);
+                        return Ok(());
                     }
                 }
                 Tokens::Error(error_token) => {

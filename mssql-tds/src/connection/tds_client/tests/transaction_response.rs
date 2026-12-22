@@ -94,6 +94,36 @@ async fn transaction_response_retires_on_done_error_without_diagnostics() {
     .await;
 }
 
+#[tokio::test]
+async fn transaction_response_retires_on_eof_after_done_more() {
+    let mut client = client_over_bytes(done_bytes(DoneStatus::MORE.bits()));
+    client.recovery_context.session_recovery_negotiated = true;
+
+    let error = client.save_transaction("point".into()).await.unwrap_err();
+    assert!(
+        TdsClient::drain_failure_lost_the_transport(&error),
+        "{error:?}"
+    );
+    assert!(client.is_connection_dead());
+    assert!(client.is_session_recovery_enabled());
+}
+
+#[tokio::test]
+async fn transaction_response_surfaces_server_errors_when_drain_fails() {
+    let mut stream = error_token_bytes(3902, 16, "no matching BEGIN");
+    stream.extend(done_bytes(DONE_MORE_ERROR));
+    stream.extend([0x79, 7, 0, 0, 0]);
+    let mut client = client_over_bytes(stream);
+    client.recovery_context.session_recovery_negotiated = true;
+
+    let diagnostics = expect_sql_error(client.save_transaction("point".into()).await.unwrap_err());
+    assert_eq!(diagnostics.errors.len(), 1);
+    assert_eq!(diagnostics.errors[0].number, 3902);
+    assert_eq!(diagnostics.errors[0].message, "no matching BEGIN");
+    assert!(client.is_connection_dead());
+    assert!(!client.is_session_recovery_enabled());
+}
+
 async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
     let mut client = client_over_bytes(tokens);
     client.recovery_context.session_recovery_negotiated = true;
