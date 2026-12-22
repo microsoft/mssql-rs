@@ -67,6 +67,17 @@ impl Endpoint {
         Self::pipe(address, address)
     }
 
+    /// What makes two spellings of an address one runtime: the same text for
+    /// every way of writing it. Windows does not tell the pipes `Docker` and
+    /// `docker` apart, nor does DNS the hosts `Localhost` and `localhost`.
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Unix(path) => format!("unix:{}", path.display()),
+            Self::NamedPipe(name) => format!("npipe:{}", name.to_ascii_lowercase()),
+            Self::Tcp { host, port } => format!("tcp:{}:{port}", host.to_ascii_lowercase()),
+        }
+    }
+
     fn unix(path: &str, whole: &str) -> Result<Self, EndpointError> {
         if !path.starts_with('/') || path.len() < 2 {
             return Err(EndpointError::Malformed(whole.to_string()));
@@ -177,6 +188,33 @@ mod tests {
             Endpoint::parse("NPIPE:////./PIPE/Docker").unwrap(),
             Endpoint::NamedPipe("Docker".into())
         );
+    }
+
+    #[test]
+    fn spellings_of_one_address_have_one_identity() {
+        let identity = |address: &str| Endpoint::parse(address).unwrap().identity();
+        assert_eq!(
+            identity("npipe:////./pipe/Docker_Engine"),
+            identity(r"\\.\pipe\docker_engine")
+        );
+        assert_eq!(
+            identity("unix:///run/docker.sock"),
+            identity("/run/docker.sock")
+        );
+        assert_eq!(
+            identity("tcp://LOCALHOST:2375"),
+            identity("http://localhost:2375/")
+        );
+        // Different places are different runtimes, whatever they are called.
+        assert_ne!(
+            identity("unix:///run/docker.sock"),
+            identity("unix:///run/user/1000/docker.sock")
+        );
+        assert_ne!(
+            identity("tcp://127.0.0.1:2375"),
+            identity("tcp://127.0.0.1:2376")
+        );
+        assert_ne!(identity("unix:///x/pipe"), identity("npipe:////./pipe/x"));
     }
 
     #[test]

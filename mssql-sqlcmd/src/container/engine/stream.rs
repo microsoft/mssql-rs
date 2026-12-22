@@ -33,6 +33,11 @@ pub enum Encoding {
 #[error("the output has a frame for stream {0}, which is not one the engine writes")]
 pub struct BadFrame(pub u8);
 
+/// The stream ended before the frame it was in did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the output ends inside a frame")]
+pub struct Truncated;
+
 const HEADER_SIZE: usize = 8;
 
 /// Cuts the bytes of a stream, which arrive in pieces of any size, into frames.
@@ -52,6 +57,16 @@ impl Decoder {
             in_frame: 0,
             channel: Channel::Stdout,
         }
+    }
+
+    /// Whether the stream may end here: not in the middle of a frame or of
+    /// the header of one.
+    pub fn finish(&self) -> Result<(), Truncated> {
+        if self.encoding == Encoding::Multiplexed && (self.in_frame > 0 || !self.header.is_empty())
+        {
+            return Err(Truncated);
+        }
+        Ok(())
     }
 
     /// The frames `bytes` completes or continues.
@@ -209,6 +224,19 @@ mod tests {
     fn a_frame_for_an_unknown_stream_is_an_error() {
         let mut decoder = Decoder::new(Encoding::Multiplexed);
         assert_eq!(decoder.feed(&frame(9, b"x")), Err(BadFrame(9)));
+    }
+
+    #[test]
+    fn a_stream_may_end_between_frames_and_not_inside_one() {
+        let bytes = frame(1, b"hello");
+        for (end, complete) in [(0, true), (3, false), (8, false), (12, false), (13, true)] {
+            let mut decoder = Decoder::new(Encoding::Multiplexed);
+            decoder.feed(&bytes[..end]).unwrap();
+            assert_eq!(decoder.finish().is_ok(), complete, "ended after {end}");
+        }
+        let mut raw = Decoder::new(Encoding::Raw);
+        raw.feed(b"anything").unwrap();
+        assert_eq!(raw.finish(), Ok(()));
     }
 
     #[test]

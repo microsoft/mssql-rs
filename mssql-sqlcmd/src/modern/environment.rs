@@ -6,7 +6,7 @@
 
 use std::io::{self, BufRead};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::sql::SqlConnector;
 use crate::container::{Destination, RuntimeCatalog, RuntimeRequest, SelectError, Selected};
@@ -22,8 +22,50 @@ pub trait Prompt {
     fn answer(&self) -> io::Result<String>;
 }
 
+/// Time, which a command waits on: tests run it on a clock that only moves
+/// when told to, so that waiting takes no time in them.
+pub trait Clock {
+    /// How long since the clock was made. Never goes back.
+    fn elapsed(&self) -> Duration;
+
+    fn sleep(&self, pause: Duration);
+}
+
+/// The system's clock.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemClock {
+    start: Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn sleep(&self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
 /// Chooses the container runtime a command works with.
 pub trait RuntimeResolver {
+    /// The runtime names a user may give `--runtime`.
+    fn names(&self) -> Vec<String>;
+
     /// The runtime for a new container, from what the user asked for.
     fn select(&self, request: &RuntimeRequest) -> Result<Selected, SelectError>;
 
@@ -32,6 +74,10 @@ pub trait RuntimeResolver {
 }
 
 impl RuntimeResolver for RuntimeCatalog {
+    fn names(&self) -> Vec<String> {
+        RuntimeCatalog::names(self)
+    }
+
     fn select(&self, request: &RuntimeRequest) -> Result<Selected, SelectError> {
         RuntimeCatalog::select(self, request)
     }
@@ -46,6 +92,8 @@ pub struct Environment<'a> {
     pub sql: &'a dyn SqlConnector,
     pub web: &'a dyn UrlProbe,
     pub prompt: &'a dyn Prompt,
+    /// What waits are measured and paused with.
+    pub clock: &'a dyn Clock,
     /// Whether nothing answers on a local TCP port.
     pub is_port_free: &'a dyn Fn(u16) -> bool,
     /// Whether the environment accepts the SQL Server license.

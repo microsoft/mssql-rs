@@ -50,8 +50,8 @@ serde_norway = "0.9"
 # diagnostics tests: a TDS server that answers a Microsoft Entra login. The
 # container tests run the engine API client on a paused clock.
 [target.'cfg(target_pointer_width = "64")'.dev-dependencies]
-mssql-mock-tds = { path = "../mssql-mock-tds" }
 tempfile = "3.13"
+mssql-mock-tds = { path = "../mssql-mock-tds" }
 tokio = { version = "1.48.0", features = ["test-util"] }
 
 # diagnostics: the client's operating-system version and, off Windows, the

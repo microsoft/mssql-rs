@@ -23,10 +23,6 @@ pub struct Version {
     pub platform: Platform,
     #[serde(rename = "Components")]
     pub components: Vec<Component>,
-    #[serde(rename = "GitCommit")]
-    pub git_commit: String,
-    #[serde(rename = "KernelVersion")]
-    pub kernel_version: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -11,23 +11,24 @@ use reqwest::Url;
 
 use super::config::{ConfigError, ConfigFile, NewContainerContext, RuntimeDetails};
 use super::environment::Environment;
-use super::error::{CommandError, HintExample};
+use super::error::CommandError;
 use super::output::Output;
 use super::profile::{Account, Profile, Readiness};
+use super::ready::{self, ReadyError, Wait};
 use super::secret::{PasswordEncryption, PasswordPolicy, SecretError, generate_password};
 use super::selection;
-use super::sql::{self, SqlLogin, SqlSession};
+use super::shell::CommandLine;
+use super::sql::{SqlLogin, SqlSession};
 use crate::container::{
-    ContainerId, ContainerRuntime, EnvVar, LogWait, Platform, PortBinding, RunSpec, RuntimeRequest,
+    ContainerId, ContainerRuntime, EnvVar, Platform, PortBinding, RunSpec, RuntimeRequest,
     SqlEndpoint,
 };
 use crate::i18n::tr;
 
-const DEFAULT_CONTEXT_NAME: &str = "mssql";
-const TDS_PORT: u16 = 1433;
-
 pub(super) const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
 pub(super) const DEFAULT_ERRORLOG_WAIT_LINE: &str = "The default language";
+const DEFAULT_CONTEXT_NAME: &str = "mssql";
+const TDS_PORT: u16 = 1433;
 
 /// Where the container's SQL Server keeps the backup it restores from.
 const BACKUP_FOLDER: &str = "/var/opt/mssql/backup";
@@ -170,13 +171,13 @@ impl CreateMssql {
             return Err(eula_not_accepted());
         }
         let image = format!("{}/{}:{}", self.registry, self.repo, self.tag);
-        let profile = Profile::of_image(&image);
-        profile.check_options(self, &image)?;
         let context_name = self
             .context_name
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(DEFAULT_CONTEXT_NAME);
+        let profile = Profile::of_image(&image);
+        profile.check_options(self, &image)?;
         self.create_container(profile, &image, context_name, env, config, out)
     }
 
@@ -272,6 +273,21 @@ impl CreateMssql {
             ],
         ));
 
+        // One deadline covers the log, the login and the retries between.
+        let mut wait = Wait::new(env, Some((runtime, &container_id)), ready::READY_TIMEOUT);
+        let not_ready = |error: ReadyError| {
+            let mut suggestions = ready::check_suggestions(runtime, &container_id);
+            let remove = with_sqlconfig(
+                CommandLine::new("sqlcmd").word("delete").word("--force"),
+                config.path(),
+            );
+            suggestions.push(remove.introduced_by(tr(
+                "modern.ready.hint_delete",
+                &[("command", &remove.text())],
+            )));
+            error.into_command(suggestions)
+        };
+        wait.announce(out);
         let sa_login = SqlLogin {
             address: sql_endpoint.address.clone(),
             port: sql_endpoint.port,
@@ -279,21 +295,15 @@ impl CreateMssql {
             password: sa_password,
             database: "master".to_string(),
         };
+        // SQL Server in the container is up when its log says so, or, for an
+        // image that does not log it, when `sa` can log in.
         let mut sql = match profile.readiness() {
             Readiness::ErrorLog => {
-                match runtime.wait_for_log(&container_id, &self.errorlog_wait_line, None)? {
-                    LogWait::Found => {}
-                    LogWait::StreamEnded => tracing::trace!(
-                        "the container's log ended without {:?}",
-                        self.errorlog_wait_line
-                    ),
-                }
+                wait.for_log(&self.errorlog_wait_line).map_err(not_ready)?;
                 out.info(&tr("modern.create.creating_user", &[("user", &username)]));
-                env.sql.connect(&sa_login)?
+                wait.for_login(&sa_login, out).map_err(not_ready)?
             }
-            Readiness::Login { attempts } => {
-                connect_when_ready(env, runtime, &container_id, &sa_login, attempts, out)?
-            }
+            Readiness::Login => wait.for_login(&sa_login, out).map_err(not_ready)?,
         };
 
         if profile.account() == Account::OsUser {
@@ -303,33 +313,35 @@ impl CreateMssql {
             }
         }
 
-        let sqlconfig = |command: &str| with_sqlconfig(command, config.path());
+        let sqlconfig = |command: CommandLine| with_sqlconfig(command, config.path());
         let connect = connect_command(&sql_endpoint.address, sql_endpoint.port, username);
         // Only go-sqlcmd has `config`, so those hints say so.
         let go_sqlcmd = |hint: &str| tr("modern.hint.go_sqlcmd_only", &[("hint", &hint)]);
+        let sqlcmd = |verbs: &[&str]| {
+            verbs
+                .iter()
+                .fold(CommandLine::new("sqlcmd"), |line, verb| line.word(verb))
+        };
         let mut examples = vec![
-            HintExample::new(
-                tr("modern.hint.run_query", &[]),
-                format!("{connect} -Q \"SELECT @@version\""),
-            ),
-            HintExample::new(tr("modern.hint.interactive", &[]), connect),
+            connect
+                .clone()
+                .word("-Q")
+                .value("SELECT @@version")
+                .example(tr("modern.hint.run_query", &[])),
+            connect.example(tr("modern.hint.interactive", &[])),
         ];
         if !previous_context.is_empty() {
-            examples.push(HintExample::new(
-                go_sqlcmd(&tr("modern.hint.change_context", &[])),
-                sqlconfig(&format!("sqlcmd config use-context {previous_context}")),
-            ));
+            examples.push(
+                sqlconfig(sqlcmd(&["config", "use-context"]).value(&previous_context))
+                    .example(go_sqlcmd(&tr("modern.hint.change_context", &[]))),
+            );
         }
         examples.extend([
-            HintExample::new(
-                go_sqlcmd(&tr("modern.hint.view_config", &[])),
-                sqlconfig("sqlcmd config view"),
-            ),
-            HintExample::new(
-                go_sqlcmd(&tr("modern.hint.connection_strings", &[])),
-                sqlconfig("sqlcmd config connection-strings"),
-            ),
-            HintExample::new(tr("modern.hint.remove", &[]), sqlconfig("sqlcmd delete")),
+            sqlconfig(sqlcmd(&["config", "view"]))
+                .example(go_sqlcmd(&tr("modern.hint.view_config", &[]))),
+            sqlconfig(sqlcmd(&["config", "connection-strings"]))
+                .example(go_sqlcmd(&tr("modern.hint.connection_strings", &[]))),
+            sqlconfig(sqlcmd(&["delete"])).example(tr("modern.hint.remove", &[])),
         ]);
         out.info_with_examples(&tr("modern.create.ready", &[("port", &port)]), &examples);
         Ok(())
@@ -490,38 +502,6 @@ fn query(sql: &mut dyn SqlSession, text: &str, out: &mut Output) -> Result<(), C
     Ok(sql.query(text, out)?)
 }
 
-/// A session as `login`, tried again while SQL Server in the container comes
-/// up, for as long as the container runs and up to `attempts` times. Where
-/// go-sqlcmd waits for a line in the log, which only a SQL Server that is up
-/// writes, this asks the server itself.
-fn connect_when_ready(
-    env: &Environment<'_>,
-    runtime: &dyn ContainerRuntime,
-    container: &ContainerId,
-    login: &SqlLogin,
-    attempts: u32,
-    out: &mut Output,
-) -> Result<Box<dyn SqlSession>, CommandError> {
-    sql::connect_when_ready(env.sql, login, attempts, |attempt| {
-        if attempt == 1 {
-            out.info(&tr("modern.delete.waiting_for_sql", &[]));
-        }
-        match runtime.inspect(container)? {
-            Some(state) if state.running => Ok(()),
-            _ => Err(CommandError::new(tr(
-                "modern.create.container_stopped",
-                &[("id", &container)],
-            ))),
-        }
-    })
-    .map_err(|error: CommandError| {
-        error.with_suggestions(vec![tr(
-            "modern.create.hint_container_log",
-            &[("command", &format!("{} logs {container}", runtime.tool()))],
-        )])
-    })
-}
-
 /// A database name that works in every tool and connection string: ASCII,
 /// without quotes.
 fn is_valid_database_name(name: &str) -> bool {
@@ -634,51 +614,23 @@ fn percent_decode(text: &str) -> Option<String> {
 
 /// The command that connects this native sqlcmd to the server, which asks for
 /// the password.
-pub(super) fn connect_command(address: &str, port: u16, username: &str) -> String {
-    format!(
-        "sqlcmd -S {} -U {}",
-        shell_quote(&format!("{address},{port}")),
-        shell_quote(username)
-    )
+pub(super) fn connect_command(address: &str, port: u16, username: &str) -> CommandLine {
+    CommandLine::new("sqlcmd")
+        .word("-S")
+        .value(&format!("{address},{port}"))
+        .word("-U")
+        .value(username)
 }
 
 /// `command` with `--sqlconfig` naming `path`, unless that is where sqlcmd
 /// looks anyway.
-pub(super) fn with_sqlconfig(command: &str, path: &Path) -> String {
+pub(super) fn with_sqlconfig(command: CommandLine, path: &Path) -> CommandLine {
     if path == ConfigFile::default_path() {
-        return command.to_string();
+        return command;
     }
-    format!(
-        "{command} --sqlconfig {}",
-        shell_quote(&path.display().to_string())
-    )
-}
-
-/// `text` as one word of the command line the user will paste it into: left
-/// as it is when nothing in it means anything to the shell, else quoted so the
-/// shell passes it on as written.
-pub(super) fn shell_quote(text: &str) -> String {
-    #[cfg(windows)]
-    const SAFE: &str = "_@+=:,./\\~-";
-    #[cfg(not(windows))]
-    const SAFE: &str = "_@%+=:,./-";
-    if !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || SAFE.contains(c))
-    {
-        return text.to_string();
-    }
-    #[cfg(windows)]
-    {
-        // cmd and PowerShell both take a double-quoted path as one argument.
-        format!("\"{text}\"")
-    }
-    #[cfg(not(windows))]
-    {
-        // Inside single quotes nothing is special, but the quote itself.
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
+    command
+        .word("--sqlconfig")
+        .value(&path.display().to_string())
 }
 
 /// Takes down the container of a context that could not be saved, and says
@@ -798,7 +750,7 @@ DECLARE @prefix NVARCHAR(MAX) = N'{prefix}'
 DECLARE @quotedBackup NVARCHAR(MAX) = REPLACE(@backup, N'''', N'''''')
 DECLARE @sql NVARCHAR(MAX)
 
--- This table definition works since SQL Server 2017, therefore 
+-- This table definition works since SQL Server 2017, therefore
 -- works for all SQL Server containers (which started in 2017)
 DECLARE @fileListTable TABLE (
     [LogicalName]           NVARCHAR(128),
@@ -846,6 +798,7 @@ EXEC(@sql)"
 #[cfg(test)]
 mod tests {
     use super::super::error::Hints;
+    use super::super::shell::Dialect;
     use super::super::testing::{
         CONTAINER_ID, Harness, RUNTIME_ADDRESS, create_options, not_up_yet,
     };
@@ -853,6 +806,7 @@ mod tests {
     use crate::container::{
         ContainerState, Destination, ExecOutput, Found, Identity, RuntimeRequest, SelectError,
     };
+    use std::time::Duration;
 
     fn run(harness: &mut Harness, arguments: &[&str]) -> Result<(), CommandError> {
         let options = create_options(arguments);
@@ -948,6 +902,91 @@ mod tests {
             .unwrap();
         assert_eq!(password, login_password(&queries));
         assert_ne!(password, sa_password);
+    }
+
+    #[test]
+    fn create_gives_the_log_and_the_login_one_deadline_of_five_minutes() {
+        let mut harness = accepted();
+        // The log takes two minutes, and the first logins are refused.
+        harness.runtime.log_wait_takes.set(Duration::from_secs(120));
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(3);
+        run(&mut harness, &[]).unwrap();
+
+        assert_eq!(
+            *harness.runtime.log_timeouts.borrow(),
+            [Some(Duration::from_secs(300))]
+        );
+        // Every attempt got what was left of the five minutes, up to half a
+        // minute, and the pauses between them are two seconds.
+        assert_eq!(harness.sql.logins.borrow().len(), 4);
+        assert_eq!(harness.clock.pauses(), [Duration::from_secs(2); 3]);
+        assert_eq!(*harness.sql.within.borrow(), [Duration::from_secs(30); 4]);
+        assert_eq!(
+            harness.printed().matches("Waiting for SQL Server").count(),
+            1,
+            "{}",
+            harness.printed()
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_accepts_the_login_ends_create_with_a_timeout_and_the_context_stays() {
+        let mut harness = accepted();
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with("SQL Server did not accept connections within 300 seconds: "),
+            "{error}"
+        );
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert_eq!(
+            hints[0],
+            format!("Check what the container is doing with docker logs {CONTAINER_ID}")
+        );
+        assert!(
+            hints[1].starts_with("Remove the context and the container with sqlcmd delete --force"),
+            "{hints:?}"
+        );
+        // The container is not taken down; the context that was saved first
+        // is how `delete` finds it.
+        assert!(
+            !harness
+                .runtime
+                .events()
+                .iter()
+                .any(|event| event.starts_with("rm") || event.starts_with("stop"))
+        );
+        let saved = ConfigFile::open(harness.config.path()).unwrap();
+        assert_eq!(saved.config().contexts.len(), 1);
+    }
+
+    #[test]
+    fn a_log_that_never_shows_the_line_ends_create_with_a_timeout() {
+        let mut harness = accepted();
+        *harness.runtime.fail_log_with_timeout.borrow_mut() = true;
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "SQL Server did not accept connections within 300 seconds"
+        );
+        assert!(harness.sql.logins.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_container_that_exits_while_create_waits_ends_the_wait_at_once() {
+        let mut harness = accepted();
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "The container stopped before SQL Server accepted connections"
+        );
+        assert!(harness.clock.pauses().is_empty());
     }
 
     #[test]
@@ -1310,11 +1349,13 @@ mod tests {
     }
 
     #[test]
-    fn azure_sql_is_ready_when_a_login_works() {
+    fn azure_sql_is_ready_when_a_login_works_and_its_log_is_not_read() {
         let mut harness = accepted();
         *harness.sql.connect_errors.borrow_mut() = not_up_yet(3);
         run(&mut harness, &AZURE_SQL).unwrap();
         assert_eq!(harness.sql.logins.borrow().len(), 4);
+        assert_eq!(harness.clock.pauses(), [Duration::from_secs(2); 3]);
+        assert!(harness.runtime.log_timeouts.borrow().is_empty());
         let printed = harness.printed();
         assert_eq!(
             printed
@@ -1326,15 +1367,18 @@ mod tests {
     }
 
     #[test]
-    fn azure_sql_that_never_accepts_a_login_is_given_up_on_with_the_container_log_named() {
+    fn azure_sql_that_never_accepts_a_login_is_given_up_on_at_the_shared_deadline() {
         let mut harness = accepted();
-        let Readiness::Login { attempts } = Profile::AzureSql.readiness() else {
-            panic!("azure sql waits for a login");
-        };
-        *harness.sql.connect_errors.borrow_mut() = not_up_yet(attempts);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
         let error = run(&mut harness, &AZURE_SQL).unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with("SQL Server did not accept connections within 300 seconds: "),
+            "{error}"
+        );
         assert!(error.message().contains("closed"), "{error}");
-        assert_eq!(harness.sql.logins.borrow().len(), attempts as usize);
+        assert_eq!(harness.sql.logins.borrow().len(), 150);
         let Hints::Suggestions(hints) = error.hints() else {
             panic!("no suggestions");
         };
@@ -1349,9 +1393,9 @@ mod tests {
         let error = run(&mut harness, &AZURE_SQL).unwrap_err();
         assert_eq!(
             error.message(),
-            format!("The container {CONTAINER_ID} stopped before SQL Server accepted connections")
+            "The container stopped before SQL Server accepted connections"
         );
-        assert_eq!(harness.sql.logins.borrow().len(), 1);
+        assert!(harness.sql.logins.borrow().is_empty());
         assert!(matches!(error.hints(), Hints::Suggestions(_)));
     }
 
@@ -1783,9 +1827,11 @@ mod tests {
         run(&mut harness, &[]).unwrap();
         let printed = harness.printed();
         let user = harness.os_user.clone();
+        // The query is one word, quoted for the shell the user has.
+        let quote = if cfg!(windows) { '"' } else { '\'' };
         assert!(
             printed.contains(&format!(
-                "sqlcmd -S 127.0.0.1,1433 -U {user} -Q \"SELECT @@version\"\n"
+                "sqlcmd -S 127.0.0.1,1433 -U {user} -Q {quote}SELECT @@version{quote}\n"
             )),
             "{printed}"
         );
@@ -1802,34 +1848,49 @@ mod tests {
 
     #[test]
     fn a_config_path_with_spaces_is_quoted_and_the_default_is_left_out() {
+        let delete = || CommandLine::for_dialect("sqlcmd", Dialect::HERE).word("delete");
         #[cfg(not(windows))]
         assert_eq!(
-            with_sqlconfig("sqlcmd delete", Path::new("/a b/config")),
+            with_sqlconfig(delete(), Path::new("/a b/config")).text(),
             "sqlcmd delete --sqlconfig '/a b/config'"
         );
         #[cfg(windows)]
         assert_eq!(
-            with_sqlconfig("sqlcmd delete", Path::new("C:\\a b\\config")),
+            with_sqlconfig(delete(), Path::new("C:\\a b\\config")).text(),
             "sqlcmd delete --sqlconfig \"C:\\a b\\config\""
         );
         assert_eq!(
-            with_sqlconfig("sqlcmd delete", &ConfigFile::default_path()),
+            with_sqlconfig(delete(), &ConfigFile::default_path()).text(),
             "sqlcmd delete"
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn a_config_path_the_shell_would_expand_is_passed_on_literally() {
-        assert_eq!(
-            shell_quote("/tmp/work space/config-$USER.yaml"),
-            "'/tmp/work space/config-$USER.yaml'"
-        );
-        assert_eq!(
-            shell_quote("/tmp/it's `x`.yaml"),
-            "'/tmp/it'\\''s `x`.yaml'"
-        );
-        assert_eq!(shell_quote("/tmp/plain-1_2.yaml"), "/tmp/plain-1_2.yaml");
-        assert_eq!(shell_quote(""), "''");
+    fn a_config_path_cmd_or_powershell_would_expand_is_shown_for_powershell() {
+        let mut harness = accepted();
+        // A folder with a `%` in its name, which cmd expands inside quotes.
+        let folder = harness.config.path().parent().unwrap().join("50%off");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("sqlconfig");
+        let mut config = ConfigFile::open(&path).unwrap();
+        let (out, printed) =
+            super::super::output::tests::output(super::super::output::Verbosity::INFO);
+        harness.out = out;
+        harness.printed = printed;
+        let options = create_options(&[]);
+        harness
+            .run(|env, _, out| options.run(env, &mut config, out))
+            .unwrap();
+        let printed = harness.printed();
+        if cfg!(windows) {
+            // The command is for PowerShell, and the line says so.
+            assert!(
+                printed.contains("(PowerShell): ")
+                    && printed.contains(&format!("--sqlconfig '{}'", path.display())),
+                "{printed}"
+            );
+        } else {
+            assert!(!printed.contains("(PowerShell)"), "{printed}");
+        }
     }
 }

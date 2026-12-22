@@ -37,11 +37,6 @@ const SQL_SERVER_SYSTEM_FILES: &[&str] = &[
 /// not a database of the user's, and is not in `sys.databases`.
 const AZURE_SQL_SYSTEM_FILES: &[&str] = &["/var/opt/mssql/data/sqldbdev_logical_master.mdf"];
 
-/// How many times the Azure SQL image is tried when it is started, two
-/// seconds apart: about three minutes, where it takes ten seconds on a
-/// computer that is not busy.
-const AZURE_SQL_LOGIN_ATTEMPTS: u32 = 90;
-
 /// An image `create mssql` knows how to make a container of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Profile {
@@ -62,14 +57,16 @@ pub(super) enum Account {
     Sa,
 }
 
-/// How `create` knows SQL Server in the container can be used.
+/// How `create` knows SQL Server in the container can be used. Either way the
+/// wait is bounded by the one deadline of [`ready`](super::ready), and ends
+/// when the container stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Readiness {
-    /// A line in the container's log, waited for as long as the log goes on,
-    /// as go-sqlcmd does.
+    /// A line in the container's log, then a login, as go-sqlcmd does.
     ErrorLog,
-    /// A login that works, tried this many times in all.
-    Login { attempts: u32 },
+    /// A login that works: the image does not write that line, and a server
+    /// that is up is one that `sa` can log in to.
+    Login,
 }
 
 impl Profile {
@@ -104,9 +101,7 @@ impl Profile {
     pub(super) fn readiness(self) -> Readiness {
         match self {
             Self::SqlServer => Readiness::ErrorLog,
-            Self::AzureSql => Readiness::Login {
-                attempts: AZURE_SQL_LOGIN_ATTEMPTS,
-            },
+            Self::AzureSql => Readiness::Login,
         }
     }
 
@@ -267,7 +262,7 @@ mod tests {
     fn azure_sql_keeps_sa_waits_for_a_login_and_stays_on_this_computer() {
         let profile = Profile::AzureSql;
         assert_eq!(profile.account(), Account::Sa);
-        assert!(matches!(profile.readiness(), Readiness::Login { .. }));
+        assert_eq!(profile.readiness(), Readiness::Login);
         assert_eq!(profile.host_address(), IpAddr::from(Ipv4Addr::LOCALHOST));
         let names: Vec<_> = profile
             .environment("secret", DEFAULT_COLLATION)

@@ -3,20 +3,25 @@
 
 //! `sqlcmd start`, `stop` and `delete`: the current context's container.
 
+use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use clap::Args;
 
+use super::config::model::{Endpoint, User};
 use super::config::{ConfigFile, RuntimeDetails, SqlConfig};
-use super::create::{connect_command, shell_quote};
+use super::create::{connect_command, with_sqlconfig};
 use super::environment::Environment;
-use super::error::{CommandError, HintExample};
+use super::error::{CommandError, HintExample, describe_container_error};
 use super::output::Output;
 use super::profile::{MASTER_DATABASE_FILE, Profile};
+use super::ready::{self, READY_TIMEOUT, Wait};
 use super::secret::PasswordEncryption;
 use super::selection;
-use super::sql::{self, SqlError, SqlLogin, SqlSession};
-use crate::container::{ContainerId, ContainerRuntime};
+use super::shell::CommandLine;
+use super::sql::SqlLogin;
+use crate::container::{ContainerId, ContainerRuntime, Selected};
 use crate::i18n::tr;
 
 #[derive(Args, Clone, Debug, Default)]
@@ -31,28 +36,47 @@ pub struct Delete {
 }
 
 /// The container of the current context.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CurrentContainer {
     context: String,
     image: String,
     id: ContainerId,
     /// The runtime it was made in, when that was kept.
     runtime: Option<RuntimeDetails>,
+    /// What the context is made of besides the container: where SQL Server is
+    /// reached and the login that gets in. Two reads of the file that find
+    /// the same thing found the same context.
+    endpoint: Endpoint,
+    user: Option<User>,
 }
 
-/// Starts the current context's container.
+/// Starts the current context's container, and waits for SQL Server in it to
+/// accept the context's login.
 pub fn start(
     env: &Environment<'_>,
     config: &ConfigFile,
     out: &mut Output,
 ) -> Result<(), CommandError> {
     let current = current_container(config, "modern.start.hint_create")?;
-    let runtime = selection::of_container(env, current.runtime.as_ref(), out)?;
+    let selected = selection::of_container(env, current.runtime.as_ref(), out)?;
+    let runtime = selected.runtime.as_ref();
     out.info(&tr(
         "modern.start.starting",
         &[("image", &current.image), ("context", &current.context)],
     ));
     runtime.start(&current.id)?;
-    Ok(())
+
+    let login = match saved_login(config.config(), &current.context) {
+        Ok(login) => login,
+        Err(reason) => {
+            out.warn(&tr("modern.start.not_waiting", &[("reason", &reason)]));
+            return Ok(());
+        }
+    };
+    let mut wait = Wait::new(env, Some((runtime, &current.id)), READY_TIMEOUT);
+    wait.for_login(&login, out)
+        .map(drop)
+        .map_err(|error| error.into_command(ready::check_suggestions(runtime, &current.id)))
 }
 
 /// Stops the current context's container.
@@ -62,12 +86,12 @@ pub fn stop(
     out: &mut Output,
 ) -> Result<(), CommandError> {
     let current = current_container(config, "modern.stop.hint_create")?;
-    let runtime = selection::of_container(env, current.runtime.as_ref(), out)?;
+    let selected = selection::of_container(env, current.runtime.as_ref(), out)?;
     out.info(&tr(
         "modern.stop.stopping",
         &[("image", &current.image), ("context", &current.context)],
     ));
-    runtime.stop(&current.id)?;
+    selected.runtime.stop(&current.id)?;
     Ok(())
 }
 
@@ -99,6 +123,8 @@ fn current_container(
         image: container.image.clone(),
         id: config.current_container_id()?,
         runtime: container.runtime.clone(),
+        endpoint: current.endpoint.clone(),
+        user: current.user.cloned(),
     })
 }
 
@@ -115,11 +141,31 @@ fn container_of(config: &SqlConfig, name: &str) -> Result<Option<CurrentContaine
         image: container.image.clone(),
         id: ContainerId::new(&container.id)?,
         runtime: container.runtime.clone(),
+        endpoint: endpoint.clone(),
+        user: config.user_of(name).cloned(),
     }))
+}
+
+/// What `delete` does with the container, settled before the file is locked.
+enum Plan {
+    /// The context has no container, or another context uses it.
+    ContextOnly,
+    /// The runtime has no such container any more.
+    Gone,
+    /// The container is not running and stays where it is.
+    Leave(Selected),
+    /// The container is stopped and removed with the context.
+    Remove(Selected),
 }
 
 impl Delete {
     /// Removes the current context, and its container with it.
+    ///
+    /// Everything that reaches outside the process for long, the runtime and
+    /// the check for databases, is done before the file is locked, so that a
+    /// stalled runtime or server does not hold up the other sqlcmd commands.
+    /// Only the removal itself is under the lock, which must see the context
+    /// it was planned for; each call there has a deadline of its own.
     pub fn run(
         &self,
         env: &Environment<'_>,
@@ -139,27 +185,19 @@ impl Delete {
             .config()
             .context_sharing_container(&name)
             .map(str::to_string);
-        match (&planned, &shared) {
-            (Some(container), None) => self.confirm(env, container, out)?,
+
+        let plan = match (&planned, &shared) {
+            (Some(container), None) => self.plan_for(env, container, config, out)?,
             (Some(_), Some(other)) => {
-                out.info(&tr("modern.delete.container_shared", &[("context", other)]))
+                out.info(&tr("modern.delete.container_shared", &[("context", other)]));
+                Plan::ContextOnly
             }
-            _ => {}
-        }
-        // The runtime is reached before the lock is taken, so that one that is
-        // not running is reported without the file held.
-        let runtime = match (&planned, &shared) {
-            (Some(container), None) => Some(selection::of_container(
-                env,
-                container.runtime.as_ref(),
-                out,
-            )?),
-            _ => None,
+            _ => Plan::ContextOnly,
         };
 
-        // What was confirmed is checked again under the lock, which stays
-        // taken until the context is gone: another command could have replaced
-        // the context while the question waited.
+        // What was settled is checked again under the lock, which stays taken
+        // until the context is gone: another command could have replaced the
+        // context while the question or the checks waited.
         config.update(|config| {
             let changed = || CommandError::new(tr("modern.delete.changed", &[("context", &name)]));
             if config.endpoint_of(&name).is_none() {
@@ -167,19 +205,41 @@ impl Delete {
             }
             let now = container_of(config, &name)?;
             let still_shared = config.context_sharing_container(&name).map(str::to_string);
-            if now.as_ref().map(|c| c.id.as_str()) != planned.as_ref().map(|c| c.id.as_str())
-                || still_shared != shared
-            {
+            if now != planned || still_shared != shared {
                 return Err(changed());
             }
-            if let (Some(container), None) = (&now, &still_shared) {
-                let runtime = runtime.as_deref().ok_or_else(changed)?;
-                self.remove_container(env, runtime, container, config, out)?;
+            match (&plan, &now) {
+                (Plan::Remove(selected), Some(container)) => {
+                    out.info(&tr(
+                        "modern.delete.removing",
+                        &[("context", &container.context)],
+                    ));
+                    out.info(&tr(
+                        "modern.delete.stopping",
+                        &[("image", &container.image)],
+                    ));
+                    selected.runtime.stop(&container.id)?;
+                    selected.runtime.remove(&container.id)?;
+                }
+                (Plan::Leave(_) | Plan::Gone, Some(container)) => out.info(&tr(
+                    "modern.delete.removing",
+                    &[("context", &container.context)],
+                )),
+                _ => {}
             }
             config.remove_context(&name);
             Ok(())
         })?;
 
+        match (&plan, &planned) {
+            (Plan::Gone, Some(container)) => {
+                out.warn(&tr("modern.delete.already_gone", &[("id", &container.id)]));
+            }
+            (Plan::Leave(selected), Some(container)) => {
+                out.warn(&left_in_place(selected, container));
+            }
+            _ => {}
+        }
         let new_context = &config.config().current_context;
         if new_context.is_empty() {
             out.info(&tr("modern.delete.completed", &[]));
@@ -190,6 +250,47 @@ impl Delete {
             ));
         }
         Ok(())
+    }
+
+    /// What to do with the container that only this context uses: asks its
+    /// runtime whether it runs, refuses what is not safe, and checks it for
+    /// user databases.
+    fn plan_for(
+        &self,
+        env: &Environment<'_>,
+        container: &CurrentContainer,
+        config: &ConfigFile,
+        out: &mut Output,
+    ) -> Result<Plan, CommandError> {
+        let selected = selection::of_container(env, container.runtime.as_ref(), out)?;
+        let state = selected.runtime.inspect(&container.id)?;
+        // go-sqlcmd treats a container that is not running as gone, and
+        // removes the context with nothing said. That loses the login and the
+        // runtime the container is reached by, so it takes `--force`.
+        if state.is_some_and(|state| !state.running) && !self.force {
+            return Err(not_running(container, config.path()));
+        }
+        self.confirm(env, container, out)?;
+        let Some(state) = state else {
+            return Ok(Plan::Gone);
+        };
+        if !state.running {
+            return Ok(Plan::Leave(selected));
+        }
+        if !self.force {
+            out.info(&tr("modern.delete.verifying", &[]));
+            let login = saved_login(config.config(), &container.context)
+                .map_err(|reason| no_check(&reason))?;
+            user_database_safety_check(
+                env,
+                selected.runtime.as_ref(),
+                &container.id,
+                Profile::of_image(&container.image),
+                &login,
+                out,
+            )?;
+        }
+        Ok(Plan::Remove(selected))
     }
 
     fn confirm(
@@ -212,46 +313,54 @@ impl Delete {
         }
         Ok(())
     }
+}
 
-    fn remove_container(
-        &self,
-        env: &Environment<'_>,
-        runtime: &dyn ContainerRuntime,
-        current: &CurrentContainer,
-        config: &SqlConfig,
-        out: &mut Output,
-    ) -> Result<(), CommandError> {
-        // go-sqlcmd looks for the container among the running ones only, so a
-        // stopped container is treated as gone and is left behind.
-        let running = runtime
-            .inspect(&current.id)?
-            .is_some_and(|state| state.running);
-        if running && !self.force {
-            out.info(&tr("modern.delete.verifying", &[]));
-            let login = login_of(config, &current.context)?;
-            user_database_safety_check(
-                env,
-                runtime,
-                &current.id,
-                Profile::of_image(&current.image),
-                &login,
-                out,
-            )?;
-        }
-
-        out.info(&tr(
-            "modern.delete.removing",
-            &[("context", &current.context)],
-        ));
-        if running {
-            out.info(&tr("modern.delete.stopping", &[("image", &current.image)]));
-            runtime.stop(&current.id)?;
-            runtime.remove(&current.id)?;
+/// The refusal to delete a context whose container is not running: nothing
+/// could be checked, and removing the context alone would lose the way to
+/// reach the container.
+fn not_running(container: &CurrentContainer, sqlconfig: &Path) -> CommandError {
+    let start = with_sqlconfig(CommandLine::new("sqlcmd").word("start"), sqlconfig);
+    let delete = with_sqlconfig(CommandLine::new("sqlcmd").word("delete"), sqlconfig);
+    let (start_text, delete_text) = (start.text().to_string(), delete.text().to_string());
+    let start_then_delete = tr(
+        "modern.delete.hint_start_first",
+        &[("start", &start_text), ("delete", &delete_text)],
+    );
+    let powershell = start.powershell_only() || delete.powershell_only();
+    CommandError::new(tr(
+        "modern.delete.not_running",
+        &[("id", &container.id), ("context", &container.context)],
+    ))
+    .with_suggestions(vec![
+        if powershell {
+            tr(
+                "modern.hint.powershell_only",
+                &[("hint", &start_then_delete)],
+            )
         } else {
-            out.warn(&tr("modern.delete.already_gone", &[("id", &current.id)]));
-        }
-        Ok(())
-    }
+            start_then_delete
+        },
+        tr(
+            "modern.delete.hint_force_context_only",
+            &[("flag", &"--force")],
+        ),
+    ])
+}
+
+/// What is said after a context was removed and its container, which was not
+/// running, was left: where it is, and how to remove it.
+fn left_in_place(selected: &Selected, container: &CurrentContainer) -> String {
+    let remove = CommandLine::new(selected.runtime.tool())
+        .word("rm")
+        .value(container.id.as_str());
+    tr(
+        "modern.delete.left_container",
+        &[
+            ("id", &container.id),
+            ("address", &selected.destination.address),
+            ("command", &remove.text()),
+        ],
+    )
 }
 
 fn no_current_context() -> CommandError {
@@ -275,23 +384,19 @@ fn no_current_context() -> CommandError {
     ])
 }
 
-/// The login the context called `name` connects to its container with.
-fn login_of(config: &SqlConfig, name: &str) -> Result<SqlLogin, CommandError> {
-    let no_check = |reason: String| {
-        CommandError::caused_by(tr("modern.delete.scan_failed", &[]), reason).with_suggestions(
-            vec![tr("modern.delete.hint_force", &[("flag", &"--force")])],
-        )
-    };
+/// The login the context called `name` connects to its container with, or why
+/// there is none.
+fn saved_login(config: &SqlConfig, name: &str) -> Result<SqlLogin, String> {
     let endpoint = config
         .endpoint_of(name)
-        .ok_or_else(|| no_check(tr("modern.delete.no_login", &[])))?;
+        .ok_or_else(|| tr("modern.delete.no_login", &[]))?;
     let auth = config
         .user_of(name)
         .and_then(|user| user.basic_auth.as_ref())
-        .ok_or_else(|| no_check(tr("modern.delete.no_login", &[])))?;
+        .ok_or_else(|| tr("modern.delete.no_login", &[]))?;
     let password = PasswordEncryption::from_str(&auth.password_encryption)
         .and_then(|method| method.decode(&auth.password))
-        .map_err(|error| no_check(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     Ok(SqlLogin {
         address: endpoint.endpoint.address.clone(),
         port: endpoint.endpoint.port,
@@ -301,39 +406,43 @@ fn login_of(config: &SqlConfig, name: &str) -> Result<SqlLogin, CommandError> {
     })
 }
 
+/// The error of a check for user databases that could not be made: the
+/// container is not cleared, and `--force` is the way past it.
+fn no_check(reason: &str) -> CommandError {
+    CommandError::caused_by(tr("modern.delete.scan_failed", &[]), reason).with_suggestions(vec![
+        tr("modern.delete.hint_force", &[("flag", &"--force")]),
+    ])
+}
+
+/// Whether the login sees every database in the catalog, which is what makes
+/// the list of them the whole list: a login that sees some gets a catalog with
+/// the rest left out.
+const SEES_EVERY_DATABASE: &str = "SELECT CASE WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 OR HAS_PERMS_BY_NAME(NULL, NULL, N'ALTER ANY DATABASE') = 1 THEN N'yes' ELSE N'no' END";
+
 /// The databases that are not SQL Server's own, whatever their files are
 /// called.
 const USER_DATABASES: &str = "SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name";
 
+/// How long `delete` waits for SQL Server in a container that runs, which
+/// only has to finish starting.
+const DELETE_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// `DROP DATABASE` for `database`, as a command line for the native sqlcmd.
-fn drop_database_command(connect: &str, database: &str) -> String {
+fn drop_database_command(connect: &CommandLine, database: &str) -> CommandLine {
     let statement = format!("DROP DATABASE [{}]", database.replace(']', "]]"));
-    format!("`{connect} -d master -Q {}`", shell_quote(&statement))
-}
-
-/// How many times a server that was just started is tried before the check
-/// gives up.
-const CONNECT_ATTEMPTS: u32 = 15;
-
-/// A session on the server, tried again for a while when it does not answer.
-fn connect_when_ready(
-    env: &Environment<'_>,
-    login: &SqlLogin,
-    out: &mut Output,
-) -> Result<Box<dyn SqlSession>, SqlError> {
-    sql::connect_when_ready(env.sql, login, CONNECT_ATTEMPTS, |attempt| {
-        if attempt == 1 {
-            out.info(&tr("modern.delete.waiting_for_sql", &[]));
-        }
-        Ok(())
-    })
+    connect
+        .clone()
+        .word("-d")
+        .word("master")
+        .word("-Q")
+        .value(&statement)
 }
 
 /// Refuses to go on when the container holds a database that is not one of
 /// SQL Server's own, which deleting the container would destroy. SQL Server
-/// is asked first, which finds a database whatever its files are called; the
-/// files are then searched for any that no database uses. A check that cannot
-/// finish does not clear the container.
+/// is asked first, which finds a database whatever its files are called, if
+/// the login sees them all; the files are then searched for any that no
+/// database uses. A check that cannot finish does not clear the container.
 fn user_database_safety_check(
     env: &Environment<'_>,
     runtime: &dyn ContainerRuntime,
@@ -343,19 +452,28 @@ fn user_database_safety_check(
     out: &mut Output,
 ) -> Result<(), CommandError> {
     let connect = connect_command(&login.address, login.port, &login.username);
-    let no_check = |reason: String| {
-        CommandError::caused_by(tr("modern.delete.scan_failed", &[]), reason).with_suggestions(
-            vec![tr("modern.delete.hint_force", &[("flag", &"--force")])],
-        )
-    };
-    let login_failed = |error: SqlError| {
-        no_check(tr(
+    let login_failed = |error: &dyn std::fmt::Display| {
+        no_check(&tr(
             "modern.delete.login_failed",
             &[("user", &login.username), ("error", &error)],
         ))
     };
-    let mut session = connect_when_ready(env, login, out).map_err(login_failed)?;
-    let databases = session.first_column(USER_DATABASES).map_err(login_failed)?;
+    let mut wait = Wait::new(env, Some((runtime, container)), DELETE_READY_TIMEOUT);
+    let mut session = wait
+        .for_login(login, out)
+        .map_err(|error| login_failed(&error.describe()))?;
+    let sees_all = session
+        .first_column(SEES_EVERY_DATABASE)
+        .map_err(|error| login_failed(&error))?;
+    if sees_all != ["yes"] {
+        return Err(no_check(&tr(
+            "modern.delete.cannot_see_all",
+            &[("user", &login.username)],
+        )));
+    }
+    let databases = session
+        .first_column(USER_DATABASES)
+        .map_err(|error| login_failed(&error))?;
     if let Some(first) = databases.first() {
         return Err(user_database_error(
             &databases.join(", "),
@@ -363,7 +481,11 @@ fn user_database_safety_check(
         ));
     }
 
-    let found = runtime.exec(container, &["find", "/", "-iname", "*.mdf"])?;
+    // Output that is cut short, or too long to keep, is an error and not a
+    // shorter list: a search that did not finish clears nothing.
+    let found = runtime
+        .exec(container, &["find", "/", "-iname", "*.mdf"])
+        .map_err(|error| no_check(&describe_container_error(&error)))?;
     let files: Vec<&str> = found.stdout.lines().map(str::trim).collect();
 
     // `find` exits with 1 when it could not read some folder, but a scan that
@@ -379,7 +501,7 @@ fn user_database_safety_check(
         None
     };
     if let Some(reason) = failure {
-        return Err(no_check(reason));
+        return Err(no_check(&reason));
     }
 
     let user_database = files.iter().find(|file| {
@@ -394,25 +516,28 @@ fn user_database_safety_check(
     }
 }
 
-fn user_database_error(what: &str, drop_command: &str) -> CommandError {
+fn user_database_error(what: &str, drop_command: &CommandLine) -> CommandError {
+    let drop = tr(
+        "modern.delete.hint_drop_database",
+        &[("command", &format!("`{}`", drop_command.text()))],
+    );
     CommandError::new(tr(
         "modern.delete.user_database_present",
         &[("file", &what)],
     ))
     .with_suggestions(vec![
-        tr(
-            "modern.delete.hint_drop_database",
-            &[("command", &drop_command)],
-        ),
+        drop_command.introduced_by(drop),
         tr("modern.delete.hint_force", &[("flag", &"--force")]),
     ])
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::NewContainerContext;
+    use super::super::config::{ConfigError, NewContainerContext};
+    use super::super::environment::Clock;
     use super::super::error::Hints;
     use super::super::secret::PasswordEncryption;
+    use super::super::shell::Dialect;
     use super::super::testing::{CONTAINER_ID, Harness, not_up_yet};
     use super::*;
     use crate::container::{
@@ -486,6 +611,96 @@ mod tests {
         assert!(printed.contains(
             "Stopping \"mcr.microsoft.com/mssql/server:latest\" for context \"mssql\"\n"
         ));
+    }
+
+    #[test]
+    fn start_waits_for_the_saved_login_to_work() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(3);
+        harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap();
+        // It logs in as the context does, every two seconds until it works.
+        let logins = harness.sql.logins.borrow();
+        assert_eq!(logins.len(), 4);
+        assert_eq!(
+            (
+                logins[0].address.as_str(),
+                logins[0].port,
+                logins[0].username.as_str(),
+                logins[0].password.as_str()
+            ),
+            ("127.0.0.1", 1433, "alice", "p@ss")
+        );
+        assert_eq!(harness.clock.pauses(), [ready::RETRY_PAUSE; 3]);
+        assert_eq!(
+            harness
+                .printed()
+                .matches("Waiting for SQL Server to accept connections\n")
+                .count(),
+            1,
+            "{}",
+            harness.printed()
+        );
+    }
+
+    #[test]
+    fn start_gives_up_after_five_minutes_and_says_how_to_look_at_the_container() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
+        let error = harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap_err();
+        assert!(
+            error
+                .message()
+                .starts_with("SQL Server did not accept connections within 300 seconds: "),
+            "{error}"
+        );
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert_eq!(
+            hints,
+            &[format!(
+                "Check what the container is doing with docker logs {CONTAINER_ID}"
+            )]
+        );
+        assert_eq!(harness.clock.elapsed(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn start_does_not_wait_for_a_container_that_stops_again() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        let error = harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "The container stopped before SQL Server accepted connections"
+        );
+        assert!(harness.clock.pauses().is_empty());
+    }
+
+    #[test]
+    fn start_without_a_saved_login_starts_and_says_it_does_not_wait() {
+        let mut harness = with_context("mssql", 1433);
+        harness.config.config_mut().users[0].basic_auth = None;
+        harness.config.save().unwrap();
+        harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap();
+        assert!(harness.sql.logins.borrow().is_empty());
+        assert!(
+            harness.printed().contains(
+                "Not waiting for SQL Server to accept connections: the context has no saved SQL login to ask SQL Server with\n"
+            ),
+            "{}",
+            harness.printed()
+        );
+        assert_eq!(harness.runtime.events(), [format!("start {CONTAINER_ID}")]);
     }
 
     /// A harness whose context's container was made in a runtime that was kept.
@@ -1015,7 +1230,15 @@ mod tests {
             error.message(),
             "Context \"mssql\" changed while waiting, nothing was deleted"
         );
-        assert!(harness.runtime.events().is_empty());
+        // The checks ran on what the file held when it was read, and may have
+        // looked at the container; the removal is what the change stops.
+        assert!(
+            !harness
+                .runtime
+                .events()
+                .iter()
+                .any(|event| event.starts_with("stop") || event.starts_with("rm"))
+        );
         let saved = ConfigFile::open(&path).unwrap();
         assert_eq!(saved.config().contexts.len(), 1);
         assert_eq!(saved.config().users[0].name, "bob@mssql");
@@ -1060,21 +1283,216 @@ mod tests {
             (login.username.as_str(), login.password.as_str(), login.port),
             ("alice", "p@ss", 1433)
         );
-        assert!(harness.sql.queries.borrow()[0].contains("sys.databases"));
+        assert!(harness.sql.queries.borrow()[1].contains("sys.databases"));
         assert!(harness.runtime.events().is_empty());
         assert_eq!(harness.config.config().current_context, "mssql");
     }
 
     #[test]
     fn a_name_with_a_bracket_is_escaped_in_the_drop_hint() {
+        let connect = |dialect| {
+            CommandLine::for_dialect("sqlcmd", dialect)
+                .word("-S")
+                .word("s")
+        };
         assert_eq!(
-            drop_database_command("sqlcmd -S s", "a]b"),
-            if cfg!(windows) {
-                "`sqlcmd -S s -d master -Q \"DROP DATABASE [a]]b]\"`"
-            } else {
-                "`sqlcmd -S s -d master -Q 'DROP DATABASE [a]]b]'`"
-            }
+            drop_database_command(&connect(Dialect::Posix), "a]b").text(),
+            "sqlcmd -S s -d master -Q 'DROP DATABASE [a]]b]'"
         );
+        assert_eq!(
+            drop_database_command(&connect(Dialect::Windows), "a]b").text(),
+            "sqlcmd -S s -d master -Q \"DROP DATABASE [a]]b]\""
+        );
+    }
+
+    #[test]
+    fn a_name_either_windows_shell_would_expand_makes_a_hint_for_powershell() {
+        let connect = CommandLine::for_dialect("sqlcmd", Dialect::Windows)
+            .word("-S")
+            .word("s");
+        let drop = drop_database_command(&connect, "50%$off");
+        assert_eq!(
+            drop.text(),
+            "sqlcmd -S s -d master -Q 'DROP DATABASE [50%$off]'"
+        );
+        let error = user_database_error("50%$off", &drop);
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert_eq!(
+            hints[0],
+            "If the database is mounted, run `sqlcmd -S s -d master -Q 'DROP DATABASE [50%$off]'` (PowerShell)"
+        );
+    }
+
+    #[test]
+    fn a_container_that_is_gone_is_not_an_error_and_its_context_goes() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.runtime.state.borrow_mut() = None;
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(harness.config.config().contexts.is_empty());
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.printed().contains(&format!(
+            "Container \"{CONTAINER_ID}\" no longer exists, continuing to remove context...\n"
+        )));
+    }
+
+    #[test]
+    fn nothing_outside_the_process_is_waited_for_with_the_file_locked() {
+        let mut harness = with_context("mssql", 1433);
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        // The runtime was asked and the check was made with the file free;
+        // only the removal of the container, which has to be of the context
+        // that was checked, is under the lock.
+        assert_eq!(
+            harness.locks.asked_with_the_lock_held(),
+            [format!("stop {CONTAINER_ID}"), format!("rm {CONTAINER_ID}")]
+        );
+        let asked = harness.locks.asked();
+        for before in ["inspect", "sql connect", "sql query", "exec"] {
+            assert!(
+                asked.iter().any(|what| what.starts_with(before)),
+                "{before} is not in {asked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_context_replaced_while_the_checks_ran_is_not_deleted() {
+        // The checks are made on the file as it was read, and another command
+        // replaces the context before the removal, under the lock.
+        let mut harness = with_context("mssql", 1433);
+        let path = harness.config.path().to_path_buf();
+        let mut other = ConfigFile::open(&path).unwrap();
+        other
+            .update(|config| {
+                config.users[0].basic_auth.as_mut().unwrap().password = "changed".into();
+                Ok::<_, ConfigError>(())
+            })
+            .unwrap();
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Context \"mssql\" changed while waiting, nothing was deleted"
+        );
+        assert!(
+            !harness
+                .runtime
+                .events()
+                .iter()
+                .any(|event| event.starts_with("stop") || event.starts_with("rm"))
+        );
+        assert_eq!(ConfigFile::open(&path).unwrap().config().contexts.len(), 1);
+    }
+
+    #[test]
+    fn a_login_that_cannot_see_every_database_does_not_clear_the_container() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.sees_some_databases.borrow_mut() = true;
+        // The catalog it gets is empty, which would pass.
+        *harness.sql.rows.borrow_mut() = Vec::new();
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Unable to check that no user (non-system) database is present: alice cannot see every database, so the list SQL Server gives it may be incomplete"
+        );
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert!(hints[0].contains("--force"), "{hints:?}");
+        // Only the permission was asked: the catalog and the files were not
+        // trusted, and the container was not touched.
+        let queries = harness.sql.queries.borrow().clone();
+        assert_eq!(queries.len(), 1, "{queries:?}");
+        assert!(
+            queries[0].contains("IS_SRVROLEMEMBER") && queries[0].contains("ALTER ANY DATABASE"),
+            "{queries:?}"
+        );
+        assert!(harness.runtime.events().is_empty());
+        assert_eq!(harness.config.config().current_context, "mssql");
+    }
+
+    #[test]
+    fn force_does_not_ask_what_the_login_can_see() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.sees_some_databases.borrow_mut() = true;
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert!(harness.sql.queries.borrow().is_empty());
+    }
+
+    #[test]
+    fn output_of_the_search_that_is_not_all_there_does_not_clear_the_container() {
+        use crate::container::OutputFault;
+
+        for fault in [
+            OutputFault::EndedInFrame,
+            OutputFault::TooLong { limit: 16_777_216 },
+        ] {
+            let mut harness = with_context("mssql", 1433);
+            *harness.runtime.exec_failure.borrow_mut() = Some(ContainerError::IncompleteOutput {
+                operation: "exec",
+                fault,
+            });
+            let error = confirm_delete(&mut harness).unwrap_err();
+            assert!(
+                error
+                    .message()
+                    .starts_with("Unable to check that no user (non-system) database is present: The container runtime's output of `exec` "),
+                "{error}"
+            );
+            assert!(
+                error.message().ends_with("so it is not complete"),
+                "{error}"
+            );
+            let Hints::Suggestions(hints) = error.hints() else {
+                panic!("no suggestions: {error:?}");
+            };
+            assert!(hints[0].contains("--force"), "{hints:?}");
+            assert!(
+                !harness
+                    .runtime
+                    .events()
+                    .iter()
+                    .any(|event| event.starts_with("stop") || event.starts_with("rm"))
+            );
+            assert_eq!(harness.config.config().current_context, "mssql");
+        }
+    }
+
+    #[test]
+    fn a_stalled_server_is_given_a_minute_to_start_and_then_the_container_is_not_cleared() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("did not accept connections within 60 seconds"),
+            "{error}"
+        );
+        assert_eq!(harness.sql.logins.borrow().len(), 30);
+        assert!(harness.runtime.events().is_empty());
     }
 
     #[test]
@@ -1093,10 +1511,9 @@ mod tests {
         assert!(harness.runtime.events().is_empty());
 
         let mut harness = with_context("mssql", 1433);
-        *harness.sql.connect_errors.borrow_mut() = not_up_yet(CONNECT_ATTEMPTS);
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(1000);
         let error = confirm_delete(&mut harness).unwrap_err();
         assert!(error.message().contains("closed"), "{error}");
-        assert_eq!(harness.sql.logins.borrow().len(), CONNECT_ATTEMPTS as usize);
         assert!(harness.runtime.events().is_empty());
         let Hints::Suggestions(hints) = error.hints() else {
             panic!("no suggestions");
@@ -1283,37 +1700,124 @@ mod tests {
     }
 
     #[test]
-    fn a_container_that_is_not_running_is_left_and_only_the_context_goes() {
+    fn a_container_that_is_not_running_stops_delete_before_anything_is_touched() {
         let mut harness = with_context("mssql", 1433);
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        harness.prompt = super::super::testing::FakePrompt("n");
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+
+        assert_eq!(
+            error.message(),
+            format!(
+                "Container \"{CONTAINER_ID}\" of context \"mssql\" is not running, so it cannot be checked for user (non-system) databases"
+            )
+        );
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert!(
+            hints[0].starts_with("Start the container with sqlcmd start")
+                && hints[0].contains(", then run sqlcmd delete")
+                && hints[0].ends_with(" again"),
+            "{hints:?}"
+        );
+        assert!(
+            hints[1].contains("--force")
+                && hints[1].contains("only the context")
+                && hints[1].contains("saved in the context are lost"),
+            "{hints:?}"
+        );
+        // No question was asked, nothing was run or removed, and the context
+        // is where it was.
+        assert!(!harness.printed().contains("Do you want to continue"));
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.sql.logins.borrow().is_empty());
+        assert_eq!(harness.config.config().current_context, "mssql");
+        assert_eq!(
+            ConfigFile::open(harness.config.path())
+                .unwrap()
+                .config()
+                .contexts
+                .len(),
+            1
+        );
+        // `--yes` does not make it safe either.
+        assert!(
+            delete(
+                &mut harness,
+                &Delete {
+                    yes: true,
+                    force: false
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn force_removes_only_the_context_of_a_container_that_is_not_running_and_says_how_to_remove_it()
+    {
+        let mut harness = with_saved_runtime();
         *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
         delete(
             &mut harness,
             &Delete {
                 yes: true,
-                force: false,
+                force: true,
             },
         )
         .unwrap();
+
+        // The container is left alone, and the context is gone.
         assert!(harness.runtime.events().is_empty());
         assert!(harness.config.config().contexts.is_empty());
-        assert!(harness.printed().contains(&format!(
-            "Container \"{CONTAINER_ID}\" no longer exists, continuing to remove context...\n"
-        )));
+        let printed = harness.printed();
+        let warning = printed
+            .lines()
+            .find(|line| line.contains("was left in place"))
+            .unwrap_or_else(|| panic!("no warning in:\n{printed}"));
+        assert!(
+            warning.contains(&format!("Container \"{CONTAINER_ID}\" is not running")),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("unix:///run/user/1000/podman/podman.sock"),
+            "{warning}"
+        );
+        assert!(warning.contains("login and the runtime"), "{warning}");
+        assert!(
+            warning.ends_with(&format!(
+                "To remove the container, run: docker rm {CONTAINER_ID}"
+            )),
+            "{warning}"
+        );
+        // The success is reported after it.
+        assert!(
+            printed.ends_with("Operation completed successfully\n"),
+            "{printed}"
+        );
     }
 
     #[test]
-    fn a_container_that_is_gone_is_not_an_error() {
-        let mut harness = with_context("mssql", 1433);
-        *harness.runtime.state.borrow_mut() = None;
+    fn the_command_to_remove_a_left_container_uses_the_tool_of_its_runtime() {
+        let mut harness = with_saved_runtime();
+        harness.runtime.tool.set("podman");
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
         delete(
             &mut harness,
             &Delete {
                 yes: true,
-                force: false,
+                force: true,
             },
         )
         .unwrap();
-        assert!(harness.config.config().contexts.is_empty());
+        assert!(
+            harness
+                .printed()
+                .contains(&format!("run: podman rm {CONTAINER_ID}\n")),
+            "{}",
+            harness.printed()
+        );
     }
 
     #[test]

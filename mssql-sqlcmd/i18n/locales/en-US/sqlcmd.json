@@ -7468,6 +7468,270 @@
       ]
     },
     {
+      "id": "modern.sql.connect_timed_out",
+      "message": "SQL Server at {server} did not answer within {seconds} seconds",
+      "translation": "SQL Server at {server} did not answer within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "seconds",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.query_timed_out",
+      "message": "SQL Server did not finish the batch within {seconds} seconds",
+      "translation": "SQL Server did not finish the batch within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.hint.powershell_only",
+      "message": "{hint} (PowerShell)",
+      "translation": "{hint} (PowerShell)",
+      "placeholders": [
+        {
+          "id": "hint",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "hint"
+        }
+      ]
+    },
+    {
+      "id": "modern.ready.timed_out",
+      "message": "SQL Server did not accept connections within {seconds} seconds",
+      "translation": "SQL Server did not accept connections within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.ready.exited",
+      "message": "The container stopped before SQL Server accepted connections",
+      "translation": "The container stopped before SQL Server accepted connections",
+      "placeholders": []
+    },
+    {
+      "id": "modern.ready.hint_check",
+      "message": "Check what the container is doing with {command}",
+      "translation": "Check what the container is doing with {command}",
+      "placeholders": [
+        {
+          "id": "command",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "command"
+        }
+      ]
+    },
+    {
+      "id": "modern.ready.hint_delete",
+      "message": "Remove the context and the container with {command}",
+      "translation": "Remove the context and the container with {command}",
+      "placeholders": [
+        {
+          "id": "command",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "command"
+        }
+      ]
+    },
+    {
+      "id": "modern.start.not_waiting",
+      "message": "Not waiting for SQL Server to accept connections: {reason}",
+      "translation": "Not waiting for SQL Server to accept connections: {reason}",
+      "placeholders": [
+        {
+          "id": "reason",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "reason"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.not_running",
+      "message": "Container \"{id}\" of context \"{context}\" is not running, so it cannot be checked for user (non-system) databases",
+      "translation": "Container \"{id}\" of context \"{context}\" is not running, so it cannot be checked for user (non-system) databases",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "context",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.hint_start_first",
+      "message": "Start the container with {start}, then run {delete} again",
+      "translation": "Start the container with {start}, then run {delete} again",
+      "placeholders": [
+        {
+          "id": "start",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "start"
+        },
+        {
+          "id": "delete",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "delete"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.hint_force_context_only",
+      "message": "Pass in the flag {flag} to remove only the context and leave the container in place. The login and the runtime saved in the context are lost with it",
+      "translation": "Pass in the flag {flag} to remove only the context and leave the container in place. The login and the runtime saved in the context are lost with it",
+      "placeholders": [
+        {
+          "id": "flag",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "flag"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.left_container",
+      "message": "Container \"{id}\" is not running and was left in place, in the container runtime at {address}. The login and the runtime saved in the context were removed with it. To remove the container, run: {command}",
+      "translation": "Container \"{id}\" is not running and was left in place, in the container runtime at {address}. The login and the runtime saved in the context were removed with it. To remove the container, run: {command}",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "address",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "address"
+        },
+        {
+          "id": "command",
+          "string": "%[3]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 3,
+          "expr": "command"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.cannot_see_all",
+      "message": "{user} cannot see every database, so the list SQL Server gives it may be incomplete",
+      "translation": "{user} cannot see every database, so the list SQL Server gives it may be incomplete",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        }
+      ]
+    },
+    {
+      "id": "modern.container.output_ended_in_frame",
+      "message": "The container runtime's output of `{operation}` ended in the middle of a frame, so it is not complete",
+      "translation": "The container runtime's output of `{operation}` ended in the middle of a frame, so it is not complete",
+      "placeholders": [
+        {
+          "id": "operation",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "operation"
+        }
+      ]
+    },
+    {
+      "id": "modern.container.output_too_long",
+      "message": "The container runtime's output of `{operation}` is longer than {limit} bytes, so it is not complete",
+      "translation": "The container runtime's output of `{operation}` is longer than {limit} bytes, so it is not complete",
+      "placeholders": [
+        {
+          "id": "operation",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "operation"
+        },
+        {
+          "id": "limit",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "limit"
+        }
+      ]
+    },
+    {
       "id": "modern.create.option_not_supported",
       "message": "{option} cannot be used with the Azure SQL image {image}",
       "translation": "{option} cannot be used with the Azure SQL image {image}",
@@ -7522,36 +7786,6 @@
       "message": "The Azure SQL image is ready when sa can log in, so its log is not waited on",
       "translation": "The Azure SQL image is ready when sa can log in, so its log is not waited on",
       "placeholders": []
-    },
-    {
-      "id": "modern.create.container_stopped",
-      "message": "The container {id} stopped before SQL Server accepted connections",
-      "translation": "The container {id} stopped before SQL Server accepted connections",
-      "placeholders": [
-        {
-          "id": "id",
-          "string": "%[1]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 1,
-          "expr": "id"
-        }
-      ]
-    },
-    {
-      "id": "modern.create.hint_container_log",
-      "message": "To see why SQL Server is not up, read the container's log: {command}",
-      "translation": "To see why SQL Server is not up, read the container's log: {command}",
-      "placeholders": [
-        {
-          "id": "command",
-          "string": "%[1]s",
-          "type": "string",
-          "underlyingType": "string",
-          "argNum": 1,
-          "expr": "command"
-        }
-      ]
     }
   ]
 }
