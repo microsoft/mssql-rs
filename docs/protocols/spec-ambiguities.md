@@ -26,10 +26,11 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside pending work on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did. |
+| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside unsent output on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981` and the rollback `ENVCHANGE`), outer `TM_BEGIN` (`3988`) and a full `TM_ROLLBACK` with `fBeginXact` (rollback `ENVCHANGE`, then `3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did; it also refuses beside a request with nothing sent yet, which SQL Server waits for. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
-| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
+| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width; it rejects sign byte 2 and odd widths, which SQL Server accepted. |
+| `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves that range, in every container, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
@@ -88,7 +89,31 @@ and read one row (or none). Then, on the same connection:
 - An outer `BeginTransaction()` failed with `3988` (`class 16`) and began nothing.
 
 In every case the reader then returned all its remaining rows. SqlClient reports error numbers and
-outcomes, not tokens, so the tokens SQL Server sent with `3981` were not captured.
+outcomes, not tokens.
+
+The tokens came from a raw TDS 7.4 MARS client on the same server, over the instance's named pipe
+with integrated authentication and no encryption. Session 1 ran a reader inside transaction `T1`,
+which began with `TM_BEGIN_XACT` and had savepoint `sp`, and stopped reading after 4 frames, so
+the server held unsent output. Session 0 then sent one request:
+
+- `TM_COMMIT_XACT`, with or without `fBeginXact`, `TM_SAVE_XACT` (`sp2`) and `TM_ROLLBACK_XACT` to
+  `sp`, with or without `fBeginXact`, answered `ERROR` 3981 (`class 16`, state 1 for `COMMIT`, 2
+  for `SAVE`, 3 for the savepoint rollback, "The transaction operation cannot be performed because
+  there are pending requests working on this transaction."), `ENVCHANGE` 10 (old value `T1`) and
+  `DONE` with status `0x0002` and `CurCmd` 0xFD.
+- A full `TM_ROLLBACK_XACT` answered `ENVCHANGE` 10 and `DONE`. With `fBeginXact`, it answered
+  `ENVCHANGE` 10, `ERROR` 3988 (`class 16`, state 1) and `DONE` `0x0002`: the transaction rolled
+  back and no new one began.
+- An outer `TM_BEGIN_XACT` with descriptor 0 answered `ERROR` 3988 (state 1) and `DONE` `0x0002`
+  with `CurCmd` 0xFD. A `TM_BEGIN_XACT` inside `T1` answered a bare `DONE` and `@@TRANCOUNT`
+  became 2.
+- After 3981 or a full rollback, the reader returned all its rows and ended with `ERROR` 3998
+  (`class 16`, "Uncommittable transaction is detected at the end of the batch. The transaction is
+  rolled back."), `ENVCHANGE` 10 and `DONE` `0x0002`. `@@TRANCOUNT` was 0 only once it finished.
+  After an outer `BEGIN`'s 3988 it ended normally. The connection stayed open throughout.
+- When session 1 instead ran `WAITFOR DELAY '00:00:02'; SELECT 7 AS v`, which had sent nothing yet,
+  `COMMIT`, `SAVE`, a savepoint rollback and a full rollback were each answered after about 1.7
+  seconds, when it finished, and ran normally.
 
 **Resolution (what we do).** `mssql-mock-tds` records each request's `(TransactionDescriptor,
 OutstandingRequestCount)` in `transaction_descriptor_headers` and checks that the header is present,
@@ -96,21 +121,25 @@ once, and 18 bytes long (`2.2.5.3`, `2.2.5.3.2`), without checking its values so
 in autocommit is tolerated (callers that expect particular values assert them directly). Over SMP,
 whenever another session still has a pending request or unsent output (including a held empty EOM
 configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`), the mock answers
-`TM_COMMIT`, `TM_SAVE` and `TM_ROLLBACK` to a savepoint with `ERROR` `3981` and `DONE` and forgets
-the transaction's names, refuses an outer `TM_BEGIN` with `3988`, and answers a full `TM_ROLLBACK`
-and an unmatched name as without pending work (`2.2.6.9` below). It sends no transaction-end
-`ENVCHANGE` with `3981`. A full `TM_ROLLBACK` with `fBeginXact` and a `TM_BEGIN` inside a
-transaction were not measured beside pending work and are answered as usual.
+`TM_COMMIT`, `TM_SAVE` and `TM_ROLLBACK` to a savepoint with the measured `3981` tokens and
+forgets the transaction's names, refuses an outer `TM_BEGIN` with `3988`, answers a full
+`TM_ROLLBACK` with `fBeginXact` with the rollback `ENVCHANGE` and `3988` and begins nothing, and
+answers a full `TM_ROLLBACK` and an unmatched name as without pending work (`2.2.6.9` below). Not
+modelled: a request that has sent nothing yet, beside which the mock refuses instead of waiting;
+a `TM_BEGIN` inside a transaction, answered as usual instead of with a bare `DONE`; and the
+reader's `3998` ending, which a registered response doesn't include.
 
 **Authoritative source.** `Microsoft.Data.SqlClient` 8.0.0 (`TdsParser.cs` `WriteMarsHeaderData`,
 which writes `IncrementAndObtainOpenResultCount`), observed against `mssql-mock-tds`; the
-`System.Data.SqlClient` measurement on SQL Server 2025 LocalDB described above.
+`System.Data.SqlClient` measurement and the raw MARS measurement on SQL Server 2025 LocalDB
+described above.
 
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` (`check_request_body`, `TransactionNames::decide`)
-+ `transaction_names_resolve_rollbacks_as_sql_server_2025` (its "beside a pending request" rows);
++ `transaction_names_resolve_rollbacks_as_sql_server_2025` (its "beside a pending request" rows
+and 3981 states);
 `mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked` (its "batch,
 OutstandingRequestCount 2" row),
-`beside_unsent_output_only_a_full_rollback_ends_the_transaction`,
+`beside_unsent_output_only_a_full_rollback_succeeds`,
 `begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`.
 
 ## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4
@@ -183,6 +212,11 @@ precision and scale for these base types (`2.2.5.5.4`). A range violation is `Pr
 a simulated server diagnostic. A valid TVP or `sql_variant` remains `UnsupportedByMock` after
 validation.
 
+The mock is stricter than SQL Server in two ways, as mock policy, since the spec allows neither.
+SQL Server returned `1.23` for value widths 6, 8, 10 and 16 (not a sign byte plus 4, 8, 12 or 16
+bytes) and for sign byte 2 at width 9, for both type IDs at precision 10 in all four containers
+(declared maximum 17; `sql_variant` outer maximum 8,016). The mock rejects both.
+
 **Authoritative source.** Raw TDS 7.4 probes against SQL Server 2025 LocalDB 17.0.4025.3 only,
 over the instance's named pipe with integrated authentication and no encryption, a fresh
 connection per case. RPC and `sql_variant`: `sp_executesql` (ProcID 10) running
@@ -196,6 +230,44 @@ outer maximum 8,009 for `sql_variant`.
 **Pinned by.** `mssql-mock-tds/src/prepared.rs` + `decimal_padding_is_independent_of_precision`,
 `decimal_unscaled_magnitude_must_fit_precision`; `mssql-mock-tds/src/smp/tests.rs` +
 `bulk_load_validates_token_stream_and_rejects_malformed_payloads`.
+
+## MS-TDS 2.2.5.5.1.8 — Date and time value ranges
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.5.1.8` gives each date and time type's
+encoding: days since January 1, year 1 for `date`, a count of 10^-n-second increments "since 12
+AM within a day" for `time(n)`, days since January 1, 1900 with 300 counts per second for
+`datetime` ("Negative numbers are allowed to represent dates since January 1, 1753"), and a time
+zone offset that "MUST be between -840 and 840" for `datetimeoffset`. It gives no upper date
+bound, and doesn't say whether the offset's range is all a `datetimeoffset` must satisfy.
+
+**What really happens.** SQL Server 2025 LocalDB 17.0.4025.3 accepted these values and rejected
+the next ones, in RPC parameters (8023), TVP cells (8043), BulkLoad rows (7339) and `sql_variant`
+(8023):
+
+- `date`: day 3,652,058 (9999-12-31); 3,652,059 and 0xFFFFFF failed.
+- `time(n)`: 86,400 × 10^n − 1 at scales 0 and 7; one day failed at scales 0, 3 and 7.
+- `datetime2(7)`: 9999-12-31 23:59:59.9999999; one day of time, or day 3,652,059, failed.
+- `datetimeoffset(7)`: 9999-12-31 23:59:59.9999999 UTC at offset 0. The same time at +840, and
+  0001-01-01 00:00 UTC at -840, failed: the local time must stay in range too. One day of time,
+  or day 3,652,059, failed at offset 0.
+- `datetime`: days -53,690 (1753-01-01) to 2,958,463 (9999-12-31), with 25,919,999 counts;
+  day -53,691, day 2,958,464 and 25,920,000 counts failed.
+- `smalldatetime`: day 65,535 (2079-06-06) at minute 1,439; minute 1,440 failed.
+
+A fixed-length `DATETIME` (0x3D), `DATETIM4` (0x3A) or `INT4` (0x38) RPC parameter failed with
+8009, even with an in-range value.
+
+**Resolution (what we do).** The mock checks each of these ranges in every container, including
+the local time of a `datetimeoffset`, and rejects a value outside them as `Protocol`. It still
+accepts fixed-length types as RPC parameters.
+
+**Authoritative source.** Raw TDS 7.4 probes against SQL Server 2025 LocalDB 17.0.4025.3, set up
+as for `2.2.5.5.1.6` above with the date or time type in place of `decimal(p,2)`: `datetime` and
+`smalldatetime` as `DATETIMN` 8 and 4 in RPC, TVP and BulkLoad, and as base types 0x3D and 0x3A in
+`sql_variant`, outer maximum 8,009.
+
+**Pinned by.** `mssql-mock-tds/src/prepared.rs` (`Temporal::valid`) +
+`date_and_time_values_must_be_in_range`.
 
 ## MS-TDS 2.2.6.4 — `LOGIN7` length limit
 
@@ -341,9 +413,11 @@ when a transaction ends, including by `3981` or `3978`. Not modelled: names set 
 `BEGIN TRAN` text, which the mock doesn't run, so a rollback to one fails with `6401`; a
 `TM_BEGIN_XACT` inside a transaction, which resets the names; case-sensitive collations;
 `RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Every
-`DONE` it sends for a transaction manager request, success or error, carries `CurCmd` 0xFD as
-measured; for `3981` and `3988`, whose tokens weren't captured (`2.2.5.3.2` above), that is
-assumed.
+`DONE` it sends for a transaction manager request it reads, success or error, carries `CurCmd`
+0xFD as measured, including with `3981` and `3988` (`2.2.5.3.2` above). A request withdrawn by
+`EOM | IGNORE`, or rejected for its Trace Activity header before it is read (`2.2.5.3.3` below),
+gets the mock's generic `DONE` with 0xC1. Errors other than `3981` carry state 1, as `6401`,
+`3978` and `3988` did; the state of `3902` was not measured.
 
 **Authoritative source.** The raw TDS 7.4 measurement on SQL Server 2025 LocalDB described above.
 
@@ -352,7 +426,7 @@ assumed.
 `transaction_manager_keys_shape_only_the_requests_they_name`;
 `mssql-mock-tds/src/server.rs` + `rollback_to_a_savepoint_keeps_the_transaction_without_mars`,
 `malformed_transaction_manager_payload_closes_without_mars`;
-`mssql-mock-tds/src/smp/tests.rs` + `beside_unsent_output_only_a_full_rollback_ends_the_transaction`,
+`mssql-mock-tds/src/smp/tests.rs` + `beside_unsent_output_only_a_full_rollback_succeeds`,
 `malformed_transaction_manager_payloads_record_violation_and_close` (its "TM_ROLLBACK_XACT with
 name + fBeginXact=0" row).
 

@@ -34,16 +34,6 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   procedure sharing the parameter, probed per procedure: a by-value output handle must not run or
   release anything, and error states differ. Validate the full request before reporting a
   procedure error; it must not allocate a handle or count as malformed framing.
-- **Measure each sibling request and argument form; never model one by analogy.** An outcome
-  SQL Server gave one request, such as a refusal beside pending MARS work, says nothing about its
-  siblings, and one request type can split on its arguments: a transaction-manager `ROLLBACK` to a
-  savepoint fails where a full one succeeds, and an unknown name fails with another error. Ask
-  which request types and argument forms a modelled rule covers, and which of them were measured.
-  Enumerate them by type and argument (empty, transaction, savepoint, reused, case-differing and
-  unknown names; each flag value; inside and outside the state that triggers the rule), measure
-  each against SQL Server, pin each with its own test row, and list the unmeasured ones as not
-  modelled. Check the spec's sentence against the server too: it can be wrong
-  ([`spec-ambiguities.md`](../../docs/protocols/spec-ambiguities.md), `MS-TDS 2.2.6.9`).
   When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
   parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
@@ -53,8 +43,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
   `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
-  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, and `DATETIMEOFFSET` offsets within ±840 minutes
-  per `MS-TDS 2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against
+  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, and date and time values within the ranges SQL
+  Server accepts, including `DATETIMEOFFSET` offsets within ±840 minutes and its local time, per
+  `MS-TDS 2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against
   the exact `[MS-TDS]` section (and sibling `mssql-tds` encoder/decoder) rather than checking
   only outer byte bounds, validate
   its full metadata/value framing and the entire remaining message (all parameters, trailing
@@ -72,6 +63,24 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `10^p - 1` and `10^p` across RPC, TVP, BulkLoad and `sql_variant`; test excess width
   separately, and each declared maximum below the precision's width at both edges of every
   wider precision band rather than a sample of bands.
+- **Measure each sibling request and argument form; never model one by analogy.** An outcome
+  SQL Server gave one request, such as a refusal beside pending MARS work, says nothing about its
+  siblings, and one request type can split on its arguments: a transaction-manager `ROLLBACK` to a
+  savepoint fails where a full one succeeds, and an unknown name fails with another error. Ask
+  which request types and argument forms a modelled rule covers, and which of them were measured.
+  Enumerate them by type and argument (empty, transaction, savepoint, reused, case-differing and
+  unknown names; each flag value; inside and outside the state that triggers the rule), measure
+  each against SQL Server, pin each with its own test row, and list the unmeasured ones as not
+  modelled. Check the spec's sentence against the server too: it can be wrong
+  ([`spec-ambiguities.md`](../../docs/protocols/spec-ambiguities.md), `MS-TDS 2.2.6.9`).
+- **Give every transport the same verdict and pin whole terminal tokens.** Does the non-MARS path
+  close on every validation result the SMP path closes on, before it changes any state? Does a
+  test compare a response's full `DONE` bytes, including `CurCmd`, and every token the server
+  sends with an error, such as the `ENVCHANGE` ending a transaction? Bound every value range,
+  not only lengths: is the largest value the server accepts accepted, and the next one rejected?
+  Drive each rejected request down both transports and assert the close and the unchanged state,
+  compare each measured response token by token, and pin each range at its maximum and one past
+  it in every container that carries the type.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:

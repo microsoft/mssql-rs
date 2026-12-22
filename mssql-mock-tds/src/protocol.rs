@@ -1395,15 +1395,28 @@ fn build_transaction_manager_done(status: u16) -> BytesMut {
 }
 
 /// An ERROR token and the `DONE_ERROR` that ends a refused transaction manager
-/// request; `rolled_back` puts the rollback ENVCHANGE between them.
+/// request, with the rollback ENVCHANGE where `rollback` puts it.
 fn build_transaction_manager_error_tokens(
     error: &crate::query_response::TerminalError,
-    rolled_back: bool,
+    state: u8,
+    rollback: Rollback,
 ) -> BytesMut {
-    let mut tokens = build_error_token(error.number, error.severity, &error.message);
-    if rolled_back {
-        let rollback = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
-        tokens.extend_from_slice(&rollback[..rollback.len() - build_done_token(0).len()]);
+    let envchange = || {
+        let mut tokens = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
+        tokens.split_to(tokens.len() - build_done_token(0).len())
+    };
+    let mut tokens = BytesMut::new();
+    if rollback == Rollback::BeforeError {
+        tokens.extend_from_slice(&envchange());
+    }
+    tokens.extend_from_slice(&build_error_token_with_state(
+        error.number,
+        state,
+        error.severity,
+        &error.message,
+    ));
+    if rollback == Rollback::AfterError {
+        tokens.extend_from_slice(&envchange());
     }
     tokens.extend_from_slice(&build_transaction_manager_done(DONE_ERROR));
     tokens
@@ -1502,7 +1515,8 @@ pub fn build_commit_without_transaction_tokens() -> BytesMut {
             16,
             "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
         ),
-        false,
+        1,
+        Rollback::None,
     )
 }
 
@@ -1540,18 +1554,31 @@ pub(crate) enum TmAnswer {
     Run,
     /// Roll back to a savepoint: the transaction continues, so no ENVCHANGE.
     ToSavepoint,
-    /// Fail with `error`; `rolled_back` sends the rollback ENVCHANGE before DONE.
+    /// Fail with `error` in `state`, sending the rollback ENVCHANGE where
+    /// `rollback` says.
     Fail {
         error: TerminalError,
-        rolled_back: bool,
+        state: u8,
+        rollback: Rollback,
     },
 }
 
+/// Whether a refused transaction manager request also ended the transaction,
+/// and whether SQL Server 2025 sent its rollback ENVCHANGE before or after the
+/// ERROR (docs/protocols/spec-ambiguities.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rollback {
+    None,
+    BeforeError,
+    AfterError,
+}
+
 impl TmAnswer {
-    fn fail(number: u32, message: impl Into<String>, rolled_back: bool) -> Self {
+    fn fail(number: u32, state: u8, message: impl Into<String>, rollback: Rollback) -> Self {
         Self::Fail {
             error: TerminalError::new(number, 16, message),
-            rolled_back,
+            state,
+            rollback,
         }
     }
 }
@@ -1603,10 +1630,11 @@ impl TransactionNames {
             let name = utf16_name(name);
             return TmAnswer::fail(
                 6401,
+                1,
                 format!(
                     "Cannot roll back {name}. No transaction or savepoint of that name was found."
                 ),
-                false,
+                Rollback::None,
             );
         }
         if pending
@@ -1615,19 +1643,34 @@ impl TransactionNames {
         {
             return TmAnswer::fail(
                 3988,
+                1,
                 "New transaction is not allowed because there are other threads running in the \
                  session.",
-                false,
+                Rollback::None,
             );
         }
-        let ended = if pending
-            && (savepoint.is_some() || matches!(request_type, TM_COMMIT_XACT | TM_SAVE_XACT))
-        {
+        // State 1 for COMMIT, 2 for SAVE and 3 for a savepoint rollback.
+        let state = match request_type {
+            TM_COMMIT_XACT => Some(1),
+            TM_SAVE_XACT => Some(2),
+            _ => savepoint.map(|_| 3),
+        };
+        let ended = if let Some(state) = state.filter(|_| pending) {
             TmAnswer::fail(
                 3981,
+                state,
                 "The transaction operation cannot be performed because there are pending \
                  requests working on this transaction.",
-                false,
+                Rollback::AfterError,
+            )
+        } else if pending && request_type == TM_ROLLBACK_XACT && begin_next {
+            // The rollback happens; the new transaction is refused.
+            TmAnswer::fail(
+                3988,
+                1,
+                "New transaction is not allowed because there are other threads running in the \
+                 session.",
+                Rollback::BeforeError,
             )
         } else if let Some(at) = savepoint {
             if !begin_next {
@@ -1638,8 +1681,9 @@ impl TransactionNames {
             // request and ends the transaction (docs/protocols/spec-ambiguities.md).
             TmAnswer::fail(
                 3978,
+                1,
                 "Beginning a new transaction after rollback to save point is not allowed.",
-                true,
+                Rollback::AfterError,
             )
         } else {
             match request_type {
@@ -1680,9 +1724,11 @@ pub(crate) fn answer_transaction_manager_request(
         .and_then(|key| registry.get(key))
         .and_then(|response| response.delay);
     let outcome = match how {
-        TmAnswer::Fail { error, rolled_back } => {
-            build_transaction_manager_error_tokens(error, *rolled_back)
-        }
+        TmAnswer::Fail {
+            error,
+            state,
+            rollback,
+        } => build_transaction_manager_error_tokens(error, *state, *rollback),
         TmAnswer::ToSavepoint => build_transaction_manager_done(0),
         TmAnswer::Run
             if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() =>
@@ -4044,7 +4090,7 @@ mod tests {
             ),
         ] {
             let how = if refused {
-                TmAnswer::fail(3988, "refused", false)
+                TmAnswer::fail(3988, 1, "refused", Rollback::None)
             } else {
                 TmAnswer::Run
             };
@@ -4112,7 +4158,7 @@ mod tests {
         const ENDED: &str = "ENVCHANGE 10, DONE";
         const KEPT: &str = "DONE";
         const UNKNOWN: &str = "ERROR 6401, DONE";
-        const PENDING: &str = "ERROR 3981, DONE";
+        const PENDING: &str = "ERROR 3981, ENVCHANGE 10, DONE";
         let registry = QueryRegistry::new();
         for (case, steps) in [
             (
@@ -4276,8 +4322,26 @@ mod tests {
                 ],
             ),
             (
-                "beside a pending request, COMMIT fails",
-                &[("BEGIN", BEGUN), ("!COMMIT", PENDING)],
+                "beside a pending request, COMMIT fails and ends the transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("!COMMIT", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK t", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, fBeginXact doesn't rescue COMMIT",
+                &[("BEGIN", BEGUN), ("!COMMIT +nt", PENDING)],
+            ),
+            (
+                "beside a pending request, a full ROLLBACK with fBeginXact begins nothing",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("!ROLLBACK +nt", "ENVCHANGE 10, ERROR 3988, DONE"),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK nt", UNKNOWN),
+                ],
             ),
             (
                 "beside a pending request, a full ROLLBACK runs",
@@ -4313,7 +4377,7 @@ mod tests {
                     "{case}: {step}"
                 );
                 // MS-TDS 2.2.7.6: Status, CurCmd 0xFD as SQL Server 2025 sends it, no rows.
-                let status = if expected.starts_with("ERROR") { 2 } else { 0 };
+                let status = if expected.contains("ERROR") { 2 } else { 0 };
                 assert!(
                     answer
                         .tokens
@@ -4340,6 +4404,32 @@ mod tests {
                 ),
                 "after {ending}"
             );
+        }
+
+        // 3981 states as measured: 1 for COMMIT, 2 for SAVE, 3 for a savepoint
+        // rollback, with or without fBeginXact.
+        for (step, expected) in [
+            ("!COMMIT", 1),
+            ("!COMMIT +nt", 1),
+            ("!SAVE b", 2),
+            ("!ROLLBACK sp", 3),
+            ("!ROLLBACK sp +nt", 3),
+        ] {
+            let mut names = TransactionNames::default();
+            for setup in ["BEGIN", "SAVE sp"] {
+                let (pending, request_type, body) = tm_step(setup);
+                names.decide(request_type, &body, pending);
+            }
+            let (pending, request_type, body) = tm_step(step);
+            let how = names.decide(request_type, &body, pending);
+            assert!(
+                matches!(how, TmAnswer::Fail { ref error, state, .. }
+                    if error.number == 3981 && state == expected),
+                "{step}"
+            );
+            let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
+            // MS-TDS 2.2.7.4: TokenType, Length, Number, then State.
+            assert_eq!(answer.tokens[7], expected, "{step}");
         }
     }
 

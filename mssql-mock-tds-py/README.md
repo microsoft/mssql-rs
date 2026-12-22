@@ -55,8 +55,9 @@ For MARS tests, `PyMockTdsServer(empty_eom_delay_ms=300)` ends every response
 on a MARS session with a payload-free end-of-message packet sent that many
 milliseconds later. A request that read its final DONE stays pending
 server-side until then, and a COMMIT, SAVE or rollback to a savepoint sent
-meanwhile fails with error 3981 (a BEGIN outside a transaction with error
-3988), while a full ROLLBACK still runs, as the mock models SQL Server. `get_connections()` also reports whether each connection
+meanwhile fails with error 3981 and ends the transaction (a BEGIN outside a
+transaction, or a full ROLLBACK that begins the next one, fails with error
+3988), while a plain full ROLLBACK still runs, as the mock models SQL Server. `get_connections()` also reports whether each connection
 negotiated MARS (`mars_negotiated`), the SMP session IDs its client opened,
 in order (`opened_sids`), and each rule the client broke under MARS
 (`protocol_violations`), which a test that expects success checks is empty.

@@ -592,7 +592,7 @@ enum TdsTypeSpec {
     Int4,
     IntN4,
     ByteLenExact(u8),
-    DateTimeOffsetN(u8),
+    Temporal { kind: Temporal, nullable: bool },
     DecimalN { max_len: u8, precision: u8 },
     UShort { max_len: u16, unicode: bool },
     Plp { unicode: bool },
@@ -627,12 +627,80 @@ fn valid_decimal_value(precision: u8, value: &[u8]) -> bool {
     u128::from_le_bytes(bytes) < 10u128.pow(u32::from(precision))
 }
 
-/// `MS-TDS 2.2.5.5.1.8`: a `DATETIMEOFFSET` value ends with its UTC offset in
-/// minutes, which "MUST be between -840 and 840". An empty (NULL) value passes.
-fn valid_utc_offset(value: &[u8]) -> bool {
-    value
-        .last_chunk()
-        .is_none_or(|&offset| (-840..=840).contains(&i16::from_le_bytes(offset)))
+/// Days from 0001-01-01 to 9999-12-31.
+const MAX_DATE_DAYS: u64 = 3_652_058;
+
+/// A date or time type of `MS-TDS 2.2.5.5.1.8`; the `u8` is the scale.
+#[derive(Clone, Copy)]
+enum Temporal {
+    Date,
+    Time(u8),
+    DateTime2(u8),
+    DateTimeOffset(u8),
+    DateTime,
+    SmallDateTime,
+}
+
+/// Bytes of a `time(scale)` value (MS-TDS 2.2.5.5.1.8).
+fn time_len(scale: u8) -> Option<usize> {
+    match scale {
+        0..=2 => Some(3),
+        3..=4 => Some(4),
+        5..=7 => Some(5),
+        _ => None,
+    }
+}
+
+fn le_uint(bytes: &[u8]) -> u64 {
+    bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b))
+}
+
+impl Temporal {
+    fn len(self) -> usize {
+        match self {
+            Self::Date => 3,
+            Self::Time(s) => time_len(s).unwrap_or(0),
+            Self::DateTime2(s) => 3 + time_len(s).unwrap_or(0),
+            Self::DateTimeOffset(s) => 5 + time_len(s).unwrap_or(0),
+            Self::DateTime => 8,
+            Self::SmallDateTime => 4,
+        }
+    }
+
+    /// Whether a value of exactly `self.len()` bytes is a date and time SQL
+    /// Server 2025 accepts: 0001-01-01 to 9999-12-31, a time below one day,
+    /// and a `DATETIMEOFFSET` offset of -840 to 840 minutes (MS-TDS 2.2.5.5.1.8)
+    /// whose local time stays in that range. `DATETIME` spans 1753-01-01 to
+    /// 9999-12-31 at 300 counts per second; `SMALLDATETIME` days are unbounded
+    /// but its minutes stay below one day. See docs/protocols/spec-ambiguities.md.
+    fn valid(self, value: &[u8]) -> bool {
+        let units_per_day = |scale: u8| 86_400 * 10u64.pow(u32::from(scale));
+        let date_time = |scale: u8, v: &[u8]| {
+            let (time, date) = v.split_at(v.len() - 3);
+            let (time, date) = (le_uint(time), le_uint(date));
+            (time < units_per_day(scale) && date <= MAX_DATE_DAYS)
+                .then(|| i128::from(date * units_per_day(scale) + time))
+        };
+        match self {
+            Self::Date => le_uint(value) <= MAX_DATE_DAYS,
+            Self::Time(s) => le_uint(value) < units_per_day(s),
+            Self::DateTime2(s) => date_time(s, value).is_some(),
+            Self::DateTimeOffset(s) => {
+                let (utc, offset) = value.split_at(value.len() - 2);
+                let offset = i16::from_le_bytes([offset[0], offset[1]]);
+                let minute = i128::from(60 * 10u64.pow(u32::from(s)));
+                let days = i128::from(MAX_DATE_DAYS + 1) * i128::from(units_per_day(s));
+                (-840..=840).contains(&offset)
+                    && date_time(s, utc)
+                        .is_some_and(|utc| (0..days).contains(&(utc + i128::from(offset) * minute)))
+            }
+            Self::DateTime => {
+                let days = i32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+                (-53_690..=2_958_463).contains(&days) && le_uint(&value[4..]) < 25_920_000
+            }
+            Self::SmallDateTime => le_uint(&value[2..]) < 1_440,
+        }
+    }
 }
 
 /// Validates a `SQL_VARIANT` value payload (`MS-TDS 2.2.5.4.2` / `2.2.5.5.4`):
@@ -672,28 +740,22 @@ fn skip_ssvariant_value(max_len: u32, data: &[u8]) -> Result<&[u8], ProtocolErro
         INT1 => prop_len == 0 && data_len == 1,
         BIT => prop_len == 0 && data_len == 1 && matches!(val_bytes[0], 0x00 | 0x01),
         INT2 => prop_len == 0 && data_len == 2,
-        INT4 | DATETIM4 | FLT4 | MONEY4 => prop_len == 0 && data_len == 4,
-        MONEY | DATETIME | FLT8 | INT8 => prop_len == 0 && data_len == 8,
+        INT4 | FLT4 | MONEY4 => prop_len == 0 && data_len == 4,
+        MONEY | FLT8 | INT8 => prop_len == 0 && data_len == 8,
         GUID => prop_len == 0 && data_len == 16,
-        DATEN => prop_len == 0 && data_len == 3,
-        TIMEN | DATETIME2N | DATETIMEOFFSETN => {
-            if prop_len != 1 {
-                false
-            } else {
-                let time_len = match props[0] {
-                    0..=2 => Some(3usize),
-                    3..=4 => Some(4usize),
-                    5..=7 => Some(5usize),
-                    _ => None,
-                };
-                let base = match base_type {
-                    TIMEN => 0,
-                    DATETIME2N => 3,
-                    _ => 5,
-                };
-                time_len.is_some_and(|t| data_len == base + t)
-                    && (base_type != DATETIMEOFFSETN || valid_utc_offset(val_bytes))
-            }
+        DATEN | DATETIME | DATETIM4 | TIMEN | DATETIME2N | DATETIMEOFFSETN => {
+            let kind = match (base_type, props) {
+                (DATEN, []) => Some(Temporal::Date),
+                (DATETIME, []) => Some(Temporal::DateTime),
+                (DATETIM4, []) => Some(Temporal::SmallDateTime),
+                (TIMEN, &[s]) if time_len(s).is_some() => Some(Temporal::Time(s)),
+                (DATETIME2N, &[s]) if time_len(s).is_some() => Some(Temporal::DateTime2(s)),
+                (DATETIMEOFFSETN, &[s]) if time_len(s).is_some() => {
+                    Some(Temporal::DateTimeOffset(s))
+                }
+                _ => None,
+            };
+            kind.is_some_and(|kind| data_len == kind.len() && kind.valid(val_bytes))
         }
         DECIMALN | NUMERICN => {
             prop_len == 2
@@ -1069,8 +1131,17 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
         BIT => Ok((TdsTypeSpec::Bit, rest)),
         INT2 => Ok((TdsTypeSpec::Fixed(2), rest)),
         INT4 => Ok((TdsTypeSpec::Int4, rest)),
-        DATETIM4 | FLT4 | MONEY4 => Ok((TdsTypeSpec::Fixed(4), rest)),
-        MONEY | DATETIME | FLT8 | INT8 => Ok((TdsTypeSpec::Fixed(8), rest)),
+        FLT4 | MONEY4 => Ok((TdsTypeSpec::Fixed(4), rest)),
+        MONEY | FLT8 | INT8 => Ok((TdsTypeSpec::Fixed(8), rest)),
+        DATETIM4 | DATETIME => {
+            let kind = if type_id == DATETIME {
+                Temporal::DateTime
+            } else {
+                Temporal::SmallDateTime
+            };
+            let nullable = false;
+            Ok((TdsTypeSpec::Temporal { kind, nullable }, rest))
+        }
         INTN | BITN | FLTN | MONEYN | DATETIMN | GUID => {
             let (&max_len, next) = rest
                 .split_first()
@@ -1090,28 +1161,42 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
                 TdsTypeSpec::IntN4
             } else if type_id == BITN {
                 TdsTypeSpec::BitN
+            } else if type_id == DATETIMN {
+                let kind = if max_len == 8 {
+                    Temporal::DateTime
+                } else {
+                    Temporal::SmallDateTime
+                };
+                TdsTypeSpec::Temporal {
+                    kind,
+                    nullable: true,
+                }
             } else {
                 TdsTypeSpec::ByteLenExact(max_len)
             };
             Ok((spec, next))
         }
-        DATEN => Ok((TdsTypeSpec::ByteLenExact(3), rest)),
+        DATEN => Ok((
+            TdsTypeSpec::Temporal {
+                kind: Temporal::Date,
+                nullable: true,
+            },
+            rest,
+        )),
         TIMEN | DATETIME2N | DATETIMEOFFSETN => {
             let (&scale, next) = rest
                 .split_first()
                 .ok_or_else(|| rpc_error("Truncated temporal scale"))?;
-            let time_len = match scale {
-                0..=2 => 3,
-                3..=4 => 4,
-                5..=7 => 5,
-                _ => return Err(rpc_error(format!("Invalid temporal scale: {scale}"))),
+            if time_len(scale).is_none() {
+                return Err(rpc_error(format!("Invalid temporal scale: {scale}")));
+            }
+            let kind = match type_id {
+                TIMEN => Temporal::Time(scale),
+                DATETIME2N => Temporal::DateTime2(scale),
+                _ => Temporal::DateTimeOffset(scale),
             };
-            let (base, spec): (u8, fn(u8) -> TdsTypeSpec) = match type_id {
-                TIMEN => (0, TdsTypeSpec::ByteLenExact),
-                DATETIME2N => (3, TdsTypeSpec::ByteLenExact),
-                _ => (5, TdsTypeSpec::DateTimeOffsetN),
-            };
-            Ok((spec(base + time_len), next))
+            let nullable = true;
+            Ok((TdsTypeSpec::Temporal { kind, nullable }, next))
         }
         DECIMALN | NUMERICN => {
             let &[max_len, precision, scale, ref next @ ..] = rest else {
@@ -1317,7 +1402,7 @@ fn read_typed_value(
             };
             Ok((parsed, &val[usize::from(len)..]))
         }
-        TdsTypeSpec::ByteLenExact(expected) | TdsTypeSpec::DateTimeOffsetN(expected) => {
+        TdsTypeSpec::ByteLenExact(expected) => {
             let (&len, val) = data
                 .split_first()
                 .ok_or_else(|| rpc_error("Truncated nullable value length"))?;
@@ -1326,15 +1411,35 @@ fn read_typed_value(
                     "Invalid value length {len} for declared width {expected}"
                 )));
             }
-            let value = val
-                .get(..usize::from(len))
+            let rest = val
+                .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated nullable value"))?;
-            if matches!(spec, TdsTypeSpec::DateTimeOffsetN(_)) && !valid_utc_offset(value) {
+            Ok((RpcParamValue::Other, rest))
+        }
+        TdsTypeSpec::Temporal { kind, nullable } => {
+            let expected = kind.len();
+            let (len, val) = if nullable {
+                let (&len, val) = data
+                    .split_first()
+                    .ok_or_else(|| rpc_error("Truncated nullable value length"))?;
+                (usize::from(len), val)
+            } else {
+                (expected, data)
+            };
+            if len != 0 && len != expected {
+                return Err(rpc_error(format!(
+                    "Invalid value length {len} for declared width {expected}"
+                )));
+            }
+            let value = val
+                .get(..len)
+                .ok_or_else(|| rpc_error("Truncated date or time value"))?;
+            if len != 0 && !kind.valid(value) {
                 return Err(rpc_error(
-                    "DATETIMEOFFSET offset out of range (MS-TDS 2.2.5.5.1.8)",
+                    "Date or time value out of range (MS-TDS 2.2.5.5.1.8)",
                 ));
             }
-            Ok((RpcParamValue::Other, &val[usize::from(len)..]))
+            Ok((RpcParamValue::Other, &val[len..]))
         }
         TdsTypeSpec::DecimalN { max_len, precision } => {
             let (&len, val) = data
@@ -3663,8 +3768,8 @@ mod tests {
                 vec![
                     0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0x48,
                     0x03, // +840
-                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0xB8,
-                    0xFC, // -840
+                    0, 0, 0x62, 0x49, 0x1F, 0, 0, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 1, 0, 0, 0xB8,
+                    0xFC, // -840 on day 1, so the local time stays in range
                 ],
             ),
             (
@@ -3731,7 +3836,8 @@ mod tests {
                     1, 0, // col_count = 1
                     0, 0, 0, 0, 0x01, 0x00, 0x2B, 0, 0,    // DATETIMEOFFSETN(0)
                     0x00, // end optional metadata
-                    0x01, 8, 0, 0, 0, 0, 0, 0, 0xB8, 0xFC, // TVP_ROW
+                    0x01, 8, 0, 0, 0, 1, 0, 0, 0xB8,
+                    0xFC, // TVP_ROW, day 1 so local time is in range
                     0x00, // end rows
                 ],
             ),
@@ -4682,39 +4788,49 @@ mod tests {
     // MS-TDS 2.2.5.5.1.6: the sign and magnitude are the same in all four
     // containers; sql_variant (2.2.5.5.4) has no inner length prefix.
     fn check_decimal_forms(id: u8, max_len: u8, precision: u8, value: &[u8], valid: bool) {
-        let len = u8::try_from(value.len()).unwrap();
         let meta = [id, max_len, precision, 2];
+        check_value_forms(&meta, &[id, 2, precision, 2], value, valid);
+    }
+
+    /// Sends `value` as a direct RPC parameter, a TVP cell and a BulkLoad cell,
+    /// each described by the nullable TYPE_INFO `meta` with a one-byte length
+    /// prefix, and as a `sql_variant` whose base type and properties are
+    /// `variant_head`.
+    fn check_value_forms(meta: &[u8], variant_head: &[u8], value: &[u8], valid: bool) {
+        let len = u8::try_from(value.len()).unwrap();
         let rpc = |param: &[u8]| {
             let mut body = stmt_rpc_body(10, "SELECT 1");
             body.extend_from_slice(param);
             parse_rpc_proc_call(&body)
         };
-        let direct = rpc(&[&[0, 0][..], &meta, &[len], value].concat());
+        let direct = rpc(&[&[0, 0][..], meta, &[len], value].concat());
         let tvp = rpc(&[
             &[0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 1, 0][..],
-            &meta,
+            meta,
             &[0, 0, 1, len],
             value,
             &[0],
         ]
         .concat());
+        let variant_len = u8::try_from(variant_head.len()).unwrap() + len;
         let variant = rpc(&[
             &[0, 0, 0x62, 0x49, 0x1F, 0, 0][..],
-            &[4 + len, 0, 0, 0, id, 2, precision, 2],
+            &[variant_len, 0, 0, 0],
+            variant_head,
             value,
         ]
         .concat());
         let bulk = validate_bulk_load_stream(
             &[
                 &[0x81, 1, 0, 0, 0, 0, 0, 9, 0][..],
-                &meta,
+                meta,
                 &[0, 0xD1, len],
                 value,
                 &[0xFD, 0, 0, 0, 0, 0, 0, 0, 0],
             ]
             .concat(),
         );
-        let case = format!("{id:#x} precision {precision}, value {value:02x?}");
+        let case = format!("{meta:02x?} value {value:02x?}");
         if valid {
             assert_eq!(
                 direct.unwrap(),
@@ -4827,6 +4943,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn date_and_time_values_must_be_in_range() {
+        // SQL Server 2025 LocalDB 17.0.4025.3 returned the in-range values and
+        // rejected the rest in RPC (8023), TVP (8043), BulkLoad (7339) and
+        // sql_variant (8023); docs/protocols/spec-ambiguities.md.
+        let le = |n: u64, len: usize| n.to_le_bytes()[..len].to_vec();
+        let day = 3_652_058;
+        let (t7, t0) = (864_000_000_000, 86_400);
+        let dt = |days: i32, ticks: u32| [days.to_le_bytes(), ticks.to_le_bytes()].concat();
+        type Case<'a> = (&'a [u8], &'a [u8], Vec<u8>, bool);
+        let cases: [Case; 22] = [
+            (&[DATEN], &[DATEN, 0], le(day, 3), true),
+            (&[DATEN], &[DATEN, 0], le(day + 1, 3), false),
+            (&[DATEN], &[DATEN, 0], le(0xFF_FFFF, 3), false),
+            (&[TIMEN, 7], &[TIMEN, 1, 7], le(t7 - 1, 5), true),
+            (&[TIMEN, 7], &[TIMEN, 1, 7], le(t7, 5), false),
+            (&[TIMEN, 0], &[TIMEN, 1, 0], le(t0 - 1, 3), true),
+            (&[TIMEN, 0], &[TIMEN, 1, 0], le(t0, 3), false),
+            (&[TIMEN, 3], &[TIMEN, 1, 3], le(86_400_000, 4), false),
+            (
+                &[DATETIME2N, 7],
+                &[DATETIME2N, 1, 7],
+                [le(t7 - 1, 5), le(day, 3)].concat(),
+                true,
+            ),
+            (
+                &[DATETIME2N, 7],
+                &[DATETIME2N, 1, 7],
+                [le(t7, 5), le(0, 3)].concat(),
+                false,
+            ),
+            (
+                &[DATETIME2N, 7],
+                &[DATETIME2N, 1, 7],
+                [le(0, 5), le(day + 1, 3)].concat(),
+                false,
+            ),
+            (
+                &[DATETIMEOFFSETN, 7],
+                &[DATETIMEOFFSETN, 1, 7],
+                [le(t7 - 1, 5), le(day, 3), le(0, 2)].concat(),
+                true,
+            ),
+            // The local time, UTC plus the offset, leaves the range at both ends.
+            (
+                &[DATETIMEOFFSETN, 7],
+                &[DATETIMEOFFSETN, 1, 7],
+                [le(t7 - 1, 5), le(day, 3), le(840, 2)].concat(),
+                false,
+            ),
+            (
+                &[DATETIMEOFFSETN, 7],
+                &[DATETIMEOFFSETN, 1, 7],
+                [le(0, 5), le(0, 3), (-840i16).to_le_bytes().to_vec()].concat(),
+                false,
+            ),
+            (
+                &[DATETIMEOFFSETN, 7],
+                &[DATETIMEOFFSETN, 1, 7],
+                [le(t7, 5), le(0, 3), le(0, 2)].concat(),
+                false,
+            ),
+            (
+                &[DATETIMEOFFSETN, 7],
+                &[DATETIMEOFFSETN, 1, 7],
+                [le(0, 5), le(day + 1, 3), le(0, 2)].concat(),
+                false,
+            ),
+            (
+                &[DATETIMN, 8],
+                &[DATETIME, 0],
+                dt(2_958_463, 25_919_999),
+                true,
+            ),
+            (&[DATETIMN, 8], &[DATETIME, 0], dt(2_958_464, 0), false),
+            (&[DATETIMN, 8], &[DATETIME, 0], dt(-53_690, 0), true),
+            (&[DATETIMN, 8], &[DATETIME, 0], dt(-53_691, 0), false),
+            (&[DATETIMN, 8], &[DATETIME, 0], dt(0, 25_920_000), false),
+            (
+                &[DATETIMN, 4],
+                &[DATETIM4, 0],
+                [le(65_535, 2), le(1_439, 2)].concat(),
+                true,
+            ),
+        ];
+        for (meta, variant_head, value, valid) in cases {
+            check_value_forms(meta, variant_head, &value, valid);
+        }
+        check_value_forms(&[DATETIMN, 4], &[DATETIM4, 0], &le(1_440 << 16, 4), false);
+        // SQL Server refuses fixed DATETIME parameters (8009); the mock checks the
+        // value the same way as DATETIMN, which BulkLoad and sql_variant share.
+        let mut body = stmt_rpc_body(10, "SELECT 1");
+        body.extend_from_slice(&[&[0, 0, DATETIME][..], &dt(0, 25_920_000)].concat());
+        assert!(matches!(
+            parse_rpc_proc_call(&body),
+            Err(ProtocolError::Protocol(m)) if m.contains("2.2.5.5.1.8")
+        ));
     }
 
     /// Trailing user parameters of standard `MS-TDS 2.2.5.4` data types are

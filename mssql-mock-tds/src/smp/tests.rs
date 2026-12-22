@@ -816,16 +816,19 @@ async fn message_on<R: AsyncRead + Unpin>(r: &mut R, sid: u16) -> Vec<u8> {
     }
 }
 
-fn assert_tm_refusal_class(payload: &[u8]) {
-    // MS-TDS 2.2.7.13 / 2.2.7.10: skip the optional INFO before reading ERROR.Class.
-    let error = match payload {
-        [0xAB, lo, hi, rest @ ..] => &rest[usize::from(u16::from_le_bytes([*lo, *hi]))..],
-        _ => payload,
-    };
+/// Asserts the class, 16, and `state` of the ERROR in a refused transaction
+/// manager answer.
+fn assert_tm_refusal(payload: &[u8], state: u8) {
+    // MS-TDS 2.2.7.13 / 2.2.7.10 / 2.2.7.9: skip a leading INFO or ENVCHANGE.
+    let mut error = payload;
+    while let [0xAB | 0xE3, lo, hi, rest @ ..] = error {
+        error = &rest[usize::from(u16::from_le_bytes([*lo, *hi]))..];
+    }
     assert_eq!(error[0], 0xAA);
     assert_eq!(
-        error[8], 16,
-        "refusal class (docs/protocols/spec-ambiguities.md)"
+        (error[7], error[8]),
+        (state, 16),
+        "refusal state and class (docs/protocols/spec-ambiguities.md)"
     );
 }
 
@@ -867,47 +870,71 @@ const TM_DONE_ERROR: [u8; 13] = [0xFD, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Inside transaction `t` with savepoint `sp`, while another session's
 /// output is unsent, each request gets what SQL Server 2025 LocalDB answered
-/// over MARS, including the request's INFO and delay
+/// over MARS, including the request's INFO and delay, the 3981 state, and the
+/// rollback ENVCHANGE of a request that ends the transaction
 /// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2 and 2.2.6.9).
 #[tokio::test]
-async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
+async fn beside_unsent_output_only_a_full_rollback_succeeds() {
     let delay = Duration::from_millis(300);
     let named = |name: &str| [tm_name(name), vec![0]].concat();
-    for (case, request, payload, outcome, delay_key) in [
+    let begin_next = |name: &str| [tm_name(name), vec![1, 0], tm_name("nt")].concat();
+    let refused: &[&str] = &["ERROR 3981", "ENVCHANGE 10"];
+    for (case, request, payload, outcome, state, delay_key) in [
         (
             "COMMIT",
             TM_COMMIT_XACT,
             named(""),
-            "ERROR 3981",
+            refused,
+            1,
             Some(TM_COMMIT_DELAY_KEY),
         ),
-        ("SAVE sp2", TM_SAVE_XACT, tm_name("sp2"), "ERROR 3981", None),
+        (
+            "COMMIT +nt",
+            TM_COMMIT_XACT,
+            begin_next(""),
+            refused,
+            1,
+            Some(TM_COMMIT_DELAY_KEY),
+        ),
+        ("SAVE sp2", TM_SAVE_XACT, tm_name("sp2"), refused, 2, None),
         (
             "ROLLBACK sp",
             TM_ROLLBACK_XACT,
             named("sp"),
-            "ERROR 3981",
+            refused,
+            3,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK +nt",
+            TM_ROLLBACK_XACT,
+            begin_next(""),
+            &["ENVCHANGE 10", "ERROR 3988"][..],
+            1,
             Some(TM_ROLLBACK_DELAY_KEY),
         ),
         (
             "ROLLBACK",
             TM_ROLLBACK_XACT,
             named(""),
-            "ENVCHANGE 10",
+            &["ENVCHANGE 10"][..],
+            0,
             Some(TM_ROLLBACK_DELAY_KEY),
         ),
         (
             "ROLLBACK t",
             TM_ROLLBACK_XACT,
             named("t"),
-            "ENVCHANGE 10",
+            &["ENVCHANGE 10"][..],
+            0,
             Some(TM_ROLLBACK_DELAY_KEY),
         ),
         (
             "ROLLBACK zz",
             TM_ROLLBACK_XACT,
             named("zz"),
-            "ERROR 6401",
+            &["ERROR 6401"][..],
+            1,
             Some(TM_ROLLBACK_DELAY_KEY),
         ),
     ] {
@@ -966,13 +993,13 @@ async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
                 tm_request(request, 0x55, &payload),
             )
             .await;
-            let mut expected = vec![outcome, "DONE"];
+            let mut expected = [outcome, &["DONE"]].concat();
             if info.is_some() {
                 expected.insert(0, "INFO 50010");
             }
             assert_eq!(names, expected, "{case}");
-            if outcome.starts_with("ERROR") {
-                assert_tm_refusal_class(&payload);
+            if outcome.iter().any(|token| token.starts_with("ERROR")) {
+                assert_tm_refusal(&payload, state);
                 assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
             } else {
                 assert!(payload.ends_with(&TM_DONE), "{case}");
@@ -993,10 +1020,11 @@ async fn beside_unsent_output_only_a_full_rollback_ends_the_transaction() {
         }
     }
 }
+
 /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
 /// 3988 while another request has unsent output. One inside a transaction
-/// was not measured, so it is answered as usual. Either way
-/// `TM_INFO_KEY`'s INFO comes first.
+/// gets a bare `DONE` on SQL Server, which the mock doesn't model, so it is
+/// answered as usual. Either way `TM_INFO_KEY`'s INFO comes first.
 #[tokio::test]
 async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988() {
     for (descriptor, refused) in [(0u64, true), (0x55, false)] {
@@ -1045,7 +1073,8 @@ async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fai
                 "descriptor {descriptor:#x}"
             );
             if refused {
-                assert_tm_refusal_class(&payload);
+                assert_tm_refusal(&payload, 1);
+                assert!(payload.ends_with(&TM_DONE_ERROR));
             }
 
             drop(client_io);
@@ -2171,9 +2200,9 @@ async fn a_queued_commit_is_refused_only_while_another_session_has_a_pending_req
         message_on(&mut client_io, 0).await;
         let answer = message_on(&mut client_io, 0).await;
         let expected = if other_pending {
-            ["ERROR 3981", "DONE"]
+            &["ERROR 3981", "ENVCHANGE 10", "DONE"][..]
         } else {
-            ["ENVCHANGE 9", "DONE"]
+            &["ENVCHANGE 9", "DONE"]
         };
         assert_eq!(token_names(&message_payload(&answer)), expected, "{case}");
 
@@ -5732,7 +5761,8 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     ssvariant_bounds_stream.extend_from_slice(&[
         0xD1, 17, 0, 0, 0, 0x6A, 2, 10, 2, 1, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0]);
+    // DATETIMEOFFSET(0) on day 1 at -840, so the local time stays in range.
+    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 1, 0, 0]);
     ssvariant_bounds_stream.extend_from_slice(&[0xB8, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut vector_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5];
     vector_stream.extend_from_slice(&20u16.to_le_bytes()); // 8-byte header + 3*f32
@@ -6735,7 +6765,7 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
-            ["ERROR 3981", "DONE"],
+            ["ERROR 3981", "ENVCHANGE 10", "DONE"],
             "cross-SID COMMIT must be refused while SID 0 output is unflushed"
         );
 
@@ -7900,7 +7930,7 @@ async fn delivered_ack_or_fin_during_pending_flush_defers_dependent_frames_and_r
         assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
-            ["ERROR 3981", "DONE"]
+            ["ERROR 3981", "ENVCHANGE 10", "DONE"]
         );
         drop(client_io);
         let (res, details) = server_task.await.unwrap();
