@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use crate::protocol::{
     INTN, MAX_BOUNDED_STRING_BYTES, PacketType, ProtocolError, build_done_response,
     build_procedure_done_response, build_procedure_error_done_response,
-    build_procedure_prepare_response, build_procedure_results, check_request_body,
+    build_procedure_prepare_response, build_procedure_results_with_handle, check_request_body,
 };
 use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
 
@@ -1640,7 +1640,9 @@ impl PreparedPlans {
     /// omitted or INT 1. It requires an output handle (error 591); invalid
     /// options return error 214 and a NULL handle. A registered `terminal_error`
     /// fails preparation without allocating a handle. `sp_prepexec`
-    /// allocates a handle and returns rows alongside `@handle`; `sp_execute`
+    /// allocates a handle and returns rows alongside `@handle`, refusing a
+    /// by-value handle with error 591 before releasing or running anything;
+    /// both echo the request's handle name. `sp_execute`
     /// runs a handle's query and `sp_unprepare` frees it; `sp_executesql`
     /// matches `@stmt` exactly and runs it. Server-cursor procedures
     /// (`sp_cursor*`, `ProcID 1..=9`) and `sp_prepexecrpc` (`ProcID 14`) are
@@ -1670,6 +1672,13 @@ impl PreparedPlans {
                 591,
                 52,
                 "sp_prepare: The formal parameter \"@handle\" was defined as OUTPUT, \
+                 but the actual parameter was not declared as OUTPUT.",
+                None,
+            )),
+            (Some(SP_PREPEXEC), None) if parsed.count >= 3 => Some((
+                591,
+                53,
+                "sp_prepexec: The formal parameter \"@handle\" was defined as OUTPUT, \
                  but the actual parameter was not declared as OUTPUT.",
                 None,
             )),
@@ -1757,12 +1766,14 @@ impl PreparedPlans {
         let return_handle = if preparing {
             self.last_handle += 1;
             self.queries.insert(self.last_handle, query);
-            parsed.first_output_name.map(|_| self.last_handle)
+            parsed
+                .first_output_name
+                .map(|name| (name, self.last_handle))
         } else {
             None
         };
         let response = if proc_id == Some(SP_PREPARE)
-            && let (Some(name), Some(handle)) = (parsed.first_output_name, return_handle)
+            && let Some((name, handle)) = return_handle
         {
             let (columns, status) = if following.is_empty() {
                 (&registered.columns[..], 0)
@@ -1771,7 +1782,7 @@ impl PreparedPlans {
             };
             build_procedure_prepare_response(columns, status, name, handle)
         } else {
-            build_procedure_results(
+            build_procedure_results_with_handle(
                 registered,
                 data_classification,
                 following,
@@ -1878,7 +1889,7 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
 mod tests {
     use super::*;
     use crate::protocol::test_oracle::{assert_prepare_columns, assert_prepare_option_error};
-    use crate::protocol::{PACKET_HEADER_SIZE, ProtocolError};
+    use crate::protocol::{PACKET_HEADER_SIZE, ProtocolError, build_procedure_results};
     use crate::query_response::{
         ColumnDefinition, ColumnValue, QueryResponse, ResultSetResponse, Row, SqlDataType,
         TerminalError,
@@ -2195,9 +2206,9 @@ mod tests {
             .answer(&prepexec_body("SELECT 1"), &registry)
             .unwrap();
 
-        let mut tail = vec![0x79, 0, 0, 0, 0, 0xAC, 0, 0, 7];
-        tail.extend("@handle".encode_utf16().flat_map(u16::to_le_bytes));
-        tail.extend_from_slice(&[0x01, 0, 0, 0, 0, 0x01, 0x00, 0x26, 4, 4, 1, 0, 0, 0]);
+        // An unnamed handle echoed with flags 0, as LocalDB 17.0.4025.3 answers.
+        let mut tail = vec![0x79, 0, 0, 0, 0, 0xAC, 0, 0, 0];
+        tail.extend_from_slice(&[0x01, 0, 0, 0, 0, 0x00, 0x00, 0x26, 4, 4, 1, 0, 0, 0]);
         tail.extend_from_slice(&[0xFE, 0, 0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(
             payload(&answer.response).ends_with(&tail),
@@ -3074,7 +3085,9 @@ mod tests {
 
         let mut plans = PreparedPlans::default();
         let valid_count = i32::try_from(valid_cases.len()).unwrap();
+        let named = [&[7][..], &utf16le("@handle")].concat();
         for (i, (case, handle_p, params_p, stmt_p)) in valid_cases.into_iter().enumerate() {
+            let name = if handle_p[0] == 0 { &[0][..] } else { &named };
             let mut body_params = handle_p;
             body_params.extend_from_slice(&params_p);
             body_params.extend_from_slice(&stmt_p);
@@ -3084,7 +3097,13 @@ mod tests {
             let expected_handle = i32::try_from(i + 1).unwrap();
             assert_eq!(
                 answer.response,
-                build_procedure_results(ten, &[], &[], &[], Some(expected_handle)),
+                build_procedure_results_with_handle(
+                    ten,
+                    &[],
+                    &[],
+                    &[],
+                    Some((name, expected_handle))
+                ),
                 "{case}"
             );
         }
@@ -5441,73 +5460,85 @@ mod tests {
         );
     }
 
-    /// `MS-TDS 2.2.6.6` / `2.2.7.19`: `sp_prepexec` emits `RETURNVALUE @handle`
-    /// (`0xAC`) only when its leading `@handle` parameter carries
-    /// `StatusFlags.fByRefValue` (`0x01`), for both `ProcID`- and name-encoded
-    /// calls.
+    /// LocalDB 17.0.4025.3 (MS-TDS 2.2.6.6 in docs/protocols/spec-ambiguities.md):
+    /// `sp_prepexec` echoes an OUTPUT `@handle`'s name with flags 0, and refuses a
+    /// by-value one with error 591 before releasing, preparing or running anything.
     #[test]
-    fn prepexec_gates_handle_output_on_by_ref_flag() {
+    fn prepexec_echoes_output_handle_and_refuses_by_value() {
         let mut registry = QueryRegistry::new();
         registry.register("SELECT 1", rows("a", 1));
-        let one = registry.get("SELECT 1").unwrap();
-
-        let make_params = |status: u8| {
-            let mut p = null_int_param("@handle", status);
-            p.extend_from_slice(&nvarchar_max_param("@params", Some("")));
-            p.extend_from_slice(&nvarchar_max_param("@stmt", Some("SELECT 1")));
+        let params = |name: &str, status: u8, handle: Option<i32>| {
+            let mut p = param_prefix(name, status);
+            match handle {
+                None => p.extend_from_slice(&[INTN, 4, 0]),
+                Some(h) => {
+                    p.extend_from_slice(&[INTN, 4, 4]);
+                    p.extend_from_slice(&h.to_le_bytes());
+                }
+            }
+            p.extend_from_slice(&nvarchar_max_param("", Some("")));
+            p.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
             p
         };
+        // RETURNSTATUS 0, RETURNVALUE (ordinal 0, status 1, flags 0, INTN 4) and DONEPROC.
+        let echoed = |name: &str, handle: i32| {
+            let mut tail = vec![0x79, 0, 0, 0, 0, 0xAC, 0, 0];
+            tail.push(name.encode_utf16().count().try_into().unwrap());
+            tail.extend(utf16le(name));
+            tail.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, INTN, 4, 4]);
+            tail.extend_from_slice(&handle.to_le_bytes());
+            tail.extend_from_slice(&[0xFE, 0, 0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            tail
+        };
+        let message = utf16le(
+            "sp_prepexec: The formal parameter \"@handle\" was defined as OUTPUT, \
+             but the actual parameter was not declared as OUTPUT.",
+        );
+        // The mock leaves ServerName and ProcName empty; for a call by name SQL Server
+        // sends ProcName `sp_prepexec` (docs/protocols/spec-ambiguities.md).
+        let mut refused = vec![0xAA];
+        refused.extend_from_slice(&u16::try_from(14 + message.len()).unwrap().to_le_bytes());
+        refused.extend_from_slice(&[0x4F, 2, 0, 0, 53, 16]);
+        refused.extend_from_slice(&u16::try_from(message.len() / 2).unwrap().to_le_bytes());
+        refused.extend_from_slice(&message);
+        refused.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+        refused.extend_from_slice(&[0xFE, 2, 0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-        let no_return_value_tail = [
-            0xFF, 0x01, 0x00, 0xC1, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, // DONEINPROC (MORE, 1 row)
-            0x79, 0, 0, 0, 0, // RETURNSTATUS 0
-            0xFE, 0x00, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // DONEPROC
-        ];
-
-        for (label, encode_body) in [
-            (
-                "ProcID SP_PREPEXEC",
-                (|p: &[u8]| rpc_body(SP_PREPEXEC, p)) as fn(&[u8]) -> Vec<u8>,
-            ),
-            (
-                "named sp_prepexec",
-                (|p: &[u8]| named_rpc_body("sp_prepexec", p)) as fn(&[u8]) -> Vec<u8>,
-            ),
+        for encode in [
+            (|p: &[u8]| rpc_body(SP_PREPEXEC, p)) as fn(&[u8]) -> Vec<u8>,
+            |p: &[u8]| named_rpc_body("sp_prepexec", p),
         ] {
             let mut plans = PreparedPlans::default();
+            for (handle, name) in [(1, ""), (2, "@handle"), (3, "@h")] {
+                let answer = plans
+                    .answer(&encode(&params(name, BY_REF_VALUE_FLAG, None)), &registry)
+                    .unwrap();
+                let tokens = payload(&answer.response);
+                assert_eq!(tokens[0], 0x81, "{name:?} runs the statement");
+                assert!(tokens.ends_with(&echoed(name, handle)), "{tokens:02X?}");
+            }
+            for (name, handle) in [("", None), ("@handle", None), ("", Some(3))] {
+                let answer = plans
+                    .answer(&encode(&params(name, 0, handle)), &registry)
+                    .unwrap();
+                assert_eq!(payload(&answer.response), refused, "{name:?} {handle:?}");
+            }
+            let execute = plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
+                .unwrap();
+            assert_eq!(payload(&execute.response)[0], 0x81, "handle 3 stays live");
 
-            // fByRefValue = 0: executes query and emits DONEINPROC +
-            // RETURNSTATUS + DONEPROC with NO RETURNVALUE (0xAC) token.
-            let by_val = plans
-                .answer(&encode_body(&make_params(0x00)), &registry)
+            // An OUTPUT handle is in/out: a live one is released and replaced.
+            let replaced = plans
+                .answer(&encode(&params("", BY_REF_VALUE_FLAG, Some(3))), &registry)
+                .unwrap();
+            assert!(payload(&replaced.response).ends_with(&echoed("", 4)));
+            let released = plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
                 .unwrap();
             assert_eq!(
-                by_val.response,
-                build_procedure_results(one, &[], &[], &[], None),
-                "{label}: fByRefValue = 0 must omit RETURNVALUE"
-            );
-            assert!(
-                payload(&by_val.response).ends_with(&no_return_value_tail),
-                "{label}: fByRefValue = 0 wire tail {:02X?}",
-                payload(&by_val.response)
-            );
-            assert!(
-                !payload(&by_val.response).contains(&0xAC),
-                "{label}: fByRefValue = 0 must not contain RETURNVALUE (0xAC)"
-            );
-
-            // fByRefValue = 1: emits RETURNVALUE @handle before DONEPROC.
-            let by_ref = plans
-                .answer(&encode_body(&make_params(BY_REF_VALUE_FLAG)), &registry)
-                .unwrap();
-            assert_eq!(
-                by_ref.response,
-                build_procedure_results(one, &[], &[], &[], Some(2)),
-                "{label}: fByRefValue = 1 must emit RETURNVALUE @handle"
-            );
-            assert!(
-                payload(&by_ref.response).contains(&0xAC),
-                "{label}: fByRefValue = 1 must contain RETURNVALUE (0xAC)"
+                payload(&released.response),
+                &[0xFD, 0, 0, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             );
         }
     }

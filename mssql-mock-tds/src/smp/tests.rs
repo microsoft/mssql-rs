@@ -3941,9 +3941,9 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     );
     assert_eq!(exec1[exec1.len() - 13], 0xFE, "must close with DONEPROC");
 
-    // 3. SID 0: sp_prepexec piggybacking handle 1 with fByRefValue=0 releases handle 1
-    //    and prepares handle 2 without RETURNVALUE.
-    let mut prep2_params = intn_param(0x00, Some(1));
+    // 3. SID 0: sp_prepexec passing live handle 1 as OUTPUT releases it and
+    //    returns handle 2 under the request's empty name with flags 0.
+    let mut prep2_params = intn_param(0x01, Some(1));
     prep2_params.extend_from_slice(&nvarchar_param(None));
     prep2_params.extend_from_slice(&nvarchar_param(Some("SELECT 2")));
     let pkt = tds_packet(0x03, 0x01, &rpc_proc(SP_PREPEXEC, &prep2_params));
@@ -3959,10 +3959,12 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     let prep2 = message_payload(&wire);
     assert_eq!(prep2[0], 0x81);
     assert!(
-        !prep2.contains(&0xAC),
-        "fByRefValue=0 sp_prepexec must omit RETURNVALUE @handle"
+        prep2.ends_with(&[
+            0x79, 0, 0, 0, 0, 0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4, 2, 0, 0, 0, 0xFE, 0,
+            0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]),
+        "{prep2:02X?}"
     );
-    assert_eq!(prep2[prep2.len() - 13], 0xFE);
 
     // 4. SID 1: sp_execute(handle=1) is now a lookup miss (lone DONE, after RPC_DELAY_KEY).
     let pkt = tds_packet(

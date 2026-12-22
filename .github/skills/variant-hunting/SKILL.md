@@ -136,6 +136,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      just new unit or token-level tests. Include isolated runner fixtures that stage sibling
      scripts, and diagnostic/cache selectors that reconstruct the same authentication target.
      Cross explicit and derived inputs through the consuming entry point, not just its converter.
+     Procedures sharing a parameter contract are siblings too (such as an output handle shared by
+     prepare and prepare-execute calls): after fixing direction, echoed name or flags for one,
+     probe and pin each other procedure, because error states and messages differ per procedure.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be

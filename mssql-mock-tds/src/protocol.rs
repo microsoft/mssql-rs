@@ -1595,8 +1595,9 @@ pub fn build_query_results(
 /// The answer to `sp_prepexec` or `sp_execute` running `response`
 /// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
 /// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
-/// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
-/// DONEPROC. A terminal error in any set is the last set sent, closing with
+/// `sp_prepexec`'s output handle when `handle` is given, and DONEPROC. The
+/// handle is unnamed, as SQL Server echoes the unnamed `@handle` that
+/// `mssql-tds` sends. A terminal error in any set is the last set sent, closing with
 /// `DONEINPROC` before `RETURNSTATUS` and `DONEPROC` carrying `DONE_ERROR`
 /// (`MS-TDS 2.2.7.8`).
 pub fn build_procedure_results(
@@ -1605,6 +1606,24 @@ pub fn build_procedure_results(
     following: &[crate::query_response::ResultSetResponse],
     trailing_info: &[crate::query_response::InfoMessage],
     handle: Option<i32>,
+) -> BytesMut {
+    let handle = handle.map(|handle| (&[0][..], handle));
+    build_procedure_results_with_handle(
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        handle,
+    )
+}
+
+/// [`build_procedure_results`] with the handle under the request's B_VARCHAR name.
+pub(crate) fn build_procedure_results_with_handle(
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    handle: Option<(&[u8], i32)>,
 ) -> BytesMut {
     let mut result = BytesMut::new();
     let ended_with_error = append_result_sets(
@@ -1617,8 +1636,8 @@ pub fn build_procedure_results(
         true,
     );
     result.extend_from_slice(&build_return_status_token(0));
-    if let Some(handle) = handle {
-        append_handle(&mut result, None, Some(handle));
+    if let Some((name, handle)) = handle {
+        append_handle(&mut result, name, Some(handle));
     }
     finish_procedure(result, ended_with_error)
 }
@@ -1647,7 +1666,7 @@ pub(crate) fn build_procedure_prepare_response(
         ));
     }
     result.extend_from_slice(&build_return_status_token(status));
-    append_handle(&mut result, Some(name), Some(handle));
+    append_handle(&mut result, name, Some(handle));
     finish_procedure(result, false)
 }
 
@@ -1661,7 +1680,7 @@ pub(crate) fn build_procedure_error_done_response(
     let mut result = build_error_token_with_state(number.into(), state, 16, message);
     if let Some(name) = null_handle {
         result.extend_from_slice(&build_return_status_token(number.into()));
-        append_handle(&mut result, Some(name), None);
+        append_handle(&mut result, name, None);
     }
     finish_procedure(result, true)
 }
@@ -1742,21 +1761,15 @@ fn build_return_status_token(status: i32) -> BytesMut {
 /// INTN's TYPE_INFO type (MS-TDS 2.2.5.4.3), the nullable INT of every handle.
 pub(crate) const INTN: u8 = 0x26;
 
-/// MS-TDS 2.2.7.19: sp_prepare echoes the request's B_VARCHAR, even when
-/// unnamed (docs/protocols/spec-ambiguities.md); sp_prepexec uses a fixed name.
-fn append_handle(token: &mut BytesMut, name: Option<&[u8]>, value: Option<i32>) {
+/// MS-TDS 2.2.7.19: `sp_prepare` and `sp_prepexec` echo the request's B_VARCHAR,
+/// even when unnamed, with flags 0 (docs/protocols/spec-ambiguities.md).
+fn append_handle(token: &mut BytesMut, name: &[u8], value: Option<i32>) {
     token.put_u8(TokenType::ReturnValue as u8);
     token.put_u16_le(0);
-    let flags = if let Some(name) = name {
-        token.put_slice(name);
-        0
-    } else {
-        put_b_varchar(token, "@handle", "RETURNVALUE parameter name");
-        1
-    };
+    token.put_slice(name);
     token.put_u8(0x01); // Status: an output parameter.
     token.put_u32_le(0); // UserType
-    token.put_u16_le(flags);
+    token.put_u16_le(0); // Flags
     token.put_u8(INTN);
     token.put_u8(4); // TYPE_INFO: maximum length
     if let Some(value) = value {

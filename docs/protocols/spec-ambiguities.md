@@ -31,7 +31,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts |
-| `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue` |
+| `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -193,12 +193,14 @@ threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server clos
 
 **Pinned by.** `mssql-mock-tds/src/server.rs` + `multi_packet_login7_is_capped_at_128k_minus_one`.
 
-## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions
+## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions and `sp_prepexec` handles
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.6.6` assigns `sp_prepare` ProcID 11.
 The [procedure contract](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-prepare-transact-sql)
 lists `0x0001` (`RETURN_METADATA`) for the optional fourth argument, but does not say what
-omitting it returns or whether an explicit `DEFAULT` is equivalent.
+omitting it returns or whether an explicit `DEFAULT` is equivalent. Neither source says what a
+by-value handle returns for `sp_prepare` or `sp_prepexec` (ProcID 13), nor which name the
+output handle carries.
 
 **What really happens.** On fresh connections, `SELECT 1 AS a, N'x' AS b` gave identical
 responses for omission and `int` 1: `COLMETADATA`, `DONEINPROC` (`MORE | COUNT`, zero rows,
@@ -210,6 +212,13 @@ echoed its request name (including empty), ordinal 0, flags 0, `INTN` width 4. P
 the usual `DEFAULT` with NULL payload failed, but an encoded `int` 1 succeeded.
 Passing the handle by value yielded only error 591 (state 52, class 16) and `DONEPROC`
 with `DONE_ERROR`, even with an invalid option.
+
+`sp_prepexec` passed a by-value handle (NULL or 5, by ProcID or name) yielded only error 591
+(state 53, class 16) and `DONEPROC` with `DONE_ERROR`: no `RETURNSTATUS`, and nothing ran.
+A live handle passed by value stayed usable. Passed as OUTPUT, a live handle was released
+(`sp_execute` then gave 8179) and replaced. The `RETURNVALUE` echoed the request's name (empty,
+`@handle` or `@h`) with flags 0, and the rows closed with `DONEINPROC` 0x0011 (`MORE | COUNT`).
+The 591 `ProcName` was empty for a ProcID call and `sp_prepexec` for a call by name.
 
 **Resolution (what we do).** After wire validation, the mock models those completions without
 executing the query. Only success allocates a handle. It uses the registered shape, not SQL
@@ -225,9 +234,16 @@ repeated on a reused connection. It omits statement-specific `DONEINPROC` for ze
 arguments or an unregistered statement as a lookup miss, not a SQL compiler or arity check
 (the server returned 201 for fewer than three arguments). The mock's ERROR server name is empty.
 
+For `sp_prepexec`, the mock refuses a by-value handle with the measured 591 before releasing,
+preparing or running anything, and echoes the request's name with flags 0 for both procedures.
+It leaves the ERROR `ProcName` empty for calls by name, returns a lone `DONE` rather than 8179 for
+`sp_execute` of a released handle, and omits `DONE_COUNT` from every result set's `DONE` or `DONEINPROC`.
+
 **Authoritative source.** SQL Server 2025 LocalDB 17.0.4025.3 only. Raw TDS 7.4 ProcID 11
 captures with a NULL output `int` and NULL declaration, plus `System.Data.SqlClient`
-stored-procedure calls checking field and row counts, output values and diagnostics.
+stored-procedure calls checking field and row counts, output values and diagnostics. Raw TDS 7.4
+`sp_prepexec` captures by ProcID 13 and by name, with NULL, 5 and live handles, by value and as
+OUTPUT, named empty, `@handle` and `@h`.
 
 **Pinned by.** `mssql-mock-tds/src/prepared.rs` +
 `sp_prepare_returns_columns_without_rows_for_omitted_or_one`,
@@ -235,7 +251,8 @@ stored-procedure calls checking field and row counts, output values and diagnost
 `sp_prepare_echoes_output_name_on_success_and_null_handle_on_error`,
 `sp_prepare_rejects_by_value_before_lookup_or_handle_allocation`,
 `sp_prepare_skips_metadata_for_empty_or_multiple_result_sets`,
-`sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`.
+`sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`,
+`prepexec_echoes_output_handle_and_refuses_by_value`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

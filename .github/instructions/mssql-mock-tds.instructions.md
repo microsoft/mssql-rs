@@ -30,7 +30,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `NULL` or zero? Probe each separately against SQL Server alongside the documented value and wrong
   wire types. Vary the default flag independently of the encoded payload. For both name and ID,
   pin metadata separately from rows, diagnostics, output direction, echoed names, NULL versus
-  missing output tokens and subsequent execution. Validate the full request before reporting a
+  missing output tokens and subsequent execution. Apply each such parameter contract to every
+  procedure sharing the parameter, probed per procedure: a by-value output handle must not run or
+  release anything, and error states differ. Validate the full request before reporting a
   procedure error; it must not allocate a handle or count as malformed framing.
   When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
