@@ -49,13 +49,16 @@ impl TdsClient {
         params: &[&mut RpcParameter],
         info: &crate::security::describe_parameter_encryption::ParameterEncryptionInfo,
     ) -> Option<usize> {
+        // Parsed once: rendering each ordinal name per comparison made this
+        // search, run per describe entry, quadratic in renders.
+        let wanted = info.parameter_name.as_str();
+        let wanted_ordinal = ParameterName::parse_ordinal(wanted);
         params
             .iter()
-            .position(|p| {
-                p.name
-                    .as_ref()
-                    .map(|n| n.eq_ignore_ascii_case(&info.parameter_name))
-                    .unwrap_or(false)
+            .position(|p| match &p.name {
+                Some(ParameterName::Ordinal(ordinal)) => wanted_ordinal == Some(*ordinal),
+                Some(ParameterName::Text(text)) => text.eq_ignore_ascii_case(wanted),
+                None => false,
             })
             .or_else(|| {
                 (info.parameter_ordinal as usize)
@@ -363,5 +366,58 @@ impl TdsClient {
         let decryptor: Arc<dyn CellDecryptor> = Arc::new(resolved);
         self.current_decryptor = Some((Arc::clone(metadata), Some(decryptor.clone())));
         Ok(Some(decryptor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datatypes::sqltypes::SqlType;
+    use crate::security::describe_parameter_encryption::ParameterEncryptionInfo;
+
+    fn info(name: &str, ordinal: i32) -> ParameterEncryptionInfo {
+        ParameterEncryptionInfo {
+            parameter_ordinal: ordinal,
+            parameter_name: name.to_string(),
+            cipher_algorithm_id: 2,
+            encryption_type: 1,
+            cek_ordinal: 1,
+            normalization_rule_version: 1,
+        }
+    }
+
+    /// ODBC names its parameters by ordinal; the describe result names them
+    /// as text, in any case.
+    #[test]
+    fn describe_entries_match_ordinal_named_parameters_by_text() {
+        let mut values: Vec<RpcParameter> = (1..=12)
+            .map(|ordinal| {
+                RpcParameter::new_with_name(
+                    Some(ParameterName::positional(ordinal)),
+                    StatusFlags::NONE,
+                    SqlType::Int(None),
+                )
+            })
+            .collect();
+        values.push(RpcParameter::new(
+            Some("@P13".to_string()),
+            StatusFlags::NONE,
+            SqlType::Int(None),
+        ));
+        let params: Vec<&mut RpcParameter> = values.iter_mut().collect();
+        for (name, expected) in [("@P1", Some(0)), ("@p12", Some(11)), ("@P13", Some(12))] {
+            assert_eq!(
+                TdsClient::match_describe_param_index(&params, &info(name, 99)),
+                expected,
+                "{name}"
+            );
+        }
+        for name in ["@P01", "@P14", "@Q1"] {
+            assert_eq!(
+                TdsClient::match_describe_param_index(&params, &info(name, 99)),
+                None,
+                "{name}"
+            );
+        }
     }
 }

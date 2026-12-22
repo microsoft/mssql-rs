@@ -5257,6 +5257,7 @@ mod tests {
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
+        const NAMED_P: [u8; 5] = [0x03, b'@', 0, b'P', 0];
         let unnamed_values: Vec<u8> = [7u8, 8, 9]
             .into_iter()
             .flat_map(|value| [0x00, 0x00, 0x26, 0x04, 0x04, value, 0, 0, 0])
@@ -5310,6 +5311,7 @@ mod tests {
             );
             assert_eq!(contains(&bytes, &declaration), declares, "proc {proc_id}");
             assert!(contains(&bytes, &unnamed_values), "proc {proc_id}");
+            assert!(!contains(&bytes, &NAMED_P), "proc {proc_id}");
         }
     }
 }

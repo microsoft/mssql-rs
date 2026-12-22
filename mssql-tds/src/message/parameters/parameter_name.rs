@@ -38,6 +38,26 @@ impl ParameterName {
         self.render().eq_ignore_ascii_case(other)
     }
 
+    /// Runs `f` on the name as text. Callers comparing one name against many
+    /// render an ordinal once here instead of once per comparison.
+    pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(&self.render())
+    }
+
+    /// The ordinal `text` names when it is `@P{n}` (any case of `P`, no
+    /// leading zeros), so a search can compare ordinals as integers.
+    pub(crate) fn parse_ordinal(text: &str) -> Option<NonZeroU16> {
+        let digits = text.strip_prefix('@')?.strip_prefix(['P', 'p'])?;
+        if digits.is_empty()
+            || digits.len() > 5
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse::<u16>().ok().and_then(NonZeroU16::new)
+    }
+
     pub fn into_string(self) -> String {
         match self {
             Self::Text(text) => text,
@@ -157,5 +177,23 @@ mod tests {
             assert_eq!(name.into_string(), text);
         }
         assert_ne!(ParameterName::positional(1), ParameterName::positional(10));
+    }
+
+    #[test]
+    fn parse_ordinal_accepts_exactly_the_rendered_names() {
+        for ordinal in 1..=u16::MAX {
+            let name = ParameterName::positional(usize::from(ordinal));
+            let parsed = name.with_str(ParameterName::parse_ordinal);
+            assert_eq!(parsed.map(|n| n.get()), Some(ordinal));
+        }
+        assert_eq!(
+            ParameterName::parse_ordinal("@p7").map(|n| n.get()),
+            Some(7)
+        );
+        for text in [
+            "@P0", "@P01", "@P65536", "@P", "P1", "@Q1", "@P1 ", "@P+1", "",
+        ] {
+            assert_eq!(ParameterName::parse_ordinal(text), None, "{text:?}");
+        }
     }
 }
