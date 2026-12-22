@@ -769,6 +769,7 @@ impl ClientContext {
             // `NetworkWriter::channel_binding_token`).
             channel_bindings: None,
             is_loopback: transport_context.is_loopback(),
+            initiator: None,
         }
     }
 

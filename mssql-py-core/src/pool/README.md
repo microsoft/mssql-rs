@@ -45,7 +45,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, integrated authentication only with the prepared identity and no supplied credentials, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
@@ -96,8 +96,9 @@ result delivery.
 
 The private entry point accepts only the 21 canonical context fields currently
 produced by Python's connection-string adaptation and login-timeout argument.
-It rejects unknown fields, token/provider/attribute hooks, trusted authentication,
-invalid types and unsigned/range violations. It reuses native authentication,
+It rejects unknown fields, token/provider/attribute hooks, trusted authentication
+(which has its own entry point, below), invalid types and unsigned/range
+violations. It reuses native authentication,
 enum and context validation rather than adding a connection-string parser.
 
 | Classification | Effective settings |
@@ -233,10 +234,32 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 ## Authentication rollout boundary
 
-Pooled admission supports SQL password, system- or user-assigned managed
-identity, and client-secret service principal authentication in Azure Public.
-Certificate credentials and other Entra, trusted and raw-token modes stay
-gated.
+Pooled admission supports SQL password, integrated authentication on Windows
+and Linux, system- or user-assigned managed identity, and client-secret service
+principal authentication in Azure Public. Certificate credentials and other
+Entra and raw-token modes stay gated, as does integrated authentication on
+macOS, which has no live coverage.
+
+### Integrated authentication
+
+`Trusted_Connection=Yes` options go through `prepare_integrated_connection`,
+which validates them like any other pooled options and ignores a supplied UID
+and PWD, as ODBC does. The key waits for the caller's identity, which
+`mssql_tds::security::current_integrated_identity` reads off the event loop
+(`ResolveIdentity` stage) because reading a Kerberos credential cache can block:
+
+| Platform | Identity in the key and binding | How each login is held to it |
+|----------|---------------------------------|------------------------------|
+| Windows (SSPI) | User SID and logon session ID, so `runas /netonly` sessions differ | The login thread's identity must equal it, or the security context is refused |
+| Linux (GSSAPI) | Default credentials' Kerberos principal | Credentials are acquired for that principal (`IntegratedAuthConfig::initiator`), so a cache switched to another principal fails the login instead of authenticating as it |
+
+A thread that impersonates another identity is rejected before I/O: pool logins
+run on other threads, which would not log in as it. A login that never created
+its context through the bound provider reports a binding that fails
+verification, so the client is discarded. The identity is redacted from
+diagnostics. Live coverage: Windows CI logs in to its local SQL Server; the
+Kerberos container matrix checks the bound login, a principal without a ticket,
+and a credential cache switched to a second principal.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a

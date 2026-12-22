@@ -35,6 +35,7 @@ pub use crypto::{fill_random, hmac_sha256};
 pub(crate) mod describe_parameter_encryption;
 pub(crate) mod encryption;
 mod error;
+mod identity;
 pub(crate) mod keystore;
 pub mod mock;
 pub(crate) mod query_metadata_cache;
@@ -43,6 +44,7 @@ mod spn;
 
 // Re-export public types
 pub use error::SecurityError;
+pub use identity::{IntegratedIdentity, current_integrated_identity, current_thread_impersonates};
 pub use security_context::{
     IntegratedAuthConfig, Negotiation, SecurityContext, SecurityContextProvider, SecurityPackage,
     SspiAuthToken,

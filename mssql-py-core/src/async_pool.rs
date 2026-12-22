@@ -19,15 +19,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::async_connection::PyAsyncConnection;
 use crate::async_entra_credentials::BuiltInEntraCredential;
-use crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory;
+use crate::async_entra_token_factory::{AsyncPythonEntraIdTokenFactory, ConnectCancellation};
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
+use crate::connection_key::PendingIntegrated;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
-use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory, TokenValidity};
+use crate::pool::connection::{
+    ConnectSpec, ConnectionFactory, PoolKey, SqlConnectionFactory, TokenValidity,
+};
 use crate::pool::control::AcquireControl;
 use crate::pool::error::AcquireStage;
 use crate::pool::error::{PoolError, PoolResult};
+use crate::pool::integrated::{IntegratedConnectionFactory, resolve_identity};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
@@ -404,7 +408,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password, managed identity, or client-secret service principal authentication",
+            "Pooled connections support only SQL password, integrated, managed identity, or client-secret service principal authentication",
         ));
     }
     let options = options.copy()?;
@@ -432,19 +436,36 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
+    if is_trusted_connection(&options)? {
+        if entra_tenant.is_some()
+            || managed_identity_tenant.is_some()
+            || managed_identity_principal_id.is_some()
+        {
+            return Err(InterfaceError::new_err(
+                "Invalid or unsupported pooled connection options",
+            ));
+        }
+        let pending = prepare_integrated(py, &options)?;
+        return acquire(
+            py,
+            pool,
+            Preparation::Integrated(pending),
+            Box::new(IntegratedConnectionFactory),
+            None,
+            budget,
+            requested,
+            autocommit,
+            dispatch,
+            started,
+        );
+    }
     let prepared = crate::connection_key::prepare_connection(
         &options,
         entra_tenant,
         managed_identity_tenant,
         managed_identity_principal_id,
     )
-    .map_err(|error| {
-        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-            InterfaceError::new_err("Invalid or unsupported pooled connection options")
-        } else {
-            InternalError::new_err("Failed to prepare pooled connection options")
-        }
-    })?;
+    .map_err(|error| preparation_error(py, error))?;
     let (key, spec) = prepared.into_parts();
     let mut auth_cancellation_callback = None;
     // Build on the caller's running loop; the per-key manager never stores it.
@@ -497,6 +518,97 @@ pub(crate) fn connect<'py>(
             ));
         }
     };
+    acquire(
+        py,
+        pool,
+        Preparation::Ready(key, spec),
+        factory,
+        auth_cancellation_callback,
+        budget,
+        requested,
+        autocommit,
+        dispatch,
+        started,
+    )
+}
+
+/// A key and specification, or an integrated one still waiting for the
+/// caller's identity.
+enum Preparation {
+    Ready(PoolKey, ConnectSpec),
+    Integrated(PendingIntegrated),
+}
+
+impl Preparation {
+    async fn resolve(self, control: &AcquireControl) -> PyResult<(PoolKey, ConnectSpec)> {
+        match self {
+            Self::Ready(key, spec) => Ok((key, spec)),
+            Self::Integrated(pending) => {
+                let identity = control
+                    .run(AcquireStage::ResolveIdentity, resolve_identity())
+                    .await
+                    .map_err(map_pool_error)?;
+                pending
+                    .bind(&identity)
+                    .map(|prepared| prepared.into_parts())
+                    .map_err(|_| {
+                        InternalError::new_err("Failed to prepare pooled connection options")
+                    })
+            }
+        }
+    }
+}
+
+fn preparation_error(py: Python<'_>, error: PyErr) -> PyErr {
+    if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+        InterfaceError::new_err("Invalid or unsupported pooled connection options")
+    } else {
+        InternalError::new_err("Failed to prepare pooled connection options")
+    }
+}
+
+fn is_trusted_connection(options: &Bound<'_, PyDict>) -> PyResult<bool> {
+    Ok(match options.get_item("trusted_connection")? {
+        Some(value) => value
+            .extract::<String>()
+            .is_ok_and(|value| value.eq_ignore_ascii_case("yes")),
+        None => false,
+    })
+}
+
+/// Validates integrated options on the calling thread, where impersonation is
+/// visible; the identity itself is read later, off the event loop.
+fn prepare_integrated(py: Python<'_>, options: &Bound<'_, PyDict>) -> PyResult<PendingIntegrated> {
+    if cfg!(target_os = "macos") {
+        return Err(InterfaceError::new_err(
+            "Pooled integrated authentication is not yet supported on macOS",
+        ));
+    }
+    // A login on the pool's threads would not use the impersonated identity.
+    let impersonating = mssql_tds::security::current_thread_impersonates()
+        .map_err(|_| InternalError::new_err("Failed to read the calling thread's identity"))?;
+    if impersonating {
+        return Err(InterfaceError::new_err(
+            "Pooled integrated authentication is not supported on a thread that impersonates another identity",
+        ));
+    }
+    crate::connection_key::prepare_integrated_connection(options)
+        .map_err(|error| preparation_error(py, error))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire<'py>(
+    py: Python<'py>,
+    pool: &PyAsyncPool,
+    preparation: Preparation,
+    factory: Box<dyn ConnectionFactory>,
+    auth_cancellation_callback: Option<Py<ConnectCancellation>>,
+    budget: Duration,
+    requested: Isolation,
+    autocommit: bool,
+    dispatch: Option<tracing::Dispatch>,
+    started: Instant,
+) -> PyResult<Bound<'py, PyAny>> {
     let attempt = pool.inner.register()?;
     let control = AcquireControl::from_timeout(started, budget, attempt.cancel.clone())
         .map_err(map_pool_error)?;
@@ -513,6 +625,7 @@ pub(crate) fn connect<'py>(
         let deadline = control.deadline();
         let cancel = control.cancellation().clone();
         let margin = pool.config.token_refresh_margin();
+        let (key, spec) = preparation.resolve(&control).await?;
         let (handle, validity) = match pool
             .manager
             .acquire(key, &spec, factory.as_ref(), requested.clone(), control)

@@ -129,6 +129,7 @@ pub(crate) struct ConnectSpec {
     expected_auth: AuthBinding,
     entra_tenant: Option<String>,
     managed_identity_principal_id: Option<String>,
+    integrated_principal: Option<String>,
 }
 
 impl ConnectSpec {
@@ -139,6 +140,23 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: None,
             managed_identity_principal_id: None,
+            integrated_principal: None,
+        }
+    }
+
+    /// The principal is the caller's integrated identity, read before lookup;
+    /// a physical login must authenticate as it.
+    pub(crate) fn integrated(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        principal: String,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            entra_tenant: None,
+            managed_identity_principal_id: None,
+            integrated_principal: Some(principal),
         }
     }
 
@@ -154,6 +172,7 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: Some(tenant),
             managed_identity_principal_id: principal_id,
+            integrated_principal: None,
         }
     }
 
@@ -167,6 +186,7 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: Some(tenant),
             managed_identity_principal_id: None,
+            integrated_principal: None,
         }
     }
 
@@ -176,6 +196,10 @@ impl ConnectSpec {
 
     pub(crate) fn managed_identity_principal_id(&self) -> Option<&str> {
         self.managed_identity_principal_id.as_deref()
+    }
+
+    pub(crate) fn integrated_principal(&self) -> Option<&str> {
+        self.integrated_principal.as_deref()
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -189,10 +213,23 @@ impl ConnectSpec {
         let context = self.context();
         let supported = match context.tds_authentication_method {
             TdsAuthenticationMethod::Password => {
-                self.entra_tenant.is_none() && self.managed_identity_principal_id.is_none()
+                self.entra_tenant.is_none()
+                    && self.managed_identity_principal_id.is_none()
+                    && self.integrated_principal.is_none()
+            }
+            TdsAuthenticationMethod::SSPI => {
+                self.integrated_principal
+                    .as_deref()
+                    .is_some_and(|principal| !principal.is_empty())
+                    && self.entra_tenant.is_none()
+                    && self.managed_identity_principal_id.is_none()
+                    && context.user_name.is_empty()
+                    && context.password.is_empty()
+                    && context.security_context_provider.is_none()
             }
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
                 self.entra_tenant.is_some()
+                    && self.integrated_principal.is_none()
                     && context.password.is_empty()
                     && if context.user_name.is_empty() {
                         self.managed_identity_principal_id
@@ -208,6 +245,7 @@ impl ConnectSpec {
             TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
                 self.entra_tenant.is_some()
                     && self.managed_identity_principal_id.is_none()
+                    && self.integrated_principal.is_none()
                     && uuid::Uuid::try_parse(&context.user_name)
                         .is_ok_and(|client_id| !client_id.is_nil())
                     && !context.password.is_empty()
@@ -221,7 +259,7 @@ impl ConnectSpec {
         {
             return Err(PoolError::InvalidRequest {
                 field: "authentication",
-                reason: "only SQL password or prepared Entra authentication is enabled",
+                reason: "only SQL password, integrated or prepared Entra authentication is enabled",
             });
         }
         if context.column_encryption_setting != ColumnEncryptionSetting::Disabled {

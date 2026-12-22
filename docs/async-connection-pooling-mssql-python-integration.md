@@ -687,7 +687,10 @@ user callback code.
 ### 6.6 Authentication rollout gate
 
 Pool SQL authentication first. Trusted auth is enabled only for platforms where
-its async login is actually nonblocking and its identity binding is stable.
+its async login is actually nonblocking and its identity binding is stable:
+Windows (user SID and logon session; impersonating threads rejected) and Linux
+(Kerberos principal, with each login acquiring that principal's credentials).
+macOS stays gated until it has live coverage.
 Raw-token pooling requires the explicit adapter, encoding and key tests.
 
 Built-in Entra modes are enabled individually only when async credential support,

@@ -110,6 +110,14 @@ pub struct IntegratedAuthConfig {
     /// On Windows, loopback connections may retry with an empty SPN
     /// to allow NTLM fallback.
     pub is_loopback: bool,
+
+    /// The Kerberos principal (`user@REALM`) whose credentials the login must
+    /// use (GSSAPI only). `None` uses the default credentials, as `kinit` left
+    /// them. When set, a login whose credential cache has no ticket for this
+    /// principal fails instead of authenticating as someone else, so a
+    /// caller that chose the principal beforehand can rely on it. Windows
+    /// ignores it: SSPI logs in as the thread's identity.
+    pub initiator: Option<String>,
 }
 
 impl IntegratedAuthConfig {
@@ -141,6 +149,13 @@ impl IntegratedAuthConfig {
     /// Marks this as a loopback connection.
     pub fn with_loopback(mut self, is_loopback: bool) -> Self {
         self.is_loopback = is_loopback;
+        self
+    }
+
+    /// Requires the login to use this Kerberos principal's credentials
+    /// (GSSAPI only); see [`initiator`](Self::initiator).
+    pub fn with_initiator(mut self, principal: String) -> Self {
+        self.initiator = Some(principal);
         self
     }
 

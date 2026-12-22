@@ -41,26 +41,29 @@ echo "Configuring Kerberos authentication..."
 # verification instead of swallowing the exit code, otherwise a genuine
 # failure here is masked as "already exists" and only surfaces later as a
 # confusing `kinit: Client not found` error in the test-run step.
-echo -e "${YELLOW}Creating test user in AD...${NC}"
-USER_READY=false
-for attempt in $(seq 1 10); do
-    if docker exec samba-dc samba-tool user list 2>/dev/null | grep -qix testuser; then
-        USER_READY=true
-        break
-    fi
-    if docker exec samba-dc samba-tool user create testuser "$TEST_USER_PASSWORD" \
-        --given-name="Test" --surname="User" 2>/dev/null; then
-        USER_READY=true
-        break
-    fi
-    echo "  Attempt $attempt/10: testuser not ready yet, retrying in 3s..."
-    sleep 3
-done
-if [ "$USER_READY" != true ]; then
-    echo "ERROR: Failed to create or verify testuser in AD after 10 attempts"
+# pooluser is a second principal: pooled integrated logins must never use
+# one principal's ticket for another's pool key.
+create_ad_user() {
+    local name="$1"
+    echo -e "${YELLOW}Creating $name in AD...${NC}"
+    for attempt in $(seq 1 10); do
+        if docker exec samba-dc samba-tool user list 2>/dev/null | grep -qix "$name"; then
+            echo -e "${GREEN}✓ $name ready${NC}"
+            return 0
+        fi
+        if docker exec samba-dc samba-tool user create "$name" "$TEST_USER_PASSWORD" \
+            --given-name="Test" --surname="User" 2>/dev/null; then
+            echo -e "${GREEN}✓ $name ready${NC}"
+            return 0
+        fi
+        echo "  Attempt $attempt/10: $name not ready yet, retrying in 3s..."
+        sleep 3
+    done
+    echo "ERROR: Failed to create or verify $name in AD after 10 attempts"
     exit 1
-fi
-echo -e "${GREEN}✓ Test user ready${NC}"
+}
+create_ad_user testuser
+create_ad_user pooluser
 
 # Keep only the TCP SPN so a client that drops the port cannot authenticate.
 echo -e "${YELLOW}Registering SQL Server SPNs...${NC}"
@@ -122,6 +125,8 @@ docker exec mssql-kerberos /opt/mssql-tools18/bin/sqlcmd \
     END
     ELSE
         PRINT 'Windows login already exists';
+    IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = 'EXAMPLE\pooluser')
+        CREATE LOGIN [EXAMPLE\pooluser] FROM WINDOWS;
 "
 echo -e "${GREEN}✓ Windows login ready${NC}"
 

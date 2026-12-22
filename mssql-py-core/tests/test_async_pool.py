@@ -6,6 +6,7 @@
 import asyncio
 import gc
 import inspect
+import sys
 
 import pytest
 import mssql_py_core as core
@@ -107,7 +108,9 @@ def test_shutdown_during_timeout_conversion_reports_closed():
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize("option", [
     {"authentication": "ActiveDirectoryMSI"},
-    {"trusted_connection": "Yes"},
+    {"trusted_connection": "Yes", "authentication": "ActiveDirectoryIntegrated"},
+    {"trusted_connection": "Yes", "access_token": "not-a-token"},
+    {"trusted_connection": "Yes", "unknown": "secret-must-not-appear"},
     {"access_token": "not-a-token"},
     {"column_encryption": "Enabled"},
     {"column_encryption_setting": "Enabled"},
@@ -127,6 +130,58 @@ def test_pool_rejects_unsupported_options_without_io(option, disabled):
                     {"server": "127.0.0.1,1", **option}, pool=manager
                 )
             assert "secret-must-not-appear" not in str(error.value)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("entra", [
+    {"entra_tenant": "tenant.example"},
+    {"managed_identity_tenant": "tenant.example"},
+    {"managed_identity_principal_id": "11111111-2222-4333-8444-555555555555"},
+])
+def test_pooled_integrated_rejects_entra_inputs_without_io(entra, disabled):
+    async def run():
+        async with pool() as manager:
+            if disabled:
+                manager.disable()
+            with pytest.raises(core.InterfaceError):
+                await core.PyAsyncConnection.connect(
+                    {"server": "127.0.0.1,1", "trusted_connection": "Yes"},
+                    pool=manager, **entra
+                )
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS gate only")
+def test_pooled_integrated_authentication_is_gated_on_macos():
+    async def run():
+        async with pool() as manager:
+            with pytest.raises(core.InterfaceError, match="macOS"):
+                await core.PyAsyncConnection.connect(
+                    {"server": "127.0.0.1,1", "trusted_connection": "Yes"},
+                    pool=manager
+                )
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="needs a host without Kerberos"
+)
+def test_pooled_integrated_without_kerberos_credentials_fails_and_frees_capacity(
+    monkeypatch, tmp_path
+):
+    # An empty credential cache: no principal, so no key and no login.
+    monkeypatch.setenv("KRB5CCNAME", f"FILE:{tmp_path / 'empty-ccache'}")
+
+    async def run():
+        async with pool() as manager:
+            for _ in range(2):
+                with pytest.raises(core.OperationalError) as error:
+                    await core.PyAsyncConnection.connect(
+                        {"server": "127.0.0.1,1", "trusted_connection": "Yes"},
+                        pool=manager
+                    )
+                assert error.value.pool_reason == "PoolError"
     asyncio.run(run())
 
 
@@ -566,4 +621,93 @@ def test_live_pool_exit_preserves_block_exception_when_shutdown_times_out(sql_co
             if connection is not None:
                 await connection.close()
             await manager.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows impersonation")
+def test_pooled_integrated_rejects_an_impersonating_thread_without_io():
+    import ctypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    security_impersonation = 2
+
+    async def run():
+        async with pool() as manager:
+            assert advapi32.ImpersonateSelf(security_impersonation)
+            try:
+                with pytest.raises(core.InterfaceError, match="impersonat"):
+                    await core.PyAsyncConnection.connect(
+                        {"server": "127.0.0.1,1", "trusted_connection": "Yes"},
+                        pool=manager
+                    )
+            finally:
+                assert advapi32.RevertToSelf()
+    asyncio.run(run())
+
+
+@pytest.fixture
+def integrated_context(sql_context):
+    if sys.platform != "win32":
+        pytest.skip("Pooled integrated authentication is verified live on Windows")
+    context = {
+        key: value for key, value in sql_context.items()
+        if key not in ("user_name", "password")
+    }
+    context["trusted_connection"] = "Yes"
+    return context
+
+
+@pytest.mark.integration
+def test_live_integrated_reuses_sessions_only_for_the_callers_identity(
+    integrated_context, sql_context
+):
+    async def run():
+        direct = await core.PyAsyncConnection.connect(
+            integrated_context, autocommit=True
+        )
+        try:
+            login = await scalar(direct, "SELECT SUSER_SNAME()")
+        finally:
+            await direct.close()
+
+        async with pool() as manager:
+            first = await core.PyAsyncConnection.connect(
+                integrated_context, pool=manager, autocommit=True
+            )
+            spid = await scalar(first, "SELECT @@SPID")
+            assert await scalar(first, "SELECT SUSER_SNAME()") == login
+            assert await scalar(
+                first,
+                "SELECT auth_scheme FROM sys.dm_exec_connections "
+                "WHERE session_id=@@SPID",
+            ) in ("NTLM", "KERBEROS")
+            stale = first.cursor()
+            await stale.execute(
+                "CREATE TABLE #integrated_boundary(n int); SELECT 1",
+                use_prepare=False,
+            )
+            await first.close()
+
+            second = await core.PyAsyncConnection.connect(
+                integrated_context, pool=manager, autocommit=True
+            )
+            try:
+                assert await scalar(second, "SELECT @@SPID") == spid
+                assert await scalar(second, "SELECT SUSER_SNAME()") == login
+                assert await scalar(
+                    second, "SELECT OBJECT_ID('tempdb..#integrated_boundary')"
+                ) is None
+
+                # A SQL login to the same server has its own key and session.
+                sql = await core.PyAsyncConnection.connect(
+                    sql_context, pool=manager, autocommit=True
+                )
+                try:
+                    assert await scalar(sql, "SELECT @@SPID") != spid
+                    assert await scalar(sql, "SELECT SUSER_SNAME()") != login
+                finally:
+                    await sql.close()
+            finally:
+                await stale.close()
+                await second.close()
     asyncio.run(run())

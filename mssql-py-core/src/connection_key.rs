@@ -9,7 +9,7 @@ use mssql_tds::{
     connection::client_context::{ClientContext, IPAddressPreference, TdsAuthenticationMethod},
     core::EncryptionSetting,
     message::login_options::ApplicationIntent,
-    security::{fill_random, hmac_sha256},
+    security::{IntegratedIdentity, fill_random, hmac_sha256},
 };
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -91,6 +91,73 @@ enum PooledAuth {
     ServicePrincipal {
         tenant: String,
     },
+    /// The OS identity (Windows SID and logon session, or Kerberos principal)
+    /// read before lookup; each login is bound to it.
+    Integrated {
+        principal: String,
+    },
+}
+
+/// A validated integrated-authentication context whose key waits for the
+/// caller's identity, which may have to be read off the event loop.
+pub(crate) struct PendingIntegrated {
+    context: ClientContext,
+}
+
+impl fmt::Debug for PendingIntegrated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PendingIntegrated([REDACTED])")
+    }
+}
+
+impl PendingIntegrated {
+    /// Keys the connection by `identity`; needs no Python state.
+    pub(crate) fn bind(self, identity: &IntegratedIdentity) -> PyResult<PreparedSqlConnection> {
+        let principal = identity.principal();
+        if principal.is_empty() || principal.contains('\0') {
+            return Err(invalid_options());
+        }
+        fingerprint(
+            self.context,
+            PooledAuth::Integrated {
+                principal: principal.to_owned(),
+            },
+            process_key()?,
+        )
+    }
+}
+
+/// Validates `Trusted_Connection=Yes` options. Supplied UID and PWD are ignored,
+/// as ODBC ignores them, and never reach the key.
+pub(crate) fn prepare_integrated_connection(
+    options: &Bound<'_, PyDict>,
+) -> PyResult<PendingIntegrated> {
+    let options = validate_options(options)?;
+    let mut context =
+        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
+    if context.tds_authentication_method != TdsAuthenticationMethod::SSPI
+        || !context.user_name.is_empty()
+        || !context.password.is_empty()
+        || context.access_token.is_some()
+    {
+        return Err(invalid_options());
+    }
+    context
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    Ok(PendingIntegrated { context })
+}
+
+fn process_key() -> PyResult<&'static [u8; 32]> {
+    PROCESS_KEY
+        .get_or_init(|| {
+            let mut secret = [0; 32];
+            fill_random(&mut secret)
+                .map(|()| secret)
+                .map_err(|_| "Cannot initialize the private connection fingerprint key")
+        })
+        .as_ref()
+        .map_err(|message| PyRuntimeError::new_err(*message))
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
@@ -172,16 +239,7 @@ pub(crate) fn prepare_connection(
     context
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
-    let secret = PROCESS_KEY
-        .get_or_init(|| {
-            let mut secret = [0; 32];
-            fill_random(&mut secret)
-                .map(|()| secret)
-                .map_err(|_| "Cannot initialize the private connection fingerprint key")
-        })
-        .as_ref()
-        .map_err(|message| PyRuntimeError::new_err(*message))?;
-    fingerprint(context, auth, secret)
+    fingerprint(context, auth, process_key()?)
 }
 
 fn normalize_uuid(value: &str) -> PyResult<String> {
@@ -315,6 +373,7 @@ fn fingerprint(
             Some(tenant.as_str()),
             None,
         ),
+        PooledAuth::Integrated { principal } => ("integrated", None, Some(principal.as_str())),
     };
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
         .then(|| std::mem::take(&mut context.password));
@@ -421,6 +480,11 @@ fn fingerprint(
             &context.user_name,
             credential_fingerprint.as_ref(),
         )),
+        PooledAuth::Integrated { principal } => serde_json::to_vec(&(
+            "mssql-python/integrated/v1",
+            if cfg!(windows) { "sspi" } else { "gssapi" },
+            principal,
+        )),
     }
     .map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
@@ -446,6 +510,9 @@ fn fingerprint(
         PooledAuth::ServicePrincipal { tenant } => {
             context.password = client_secret.take().ok_or_else(invalid_options)?;
             ConnectSpec::service_principal(context, binding, tenant)
+        }
+        PooledAuth::Integrated { principal } => {
+            ConnectSpec::integrated(context, binding, principal)
         }
     };
     Ok(PreparedSqlConnection { key, spec })
