@@ -356,8 +356,10 @@ fn step_timeout(
 /// reconnect or settles the sent request with ATTENTION before returning.
 /// The clock is checked before every poll of `work`, so a worker resuming past
 /// the deadline cancels first and cannot let ready recovery send the statement.
-/// Work that only finishes after the deadline is reported as timed out; its
-/// cancelled handle must not reach a later read or row.
+/// It is checked again after the poll that completes `work`, so a poll that
+/// outlasts the deadline is not accepted either. Work that only finishes after
+/// the deadline is reported as timed out; its cancelled handle must not reach a
+/// later read or row.
 async fn with_operation_deadline<T>(
     deadline: tokio::time::Instant,
     cancel: &mssql_tds::core::CancelHandle,
@@ -374,11 +376,19 @@ async fn with_operation_deadline<T>(
         work.as_mut().poll(cx).map(Some)
     })
     .await;
-    if let Some(result) = finished {
-        return result;
-    }
-    cancel.cancel();
-    match work.await {
+    let late = match finished {
+        Some(result) if tokio::time::Instant::now() < deadline => return result,
+        // Completed during a poll that crossed the deadline: never poll it again.
+        Some(result) => {
+            cancel.cancel();
+            result
+        }
+        None => {
+            cancel.cancel();
+            work.await
+        }
+    };
+    match late {
         Ok(_) => Err(operation_timeout_error().into()),
         Err(mut failure) => {
             if matches!(failure.error, Error::OperationCancelledError(_)) {
@@ -1766,6 +1776,40 @@ def rows(snapshot):
             Some(5)
         );
         assert!(!cancel.child_token().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn deadline_passing_during_the_completing_poll_is_a_timeout() {
+        use mssql_tds::core::CancelHandle;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        for late in ["success", "cancelled", "closed"] {
+            let cancel = CancelHandle::new();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counted = polls.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            // The clock is still before the deadline when this single poll starts.
+            let work = std::future::poll_fn(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                std::task::Poll::Ready(match late {
+                    "success" => Ok(5),
+                    "cancelled" => Err(Error::OperationCancelledError("cancelled".into()).into()),
+                    _ => Err(Error::ConnectionClosed("closed".into()).into()),
+                })
+            });
+            let failure = super::with_operation_deadline(deadline, &cancel, work)
+                .await
+                .expect_err("work completed after its deadline must not be published");
+            assert_eq!(polls.load(Ordering::SeqCst), 1, "{late}");
+            assert!(cancel.child_token().is_cancelled(), "{late}");
+            if late == "closed" {
+                assert!(matches!(failure.error, Error::ConnectionClosed(_)));
+            } else {
+                assert!(matches!(failure.error, Error::TimeoutError(_)), "{late}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
