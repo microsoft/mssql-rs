@@ -60,9 +60,10 @@ All four methods drain unread results before sending the transaction request.
 If draining fails, the method returns that error and does not send the request.
 A level set by `begin_transaction_with_isolation` remains in effect on the
 SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
-Server and native errors keep their existing liveness classification. Dropping
-an in-flight call retires the connection without retrying; the transaction outcome
-may be unknown. The API does not add transaction guards or nesting abstractions:
+Server and native errors keep their existing liveness classification. There is
+no built-in transaction deadline. An external timeout that drops an in-flight call
+retires the connection without retrying; the transaction outcome may be unknown.
+The API does not add transaction guards or nesting abstractions:
 a second begin increments SQL Server's `@@TRANCOUNT`. Each commit decrements
 it, committing the work only when it reaches zero; one rollback undoes all levels.
 

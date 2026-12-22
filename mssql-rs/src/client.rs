@@ -91,6 +91,12 @@ impl IsolationLevel {
 /// Direct operations through [`inner_mut`](Self::inner_mut) bypass the driver's
 /// guards; see that method's safety contract.
 ///
+/// # Transaction deadlines
+///
+/// The transaction methods have no built-in deadline or per-call timeout option.
+/// If an external timeout drops an in-flight call, the connection is retired
+/// and the outcome of the begin, commit, or rollback may be unknown.
+///
 /// # Example
 ///
 /// ```rust,no_run
@@ -352,6 +358,7 @@ impl Client {
     ///
     /// Drains unread results before sending the request. Finish the transaction
     /// explicitly with [`Self::commit_transaction`] or [`Self::rollback_transaction`].
+    /// See [Transaction deadlines](Self#transaction-deadlines).
     pub async fn begin_transaction(&mut self) -> Result<()> {
         self.begin_transaction_with_isolation(IsolationLevel::Unspecified)
             .await
@@ -360,6 +367,7 @@ impl Client {
     /// Begin a transaction with the requested isolation level.
     ///
     /// Like [`Self::begin_transaction`], this drains any unread results first.
+    /// See [Transaction deadlines](Self#transaction-deadlines).
     pub async fn begin_transaction_with_isolation(&mut self, level: IsolationLevel) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
@@ -372,8 +380,8 @@ impl Client {
 
     /// Commit the current transaction after draining any unread results.
     ///
-    /// The request is never retried on another session. If interrupted in flight,
-    /// the connection is retired and the commit outcome may be unknown.
+    /// The request is never retried on another session.
+    /// See [Transaction deadlines](Self#transaction-deadlines).
     pub async fn commit_transaction(&mut self) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
@@ -386,8 +394,8 @@ impl Client {
 
     /// Roll back the current transaction after draining any unread results.
     ///
-    /// The request is never retried on another session. If interrupted in flight,
-    /// the connection is retired and the rollback outcome may be unknown.
+    /// The request is never retried on another session.
+    /// See [Transaction deadlines](Self#transaction-deadlines).
     pub async fn rollback_transaction(&mut self) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
