@@ -1031,6 +1031,75 @@ async fn frames_on<R: AsyncRead + Unpin>(
     seen
 }
 
+#[tokio::test]
+async fn stalled_final_done_is_withheld_for_registered_and_unregistered_batches() {
+    const COLMETADATA: u8 = 0x81;
+    const DONE_ATTN: u16 = 0x0020;
+
+    for (case, query, first_token) in [
+        ("registered", "SELECT 1", Some(COLMETADATA)),
+        ("unregistered", "SELECT unregistered", None),
+    ] {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry
+            .lock()
+            .await
+            .stall_before_final_done(query, Duration::from_secs(30));
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let batch = build_sql_batch_packet(query);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch.len(), 1, 4),
+            &batch,
+        )
+        .await;
+
+        let (running_header, running) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            (running_header.flags, running_header.sid),
+            (SmpFlags::Data, 0),
+            "{case}"
+        );
+        assert_eq!(
+            (running[1] & 0x01, running[6]),
+            (0, 1),
+            "{case}: running packet"
+        );
+        assert_eq!(
+            running.get(PACKET_HEADER_SIZE).copied(),
+            first_token,
+            "{case}: tokens before final DONE"
+        );
+
+        let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, attention.len(), 2, 4),
+            &attention,
+        )
+        .await;
+        let (final_header, final_packet) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            (final_header.flags, final_header.sid),
+            (SmpFlags::Data, 0),
+            "{case}"
+        );
+        assert_eq!(
+            (final_packet[1] & 0x01, final_packet[6]),
+            (1, 2),
+            "{case}: final packet"
+        );
+        let payload = message_payload(&[running, final_packet].concat());
+        let done = &payload[payload.len() - 13..];
+        assert_eq!(u16::from_le_bytes([done[1], done[2]]), DONE_ATTN, "{case}");
+
+        drop(client_io);
+        let (result, _) = server_task.await.unwrap();
+        result.unwrap();
+    }
+}
+
 /// Opens SIDs 0 and 1, sends `request` on SID 0, and returns once SID 1's
 /// `SELECT 2`, sent next, is answered: the mock has dispatched `request`.
 async fn dispatched_on_sid_0(
