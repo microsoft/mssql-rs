@@ -400,10 +400,12 @@ impl SmpSession {
             .store(outstanding, Ordering::Release);
     }
 
-    /// Ends the whole connection instead of closing this session, for a session
-    /// whose request may still run on the server (see [`FatalSmpError::Retired`]),
-    /// and marks it retired even when it already failed. Takes no lock: callable
-    /// from any `Drop`.
+    /// Ends the whole connection instead of closing only this session — either
+    /// because its request may still run on the server (see
+    /// [`FatalSmpError::Retired`]) or because an unparsed withdrawal discarded
+    /// unreconciled connection-wide state (`MS-TDS 2.2.1.7`) — and marks it
+    /// retired even when it already failed. Takes no lock: callable from any
+    /// `Drop`.
     pub(crate) fn retire_connection(&self) {
         self.mux.shared.request_retire();
     }

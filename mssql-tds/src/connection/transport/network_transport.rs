@@ -2024,7 +2024,6 @@ impl NetworkTransport {
                         // refused send marks this transport dead (as on Direct) while
                         // sparing siblings on a peer-closed session; a pre-commit
                         // deadline expiry leaves a healthy session alive.
-                        let closed = session.state() != SmpSessionState::Established;
                         let refused = message_start
                             && !session.is_dead()
                             && matches!(
@@ -2043,7 +2042,6 @@ impl NetworkTransport {
                         }
                         if session.is_dead()
                             || refused
-                            || closed
                             || matches!(err, crate::error::Error::ConnectionClosed(_))
                         {
                             self.set_known_dead();

@@ -59,30 +59,36 @@ a packet carrying `IGNORE` and `EOM`, and the server then "returns a table respo
 DONE token ... that has a status of DONE_ERROR". It does not single out a bulk load's data message
 (`BulkLoad`, `0x07`), which the server starts loading before the message is complete.
 
-**What really happens.** On SQL Server 2025, with TLS off and on:
-- A SQL batch or RPC withdrawn after ≤ 5 packets is answered by a single `DONE` with `DONE_ERROR`
-  (`0x0002`, curcmd `0x0000`, rowcount 0), and an open transaction survives.
-- A SQL batch withdrawn after 6+ packets with `XACT_ABORT OFF` is answered by a single `DONE` with
-  `DONE_ERROR` (`0x0002`, curcmd `0x00fd`, rowcount 0), and an open transaction survives.
-- Outside a transaction, a bulk load's data withdrawn after 20,000 rows is answered by an `INFO`
-  token first (Msg 3621, class 0, "The statement has been terminated."), then by a `DONE` with
-  `DONE_ERROR` and without `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
-- At 6+ packets (regardless of packet size 2,048–32,576), withdrawing an RPC (`sp_executesql`) or
-  withdrawing a batch inside a committable Transaction Manager transaction under `XACT_ABORT ON`
-  emits additional tokens before `DONE` with `DONE_ERROR` (`0x0002`, curcmd `0x00fd`, rowcount 0),
-  never `DONEPROC`:
-  - outside a transaction, an RPC withdrawn after 6+ packets returns `ERROR` 4002 (state 4, class
-    16) → `DONE(DONE_ERROR)`;
-  - inside a committable TM transaction, a batch withdrawn after 6+ packets with `XACT_ABORT ON`
-    returns `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)` (no `ERROR`),
-    rolling back the connection-wide transaction;
-  - inside a committable TM transaction, an RPC withdrawn after 6+ packets with either `XACT_ABORT
-    OFF` or `ON` returns `ERROR` 4002 → `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` →
-    `DONE(DONE_ERROR)` (60/60 rollbacks).
-- Similarly, cancelling a running batch with `ATTENTION` inside a committable TM transaction under
-  `XACT_ABORT ON` emits `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)`
-  → `DONE(DONE_ATTN)` and rolls back the transaction (whereas under `XACT_ABORT OFF` the
-  transaction survives).
+**What really happens.** On SQL Server 2025:
+- Outside a transaction (with TLS off and on):
+  - A 16 MiB SQL batch withdrawn while it is still being sent is answered by a single `DONE` with
+    `DONE_ERROR`, as the spec says.
+  - A bulk load's data withdrawn after 20,000 rows is answered by an `INFO` token first (Msg 3621,
+    class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR` and without
+    `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+- Measured on LocalDB `17.0.4025.3` (named pipes, plaintext after login):
+  - For SQL batches outside a transaction across packet sizes `2,048–32,576`: withdrawing after ≤ 5
+    packets returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`, and withdrawing after 6+ packets with
+    `XACT_ABORT OFF` returns `DONE(0x0002, curcmd 0x00fd, rowcount 0)`.
+  - At packet size `8,000`, withdrawing a batch or `sp_executesql` RPC after ≤ 5 packets inside a
+    committable Transaction Manager transaction returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`
+    and leaves the transaction open; withdrawing a 6+ packet batch with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)` and leaves the transaction open.
+  - At packet size `8,000` with 6+ packets, withdrawing an `sp_executesql` RPC or withdrawing a
+    batch inside a committable TM transaction under `XACT_ABORT ON` emits additional tokens before
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`, never `DONEPROC`:
+    - outside a transaction, a 6+ packet RPC returns `ERROR` 4002 (state 4, class 16) →
+      `DONE(DONE_ERROR)` (30/30);
+    - inside a committable TM transaction, a 6+ packet batch with `XACT_ABORT ON` returns
+      `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)` with no `ERROR`
+      (20/20 rollbacks);
+    - inside a committable TM transaction, a 6+ packet RPC with either `XACT_ABORT OFF` or `ON`
+      returns `ERROR` 4002 → `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` →
+      `DONE(DONE_ERROR)` (40/40 rollbacks; 60/60 combined across both transactional kinds).
+  - Similarly, cancelling a running batch with `ATTENTION` inside a committable TM transaction at
+    packet size `8,000` under `XACT_ABORT ON` emits `ENVCHANGE` 10 (RollbackTransaction) →
+    `SESSIONSTATE` → `DONE(DONE_ERROR)` → `DONE(DONE_ATTN)` and rolls back the transaction (4/4),
+    whereas under `XACT_ABORT OFF` the transaction survives.
 
 **Resolution (what we do).** `NetworkTransport::drain_unparsed` (`UnparsedEnd::Withdrawal`) and
 `answers_withdrawal` accept as the answer to an unparsed withdrawal only a `DONE` with `DONE_ERROR`
@@ -99,21 +105,23 @@ Unparsed `ATTENTION` settlement (`SmpSettlement::Attention`) already reports `sk
 true`, so higher MARS connection layers must reconcile or retire rather than reusing shared
 transaction state across an unparsed settlement.
 
-**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`, TLS
-off and on, and LocalDB `17.0.4025.3`, named pipes): driver wire traces of a 16 MiB SQL batch
-withdrawn mid-send and a `BulkLoad` (`0x07`) data stream withdrawn after 20,000 rows (raw 106-byte
-SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
-`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`), plus empirical LocalDB
-`17.0.4025.3` probes of batch and `sp_executesql` RPC withdrawals across 1–256 packets (packet
-sizes 2,048–32,576) and `ATTENTION` under `XACT_ABORT OFF`/`ON` in committable TM transactions
-(observing the 6-packet threshold, `ERROR` 4002, `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg
-3971 when the shared connection was left alive).
+**Authoritative source.** Live SQL Server 2025:
+- `mcr.microsoft.com/mssql/server:2025-latest` (TLS off and on): driver wire traces of a 16 MiB SQL
+  batch withdrawn mid-send and a `BulkLoad` (`0x07`) data stream withdrawn after 20,000 rows (raw
+  106-byte SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
+  `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`).
+- LocalDB `17.0.4025.3` (named pipes, plaintext after login): empirical probes of non-transactional
+  batch withdrawals across 1–256 packets and packet sizes `2,048–32,576`, plus `sp_executesql` RPC
+  withdrawals, transactional batch/RPC withdrawals, and `ATTENTION` under `XACT_ABORT OFF`/`ON` at
+  packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002, `ENVCHANGE` 10,
+  `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
 `drain_unparsed`) + `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
-(`a_smp_session_holding_part_of_a_message_is_withdrawn` with `WITHDRAWN_BULK_LOAD_ANSWER` split
-across packets and the live rollback / `ERROR` 4002 / peer-`FIN` retirement cases,
-`an_oversized_withdrawal_answer_is_refused` both before and on the EOM packet).
+(`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
+split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002 /
+peer-`FIN` retirement cases, `an_oversized_withdrawal_answer_is_refused` both before and on the EOM
+packet).
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
@@ -320,7 +328,9 @@ or times out, or the transport is dropped/closed/aborted while active —
 `retire_if_request_may_be_active` retires the physical connection (`SmpSession::retire_connection`)
 without emitting a session `FIN`, marking the multiplexer retired even if it already failed. It
 does so only while one of the four facts still holds; otherwise only the session ends, as when a
-response's or an `ATTENTION` acknowledgement's framing tail fails or its wait is dropped.
+response's or an `ATTENTION` acknowledgement's framing tail fails or its wait is dropped (unparsed
+withdrawal answers that fail validation retire separately under `MS-TDS 2.2.1.7` because they may
+have discarded connection-wide state tokens).
 Graceful multiplexer shutdown (`SmpMultiplexer::shutdown(true)`) is the one exception: it `FIN`s
 every session once the whole connection is closed for good, when no later request can meet the kill
 state.

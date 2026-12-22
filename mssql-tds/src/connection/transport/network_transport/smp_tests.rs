@@ -1789,10 +1789,11 @@ const WITHDRAWN_BULK_LOAD_ANSWER: [u8; 106] = [
 /// payload (`MS-TDS 2.2.1.7`, `2.2.3.1.3`); no ATTENTION may follow an
 /// incomplete request. Only an answer that ends in a DONE_ERROR after nothing
 /// but INFO tokens settles it, in however many packets it arrives. Any other
-/// answer — including live SQL Server 2025 transactional rollback replies
-/// (`ENVCHANGE 10 + SESSIONSTATE + DONE_ERROR`, with or without `ERROR 4002`) —
-/// fails settlement and retires the shared connection so sibling sessions
-/// cannot reuse invalidated connection-wide state (e.g., Msg 3971).
+/// answer — including synthetic replies modeled on SQL Server 2025's observed
+/// transactional rollback token sequences (`ENVCHANGE 10 + SESSIONSTATE +
+/// DONE_ERROR`, with or without `ERROR 4002`) — fails settlement and retires
+/// the shared connection so sibling sessions cannot reuse invalidated
+/// connection-wide state (e.g., Msg 3971).
 #[tokio::test(start_paused = true)]
 async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
     let partial = [0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4];
@@ -1848,12 +1849,12 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             false,
         ),
         (
-            "SQL Server batch withdrawal with XACT_ABORT ON rollback",
+            "modeled batch withdrawal with XACT_ABORT ON rollback",
             [&envchange_rollback[..], &session_state, &done_err_fd].concat(),
             false,
         ),
         (
-            "SQL Server RPC withdrawal with ERROR 4002 and rollback",
+            "modeled RPC withdrawal with ERROR 4002 and rollback",
             [
                 &error_4002[..],
                 &envchange_rollback,
@@ -1864,7 +1865,7 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             false,
         ),
         (
-            "SQL Server multi-packet RPC withdrawal with ERROR 4002",
+            "modeled multi-packet RPC withdrawal with ERROR 4002",
             [&error_4002[..], &done_err_fd].concat(),
             false,
         ),
@@ -5644,6 +5645,10 @@ async fn a_connection_failing_while_a_request_start_is_written_keeps_its_facts()
             );
         }
         assert!(mux.is_dead(), "{case}");
+        assert!(
+            transport.smp_session_for_test().connection_retired(),
+            "{case}: failed active send must mark connection retired"
+        );
         assert!(TdsTransport::connection_known_dead(&transport), "{case}");
         assert!(
             NetworkWriter::take_last_send_committed(&mut transport),
