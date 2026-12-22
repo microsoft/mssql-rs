@@ -298,7 +298,7 @@ AB#48149 capability ledger.
   read-only info functions may be called on that handle; anything else → HY010.
 - Each repeated (polling) call clears the previous diagnostic records, per spec.
 
-**Runtime implications (see `tokio.md`):**
+**Runtime implications (see [`docs/tokio.md`](docs/tokio.md)):**
 - True async ODBC requires a **`multi_thread`** Tokio runtime: `SQLExecDirect`
   spawns the work via `runtime.spawn(...)`, stores the `JoinHandle` on the
   statement, and returns `SQL_STILL_EXECUTING`. A worker thread drives the future
