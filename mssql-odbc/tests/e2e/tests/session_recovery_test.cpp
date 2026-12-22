@@ -10,6 +10,11 @@
 //
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
+//
+// ForcedProbeSeesKilledSessionAndRecoveryClearsIt: the forced attribute sees a
+// killed connection before the cached attribute does; recovery clears the verdict.
+// ForcedProbeWithoutRecoveryLeavesTheFailureToTheNextRequest: the next request
+// reports 08S01 and both attributes then report dead.
 
 #include "multithreaded_tests/lifecycle_support.h"
 #include "multithreaded_tests/tcp_pause_proxy.h"
@@ -413,7 +418,7 @@ ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
 // it (AB#52138).
 ODBC_TEST_F(SessionRecoveryLiveTest, ForcedProbeSeesKilledSessionAndRecoveryClearsIt) {
     Victim victim;
-    ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, ""));
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, "ConnectRetryCount=1;"));
     EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_COPT_SS_CONNECTION_DEAD));
     ASSERT_NO_FATAL_FAILURE(KillVictim(victim));
 

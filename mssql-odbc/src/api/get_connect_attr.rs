@@ -1396,137 +1396,70 @@ mod tests {
         assert_eq!(length, 4);
     }
 
-    /// `SQL_COPT_SS_CONNECTION_DEAD` against a mock server over a real socket,
-    /// connected through `SQLDriverConnectW` so the 1 s liveness-check window
-    /// and session recovery are configured as for an application.
+    /// `SQL_COPT_SS_CONNECTION_DEAD` against a mock server over a real socket.
     mod forced_probe {
         use std::time::{Duration, Instant};
 
-        use mssql_mock_tds::{
-            ColumnDefinition, ColumnValue, MockTdsServer, QueryRegistry, QueryResponse, Row,
-            SqlDataType,
-        };
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        use mssql_tds::connection::client_context::ClientContext;
 
         use super::{DEAD_ATTRS, dead_attr};
         use crate::api::close_cursor::sql_close_cursor;
         use crate::api::disconnect::sql_disconnect;
-        use crate::api::driver_connect::sql_driver_connect_w;
         use crate::api::exec_direct::sql_exec_direct_w;
         use crate::api::odbc_types::{
             SQL_ATTR_CONNECTION_DEAD, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CONNECTION_DEAD,
-            SQL_DRIVER_NOPROMPT, SQL_ERROR, SQL_NO_DATA, SQL_NTS, SQL_SUCCESS,
-            SQL_SUCCESS_WITH_INFO, SqlHandle, SqlInteger, SqlReturn,
+            SQL_ERROR, SQL_HANDLE_STMT, SQL_NO_DATA, SQL_SUCCESS, SqlHandle, SqlInteger, SqlReturn,
         };
-        use crate::test_support::{TestHandles, cs};
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_mock_client};
 
         const SELECT: &str = "SELECT 1";
         const SELECT_MANY: &str = "SELECT MANY";
         const RESPONSE_ROWS: i32 = 5000;
         const KILL: &str = "KILL ME";
 
-        struct Server {
-            runtime: tokio::runtime::Runtime,
-            address: std::net::SocketAddr,
-            connections: std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
-            shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-        }
-
-        impl Server {
-            /// Answers the test queries, closing the socket after `KILL`.
-            fn start(session_recovery: bool) -> Self {
-                let runtime = tokio::runtime::Runtime::new().unwrap();
-                let (address, connections, shutdown) = runtime.block_on(async {
-                    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
-                    let address = server.local_addr();
-                    let connections = server.connection_store();
-                    {
-                        let registry = server.query_registry();
-                        let mut registry = registry.lock().await;
-                        register(&mut registry, session_recovery);
-                    }
-                    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-                    tokio::spawn(async move {
-                        let _ = server.run_with_shutdown(shutdown_rx).await;
-                    });
-                    (address, connections, shutdown)
-                });
-                Self {
-                    runtime,
-                    address,
-                    connections,
-                    shutdown: Some(shutdown),
-                }
-            }
-
-            fn connect(&self, dbc: SqlHandle) {
-                let text: Vec<u16> = cs(&format!(
-                    "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
-                     TrustServerCertificate=yes",
-                    self.address.ip(),
-                    self.address.port()
-                ))
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-                let ret = unsafe {
-                    sql_driver_connect_w(
-                        dbc,
-                        std::ptr::null_mut(),
-                        text.as_ptr(),
-                        SQL_NTS,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null_mut(),
-                        SQL_DRIVER_NOPROMPT,
-                    )
-                };
-                assert!(
-                    matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
-                    "connect: {ret}"
+        fn connect(dbc: SqlHandle, session_recovery: bool) -> MockServer {
+            let server = MockServer::start(|registry| {
+                registry.set_session_recovery(session_recovery);
+                registry.register(SELECT, QueryResponse::select_one());
+                registry.register(
+                    SELECT_MANY,
+                    QueryResponse::new(
+                        vec![ColumnDefinition::new("value", SqlDataType::Int)],
+                        (0..RESPONSE_ROWS)
+                            .map(|value| Row::new(vec![ColumnValue::Int(value)]))
+                            .collect(),
+                    ),
                 );
-            }
-
-            fn logins(&self) -> usize {
-                self.runtime
-                    .block_on(async { self.connections.lock().await.count() })
-            }
-        }
-
-        fn register(registry: &mut QueryRegistry, session_recovery: bool) {
-            registry.set_session_recovery(session_recovery);
-            registry.register(SELECT, QueryResponse::select_one());
-            registry.register(
-                SELECT_MANY,
-                QueryResponse::new(
-                    vec![ColumnDefinition::new("value", SqlDataType::Int)],
-                    (0..RESPONSE_ROWS)
-                        .map(|value| Row::new(vec![ColumnValue::Int(value)]))
-                        .collect(),
-                ),
+                registry.register(KILL, QueryResponse::select_one());
+                registry.close_connection_after(KILL);
+            });
+            let mut context = ClientContext::default();
+            // Keep the post-KILL pre-send poll suppressed even on a slow runner.
+            context.liveness_check_interval = Duration::MAX;
+            connect_mock_client(
+                unsafe { handle_from_raw::<DbcHandle>(dbc) },
+                server.local_addr(),
+                context,
             );
-            registry.register(KILL, QueryResponse::select_one());
-            registry.close_connection_after(KILL);
-        }
-
-        impl Drop for Server {
-            fn drop(&mut self) {
-                if let Some(shutdown) = self.shutdown.take() {
-                    let _ = shutdown.send(());
-                }
-            }
+            server
         }
 
         fn exec(stmt: SqlHandle, sql: &str) -> SqlReturn {
             let text: Vec<u16> = sql.encode_utf16().collect();
-            let ret = unsafe {
+            unsafe {
                 sql_exec_direct_w(
                     stmt,
                     text.as_ptr(),
                     SqlInteger::try_from(text.len()).unwrap(),
                 )
-            };
-            unsafe { sql_close_cursor(stmt) };
-            ret
+            }
+        }
+
+        fn exec_and_close(stmt: SqlHandle, sql: &str) {
+            assert_eq!(exec(stmt, sql), SQL_SUCCESS);
+            assert_eq!(unsafe { sql_close_cursor(stmt) }, SQL_SUCCESS);
         }
 
         fn probe(dbc: SqlHandle) -> u32 {
@@ -1534,12 +1467,11 @@ mod tests {
         }
 
         /// Runs `KILL`, after which the server closes the socket, and returns
-        /// once the forced probe sees the close. The response to `KILL` has
-        /// just restarted the 1 s window in which the pre-send check skips its
-        /// socket poll, so this is also the probe ignoring that window.
+        /// once the forced probe sees the close, while the normal pre-send
+        /// socket poll remains suppressed.
         fn kill_and_await_probe(h: &mut TestHandles) -> SqlHandle {
             let stmt = h.alloc_extra_stmt();
-            assert_eq!(exec(stmt, KILL), SQL_SUCCESS);
+            exec_and_close(stmt, KILL);
             let start = Instant::now();
             while probe(h.dbc) == SQL_CD_FALSE {
                 assert!(
@@ -1553,12 +1485,11 @@ mod tests {
 
         #[test]
         fn an_open_connection_reads_alive() {
-            let server = Server::start(true);
             let mut h = TestHandles::with_env_dbc();
-            server.connect(h.dbc);
+            let _server = connect(h.dbc, true);
             assert_eq!(probe(h.dbc), SQL_CD_FALSE);
             let stmt = h.alloc_extra_stmt();
-            assert_eq!(exec(stmt, SELECT), SQL_SUCCESS);
+            exec_and_close(stmt, SELECT);
             assert_eq!(probe(h.dbc), SQL_CD_FALSE);
         }
 
@@ -1566,15 +1497,18 @@ mod tests {
         /// `SQL_ATTR_CONNECTION_DEAD`; the next request recovers.
         #[test]
         fn a_closed_socket_reads_dead_and_the_next_request_recovers() {
-            let server = Server::start(true);
             let mut h = TestHandles::with_env_dbc();
-            server.connect(h.dbc);
+            let server = connect(h.dbc, true);
             let stmt = kill_and_await_probe(&mut h);
             assert_eq!(probe(h.dbc), SQL_CD_TRUE, "the verdict is kept");
             assert_eq!(dead_attr(h.dbc, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
 
-            assert_eq!(exec(stmt, SELECT), SQL_SUCCESS);
-            assert_eq!(server.logins(), 2, "the request recovered the session");
+            exec_and_close(stmt, SELECT);
+            assert_eq!(
+                server.connection_count(),
+                2,
+                "the request recovered the session"
+            );
             for attribute in DEAD_ATTRS {
                 assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_FALSE, "{attribute}");
             }
@@ -1584,14 +1518,30 @@ mod tests {
         /// and only then does the cached attribute read dead.
         #[test]
         fn without_recovery_the_next_request_fails() {
-            let server = Server::start(false);
             let mut h = TestHandles::with_env_dbc();
-            server.connect(h.dbc);
+            let server = connect(h.dbc, false);
             let stmt = kill_and_await_probe(&mut h);
             assert_eq!(dead_attr(h.dbc, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
 
             assert_eq!(exec(stmt, SELECT), SQL_ERROR);
-            assert_eq!(server.logins(), 1);
+            let mut state = [0; 6];
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLGetDiagRecW(
+                        SQL_HANDLE_STMT,
+                        stmt,
+                        1,
+                        state.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS,
+            );
+            assert_eq!(String::from_utf16(&state[..5]).unwrap(), "08S01");
+            assert_eq!(server.connection_count(), 1);
             for attribute in DEAD_ATTRS {
                 assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_TRUE, "{attribute}");
             }
@@ -1601,19 +1551,10 @@ mod tests {
         /// already buffered by the driver remain unread.
         #[test]
         fn probing_under_unread_results_leaves_them_readable() {
-            let server = Server::start(true);
             let mut h = TestHandles::with_env_dbc();
-            server.connect(h.dbc);
+            let _server = connect(h.dbc, true);
             let stmt = h.alloc_extra_stmt();
-            let text: Vec<u16> = SELECT_MANY.encode_utf16().collect();
-            let ret = unsafe {
-                sql_exec_direct_w(
-                    stmt,
-                    text.as_ptr(),
-                    SqlInteger::try_from(text.len()).unwrap(),
-                )
-            };
-            assert_eq!(ret, SQL_SUCCESS);
+            assert_eq!(exec(stmt, SELECT_MANY), SQL_SUCCESS);
             assert_eq!(probe(h.dbc), SQL_CD_FALSE);
             for row in 1..=RESPONSE_ROWS {
                 assert_eq!(
@@ -1630,9 +1571,8 @@ mod tests {
 
         #[test]
         fn a_disconnected_handle_reads_dead() {
-            let server = Server::start(true);
             let h = TestHandles::with_env_dbc();
-            server.connect(h.dbc);
+            let _server = connect(h.dbc, true);
             assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
             assert_eq!(probe(h.dbc), SQL_CD_TRUE);
         }
