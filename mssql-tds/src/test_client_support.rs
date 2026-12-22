@@ -685,6 +685,19 @@ pub fn tds_client_from_tokens_capturing(
     (client_over(transport), sent)
 }
 
+/// [`tds_client_from_tokens_capturing`] whose every read consumes one `gate`
+/// permit, so a consumer can also tell whether, and how far, the client read.
+pub fn tds_client_from_tokens_capturing_gated(
+    tokens: Vec<ScriptedToken>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+) -> (TdsClient, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    let sent = std::sync::Arc::default();
+    let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
+    transport.sent = Some(std::sync::Arc::clone(&sent));
+    transport.read_gate = Some(gate);
+    (client_over(transport), sent)
+}
+
 /// Consumes one permit per token read and counts synchronous transport destruction.
 pub fn tds_client_from_tokens_gated(
     tokens: Vec<ScriptedToken>,

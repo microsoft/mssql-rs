@@ -875,9 +875,11 @@ seconds), keeping the direct defaults when omitted. AQE borrows through an opera
 activates the lease's credential scope for execute, executemany and cursor close, and completes it
 when the operation releases the client. A pooled execute shares one absolute deadline across an
 implicit BEGIN, recovery and the statement; at that deadline it cancels through the operation's
-TDS cancel handle, which stops recovery or settles the request with ATTENTION. A client left known
+TDS cancel handle, which stops recovery or settles the request with ATTENTION. Work that completes
+in a poll that crosses the deadline is also reported as a timeout. A client left known
 dead, or whose recovery failed or was refused, retires the logical connection, which close then
-discards. Operations without an active scope, such as fetch, transaction completion, finalizers
+discards. A credential binding or expiry check that fails raises `OperationalError` whether the
+scope is refused at activation or fails at completion. Operations without an active scope, such as fetch, transaction completion, finalizers
 and disabled-at-admission direct opens, never acquire a token: their recovery fails closed.
 
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current

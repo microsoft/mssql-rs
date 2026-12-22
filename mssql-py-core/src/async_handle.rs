@@ -148,6 +148,14 @@ fn credential_scope_error(py: Python<'_>) -> PyErr {
     error
 }
 
+/// A pooled operation's credential binding or expiry check failed, whether when
+/// its scope was activated or when it completed.
+pub(crate) fn pooled_credential_failure() -> Error {
+    Error::Security(SecurityError::AuthenticationDenied(
+        "Pooled Entra credential binding or expiry check failed; connection discarded".into(),
+    ))
+}
+
 /// Exclusive physical access for one claimed operation.
 ///
 /// For a pooled lease, dropping this access settles the operation's credential
@@ -185,10 +193,7 @@ impl OperationAccess<'_> {
                 lease.mark_discard();
                 lease.client_mut().mark_connection_dead();
                 self.state.mark_broken();
-                Err(Error::Security(SecurityError::AuthenticationDenied(
-                    "Pooled Entra credential binding or expiry check failed; connection discarded"
-                        .into(),
-                )))
+                Err(pooled_credential_failure())
             }
         }
     }
@@ -516,7 +521,8 @@ impl LogicalConnection {
                     tracing::debug!(%error, "pooled operation credential scope was refused");
                     lease.mark_discard();
                     lease.client_mut().mark_connection_dead();
-                    return Err(ClaimError::Broken);
+                    // Dropping `access` retires the logical connection.
+                    return Err(ClaimError::CredentialRefused);
                 }
             }
         }
@@ -651,13 +657,15 @@ mod tests {
             if undelivered {
                 connection.discard_undelivered();
             } else {
-                LogicalConnection::wait_closed(connection.start_close(
-                    CloseMode::Rollback,
-                    CLOSE_TIMEOUT,
-                    None,
-                ))
-                .await
-                .unwrap();
+                // Hold the physical handle so asynchronous cleanup cannot finish yet.
+                let held = connection.handle.lock().await;
+                let closed = connection.start_close(CloseMode::Rollback, CLOSE_TIMEOUT, None);
+                // Release happens when close starts, not in the cleanup task.
+                assert_eq!(Arc::strong_count(&credential), 1);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(closed.borrow().is_none(), "cleanup finished while held");
+                drop(held);
+                LogicalConnection::wait_closed(closed).await.unwrap();
             }
             // A retained owner, such as an old cursor, no longer keeps the secret.
             assert_eq!(

@@ -58,6 +58,9 @@ pub(crate) enum ClaimError {
     Broken,
     Busy,
     NoResultSet,
+    /// A pooled operation's credential scope was refused before any work, for
+    /// example because the credential binding changed; the lease is retired.
+    CredentialRefused,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
