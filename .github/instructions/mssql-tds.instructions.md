@@ -235,7 +235,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 - If a zero-length field means an omitted argument, can explicit empty input silently select a
   different operation? Test both inputs: assert the omitted form's wire bytes and reject the
-  explicit empty form before changing command state or writing bytes.
+  explicit empty form before changing command state or writing bytes. When an active resource
+  could be discarded, seed its identity, assert it survives rejection, then release it normally.
 - For a stream wrapper used during TLS setup, which handshake entry points install it, and
   which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary

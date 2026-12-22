@@ -51,7 +51,8 @@ async fn write_name(
 pub struct CreateTxnParams {
     /// Isolation level for the new transaction.
     pub level: TransactionIsolationLevel,
-    /// Optional transaction name.
+    /// Optional transaction name, at most 32 UTF-16 code units. This also applies
+    /// when starting a new transaction as part of a commit or rollback request.
     pub name: Option<String>,
 }
 
@@ -66,6 +67,11 @@ impl CreateTxnParams {
 ///
 /// Each variant maps to a TDS `TM_*` request ID sent in the
 /// transaction manager payload.
+///
+/// The driver rejects names exceeding 32 UTF-16 code units with a
+/// [`UsageError`] before sending the request.
+/// Empty savepoint names and explicitly empty rollback names produce the same
+/// error variant.
 #[repr(u16)]
 pub enum TransactionManagementType {
     /// Retrieve the address of the Distributed Transaction Coordinator.
@@ -85,12 +91,13 @@ pub enum TransactionManagementType {
     } = 7,
     /// Roll back the current transaction (or to a savepoint), optionally starting a new one.
     Rollback {
-        /// Savepoint or transaction name to roll back to.
+        /// Nonempty savepoint or transaction name to roll back to.
+        /// Use `None`, not an empty string, for an unnamed full rollback.
         name: Option<String>,
         /// If provided, a new transaction is started immediately after rollback.
         create_txn_params: Option<CreateTxnParams>,
     } = 8,
-    /// Create a savepoint within the current transaction.
+    /// Create a savepoint with a nonempty name within the current transaction.
     Save(String) = 9,
 }
 
