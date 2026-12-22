@@ -203,13 +203,13 @@ impl TdsValueSerializer {
     }
 
     /// The bytes a narrow string column sends, fitted to its limit. Borrows
-    /// from `value` whenever encoding leaves the bytes unchanged. `ctx` must be
-    /// a `VARCHAR`, `CHAR` or `TEXT` context.
+    /// from `value` whenever encoding leaves the bytes unchanged.
     pub(crate) fn narrow_string_bytes<'a>(
         value: &'a SqlString,
         ctx: &TdsTypeContext,
         narrow_string_byte_limit: Option<usize>,
     ) -> TdsResult<(Cow<'a, [u8]>, bool)> {
+        debug_assert!(matches!(ctx.tds_type, VARCHAR | CHAR | TEXT));
         let narrow_string_byte_limit =
             Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
         let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
