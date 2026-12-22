@@ -2,8 +2,8 @@
 
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
-[async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password
-and managed identity pooling. It exposes no Deadpool
+[async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
+managed identity and client-secret service principal pooling. It exposes no Deadpool
 objects or caller-supplied keys.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
@@ -41,7 +41,7 @@ management is separate.
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
 | `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. The Rust preparation adapter must supply a fingerprint, never a raw connection string or token; this type only rejects empty input, not noncanonical keys. |
-| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password and system- or user-assigned managed identity. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
+| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, system- or user-assigned managed identity, and client-secret service principals. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
@@ -196,8 +196,11 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 - Rust's key authority constructs canonical keys and expected authentication
   bindings for native checkout.
   Native checkout owns pooled-context validation; the AQE adapter validates the
-  recovery settings' ranges. Checkout checks returned metadata for binding equality and
-  non-token authentication before using a client.
+  recovery settings' ranges. Before using a client, checkout checks returned
+  metadata for binding equality in every mode. SQL password additionally requires
+  non-token metadata. Managed identity and client-secret service principals instead
+  require a known token expiry outside the reuse margin and the physical context's
+  retained token callback; neither bypasses the binding check.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
   Return drains and rolls back through operations that already never reconnect.
