@@ -20,6 +20,7 @@ pub mod environment;
 pub mod error;
 pub mod lifecycle;
 pub mod output;
+mod profile;
 pub mod secret;
 pub mod selection;
 pub mod sql;

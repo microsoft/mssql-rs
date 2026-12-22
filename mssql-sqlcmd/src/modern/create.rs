@@ -13,9 +13,10 @@ use super::config::{ConfigError, ConfigFile, NewContainerContext, RuntimeDetails
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
+use super::profile::{Account, Profile, Readiness};
 use super::secret::{PasswordEncryption, PasswordPolicy, SecretError, generate_password};
 use super::selection;
-use super::sql::{SqlLogin, SqlSession};
+use super::sql::{self, SqlLogin, SqlSession};
 use crate::container::{
     ContainerId, ContainerRuntime, EnvVar, LogWait, Platform, PortBinding, RunSpec, RuntimeRequest,
     SqlEndpoint,
@@ -24,6 +25,9 @@ use crate::i18n::tr;
 
 const DEFAULT_CONTEXT_NAME: &str = "mssql";
 const TDS_PORT: u16 = 1433;
+
+pub(super) const DEFAULT_COLLATION: &str = "SQL_Latin1_General_CP1_CI_AS";
+pub(super) const DEFAULT_ERRORLOG_WAIT_LINE: &str = "The default language";
 
 /// Where the container's SQL Server keeps the backup it restores from.
 const BACKUP_FOLDER: &str = "/var/opt/mssql/backup";
@@ -37,7 +41,8 @@ pub struct CreateMssql {
     #[arg(long, default_value = "mcr.microsoft.com")]
     pub registry: String,
 
-    /// Container repository
+    /// Container repository (mssql/azure-sql-db-server makes an Azure SQL
+    /// Database container)
     #[arg(long, default_value = "mssql/server")]
     pub repo: String,
 
@@ -86,7 +91,7 @@ pub struct CreateMssql {
     pub cached: bool,
 
     /// Line in errorlog to wait for before connecting
-    #[arg(long, default_value = "The default language")]
+    #[arg(long, default_value = DEFAULT_ERRORLOG_WAIT_LINE)]
     pub errorlog_wait_line: String,
 
     /// Specify a custom name for the container rather than a randomly generated one
@@ -97,16 +102,17 @@ pub struct CreateMssql {
     #[arg(long)]
     pub hostname: Option<String>,
 
-    /// Specifies the image CPU architecture
-    #[arg(long, default_value = "amd64")]
-    pub architecture: String,
+    /// Specifies the image CPU architecture (amd64 unless the image is for
+    /// Azure SQL Database, which uses this computer's)
+    #[arg(long)]
+    pub architecture: Option<String>,
 
     /// Specifies the image operating system
     #[arg(long, default_value = "linux")]
     pub os: String,
 
     /// The SQL Server collation
-    #[arg(long, default_value = "SQL_Latin1_General_CP1_CI_AS")]
+    #[arg(long, default_value = DEFAULT_COLLATION)]
     pub collation: String,
 
     /// Port (next available port from 1433 upwards used by default)
@@ -163,16 +169,19 @@ impl CreateMssql {
             return Err(eula_not_accepted());
         }
         let image = format!("{}/{}:{}", self.registry, self.repo, self.tag);
+        let profile = Profile::of_image(&image);
+        profile.check_options(self, &image)?;
         let context_name = self
             .context_name
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(DEFAULT_CONTEXT_NAME);
-        self.create_container(&image, context_name, env, config, out)
+        self.create_container(profile, &image, context_name, env, config, out)
     }
 
     fn create_container(
         &self,
+        profile: Profile,
         image: &str,
         context_name: &str,
         env: &Environment<'_>,
@@ -180,7 +189,11 @@ impl CreateMssql {
         out: &mut Output,
     ) -> Result<(), CommandError> {
         let sa_password = self.generate_password()?;
-        let password = self.generate_password()?;
+        // The user connects as the login `create` makes for them, or as `sa`.
+        let (username, password) = match profile.account() {
+            Account::OsUser => (env.os_user, self.generate_password()?),
+            Account::Sa => ("sa", sa_password.clone()),
+        };
         let port = match self.port {
             0 => config
                 .config()
@@ -201,7 +214,6 @@ impl CreateMssql {
             )));
         }
 
-        let username = env.os_user;
         // The runtime is chosen before anything is made, so that a choice that
         // cannot be made is told before a long download.
         let selected = selection::choose(env, &self.runtime, out)?;
@@ -228,11 +240,11 @@ impl CreateMssql {
 
         if !self.cached {
             out.info(&tr("modern.create.downloading", &[("image", &image)]));
-            self.pull_image(image, runtime)?;
+            self.pull_image(image, profile, runtime)?;
         }
 
         out.info(&tr("modern.create.starting", &[("image", &image)]));
-        let container_id = runtime.run(&self.run_spec(image, &sa_password, port))?;
+        let container_id = runtime.run(&self.run_spec(profile, image, &sa_password, port))?;
         // Where SQL Server is reached from here depends on the runtime.
         let sql_endpoint = match runtime.sql_endpoint(&container_id, port) {
             Ok(endpoint) => endpoint,
@@ -259,26 +271,35 @@ impl CreateMssql {
             ],
         ));
 
-        match runtime.wait_for_log(&container_id, &self.errorlog_wait_line, None)? {
-            LogWait::Found => {}
-            LogWait::StreamEnded => tracing::trace!(
-                "the container's log ended without {:?}",
-                self.errorlog_wait_line
-            ),
-        }
-
-        out.info(&tr("modern.create.creating_user", &[("user", &username)]));
-        let mut sql = env.sql.connect(&SqlLogin {
+        let sa_login = SqlLogin {
             address: sql_endpoint.address.clone(),
             port: sql_endpoint.port,
             username: "sa".to_string(),
             password: sa_password,
             database: "master".to_string(),
-        })?;
+        };
+        let mut sql = match profile.readiness() {
+            Readiness::ErrorLog => {
+                match runtime.wait_for_log(&container_id, &self.errorlog_wait_line, None)? {
+                    LogWait::Found => {}
+                    LogWait::StreamEnded => tracing::trace!(
+                        "the container's log ended without {:?}",
+                        self.errorlog_wait_line
+                    ),
+                }
+                out.info(&tr("modern.create.creating_user", &[("user", &username)]));
+                env.sql.connect(&sa_login)?
+            }
+            Readiness::Login { attempts } => {
+                connect_when_ready(env, runtime, &container_id, &sa_login, attempts, out)?
+            }
+        };
 
-        self.create_login(sql.as_mut(), username, &password, out)?;
-        if let Some(backup) = &backup {
-            restore_database(runtime, sql.as_mut(), &container_id, backup, username, out)?;
+        if profile.account() == Account::OsUser {
+            self.create_login(sql.as_mut(), username, &password, out)?;
+            if let Some(backup) = &backup {
+                restore_database(runtime, sql.as_mut(), &container_id, backup, username, out)?;
+            }
         }
 
         let sqlconfig = |command: &str| with_sqlconfig(command, config.path());
@@ -314,12 +335,12 @@ impl CreateMssql {
     }
 
     /// `--using`, unless it is empty, which go-sqlcmd treats as not given.
-    fn using(&self) -> Option<&str> {
+    pub(super) fn using(&self) -> Option<&str> {
         self.using.as_deref().filter(|using| !using.is_empty())
     }
 
     /// `--user-database`, unless it is empty, which go-sqlcmd treats as not given.
-    fn user_database(&self) -> Option<&str> {
+    pub(super) fn user_database(&self) -> Option<&str> {
         self.user_database
             .as_deref()
             .filter(|database| !database.is_empty())
@@ -335,16 +356,18 @@ impl CreateMssql {
         })
     }
 
-    fn platform(&self) -> Platform {
-        Platform {
-            os: self.os.clone(),
-            architecture: self.architecture.clone(),
-        }
+    fn platform(&self, profile: Profile) -> Option<Platform> {
+        profile.platform(&self.os, self.architecture.as_deref())
     }
 
-    fn pull_image(&self, image: &str, runtime: &dyn ContainerRuntime) -> Result<(), CommandError> {
+    fn pull_image(
+        &self,
+        image: &str,
+        profile: Profile,
+        runtime: &dyn ContainerRuntime,
+    ) -> Result<(), CommandError> {
         runtime
-            .pull(image, &self.platform(), &mut |line| {
+            .pull(image, self.platform(profile).as_ref(), &mut |line| {
                 tracing::trace!("{line}");
             })
             .map_err(|error| {
@@ -363,19 +386,15 @@ impl CreateMssql {
             })
     }
 
-    fn run_spec(&self, image: &str, sa_password: &str, port: u16) -> RunSpec {
+    fn run_spec(&self, profile: Profile, image: &str, sa_password: &str, port: u16) -> RunSpec {
         RunSpec {
             image: image.to_string(),
             name: self.name.clone().filter(|name| !name.is_empty()),
             hostname: self.hostname.clone().filter(|name| !name.is_empty()),
-            platform: self.platform(),
-            env: vec![
-                EnvVar::new("ACCEPT_EULA", "Y"),
-                EnvVar::new("MSSQL_SA_PASSWORD", sa_password),
-                EnvVar::new("MSSQL_COLLATION", &self.collation),
-            ],
+            platform: self.platform(profile),
+            env: profile.environment(sa_password, &self.collation),
             ports: vec![PortBinding {
-                host_address: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                host_address: profile.host_address(),
                 host_port: port,
                 container_port: TDS_PORT,
             }],
@@ -468,6 +487,38 @@ fn eula_not_accepted() -> CommandError {
 /// What the error says, with nothing added in front of it.
 fn query(sql: &mut dyn SqlSession, text: &str, out: &mut Output) -> Result<(), CommandError> {
     Ok(sql.query(text, out)?)
+}
+
+/// A session as `login`, tried again while SQL Server in the container comes
+/// up, for as long as the container runs and up to `attempts` times. Where
+/// go-sqlcmd waits for a line in the log, which only a SQL Server that is up
+/// writes, this asks the server itself.
+fn connect_when_ready(
+    env: &Environment<'_>,
+    runtime: &dyn ContainerRuntime,
+    container: &ContainerId,
+    login: &SqlLogin,
+    attempts: u32,
+    out: &mut Output,
+) -> Result<Box<dyn SqlSession>, CommandError> {
+    sql::connect_when_ready(env.sql, login, attempts, |attempt| {
+        if attempt == 1 {
+            out.info(&tr("modern.delete.waiting_for_sql", &[]));
+        }
+        match runtime.inspect(container)? {
+            Some(state) if state.running => Ok(()),
+            _ => Err(CommandError::new(tr(
+                "modern.create.container_stopped",
+                &[("id", &container)],
+            ))),
+        }
+    })
+    .map_err(|error: CommandError| {
+        error.with_suggestions(vec![tr(
+            "modern.create.hint_container_log",
+            &[("command", &format!("{} logs {container}", runtime.tool()))],
+        )])
+    })
 }
 
 /// A database name that works in every tool and connection string: ASCII,
@@ -794,9 +845,13 @@ EXEC(@sql)"
 #[cfg(test)]
 mod tests {
     use super::super::error::Hints;
-    use super::super::testing::{CONTAINER_ID, Harness, RUNTIME_ADDRESS, create_options};
+    use super::super::testing::{
+        CONTAINER_ID, Harness, RUNTIME_ADDRESS, create_options, not_up_yet,
+    };
     use super::*;
-    use crate::container::{Destination, ExecOutput, Found, Identity, RuntimeRequest, SelectError};
+    use crate::container::{
+        ContainerState, Destination, ExecOutput, Found, Identity, RuntimeRequest, SelectError,
+    };
 
     fn run(harness: &mut Harness, arguments: &[&str]) -> Result<(), CommandError> {
         let options = create_options(arguments);
@@ -1182,11 +1237,158 @@ mod tests {
         .unwrap();
         let spec = harness.runtime.created.borrow()[0].clone();
         assert_eq!(spec.image, "r.example/x/y:t");
-        assert_eq!(spec.platform.to_string(), "linux/arm64");
+        assert_eq!(spec.platform.unwrap().to_string(), "linux/arm64");
         assert_eq!(spec.env[2].value, "Latin1_General_BIN");
         assert_eq!(
             harness.runtime.events()[0],
             "pull r.example/x/y:t linux/arm64"
+        );
+    }
+
+    const AZURE_SQL: [&str; 2] = ["--repo", "mssql/azure-sql-db-server"];
+
+    #[test]
+    fn azure_sql_is_made_with_sa_and_the_hosts_architecture_on_this_computers_port() {
+        let mut harness = accepted();
+        run(&mut harness, &AZURE_SQL).unwrap();
+
+        // No wait for the log, no login made, and sa is not touched.
+        assert_eq!(
+            harness.runtime.events(),
+            [
+                "pull mcr.microsoft.com/mssql/azure-sql-db-server:latest native".to_string(),
+                "create".to_string(),
+                format!("start {CONTAINER_ID}"),
+            ]
+        );
+        assert!(harness.queries().is_empty());
+        let spec = harness.runtime.created.borrow()[0].clone();
+        assert_eq!(spec.platform, None);
+        assert_eq!(
+            spec.ports[0].host_address,
+            std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
+        );
+        let environment: Vec<&str> = spec.env.iter().map(|var| var.name.as_str()).collect();
+        assert_eq!(environment, ["ACCEPT_EULA", "MSSQL_SA_PASSWORD"]);
+
+        // The only login is sa, with the password the container was started with.
+        let sa_password = spec.env[1].value.clone();
+        let logins = harness.sql.logins.borrow().clone();
+        assert_eq!(logins.len(), 1);
+        assert_eq!(
+            (logins[0].username.as_str(), logins[0].password.as_str()),
+            ("sa", sa_password.as_str())
+        );
+
+        // The context is sa's, so start, stop and delete can use it.
+        let saved = ConfigFile::open(harness.config.path()).unwrap();
+        let current = saved.config().current().unwrap();
+        let auth = current.user.unwrap().basic_auth.as_ref().unwrap().clone();
+        assert_eq!(auth.username, "sa");
+        assert_eq!(
+            super::super::secret::PasswordEncryption::None
+                .decode(&auth.password)
+                .unwrap(),
+            sa_password
+        );
+        assert_eq!(
+            current.endpoint.container().unwrap().image,
+            "mcr.microsoft.com/mssql/azure-sql-db-server:latest"
+        );
+    }
+
+    #[test]
+    fn azure_sql_tells_the_user_to_connect_as_sa() {
+        let mut harness = accepted();
+        run(&mut harness, &AZURE_SQL).unwrap();
+        let printed = harness.printed();
+        assert!(printed.contains("Now ready for client connections on port 1433\n"));
+        assert!(printed.contains("-U sa"), "{printed}");
+        assert!(!printed.contains("Creating user"), "{printed}");
+        assert!(!printed.contains("Disabled"), "{printed}");
+    }
+
+    #[test]
+    fn azure_sql_is_ready_when_a_login_works() {
+        let mut harness = accepted();
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(3);
+        run(&mut harness, &AZURE_SQL).unwrap();
+        assert_eq!(harness.sql.logins.borrow().len(), 4);
+        let printed = harness.printed();
+        assert_eq!(
+            printed
+                .matches("Waiting for SQL Server to accept connections")
+                .count(),
+            1,
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn azure_sql_that_never_accepts_a_login_is_given_up_on_with_the_container_log_named() {
+        let mut harness = accepted();
+        let Readiness::Login { attempts } = Profile::AzureSql.readiness() else {
+            panic!("azure sql waits for a login");
+        };
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(attempts);
+        let error = run(&mut harness, &AZURE_SQL).unwrap_err();
+        assert!(error.message().contains("closed"), "{error}");
+        assert_eq!(harness.sql.logins.borrow().len(), attempts as usize);
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions");
+        };
+        assert!(hints[0].contains(&format!("docker logs {CONTAINER_ID}")));
+    }
+
+    #[test]
+    fn azure_sql_that_stopped_is_not_waited_for() {
+        let mut harness = accepted();
+        *harness.sql.connect_errors.borrow_mut() = not_up_yet(5);
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        let error = run(&mut harness, &AZURE_SQL).unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("The container {CONTAINER_ID} stopped before SQL Server accepted connections")
+        );
+        assert_eq!(harness.sql.logins.borrow().len(), 1);
+        assert!(matches!(error.hints(), Hints::Suggestions(_)));
+    }
+
+    #[test]
+    fn azure_sql_refuses_what_it_cannot_do_before_anything_is_made() {
+        let mut harness = accepted();
+        let error = run(
+            &mut harness,
+            &["--repo", AZURE_SQL[1], "--using", "https://x/y.bak"],
+        )
+        .unwrap_err();
+        assert!(
+            error.message().starts_with("--using cannot be used"),
+            "{error}"
+        );
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.sql.logins.borrow().is_empty());
+        assert!(harness.config.config().contexts.is_empty());
+    }
+
+    #[test]
+    fn a_name_of_the_azure_sql_image_in_another_registry_is_azure_sql_too() {
+        let mut harness = accepted();
+        run(
+            &mut harness,
+            &[
+                "--registry",
+                "r.example",
+                "--repo",
+                AZURE_SQL[1],
+                "--tag",
+                "t",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            harness.runtime.events()[0],
+            "pull r.example/mssql/azure-sql-db-server:t native"
         );
     }
 

@@ -99,7 +99,7 @@ impl<R: CommandRunner> ContainerRuntime for CliRuntime<R> {
     fn pull(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError> {
         let invocation = self.invocation(pull_args(image, platform));
@@ -236,10 +236,13 @@ impl<R: CommandRunner> ContainerRuntime for CliRuntime<R> {
     }
 }
 
-fn pull_args(image: &str, platform: &Platform) -> Vec<String> {
-    ["pull", "--platform", &platform.to_string(), image]
-        .map(String::from)
-        .to_vec()
+fn pull_args(image: &str, platform: Option<&Platform>) -> Vec<String> {
+    let mut args = vec!["pull".to_string()];
+    if let Some(platform) = platform {
+        args.extend(["--platform".into(), platform.to_string()]);
+    }
+    args.push(image.to_string());
+    args
 }
 
 /// The arguments of `create`. The environment is not among them: it goes in
@@ -258,7 +261,9 @@ fn create_args(spec: &RunSpec) -> Vec<String> {
     if let Some(hostname) = &spec.hostname {
         args.extend(["--hostname".into(), hostname.clone()]);
     }
-    args.extend(["--platform".into(), spec.platform.to_string()]);
+    if let Some(platform) = &spec.platform {
+        args.extend(["--platform".into(), platform.to_string()]);
+    }
     // The image was pulled, or the user said it is there already: creating
     // must not go to the registry for it.
     args.extend(["--pull".into(), "never".into()]);
@@ -384,10 +389,10 @@ mod tests {
             image: "mcr.microsoft.com/mssql/server:latest".into(),
             name: Some("sql1".into()),
             hostname: Some("host1".into()),
-            platform: Platform {
+            platform: Some(Platform {
                 os: "linux".into(),
                 architecture: "amd64".into(),
-            },
+            }),
             env: vec![
                 EnvVar::new("ACCEPT_EULA", "Y"),
                 EnvVar::new("MSSQL_SA_PASSWORD", "hunter2"),
@@ -531,7 +536,7 @@ mod tests {
         let mut progress = Vec::new();
         let platform = spec().platform;
         runtime(&runner)
-            .pull("img:tag", &platform, &mut |line| {
+            .pull("img:tag", platform.as_ref(), &mut |line| {
                 progress.push(line.to_string());
             })
             .unwrap();
@@ -543,10 +548,25 @@ mod tests {
     }
 
     #[test]
+    fn without_a_platform_the_tool_uses_its_own() {
+        let runner = FakeRunner::streaming(vec![], exited(0, ""));
+        runtime(&runner).pull("img:tag", None, &mut |_| {}).unwrap();
+        assert_eq!(runner.only_call().args, ["pull", "img:tag"]);
+
+        let runner = FakeRunner::answering(succeeded("abc123\n"));
+        let spec = RunSpec {
+            platform: None,
+            ..spec()
+        };
+        runtime(&runner).create(&spec).unwrap();
+        assert!(!runner.only_call().args.contains(&"--platform".to_string()));
+    }
+
+    #[test]
     fn pull_failure_carries_the_tools_message() {
         let runner = FakeRunner::streaming(vec![], exited(1, "manifest unknown\n"));
         let error = runtime(&runner)
-            .pull("img:tag", &spec().platform, &mut |_| {})
+            .pull("img:tag", spec().platform.as_ref(), &mut |_| {})
             .unwrap_err();
         assert_eq!(
             error.to_string(),

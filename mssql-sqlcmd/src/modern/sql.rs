@@ -4,6 +4,8 @@
 //! Running T-SQL on the SQL Server in a container.
 
 use std::io;
+use std::thread;
+use std::time::Duration;
 
 use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
@@ -66,6 +68,40 @@ pub trait SqlSession {
 
 pub trait SqlConnector {
     fn connect(&self, login: &SqlLogin) -> Result<Box<dyn SqlSession>, SqlError>;
+}
+
+/// How long to wait between two attempts to log in to a server that was just
+/// started, which takes a while to accept logins.
+pub(super) const CONNECT_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(2)
+};
+
+/// A session on a server that may still be starting: the login is tried again
+/// after a pause, up to `attempts` times in all, for as long as the server does
+/// not answer. A server that answers refusing the login is not told apart from
+/// one that has not started: until it is up, it says no either way.
+///
+/// `between` is called after each failed attempt, with the number of attempts
+/// made so far, and ends the wait by returning an error.
+pub(super) fn connect_when_ready<E: From<SqlError>>(
+    connector: &dyn SqlConnector,
+    login: &SqlLogin,
+    attempts: u32,
+    mut between: impl FnMut(u32) -> Result<(), E>,
+) -> Result<Box<dyn SqlSession>, E> {
+    let mut attempt = 1;
+    loop {
+        match connector.connect(login) {
+            Err(SqlError::Connect { .. }) if attempt < attempts => {
+                between(attempt)?;
+                attempt += 1;
+                thread::sleep(CONNECT_PAUSE);
+            }
+            result => return result.map_err(E::from),
+        }
+    }
 }
 
 /// Connects with `mssql-tds`.

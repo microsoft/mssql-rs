@@ -108,9 +108,10 @@ impl ContainerRuntime for FakeRuntime {
     fn pull(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         _on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError> {
+        let platform = platform.map_or_else(|| "native".to_string(), ToString::to_string);
         self.record("pull", format!("pull {image} {platform}"))
     }
 
@@ -291,6 +292,17 @@ impl SqlSession for FakeSession {
         }
         Ok(self.rows.borrow().clone())
     }
+}
+
+/// What a server that has not finished starting answers a login with, once
+/// for each of `times` attempts.
+pub(crate) fn not_up_yet(times: u32) -> Vec<SqlError> {
+    (0..times)
+        .map(|_| SqlError::Connect {
+            server: "tcp:127.0.0.1,1433".into(),
+            source: mssql_tds::error::Error::ConnectionClosed("closed".into()),
+        })
+        .collect()
 }
 
 pub(crate) struct FakeWeb(pub bool);

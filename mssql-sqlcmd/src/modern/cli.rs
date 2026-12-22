@@ -108,7 +108,7 @@ pub fn dispatch(cli: &Cli, env: &Environment<'_>, out: &mut Output) -> Result<()
         Command::Create {
             target: CreateTarget::Mssql(mssql),
         } => match mssql.command {
-            Some(MssqlCommand::GetTags) => tags::get_tags(out),
+            Some(MssqlCommand::GetTags) => tags::get_tags(&mssql.options, out),
             None => mssql.options.run(env, &mut open()?, out),
         },
         Command::Start => lifecycle::start(env, &open()?, out),
@@ -176,7 +176,7 @@ mod tests {
             (50, 10)
         );
         assert_eq!(options.password_special_chars, "!@#$%&*");
-        assert_eq!(options.architecture, "amd64");
+        assert_eq!(options.architecture, None);
         assert_eq!(options.os, "linux");
         assert_eq!(options.collation, "SQL_Latin1_General_CP1_CI_AS");
         assert_eq!(options.errorlog_wait_line, "The default language");
@@ -262,6 +262,26 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn get_tags_takes_the_repository_given_before_it() {
+        let cli = parse(&[
+            "create",
+            "mssql",
+            "--repo",
+            "mssql/azure-sql-db-server",
+            "get-tags",
+        ])
+        .unwrap();
+        let Command::Create {
+            target: CreateTarget::Mssql(mssql),
+        } = cli.command
+        else {
+            panic!("not create mssql");
+        };
+        assert!(matches!(mssql.command, Some(MssqlCommand::GetTags)));
+        assert_eq!(mssql.options.repo, "mssql/azure-sql-db-server");
     }
 
     #[test]

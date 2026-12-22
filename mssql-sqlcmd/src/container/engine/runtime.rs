@@ -77,7 +77,7 @@ impl EngineRuntime {
     async fn pull_async(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError> {
         const OPERATION: &str = "pull";
@@ -86,7 +86,9 @@ impl EngineRuntime {
         if let Some(tag) = tag {
             target.push_str(&format!("&tag={}", url_encode(tag)));
         }
-        target.push_str(&format!("&platform={}", url_encode(&platform.to_string())));
+        if let Some(platform) = platform {
+            target.push_str(&format!("&platform={}", url_encode(&platform.to_string())));
+        }
         let mut response = self
             .client
             .call(
@@ -143,12 +145,17 @@ impl EngineRuntime {
         let body = serde_json::to_vec(&body)
             .map_err(|error| self.client.unexpected(OPERATION, error.to_string()))?;
 
-        let mut target = format!(
-            "/containers/create?platform={}",
-            url_encode(&spec.platform.to_string())
-        );
+        let mut query = Vec::new();
+        if let Some(platform) = &spec.platform {
+            query.push(format!("platform={}", url_encode(&platform.to_string())));
+        }
         if let Some(name) = &spec.name {
-            target.push_str(&format!("&name={}", url_encode(name)));
+            query.push(format!("name={}", url_encode(name)));
+        }
+        let mut target = String::from("/containers/create");
+        if !query.is_empty() {
+            target.push('?');
+            target.push_str(&query.join("&"));
         }
         let mut response = self
             .client
@@ -395,7 +402,7 @@ impl ContainerRuntime for EngineRuntime {
     fn pull(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError> {
         self.runtime
@@ -572,7 +579,7 @@ mod tests {
         runtime
             .pull(
                 "mcr.microsoft.com/mssql/server:2022-latest",
-                &platform(),
+                Some(&platform()),
                 &mut |line| shown.push(line.to_string()),
             )
             .unwrap();
@@ -599,7 +606,9 @@ mod tests {
                 b"{\"error\":\"manifest unknown\",\"errorDetail\":{\"message\":\"manifest unknown\"}}\n",
             ],
         )]);
-        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        let error = runtime
+            .pull("x:1", Some(&platform()), &mut |_| {})
+            .unwrap_err();
         assert!(
             matches!(&error, ContainerError::Reported { message, .. } if message == "manifest unknown"),
             "{error}"
@@ -612,7 +621,9 @@ mod tests {
             404,
             r#"{"message":"pull access denied for x"}"#,
         )]);
-        let error = runtime.pull("x", &platform(), &mut |_| {}).unwrap_err();
+        let error = runtime
+            .pull("x", Some(&platform()), &mut |_| {})
+            .unwrap_err();
         assert!(error.to_string().contains("pull access denied"), "{error}");
     }
 
@@ -624,9 +635,51 @@ mod tests {
         )]);
         let mut shown = Vec::new();
         runtime
-            .pull("x", &platform(), &mut |line| shown.push(line.to_string()))
+            .pull("x", Some(&platform()), &mut |line| {
+                shown.push(line.to_string())
+            })
             .unwrap();
         assert_eq!(shown, ["ok"]);
+    }
+
+    #[test]
+    fn without_a_platform_the_engine_uses_its_own() {
+        let (runtime, transport) = engine(vec![
+            Script::chunked(200, &[b"{\"status\":\"ok\"}\n"]),
+            Script::json(201, r#"{"Id":"c0ffee","Warnings":[]}"#),
+            Script::json(201, r#"{"Id":"c0ffee","Warnings":[]}"#),
+        ]);
+        runtime.pull("x:1", None, &mut |_| {}).unwrap();
+        let spec = RunSpec {
+            image: "x:1".into(),
+            name: None,
+            hostname: None,
+            platform: None,
+            env: Vec::new(),
+            ports: Vec::new(),
+            tty: false,
+            command: Vec::new(),
+        };
+        runtime.create(&spec).unwrap();
+        runtime
+            .create(&RunSpec {
+                name: Some("n".into()),
+                ..spec
+            })
+            .unwrap();
+
+        assert_eq!(
+            request(&transport, 1).0,
+            "POST /v1.45/images/create?fromImage=x&tag=1 HTTP/1.1"
+        );
+        assert_eq!(
+            request(&transport, 2).0,
+            "POST /v1.45/containers/create HTTP/1.1"
+        );
+        assert_eq!(
+            request(&transport, 3).0,
+            "POST /v1.45/containers/create?name=n HTTP/1.1"
+        );
     }
 
     #[test]
@@ -638,7 +691,7 @@ mod tests {
                 image: "mcr.microsoft.com/mssql/server:latest".into(),
                 name: Some("my sql".into()),
                 hostname: Some("db".into()),
-                platform: platform(),
+                platform: Some(platform()),
                 env: vec![
                     EnvVar::new("ACCEPT_EULA", "Y"),
                     EnvVar::new("MSSQL_SA_PASSWORD", "p@ss=word"),
@@ -684,7 +737,7 @@ mod tests {
             image: "i".into(),
             name: Some("x".into()),
             hostname: None,
-            platform: platform(),
+            platform: Some(platform()),
             env: Vec::new(),
             ports: Vec::new(),
             tty: false,
@@ -956,7 +1009,7 @@ mod tests {
             image: "i".into(),
             name: None,
             hostname: None,
-            platform: platform(),
+            platform: Some(platform()),
             env: Vec::new(),
             ports: Vec::new(),
             tty: true,

@@ -4,8 +4,6 @@
 //! `sqlcmd start`, `stop` and `delete`: the current context's container.
 
 use std::str::FromStr;
-use std::thread;
-use std::time::Duration;
 
 use clap::Args;
 
@@ -14,24 +12,12 @@ use super::create::{connect_command, shell_quote};
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
+use super::profile::{MASTER_DATABASE_FILE, Profile};
 use super::secret::PasswordEncryption;
 use super::selection;
-use super::sql::{SqlError, SqlLogin, SqlSession};
+use super::sql::{self, SqlError, SqlLogin, SqlSession};
 use crate::container::{ContainerId, ContainerRuntime};
 use crate::i18n::tr;
-
-/// The databases SQL Server keeps for itself, which `delete` does not mind
-/// losing.
-const SYSTEM_DATABASE_FILES: [&str; 6] = [
-    "/var/opt/mssql/data/msdbdata.mdf",
-    "/var/opt/mssql/data/tempdb.mdf",
-    "/var/opt/mssql/data/model.mdf",
-    "/var/opt/mssql/data/model_msdbdata.mdf",
-    "/var/opt/mssql/data/model_replicatedmaster.mdf",
-    "/var/opt/mssql/data/master.mdf",
-];
-
-const MASTER_DATABASE_FILE: &str = "/var/opt/mssql/data/master.mdf";
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct Delete {
@@ -243,7 +229,14 @@ impl Delete {
         if running && !self.force {
             out.info(&tr("modern.delete.verifying", &[]));
             let login = login_of(config, &current.context)?;
-            user_database_safety_check(env, runtime, &current.id, &login, out)?;
+            user_database_safety_check(
+                env,
+                runtime,
+                &current.id,
+                Profile::of_image(&current.image),
+                &login,
+                out,
+            )?;
         }
 
         out.info(&tr(
@@ -318,14 +311,9 @@ fn drop_database_command(connect: &str, database: &str) -> String {
     format!("`{connect} -d master -Q {}`", shell_quote(&statement))
 }
 
-/// How often a server that is still starting is tried, and for how long. A
-/// container that was just started takes a while to accept logins.
+/// How many times a server that was just started is tried before the check
+/// gives up.
 const CONNECT_ATTEMPTS: u32 = 15;
-const CONNECT_PAUSE: Duration = if cfg!(test) {
-    Duration::from_millis(1)
-} else {
-    Duration::from_secs(2)
-};
 
 /// A session on the server, tried again for a while when it does not answer.
 fn connect_when_ready(
@@ -333,19 +321,12 @@ fn connect_when_ready(
     login: &SqlLogin,
     out: &mut Output,
 ) -> Result<Box<dyn SqlSession>, SqlError> {
-    let mut attempt = 1;
-    loop {
-        match env.sql.connect(login) {
-            Err(SqlError::Connect { .. }) if attempt < CONNECT_ATTEMPTS => {
-                if attempt == 1 {
-                    out.info(&tr("modern.delete.waiting_for_sql", &[]));
-                }
-                attempt += 1;
-                thread::sleep(CONNECT_PAUSE);
-            }
-            result => return result,
+    sql::connect_when_ready(env.sql, login, CONNECT_ATTEMPTS, |attempt| {
+        if attempt == 1 {
+            out.info(&tr("modern.delete.waiting_for_sql", &[]));
         }
-    }
+        Ok(())
+    })
 }
 
 /// Refuses to go on when the container holds a database that is not one of
@@ -357,6 +338,7 @@ fn user_database_safety_check(
     env: &Environment<'_>,
     runtime: &dyn ContainerRuntime,
     container: &ContainerId,
+    profile: Profile,
     login: &SqlLogin,
     out: &mut Output,
 ) -> Result<(), CommandError> {
@@ -401,7 +383,7 @@ fn user_database_safety_check(
     }
 
     let user_database = files.iter().find(|file| {
-        file.to_ascii_lowercase().ends_with(".mdf") && !SYSTEM_DATABASE_FILES.contains(file)
+        file.to_ascii_lowercase().ends_with(".mdf") && !profile.is_system_database_file(file)
     });
     match user_database {
         None => Ok(()),
@@ -431,7 +413,7 @@ mod tests {
     use super::super::config::NewContainerContext;
     use super::super::error::Hints;
     use super::super::secret::PasswordEncryption;
-    use super::super::testing::{CONTAINER_ID, Harness};
+    use super::super::testing::{CONTAINER_ID, Harness, not_up_yet};
     use super::*;
     use crate::container::{
         ContainerError, ContainerState, Destination, ExecOutput, RuntimeRequest, SelectError,
@@ -1122,15 +1104,6 @@ mod tests {
         assert!(hints[0].contains("--force"));
     }
 
-    fn not_up_yet(times: u32) -> Vec<SqlError> {
-        (0..times)
-            .map(|_| SqlError::Connect {
-                server: "tcp:127.0.0.1,1433".into(),
-                source: mssql_tds::error::Error::ConnectionClosed("closed".into()),
-            })
-            .collect()
-    }
-
     #[test]
     fn a_server_that_is_still_starting_is_waited_for() {
         let mut harness = with_context("mssql", 1433);
@@ -1216,7 +1189,14 @@ mod tests {
             .runtime
             .exec_results
             .borrow_mut()
-            .push_back(mdf_files(&SYSTEM_DATABASE_FILES));
+            .push_back(mdf_files(&[
+                "/var/opt/mssql/data/msdbdata.mdf",
+                "/var/opt/mssql/data/tempdb.mdf",
+                "/var/opt/mssql/data/model.mdf",
+                "/var/opt/mssql/data/model_msdbdata.mdf",
+                "/var/opt/mssql/data/model_replicatedmaster.mdf",
+                MASTER_DATABASE_FILE,
+            ]));
         delete(
             &mut harness,
             &Delete {
@@ -1225,6 +1205,81 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    const AZURE_SQL_IMAGE: &str = "mcr.microsoft.com/mssql/azure-sql-db-server:latest";
+    const LOGICAL_MASTER: &str = "/var/opt/mssql/data/sqldbdev_logical_master.mdf";
+
+    /// A harness whose context is an Azure SQL container, which has `sa`.
+    fn with_azure_sql_context() -> Harness {
+        let mut harness = Harness::new();
+        harness
+            .config
+            .config_mut()
+            .add_container_context(NewContainerContext {
+                context_name: "mssql",
+                image: AZURE_SQL_IMAGE,
+                sql_address: "127.0.0.1",
+                port: 1433,
+                container_id: CONTAINER_ID,
+                runtime: None,
+                username: "sa",
+                password: "p@ss",
+                password_encryption: PasswordEncryption::None,
+            })
+            .unwrap();
+        harness.config.save().unwrap();
+        harness
+    }
+
+    #[test]
+    fn an_azure_sql_container_is_checked_as_sa_and_its_logical_master_is_not_a_user_database() {
+        let mut harness = with_azure_sql_context();
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, LOGICAL_MASTER]));
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        let login = harness.sql.logins.borrow()[0].clone();
+        assert_eq!(
+            (login.username.as_str(), login.password.as_str()),
+            ("sa", "p@ss")
+        );
+        assert!(
+            harness
+                .runtime
+                .events()
+                .contains(&format!("rm {CONTAINER_ID}"))
+        );
+    }
+
+    #[test]
+    fn the_logical_master_is_a_user_database_in_an_image_that_has_none() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, LOGICAL_MASTER]));
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(error.message().contains(LOGICAL_MASTER), "{error}");
+    }
+
+    #[test]
+    fn an_azure_sql_container_with_a_user_database_is_not_deleted() {
+        let mut harness = with_azure_sql_context();
+        *harness.sql.rows.borrow_mut() = vec!["sales".to_string()];
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(error.message().contains("sales"), "{error}");
+        assert!(harness.runtime.events().is_empty());
     }
 
     #[test]
