@@ -2019,8 +2019,11 @@ impl NetworkTransport {
                         // recorded as sent, and a reset it carried as dispatched,
                         // though the server got neither. Other session errors leave
                         // it to the dead check.
-                        let refused =
-                            message_start && matches!(err, crate::error::Error::ProtocolError(_));
+                        // A failed shared connection fails a frame being written
+                        // with a protocol error too, and that frame may have gone out.
+                        let refused = message_start
+                            && matches!(err, crate::error::Error::ProtocolError(_))
+                            && !session.is_dead();
                         if refused {
                             self.smp_send_committed = false;
                             (
@@ -2771,7 +2774,8 @@ impl NetworkTransport {
     /// response's EOM so the next request cannot consume them; the send checks
     /// the session's receive queue again as it reserves credit, and again with
     /// the bytes read but not yet dispatched as its packet is stamped. Bytes still
-    /// in the socket then cannot be told from the next response, like bytes in
+    /// in the socket then, or a frame whose header has not yet named it, cannot be
+    /// told from the next response, like bytes in
     /// flight. A send dropped once queued does not hear a refusal at the stamp and
     /// is settled as a request that went out.
     /// An ATTENTION, which may cut into a response, is exempt.

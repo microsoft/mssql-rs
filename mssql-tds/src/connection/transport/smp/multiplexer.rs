@@ -525,7 +525,8 @@ impl SmpSession {
     /// paths check the session's queue again under its lock as they reserve
     /// credit, and again with the bytes read but not yet dispatched as the frame
     /// is stamped, inline or by the driver, failing with `Error::ProtocolError`.
-    /// Bytes still in the socket at the stamp pass unseen, like bytes in flight.
+    /// Bytes still in the socket at the stamp pass unseen, like bytes in flight,
+    /// as does a frame whose header has not yet named it.
     /// A sender that stops waiting once the frame is queued does not hear a
     /// refusal at the stamp.
     pub(crate) fn send_drained_data_with_hook(

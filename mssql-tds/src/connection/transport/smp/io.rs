@@ -32,7 +32,7 @@ use tokio::time::Instant;
 use tracing::trace;
 
 use crate::connection::transport::network_transport::Stream;
-use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SMP_ID, SmpFlags, SmpHeader};
 use crate::connection::transport::smp::shared::{FatalSmpError, SmpSessionEntry, SmpShared};
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::Error;
@@ -565,7 +565,8 @@ pub(crate) enum InlineWrite {
 /// still in the read buffer, is not written, before any credit is reserved.
 /// Only a holder of the stream, which this one is, reads or dispatches frames,
 /// so the check sees every byte read before the commit; bytes still in the
-/// socket pass unseen, like bytes in flight.
+/// socket pass unseen, like bytes in flight, and so does a frame whose header
+/// has not yet named it ([`holds_payload_for`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
@@ -846,7 +847,13 @@ pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
             Err(_) => return false,
         }
     }
-    false
+    // A header still arriving names its kind, session and length in its first
+    // 8 bytes (`MC-SMP 2.2.1`); a shorter prefix passes unseen, like bytes still
+    // in the socket.
+    matches!(rest, [SMP_ID, flags, s0, s1, l0, l1, l2, l3, ..]
+        if *flags == SmpFlags::Data as u8
+            && u16::from_le_bytes([*s0, *s1]) == sid
+            && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE)
 }
 
 /// The bytes of an inbound frame's payload.
@@ -1418,7 +1425,8 @@ mod tests {
 
     /// A request start may not be sent over payload its session will receive,
     /// even a frame still arriving: the walk skips control frames, empty `DATA`
-    /// and other sessions' frames, and stops at a header it cannot decode.
+    /// and other sessions' frames, stops at a header it cannot decode, and
+    /// names a header prefix once it holds kind, session and length.
     #[test]
     fn holds_payload_for_finds_a_sessions_payload_behind_other_frames() {
         let ack = encode_frame(SmpHeader::ack(1, 1, 4), &[]);
@@ -1427,6 +1435,8 @@ mod tests {
         let own = encode_frame(SmpHeader::data(1, 3, 3, 4).unwrap(), b"abc");
         let mut bad = own.clone();
         bad[0] = 0x00;
+        let mut not_data = own.clone();
+        not_data[1] = SmpFlags::Ack as u8;
         for (case, rx, holds) in [
             ("nothing", Vec::new(), false),
             (
@@ -1440,7 +1450,35 @@ mod tests {
                 true,
             ),
             ("header only", own[..SMP_HEADER_SIZE].to_vec(), true),
-            ("partial header", own[..SMP_HEADER_SIZE - 1].to_vec(), false),
+            (
+                "header but one byte",
+                own[..SMP_HEADER_SIZE - 1].to_vec(),
+                true,
+            ),
+            ("kind, session and length", own[..8].to_vec(), true),
+            (
+                "the same behind a control",
+                [&ack[..], &own[..8]].concat(),
+                true,
+            ),
+            ("length unknown", own[..7].to_vec(), false),
+            (
+                "empty DATA prefix",
+                empty[..SMP_HEADER_SIZE - 1].to_vec(),
+                false,
+            ),
+            (
+                "sibling's prefix",
+                sibling[..SMP_HEADER_SIZE - 1].to_vec(),
+                false,
+            ),
+            ("control prefix", ack[..SMP_HEADER_SIZE - 1].to_vec(), false),
+            ("invalid prefix", bad[..SMP_HEADER_SIZE - 1].to_vec(), false),
+            (
+                "invalid kind prefix",
+                not_data[..SMP_HEADER_SIZE - 1].to_vec(),
+                false,
+            ),
             ("behind an invalid header", [&bad[..], &own].concat(), false),
         ] {
             assert_eq!(holds_payload_for(&rx, 1), holds, "{case}");

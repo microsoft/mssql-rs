@@ -318,15 +318,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the frame is stamped, not where it is queued: a frame queued for another task to write takes
   its place on the wire only when that task stamps it, possibly in a batch with the frame ahead.
   The stamping holder of the stream also holds the bytes read but not yet dispatched, so check
-  those too; only bytes still in the socket at the stamp pass unseen, like bytes in flight (a
+  those too; only bytes still in the socket at the stamp, and a header prefix too short to name
+  its frame, pass unseen, like bytes in flight (a
   writer that stamps before it reads narrows the gap, it does not close it). Test on each
   stamping path with stale data dispatched while the request waits behind a write in progress,
   and with stale data left in the read buffer (a frame still arriving, or one a read's frame
-  budget left over). A sender that hears the refusal must undo exactly the facts it recorded:
+  budget left over). A frame still arriving counts once its header prefix names it (kind,
+  session and length); test the split one byte before that point, at it and inside the rest of
+  the header, on each path. A sender that hears the refusal must undo exactly the facts it recorded:
   every fact its commit callback wrote, including a record another layer reads, such as a reset's
   dispatch, and an obligation that predates the request, such as bulk data still owed. A call the
   callback made cannot be undone, so its contract must say queued, not written. Assert each of
-  those facts against its value before the send. A refusal at the stamp reaches only a sender
+  those facts against its value before the send. Tell a refusal from a failure of the shared
+  connection, which can fail a frame being written with the same error: undo only while the
+  connection is alive, and test a shared failure during the start's pending write with its facts
+  kept. A refusal at the stamp reaches only a sender
   still waiting, so also test a sender dropped once queued: its settlement must be that of a
   start that went out.
 - Propagate driver-published shared-transport death through every socket-free cached liveness

@@ -782,7 +782,8 @@ impl SmpDriver {
                     credit.disarm();
                     // Payload received while the frame waited in the queue, dispatched
                     // or still in the read buffer, would be read as its response, as at
-                    // the sender's check. Bytes still in the socket pass unseen: the
+                    // the sender's check. Bytes still in the socket pass unseen, as
+                    // does a header too short to name its frame: the
                     // driver stamps its writes before it reads.
                     let stamped = if require_drained
                         && (core.has_queued_recv_bytes() || holds_payload_for(rx, entry.sid))

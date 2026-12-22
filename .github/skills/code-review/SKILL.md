@@ -794,8 +794,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   that task stamps it, including in a batch with the frame ahead or in bytes the stamping holder
   has read but not dispatched, and whether the comments claim more than the queuing point; ask
   what a refusal at the stamp undoes for a sender still waiting (every fact its commit callback
-  wrote, records other layers read included), and what a sender gone by then records. Require a
-  test that queues behind a write in progress, and one whose sender drops once queued.
+  wrote, records other layers read included), whether a shared failure reported with the same
+  error is mistaken for a refusal, and what a sender gone by then records. Require a test that
+  queues behind a write in progress, one whose sender drops once queued, and one whose shared
+  connection fails while the start is written.
 - **A cancel-aware wrapper that polls its future first lets a cancellation lose to work that
   became ready with it.** When cancellation and the awaited resource (credit, a lock) can both
   arrive before one poll, ask which branch is polled first and whether the work can still be

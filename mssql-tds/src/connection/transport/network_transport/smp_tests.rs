@@ -5493,13 +5493,61 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
     }
 }
 
+/// A shared connection that fails while a request start's frame is being
+/// written reports the failure as a protocol error too, but the start was
+/// stamped and may have reached the server: it is not a refusal, so the facts
+/// it recorded stand, a reset's dispatch included.
+#[tokio::test(start_paused = true)]
+async fn a_connection_failing_while_a_request_start_is_written_keeps_its_facts() {
+    let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+    let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+    let session = mux.open_session().unwrap();
+    let mut syn = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut syn).await.unwrap();
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 512,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+    let mut transport = NetworkTransport::from_smp_session(session, &template);
+    // Larger than the pipe, so its write is still pending when the server fails.
+    let mut request = tabular_packet(&[0x5A; 400], true);
+    request[1] |= PacketStatusFlags::ResetConnection as u8;
+    let sent = {
+        let send = transport.send(&request);
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "the write waits");
+        server.write_all(&[0u8; SMP_HEADER_SIZE]).await.unwrap();
+        timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the failure ends the write")
+    };
+    assert!(
+        matches!(sent, Err(crate::error::Error::ProtocolError(_))),
+        "{sent:?}"
+    );
+    assert!(mux.is_dead());
+    assert!(TdsTransport::connection_known_dead(&transport));
+    assert!(NetworkWriter::take_last_send_committed(&mut transport));
+    assert!(
+        transport.smp_response_owed(),
+        "the request may have started"
+    );
+    assert!(NetworkWriter::take_reset_dispatched(&mut transport));
+}
+
 /// Response data read from the connection but not yet dispatched to the
 /// session, a frame still arriving or one a streamed response's catch-up read
 /// left over when its frame budget ran out, is response data too: a request
 /// start is refused over it, whether written inline or stamped by the driver
-/// from the queue, alone or behind another session's frame. Only the transport dies, with nothing of the request written
-/// and no credit spent. `ACK`s, an empty `DATA` and another session's data left
-/// the same way refuse nothing.
+/// from the queue, alone or behind another session's frame, even when only the
+/// first 8 bytes of its header, which name its kind, session and length, have
+/// arrived. Only the transport dies, with nothing of the request written
+/// and no credit spent. `ACK`s, an empty `DATA`, another session's data and a
+/// shorter header prefix left the same way refuse nothing.
 #[tokio::test(start_paused = true)]
 async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched() {
     fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
@@ -5525,11 +5573,16 @@ async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched()
     for (left, path) in [
         ("arriving", "inline"),
         ("arriving", "queued"),
+        ("named header", "inline"),
+        ("named header", "queued"),
+        ("split header", "inline"),
+        ("split header", "queued"),
         ("left over", "inline"),
         ("left over", "queued"),
         ("left over", "batched"),
         ("empty", "inline"),
         ("sibling's", "inline"),
+        ("unnamed header", "inline"),
     ] {
         let case = format!("{left} via {path}");
         let (mut transport, mut server) = create_smp_network_transport(512).await;
@@ -5544,6 +5597,9 @@ async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched()
         let mut wire = encode_frame(SmpHeader::data(0, eom.len(), last, 4).unwrap(), &eom);
         let unread = match left {
             "arriving" => stale_frame[..SMP_HEADER_SIZE + 2].to_vec(),
+            "named header" => stale_frame[..8].to_vec(),
+            "split header" => stale_frame[..SMP_HEADER_SIZE - 1].to_vec(),
+            "unnamed header" => stale_frame[..7].to_vec(),
             "left over" => stale_frame.clone(),
             "empty" => encode_frame(SmpHeader::data(0, 0, last + 1, 4).unwrap(), &[]),
             _ => encode_frame(SmpHeader::data(1, stale.len(), 1, 4).unwrap(), &stale)
@@ -5588,7 +5644,7 @@ async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched()
                 "{case}: queued while the stream was held"
             );
         }
-        if left == "empty" || left == "sibling's" {
+        if left == "empty" || left == "sibling's" || left == "unnamed header" {
             sent.unwrap();
             assert_eq!(next_data(&mut server).await, request, "{case}");
             assert!(!TdsTransport::connection_known_dead(&transport), "{case}");
