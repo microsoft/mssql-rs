@@ -1,5 +1,7 @@
 ---
-description: "Use when modifying the mssql-mock-tds test server: its TDS and SMP handling, its configuration knobs, or the tests that pin them."
+description: >-
+  Use when modifying the mssql-mock-tds test server: its TDS and SMP handling,
+  its configuration knobs, or the tests that pin them.
 applyTo: "mssql-mock-tds/**"
 ---
 
@@ -29,7 +31,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
   parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
-  `fDefaultValue` while ignoring `FRESERVEDBIT` bits on receipt per `MS-TDS 2.2.6.6`, and
+  `fDefaultValue` per `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`, and
   unnegotiated `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.5.3`
   forbidding legacy fixed/non-nullable types in TVP columns), header format/version, required-zero
   field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
@@ -73,7 +75,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), reassemble multi-packet `LOGIN7` and `FedAuthToken`
   through `EOM` before replying or switching phases, never discard bytes already read into the
   previous phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
-  MARS-negotiated connection), inspect only buffers that start with an `Attention` packet type,
+  MARS-negotiated connection), recognize `Attention` by type and header-only length (MS-TDS 4.10),
   leaving every other buffered byte (valid or malformed `[MC-SMP]` framing) to the next phase:
   read exact phase lengths or replay buffered trailing bytes ahead of the underlying stream so
   coalesced valid, partial, and malformed follow-up frames are handled identically to separate
@@ -91,12 +93,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   (missing/non-first `VERSION`, missing `TERMINATOR`, directory-overlapping, pairwise-overlapping,
   and out-of-bounds option payloads alongside valid adjacent ranges, invalid `MARS`), coalesced
   phase-handoff reads (valid, partial, and malformed trailing frames, including under
-  `LOGIN_DELAY_KEY`, on plain and strict-TLS listeners), configured-version Trace Activity
+  `LOGIN_DELAY_KEY`, on plain, wrapped-TLS and strict-TLS listeners), version-gated Trace Activity
   rejection across SQL batch, RPC, and transaction manager requests on both SMP and non-SMP
   paths, incremental delta telemetry publication, mid-message packet-type change, and unexpected
   packet type with a socket-level test asserting immediate EOF or expected response, and test
   malformed request headers/parameters separately from valid lookup misses so both outcomes stay
   distinct.
+- Can malformed next-phase bytes mimic cancellation? Test a genuine `Attention` beside a
+  matching type with a wrong length and a matching length with a wrong type. Check the login
+  reply and final violation record, not just the disconnect. On each transport, withhold the
+  last login packet and check for no reply, then send it together with the next phase's frames.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
@@ -176,7 +182,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   validating terminal `DONE` Status flags against MS-TDS 2.2.7.6 across both accepted 8- and
   12-byte body widths rather than checking length alone) and `TransactionManager` `0x0E` (validating
   the complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 —
-  `ISOLATION_LEVEL`, UTF-16LE name lengths, `XACT_FLAGS` reserved bits, optional bracketed
+  `ISOLATION_LEVEL`, UTF-16LE name lengths, `XACT_FLAGS.fBeginXact`, optional bracketed
   `[ISOLATION_LEVEL BEGIN_XACT_NAME]` when `fBeginXact = 1`, non-empty `SAVE_XACT_NAME`, exact
   lengths, and zero trailing bytes — rather than only checking the 2-byte `RequestType` header);
   permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
@@ -197,6 +203,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   columns) asserting zero client violations, truncated/partial optional clauses,
   invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
   and trailing bytes.
+- Does a flag check distinguish `FRESERVEDBIT` (ignore on receipt, MS-TDS 2.2.5.1) from reserved
+  fields with no specified receiver action? Test `COMMIT` and `ROLLBACK` with the seven reserved
+  `XACT_FLAGS` bits set, both values of `fBeginXact`, and malformed follow-up bytes. Label stricter
+  mock choices explicitly and pair each rejection with a valid control.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a
@@ -319,7 +329,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 ## Validation
 
 - `cargo nextest run --frozen -p mssql-mock-tds --all-targets`,
-  `cargo nextest run --frozen -p mssql-tds --test test_mock_server --test test_mock_server_tls`,
+  `cargo nextest run --frozen -p mssql-tds --test test_mock_server --test test_mock_server_tls
+  --test test_mock_server_fedauth` (including split `LOGIN7` and challenged `FEDAUTH_TOKEN`),
   and consumer mock-backed unit suites (`cargo nextest run --frozen -p mssqlodbc --lib`,
   `cargo nextest run --frozen -p mssql-rs --lib`, and `mock_tds_server`-backed pytest suites under
   `mssql-py-core/tests/`). The `raw_peer` TLS test needs the test certificates

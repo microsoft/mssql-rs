@@ -610,6 +610,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
   and handler against
   [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
+  Could a malformed next-phase header alias a cancellation type? Require a wrong-length case
+  alongside real cancellation. Does a rejection target ignored padding rather than a defined
+  flag? Check both values of the defined flag with padding set on every sibling request.
+- **Line budgets can miss exports after test declarations.** Does the tally stop at the first
+  test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
+  reconcile the category totals with the full diff.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame

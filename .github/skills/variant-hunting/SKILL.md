@@ -84,7 +84,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
        7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
        multiplexed and non-multiplexed paths with both older and newer negotiated versions; for
-       multi-packet request reassemblers, cross
+       cancellation detection, cross a real cancellation with a malformed next-phase prefix
+       matching only its type or only its length. For multi-packet request reassemblers, cross
        every unfinished request type interrupted by every other packet type (including `ATTENTION`
        and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
@@ -94,7 +95,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        value lengths, parameter `StatusFlags` (`fDefaultValue` on direct and raw-fallback lookup
        arms, `fEncrypted`), unpaired UTF-16 surrogates vs odd byte counts in unused Unicode
        parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
-       leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
+       leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`). Cross
+       ignored padding bits with each meaningful flag and its dependent tail on sibling requests
+       (e.g. `COMMIT` and `ROLLBACK`), verifying
        malformed inputs return a distinct parse error without mutating state rather than a
        lookup-miss response.
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch

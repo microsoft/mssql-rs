@@ -260,10 +260,9 @@ pub struct SmpConnectionDetails {
     pub rpc_calls: Vec<(u16, RpcProcCall)>,
     /// Request types (`MS-TDS 2.2.6.9`) of the transaction manager requests that
     /// arrived while a request on another session was still pending (running or
-    /// owing output), in arrival order. SQL Server 2025 refuses COMMIT and
-    /// ROLLBACK then with error 3981, which the MARS transaction descriptor rules
-    /// (MS-TDS 2.2.5.3.2) leave unstated; this records every type, including
-    /// those the mock answers normally.
+    /// owing output), in arrival order. Includes requests the mock answers
+    /// normally as well as refusals (docs/protocols/spec-ambiguities.md,
+    /// MS-TDS 2.2.5.3.2).
     pub tm_requests_beside_pending: Vec<u16>,
 }
 

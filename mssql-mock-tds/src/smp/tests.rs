@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::protocol::{
     MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, build_query_results,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, build_query_results,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry};
 
@@ -21,6 +21,7 @@ use crate::protocol::test_oracle::{message_payload, token_names};
 use crate::query_response::{
     ColumnDefinition, ColumnValue, InfoMessage, QueryResponse, Row, SqlDataType,
     TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_INFO_KEY,
+    TM_ROLLBACK_DELAY_KEY,
 };
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, hdr: SmpHeader, payload: &[u8]) {
@@ -815,66 +816,70 @@ async fn message_on<R: AsyncRead + Unpin>(r: &mut R, sid: u16) -> Vec<u8> {
     }
 }
 
-/// A COMMIT fails with 3981 while another session's result stalls on the
-/// client's window. The refusal is a transaction manager response like any
-/// other: `TM_INFO_KEY`'s INFO precedes it however long it is, and
-/// `TM_COMMIT_DELAY_KEY` holds it back.
+/// The mock applies the observed COMMIT refusal to ROLLBACK too, including
+/// the request's INFO and delay (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2).
 #[tokio::test]
-async fn commit_while_another_request_has_unsent_output_fails_with_3981() {
+async fn commit_or_rollback_while_another_request_has_unsent_output_fails_with_3981() {
     let delay = Duration::from_millis(300);
-    for (info, delayed) in [(None, false), (Some("x".repeat(3000)), false), (None, true)] {
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-        let rows: Vec<Row> = (0..10_000)
-            .map(|i| Row::new(vec![ColumnValue::Int(i)]))
-            .collect();
-        {
-            let mut registry = registry.lock().await;
-            registry.register(
-                "SELECT BIG",
-                QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
-            );
-            if let Some(info) = &info {
-                registry.register(TM_INFO_KEY, tm_info(info.clone()));
-            }
-            if delayed {
+    for (request, delay_key) in [
+        (TM_COMMIT_XACT, TM_COMMIT_DELAY_KEY),
+        (TM_ROLLBACK_XACT, TM_ROLLBACK_DELAY_KEY),
+    ] {
+        for (info, delayed) in [(None, false), (Some("x".repeat(3000)), false), (None, true)] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let rows: Vec<Row> = (0..10_000)
+                .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                .collect();
+            {
+                let mut registry = registry.lock().await;
                 registry.register(
-                    TM_COMMIT_DELAY_KEY,
-                    QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
                 );
+                if let Some(info) = &info {
+                    registry.register(TM_INFO_KEY, tm_info(info.clone()));
+                }
+                if delayed {
+                    registry.register(
+                        delay_key,
+                        QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                    );
+                }
             }
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+            // SID 0's result outgrows the client's window of four frames and stalls.
+            let big = build_sql_batch_packet("SELECT BIG");
+            write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+
+            let end = tds_packet(
+                PacketType::TransactionManager as u8,
+                0x01,
+                &tm_body(request, 0x55),
+            );
+            let sent = tokio::time::Instant::now();
+            write_frame(&mut client_io, SmpHeader::data(1, end.len(), 1, 4), &end).await;
+
+            let answer = message_on(&mut client_io, 1).await;
+            let waited = sent.elapsed();
+            let mut expected = vec!["ERROR 3981", "DONE"];
+            if info.is_some() {
+                expected.insert(0, "INFO 50010");
+            }
+            assert_eq!(
+                token_names(&message_payload(&answer)),
+                expected,
+                "request {request}"
+            );
+            assert!(!delayed || waited >= delay, "answered after {waited:?}");
+
+            drop(client_io);
+            let (result, details) = server_task.await.unwrap();
+            result.unwrap();
+            assert_eq!(details.tm_requests_beside_pending, [request]);
+            assert!(details.protocol_violations.is_empty(), "{details:?}");
         }
-        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
-        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
-        // SID 0's result outgrows the client's window of four frames and stalls.
-        let big = build_sql_batch_packet("SELECT BIG");
-        write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
-
-        let commit = tds_packet(
-            PacketType::TransactionManager as u8,
-            0x01,
-            &tm_body(TM_COMMIT_XACT, 0x55),
-        );
-        let sent = tokio::time::Instant::now();
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(1, commit.len(), 1, 4),
-            &commit,
-        )
-        .await;
-
-        let answer = message_on(&mut client_io, 1).await;
-        let waited = sent.elapsed();
-        let mut expected = vec!["ERROR 3981", "DONE"];
-        if info.is_some() {
-            expected.insert(0, "INFO 50010");
-        }
-        assert_eq!(token_names(&message_payload(&answer)), expected);
-        assert!(!delayed || waited >= delay, "answered after {waited:?}");
-
-        drop(client_io);
-        let (result, _) = server_task.await.unwrap();
-        result.unwrap();
     }
 }
 
@@ -5916,6 +5921,27 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             &[8, 0, 0, 0x01],
             vec!["ENVCHANGE 10", "ENVCHANGE 8", "DONE"],
         ),
+        // MS-TDS 2.2.6.9 / 2.2.5.1: only bit 0 of XACT_FLAGS controls the next BEGIN.
+        (
+            "TM_COMMIT_XACT reserved bits without fBeginXact",
+            &[7, 0, 0, 0xFE],
+            vec!["ENVCHANGE 9", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bits without fBeginXact",
+            &[8, 0, 0, 0xFE],
+            vec!["ENVCHANGE 10", "DONE"],
+        ),
+        (
+            "TM_COMMIT_XACT reserved bits with fBeginXact and BEGIN pair",
+            &[7, 0, 0, 0xFF, 2, 0],
+            vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bits with fBeginXact and BEGIN pair",
+            &[8, 0, 0, 0xFF, 2, 0],
+            vec!["ENVCHANGE 10", "ENVCHANGE 8", "DONE"],
+        ),
         (
             "TM_SAVE_XACT non-empty UTF-16LE name",
             &[9, 0, 4, b's', 0, b'1', 0],
@@ -5941,7 +5967,7 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
     }
 
     // 2. Malformed payloads record MS-TDS 2.2.6.9 violation(s) and close immediately.
-    let invalid_cases: [(&str, Vec<u8>, usize); 16] = [
+    let invalid_cases: [(&str, Vec<u8>, usize); 17] = [
         (
             "TM_GET_DTC_ADDRESS non-zero payload",
             make(&std_hdr, &[0, 0, 1, 0]),
@@ -5983,8 +6009,13 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             1,
         ),
         (
-            "TM_COMMIT_XACT reserved XACT_FLAGS bit",
-            make(&std_hdr, &[7, 0, 0, 0x02]),
+            "TM_COMMIT_XACT reserved bit does not enable a follow-up BEGIN",
+            make(&std_hdr, &[7, 0, 0, 0x02, 2, 0]),
+            1,
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bit does not enable a follow-up BEGIN",
+            make(&std_hdr, &[8, 0, 0, 0x02, 2, 0]),
             1,
         ),
         (
@@ -6426,7 +6457,7 @@ impl AsyncWrite for GatedFlushIo {
 /// With a buffered `AsyncWrite` whose `poll_write` accepts whole frames before
 /// `poll_flush` drains them, accepted-but-unflushed `DATA` frames must still
 /// count as pending per SID until `flush()` succeeds (queueing same-SID
-/// requests and refusing cross-SID `COMMIT`/`ROLLBACK` with 3981), while a
+/// requests and refusing cross-SID `COMMIT` with 3981), while a
 /// client `FIN` records the active request and clears the closed SID's
 /// unflushed tracking immediately.
 #[tokio::test]

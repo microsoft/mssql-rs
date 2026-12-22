@@ -2444,16 +2444,13 @@ fn tm_payload_breach(request_type: u16, payload: &[u8]) -> Option<String> {
                 let Some((&flags, tail)) = r.split_first() else {
                     return Err("truncated before XACT_FLAGS (MS-TDS 2.2.6.9)".into());
                 };
-                if flags & !TM_BEGIN_NEW_XACT != 0 {
-                    Err(format!(
-                        "reserved XACT_FLAGS 0x{flags:02X} (MS-TDS 2.2.6.9)"
-                    ))
-                } else if flags & TM_BEGIN_NEW_XACT != 0 && !tail.is_empty() {
-                    check_tm_begin(tail)
-                } else if flags & TM_BEGIN_NEW_XACT == 0 && !tail.is_empty() {
-                    Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
-                } else {
+                // MS-TDS 2.2.6.9 / 2.2.5.1: ignore the seven FRESERVEDBITs.
+                if tail.is_empty() {
                     Ok(())
+                } else if flags & TM_BEGIN_NEW_XACT != 0 {
+                    check_tm_begin(tail)
+                } else {
+                    Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
                 }
             })
         }

@@ -135,8 +135,7 @@ pub struct ConnectionProcessor {
     query_registry: Arc<Mutex<QueryRegistry>>,
     /// Packet buffer for this connection
     buffer: BytesMut,
-    /// The first header and the bodies so far of a `SqlBatch` awaiting its
-    /// EOM packet
+    /// First header and accumulated bodies of a login or request awaiting EOM.
     pending_batch: BytesMut,
     /// Optional redirection configuration
     redirection: Option<RedirectionConfig>,
@@ -512,12 +511,7 @@ impl ConnectionProcessor {
                     // and answers with a single DONE carrying DONE_ERROR.
                     self.pending_batch.clear();
                     let done = crate::protocol::build_done_token_with_status(0x0002, 0); // DONE_ERROR
-                    let total_length = (PACKET_HEADER_SIZE + done.len()) as u16;
-                    let mut packet = BytesMut::with_capacity(total_length as usize);
-                    PacketHeader::new(PacketType::TabularResult, total_length, 1)
-                        .write(&mut packet);
-                    packet.extend_from_slice(&done);
-                    return Ok(Some(packet));
+                    return Ok(Some(frame_message(PacketType::TabularResult, done)));
                 }
                 if !header.status.is_end_of_message() {
                     if self.pending_batch.is_empty() {
@@ -995,10 +989,12 @@ impl ConnectionProcessor {
         first_id: u8,
         allow_smp_prefix: bool,
     ) -> Result<Option<BytesMut>, ProtocolError> {
-        if allow_smp_prefix && self.buffer.first() != Some(&(PacketType::Attention as u8)) {
+        if self.buffer.len() < PACKET_HEADER_SIZE {
             return Ok(None);
         }
-        if self.buffer.len() < PACKET_HEADER_SIZE {
+        // MS-TDS 2.2.3.1.1 / 4.10: ATTENTION is header-only. A bad SMP SMID
+        // can also be 0x06; leave it for SMP unless the length matches too.
+        if allow_smp_prefix && !matches!(&self.buffer[..], [0x06, _, 0, 8, ..]) {
             return Ok(None);
         }
         let header = PacketHeader::parse(&mut &self.buffer[..])?;
@@ -2451,6 +2447,19 @@ mod tests {
         0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, 0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, 16, 0, 0, 0, 0, 0,
     ];
 
+    async fn read_tds_reply(client: &mut TcpStream) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut hdr = [0; PACKET_HEADER_SIZE];
+            client.read_exact(&mut hdr).await.unwrap();
+            let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+            let mut body = vec![0; len - PACKET_HEADER_SIZE];
+            client.read_exact(&mut body).await.unwrap();
+            body
+        })
+        .await
+        .expect("timed out reading TDS reply")
+    }
+
     /// The reply's first token type and, for a DONE, its status.
     async fn first_token_of_reply(
         processor: &mut ConnectionProcessor,
@@ -3726,11 +3735,6 @@ mod tests {
     /// unfinished message and executing the second packet.
     #[tokio::test]
     async fn unfinished_request_rejects_packet_type_change_on_non_smp() {
-        let minimal_prelogin = [
-            0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, // header (20 bytes)
-            0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, // VERSION at 6 len 6 + TERMINATOR
-            16, 0, 0, 0, 0, 0, // VERSION data
-        ];
         let cases = [
             (
                 "non-EOM RpcRequest followed by SqlBatch",
@@ -3807,24 +3811,13 @@ mod tests {
         let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
 
         let mut client = TcpStream::connect(addr).await.unwrap();
-        client.write_all(&minimal_prelogin).await.unwrap();
-        let mut hdr = [0u8; PACKET_HEADER_SIZE];
-        client.read_exact(&mut hdr).await.unwrap();
-        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-        client
-            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
-            .await
-            .unwrap();
+        client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
+        read_tds_reply(&mut client).await;
         client
             .write_all(&packet(PacketType::Login7, 0x01, &[0u8; 94]))
             .await
             .unwrap();
-        client.read_exact(&mut hdr).await.unwrap();
-        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-        client
-            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
-            .await
-            .unwrap();
+        assert_eq!(read_tds_reply(&mut client).await[0], 0xad);
 
         let bad_seq = [
             packet(PacketType::RpcRequest, 0x00, &[0x04, 0, 0, 0]),
@@ -3838,6 +3831,22 @@ mod tests {
             .expect("server must close immediately on mid-request type change")
             .unwrap();
         assert_eq!(n, 0, "mid-request packet-type change must close socket");
+
+        // A different packet type must not dispatch before LOGIN7 reaches EOM either.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
+        read_tds_reply(&mut client).await;
+        let interrupted = [
+            packet(PacketType::Login7, 0, &[0; 64]),
+            packet(PacketType::Attention, 1, &[]),
+        ]
+        .concat();
+        client.write_all(&interrupted).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut reply))
+            .await
+            .expect("server must close on interrupted LOGIN7")
+            .unwrap();
+        assert_eq!(n, 0, "interrupted LOGIN7 must close without a reply");
 
         shutdown_tx.send(()).unwrap();
         let _ = task.await;
@@ -4446,20 +4455,6 @@ mod tests {
         let mut bad_smid_frame = syn_frame.clone();
         bad_smid_frame[0] = 0x52;
 
-        async fn read_tds_reply(client: &mut TcpStream) {
-            let mut hdr = [0u8; PACKET_HEADER_SIZE];
-            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut hdr))
-                .await
-                .expect("timed out reading TDS reply header")
-                .unwrap();
-            let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-            let mut body = vec![0u8; len - PACKET_HEADER_SIZE];
-            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut body))
-                .await
-                .expect("timed out reading TDS reply body")
-                .unwrap();
-        }
-
         // SID 0's answer to `data_frame`, and nothing else: a second login
         // reply would fail the SMP header decode.
         async fn read_select_1(client: &mut TcpStream) {
@@ -4551,13 +4546,7 @@ mod tests {
             assert_eq!(n, 0);
         }
 
-        // 1d. MS-TDS 2.2.3.1.2: a LOGIN7 split across packets is answered once,
-        //     after EOM, and only the bytes after it reach the SMP engine.
-        {
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            client.write_all(&mars_prelogin).await.unwrap();
-            read_tds_reply(&mut client).await;
-            client.write_all(&split_login7[0]).await.unwrap();
+        async fn expect_no_login_reply(client: &mut TcpStream) {
             let mut early = [0u8; 1];
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), client.read(&mut early))
@@ -4565,11 +4554,21 @@ mod tests {
                     .is_err(),
                 "LOGIN7 without EOM must not be answered"
             );
+        }
+
+        // 1d. MS-TDS 2.2.3.1.2: a LOGIN7 split across packets is answered once,
+        //     after EOM, and only the bytes after it reach the SMP engine.
+        {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&mars_prelogin).await.unwrap();
+            read_tds_reply(&mut client).await;
+            client.write_all(&split_login7[0]).await.unwrap();
+            expect_no_login_reply(&mut client).await;
             client
                 .write_all(&[&split_login7[1][..], &syn_frame, &data_frame].concat())
                 .await
                 .unwrap();
-            read_tds_reply(&mut client).await;
+            assert_eq!(read_tds_reply(&mut client).await[0], 0xad);
             read_select_1(&mut client).await;
         }
 
@@ -4605,9 +4604,13 @@ mod tests {
         );
         drop(locked);
 
-        // 2. Strict-TLS stream: coalesced PRELOGIN + LOGIN7 (intact or split) + SYN + DATA
-        //    in one write.
-        for login in [login7.clone(), split_login7.concat()] {
+        // 2. Strict stream: IGNORE withdraws requests, not logins.
+        for (initial, login) in [
+            (None, login7.clone()),
+            (None, split_login7.concat()),
+            (Some(&split_login7[0]), split_login7[1].clone()),
+            (None, packet(PacketType::Login7, 0x03, &[0; 94])),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let local = listener.local_addr().unwrap();
             let mut client = TcpStream::connect(local).await.unwrap();
@@ -4623,10 +4626,19 @@ mod tests {
                 None,
                 Arc::new(SmpMockConfig::default()),
             ));
-            let all = [&mars_prelogin[..], &login, &syn_frame, &data_frame].concat();
-            client.write_all(&all).await.unwrap();
-            read_tds_reply(&mut client).await; // PreLogin reply
-            read_tds_reply(&mut client).await; // Login7 reply
+            if let Some(initial) = initial {
+                client.write_all(&mars_prelogin).await.unwrap();
+                read_tds_reply(&mut client).await;
+                client.write_all(initial).await.unwrap();
+                expect_no_login_reply(&mut client).await;
+                let last = [&login[..], &syn_frame, &data_frame].concat();
+                client.write_all(&last).await.unwrap();
+            } else {
+                let all = [&mars_prelogin[..], &login, &syn_frame, &data_frame].concat();
+                client.write_all(&all).await.unwrap();
+                read_tds_reply(&mut client).await;
+            }
+            assert_eq!(read_tds_reply(&mut client).await[0], 0xad); // LOGINACK
             read_select_1(&mut client).await;
             drop(client);
             handler.await.unwrap().unwrap();
@@ -4658,21 +4670,39 @@ mod tests {
             read_select_1(&mut client).await;
         }
 
-        // A malformed SMP frame buffered during the login delay belongs to the
-        // SMP engine, which records it, however much of it arrived early.
-        for early in [0, 7, 8, 16] {
+        // A genuine ATTENTION (MS-TDS 4.10) cancels the delayed login, not an SMP request.
+        {
             let mut client = TcpStream::connect(delayed_addr).await.unwrap();
-            let coalesced = [&mars_prelogin[..], &login7, &bad_smid_frame[..early]].concat();
+            let attention = [0x06, 1, 0, 8, 0, 0, 1, 0];
+            let coalesced = [&mars_prelogin[..], &login7, &attention].concat();
             client.write_all(&coalesced).await.unwrap();
             read_tds_reply(&mut client).await; // PreLogin reply
-            read_tds_reply(&mut client).await; // Delayed Login7 reply
-            client.write_all(&bad_smid_frame[early..]).await.unwrap();
-            let mut extra = [0u8; 16];
-            let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut extra))
-                .await
-                .unwrap_or_else(|_| panic!("{early} early bytes: malformed SMP must close"))
-                .unwrap();
-            assert_eq!(n, 0, "{early} early bytes");
+            assert_eq!(
+                read_tds_reply(&mut client).await,
+                [0xFD, 0x20, 0, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0], // DONE_ATTN
+            );
+        }
+
+        // A bad SMID can alias the ATTENTION type, and the SID bytes its big-endian length.
+        let mut cases = Vec::new();
+        for (smid, length) in [(0x52, 0), (0x52, 8), (0x06, 0), (0x06, 9)] {
+            bad_smid_frame[0] = smid;
+            bad_smid_frame[3] = length;
+            for early in [0, 7, 8, 16] {
+                let mut client = TcpStream::connect(delayed_addr).await.unwrap();
+                let coalesced = [&mars_prelogin[..], &login7, &bad_smid_frame[..early]].concat();
+                client.write_all(&coalesced).await.unwrap();
+                read_tds_reply(&mut client).await; // PreLogin reply
+                assert_eq!(read_tds_reply(&mut client).await[0], 0xad); // LOGINACK
+                client.write_all(&bad_smid_frame[early..]).await.unwrap();
+                let mut extra = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut extra))
+                    .await
+                    .expect("malformed SMP must close")
+                    .unwrap();
+                assert_eq!(n, 0, "{smid:#04x}, length {length}, {early} early bytes");
+                cases.push((smid, length, early));
+            }
         }
 
         delayed_tx.send(()).unwrap();
@@ -4680,7 +4710,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             while !{
                 let locked = delayed_store.lock().await;
-                (0..5).all(|id| locked.is_transport_closed(id))
+                (0..2 + cases.len() as u64).all(|id| locked.is_transport_closed(id))
             } {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -4695,11 +4725,15 @@ mod tests {
                 .protocol_violations
                 .is_empty()
         );
-        for (id, early) in (1..5).zip([0, 7, 8, 16]) {
+        assert!(!delayed_store.all()[&1].authenticated);
+        let cancelled = delayed_store.smp_details(1).unwrap();
+        assert!(cancelled.mars_negotiated && cancelled.opened_sids.is_empty());
+        assert!(cancelled.protocol_violations.is_empty());
+        for (id, (smid, length, early)) in (2..).zip(cases) {
             assert_eq!(
                 delayed_store.smp_details(id).unwrap().protocol_violations,
-                &["Invalid SMP SMID: 0x52"],
-                "{early} early bytes"
+                [format!("Invalid SMP SMID: 0x{smid:02x}")],
+                "length {length}, {early} early bytes"
             );
         }
     }

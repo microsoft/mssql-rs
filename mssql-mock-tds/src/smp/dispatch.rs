@@ -350,8 +350,8 @@ pub(super) async fn process_session_tds_packets(
                 if requests_pending_elsewhere {
                     details.tm_requests_beside_pending.push(request_type);
                 }
-                // SQL Server 2025 refuses COMMIT/ROLLBACK (3981) and outer BEGIN (3988)
-                // while another request is pending; MS-TDS 2.2.5.3.2 omits this.
+                // Model ROLLBACK like COMMIT; only COMMIT (3981) and outer BEGIN (3988)
+                // were measured (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2).
                 let refusal = match request_type {
                     _ if !requests_pending_elsewhere => None,
                     TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some(TerminalError::new(

@@ -26,7 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` validates the Transaction Descriptor header's presence and 18-byte size without rejecting `OutstandingRequestCount > 1` (`Microsoft.Data.SqlClient` sends its open-result count, e.g., `2`), and refuses `TM_COMMIT`/`TM_ROLLBACK` (error `3981`) and outer `TM_BEGIN` (error `3988`) while another SMP session has a pending request or unsent output |
+| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. With pending work on another session it refuses `TM_COMMIT` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`); it models unmeasured `TM_ROLLBACK` like `TM_COMMIT`. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
@@ -76,6 +76,9 @@ in autocommit is tolerated (callers that expect particular values assert them di
 `mssql-mock-tds` refuses `TM_COMMIT`/`TM_ROLLBACK` with error `3981` and outer `TM_BEGIN` with
 error `3988` whenever another session still has a pending request or unsent output (including a held
 empty EOM configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`).
+The mock applies the `TM_COMMIT` rule to `TM_ROLLBACK` by analogy; no live `TM_ROLLBACK`
+measurement is recorded. For `3981` it sends `ERROR` and `DONE` without the transaction-end
+`ENVCHANGE` observed on SQL Server for `TM_COMMIT`.
 
 **Authoritative source.** `Microsoft.Data.SqlClient` 8.0.0 (`TdsParser.cs` `WriteMarsHeaderData`,
 which writes `IncrementAndObtainOpenResultCount`), observed against `mssql-mock-tds`; empirical
@@ -84,7 +87,7 @@ measurement on live SQL Server 2025 (`17.0.4025.3`).
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` (`check_request_body`);
 `mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked` (its "batch,
 OutstandingRequestCount 2" row),
-`commit_while_another_request_has_unsent_output_fails_with_3981`,
+`commit_or_rollback_while_another_request_has_unsent_output_fails_with_3981`,
 `begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`.
 
 ## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4

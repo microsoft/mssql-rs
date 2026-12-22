@@ -103,6 +103,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    is tested alone while the other options acting on the same output are never combined with it.
    *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
    [`variant-hunting`](../variant-hunting/SKILL.md).
+   Does a split-message test read only after the last fragment or send the next frame only after
+   the reply? Check silence before the final fragment, then coalesce it with the next frame.
+   Falsify with an early reply and by dropping buffered bytes on that transport independently.
    Authentication fixtures with multiple principal aliases on one account can hide a wrong target.
    Ask whether removing the intended port or realm would still authenticate through an alias.
    Require a fixture with only the intended principal, a wrong-target rejection, and exact

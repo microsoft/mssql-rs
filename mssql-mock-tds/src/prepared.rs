@@ -990,8 +990,8 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
                              (MS-TDS 2.2.5.5.5.2)"
                         )));
                     }
-                    // MS-TDS 2.2.5.5.5.2: only bits 0..2 are defined; 0x00 and
-                    // (fOrderAsc | fOrderDesc) are invalid flag combinations.
+                    // MS-TDS 2.2.5.5.5.2 calls Reserved1 5BIT, not FRESERVEDBIT.
+                    // Requiring zero there is mock policy, not a documented server rejection.
                     if order_flags == 0 || order_flags & !0x07 != 0 || order_flags & 0x03 == 0x03 {
                         return Err(rpc_error(format!(
                             "Invalid TVP_ORDER_UNIQUE flags 0x{order_flags:02x} (MS-TDS 2.2.5.5.5.2)"
@@ -1456,9 +1456,8 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
             (RpcParamValue::Other, rest)
         }
         TVP => {
-            // MS-TDS 2.2.6.6 / 2.2.5.5.5.1: fByRefValue and fDefaultValue MUST be 0
-            // for TVP_TYPE_INFO; fEncrypted is rejected above and FRESERVEDBIT
-            // bits "MUST be ignored on receipt".
+            // MS-TDS 2.2.6.6 requires both flags clear for TVPs; 2.2.5.1
+            // requires ignoring FRESERVEDBIT on receipt.
             if status & (BY_REF_VALUE_FLAG | DEFAULT_VALUE_FLAG) != 0 {
                 return Err(rpc_error(format!(
                     "TVP parameter StatusFlags must not set fByRefValue or fDefaultValue, \
@@ -3232,6 +3231,13 @@ mod tests {
                 vec![0, 0xF6, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
+                "TVP_ORDER_UNIQUE ascending with nonzero Reserved1",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 1, 0, INTN, 4, 0, 0x10, 1, 0,
+                    1, 0, 0x09, 0, 0,
+                ],
+            ),
+            (
                 "TVP BITN column invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
@@ -3481,9 +3487,17 @@ mod tests {
                 vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
-                "TVPTYPE (0xF3) FRESERVEDBIT StatusFlags 0xF4 ignored on receipt (MS-TDS 2.2.6.6)",
+                "TVPTYPE (0xF3) FRESERVEDBIT StatusFlags 0xF4 ignored on receipt (MS-TDS 2.2.5.1)",
                 "0xf3",
                 vec![0, 0xF4, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP_ORDER_UNIQUE ascending with clear Reserved1",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 1, 0, INTN, 4, 0, 0x10, 1, 0,
+                    1, 0, 0x01, 0, 0,
+                ],
             ),
             (
                 "TVPTYPE (0xF3) DATETIMEOFFSETN column offset -840 minutes",

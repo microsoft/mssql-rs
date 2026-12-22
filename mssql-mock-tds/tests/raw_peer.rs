@@ -1575,20 +1575,38 @@ fn wrapped_tls_mars_client(addr: std::net::SocketAddr, split_login: bool) {
     // MS-TDS 2.2.6.4: a 94-byte TDS 7.4 LOGIN7 with no variable data.
     let mut body = [0; 94];
     body[..12].copy_from_slice(&[94, 0, 0, 0, 4, 0, 0, 0x74, 0, 0x10, 0, 0]);
+    let syn = frame(1, 0, 0, 4, &[]);
+    let data = frame(8, 0, 1, 4, &BATCH_A);
     if split_login {
         tls.write_all(&request_packet(0x10, 0x00, &body[..64]))
             .unwrap();
-        tls.write_all(&request_packet(0x10, 0x01, &body[64..]))
+        tls.get_ref()
+            .tcp
+            .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
+        let early = tls.read(&mut [0]);
+        assert!(
+            matches!(&early, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+            "expected no reply before LOGIN7 EOM, got {early:?}"
+        );
+        tls.get_ref().tcp.set_read_timeout(Some(WAIT)).unwrap();
+        // Stress the mock's handoff by putting both SMP frames in the final login read.
+        let mut last = request_packet(0x10, 0x01, &body[64..]);
+        last.extend_from_slice(&syn);
+        last.extend_from_slice(&data);
+        tls.write_all(&last).unwrap();
     } else {
         tls.write_all(&request_packet(0x10, 0x01, &body)).unwrap();
     }
     // MS-TDS 2.2.7.14: the reply carries one LOGINACK.
     let login_reply = read_tds_message(&mut tls);
+    assert_eq!(login_reply[0], 0xad);
     assert_eq!(login_reply.iter().filter(|&&b| b == 0xad).count(), 1);
 
-    tls.write_all(&frame(1, 0, 0, 4, &[])).unwrap();
-    tls.write_all(&frame(8, 0, 1, 4, &BATCH_A)).unwrap();
+    if !split_login {
+        tls.write_all(&syn).unwrap();
+        tls.write_all(&data).unwrap();
+    }
     let mut header = [0; 16];
     tls.read_exact(&mut header).unwrap();
     assert_eq!(
