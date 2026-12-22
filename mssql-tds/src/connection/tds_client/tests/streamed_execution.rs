@@ -1426,6 +1426,37 @@ mod value_binding {
         assert_eq!(values[0].param_name, "@P2");
     }
 
+    /// `NeedData` returns an ordinal name as given, and it is declared as
+    /// `@P2` on the wire.
+    #[tokio::test]
+    async fn streamed_ordinal_name_is_reported_unrendered() {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let streamed = RpcParameter::data_at_exec(
+            Some(ParameterName::ordinal(2).unwrap()),
+            StatusFlags::NONE,
+            StreamedSqlType::VarBinaryMax,
+        );
+        let status = client
+            .begin_sp_executesql(
+                "SELECT @P1, @P2".to_string(),
+                vec![int_param("@P1", Some(7), StatusFlags::NONE), streamed],
+                (),
+            )
+            .await
+            .unwrap();
+        let StreamedParamStatus::NeedData { param_name } = status else {
+            panic!("expected NeedData, got {status:?}");
+        };
+        assert!(matches!(param_name, ParameterName::Ordinal(n) if n.get() == 2));
+        assert_eq!(param_name, "@P2");
+        client.write_streamed_null().unwrap();
+        assert!(matches!(
+            client.end_streamed_param().await.unwrap(),
+            StreamedParamStatus::Complete(_)
+        ));
+        assert!(contains(&take_sent(&sent), &utf16le("@P2 varbinary(max)")));
+    }
+
     /// UTF-16LE `@params` declaration of `params`, in the given order.
     fn declaration(params: &[RpcParameter]) -> Vec<u8> {
         let mut declaration = String::new();
@@ -1954,7 +1985,7 @@ mod value_binding {
         let cek = [0x2a_u8; 32];
         insert_test_cek(&mut client, "@P2", cek.to_vec());
         // The ODBC driver records its output names as ordinals.
-        client.output_names_by_ordinal = vec![(3, ParameterName::positional(2))];
+        client.output_names_by_ordinal = vec![(3, ParameterName::ordinal(2).unwrap())];
         let cipher = AeadAes256CbcHmacSha256::new(&cek)
             .unwrap()
             .encrypt(&987_654_i64.to_le_bytes(), ColumnEncryptionType::Randomized)

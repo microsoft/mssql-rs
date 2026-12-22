@@ -17,6 +17,7 @@ use crate::error::Error;
 ///
 /// Names compare as text: `ParameterName::ordinal(1)?` equals `"@P1".into()`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum ParameterName {
     /// A caller-supplied name, including its leading `@`.
     Text(String),
@@ -43,7 +44,8 @@ impl ParameterName {
     ///
     /// [`Error::UsageError`] when `ordinal` is outside `1..=65535`. SQL Server
     /// accepts at most 2,100 parameters per request ("Maximum capacity
-    /// specifications for SQL Server"), so no request it would run needs one.
+    /// specifications for SQL Server"), so a request the server accepts never
+    /// needs one.
     pub fn ordinal(ordinal: usize) -> TdsResult<Self> {
         u16::try_from(ordinal)
             .ok()
@@ -113,6 +115,18 @@ impl PartialEq<str> for ParameterName {
 impl PartialEq<&str> for ParameterName {
     fn eq(&self, other: &&str) -> bool {
         *self.render() == **other
+    }
+}
+
+impl PartialEq<ParameterName> for str {
+    fn eq(&self, other: &ParameterName) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<ParameterName> for &str {
+    fn eq(&self, other: &ParameterName) -> bool {
+        other == *self
     }
 }
 
@@ -219,7 +233,9 @@ mod tests {
             assert_eq!(name, ParameterName::Text(text.to_string()));
             assert_ne!(name, ParameterName::Text(text.to_lowercase()));
             assert_eq!(name, text);
+            assert_eq!(text, name);
             assert_ne!(name, text.to_lowercase().as_str());
+            assert_ne!(text.to_lowercase().as_str(), name);
             assert_eq!(name.into_string(), text);
         }
         assert_ne!(

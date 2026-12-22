@@ -126,6 +126,39 @@ async fn prepared_handles_do_not_survive_transparent_recovery() {
 }
 
 #[tokio::test]
+async fn multi_digit_ordinal_parameters_bind_in_order() {
+    let cfg = common::live_config_or_exit();
+    let mut client = Client::connect(&cfg).await.expect("connect");
+    let values: Vec<i32> = (1..=11).map(|n| n * 10).collect();
+    let params: Vec<&dyn mssql_rs::ToSql> =
+        values.iter().map(|v| v as &dyn mssql_rs::ToSql).collect();
+    let sql = "SELECT @P1 + @P2 + @P3 + @P4 + @P5 + @P6 + @P7 + @P8 + @P9 + @P10 * 1000 + @P11 * 100000 AS s";
+    let expected = (10 + 20 + 30 + 40 + 50 + 60 + 70 + 80 + 90) + 100 * 1000 + 110 * 100000;
+
+    let rows = client
+        .query(sql, &params)
+        .await
+        .expect("query")
+        .into_first_result();
+    assert_eq!(
+        rows.first().expect("one row").get::<i32, _>("s"),
+        Some(expected)
+    );
+
+    let stmt = client.prepare(sql, &params).await.expect("prepare");
+    let rows = stmt
+        .query(&mut client, &params)
+        .await
+        .expect("query_prepared")
+        .into_first_result();
+    assert_eq!(
+        rows.first().expect("one row").get::<i32, _>("s"),
+        Some(expected)
+    );
+    stmt.close(&mut client).await.expect("sp_unprepare");
+}
+
+#[tokio::test]
 async fn prepare_select_arithmetic_runs_many_times_with_single_plan() {
     let cfg = common::live_config_or_exit();
     let mut client = Client::connect(&cfg).await.expect("connect");

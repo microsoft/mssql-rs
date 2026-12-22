@@ -1942,7 +1942,8 @@ pub(super) fn parameter_name(index: usize) -> ParameterName {
     let ordinal = index.saturating_add(1);
     let name = ParameterName::ordinal(ordinal);
     // Parameter numbers are `SQLUSMALLINT` (`SQLBindParameter`), so a bound
-    // index always names a valid ordinal.
+    // index always names a valid ordinal. The text fallback keeps a release
+    // build correct, rather than panicking across FFI, if that ever drifts.
     debug_assert!(name.is_ok(), "parameter index {index} exceeds SQLUSMALLINT");
     name.unwrap_or_else(|_| ParameterName::Text(format!("@P{ordinal}")))
 }
