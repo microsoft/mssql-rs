@@ -253,15 +253,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
-- A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE,
-  retire the connection on every read, decode or unexpected-token failure, and, when it already
-  collected server ERRORs, return them as the primary error while the drain failure alone decides
-  the retirement remedy (as the drain after a statement error does). *Audit question:* what does
-  the caller see, and is the connection reusable, when the stream ends or desyncs *after* a
-  non-final DONE, with and without ERRORs before it? *Required test shape:* drive the public
-  request entry over `DONE_MORE` → end of stream (transport loss: dead, recovery still armed) and
-  ERROR → `DONE_MORE` → unexpected token (`SqlServerError` with the diagnostics, dead, recovery
-  disarmed); falsify by removing the retire call and by letting the drain error win.
+- A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE and
+  route every read, decode or unexpected-token failure through `retire_after_failed_drain` (which
+  exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead`. Precedence of
+  server ERRORs collected before that failure depends on where retirement is decided: a consumer
+  that retires *before* returning (the Abort-mode drain after a statement error in
+  `advance_to_result_boundary`, `consume_transaction_response`) returns the ERRORs as the primary
+  error; one whose caller decides retirement from the returned error type (`close_query`, the
+  `Continue` walk via `abandon_failed_statement`) must return the drain failure and log the
+  discarded ERRORs. *Audit question:* what does the caller see, and is the connection reusable,
+  when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
+  *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
+  (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
+  recovery disarmed, and the error variant the site's precedence requires); falsify by removing
+  the retire call and by flipping the precedence.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.
