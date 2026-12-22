@@ -29,6 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. With pending work on another session it refuses `TM_COMMIT` (`3981`, without transaction-end `ENVCHANGE`) and outer `TM_BEGIN` (`3988`); it models unmeasured `TM_ROLLBACK` like `TM_COMMIT`. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+| `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue` |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -134,6 +135,49 @@ uses a length-prefixed type and can carry `NULL`.
 
 **Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
 `string_column_metadata_carries_the_sql_latin1_collation`.
+
+## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.6.6` assigns `sp_prepare` ProcID 11.
+The [procedure contract](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-prepare-transact-sql)
+lists `0x0001` (`RETURN_METADATA`) for the optional fourth argument, but does not say what
+omitting it returns or whether an explicit `DEFAULT` is equivalent.
+
+**What really happens.** On fresh connections, `SELECT 1 AS a, N'x' AS b` gave identical
+responses for omission and `int` 1: `COLMETADATA`, `DONEINPROC` (`MORE | COUNT`, zero rows,
+`CurCmd` 0xC1), `RETURNSTATUS` 0, `RETURNVALUE` and `DONEPROC` (0xE0). The output parameter
+echoed its request name (including empty), ordinal 0, flags 0, `INTN` width 4. Passing `int`
+0, 2 or 3, `NULL`, `nvarchar` N'1', or 1 as `tinyint`, `smallint` or `bigint` yielded error
+214 (state 3, class 16), `RETURNSTATUS` 214, a NULL `RETURNVALUE` and `DONEPROC` with
+`DONE_ERROR`. `fDefaultValue` did not change the outcome for encoded NULL, 0, 1 or 2:
+the usual `DEFAULT` with NULL payload failed, but an encoded `int` 1 succeeded.
+Passing the handle by value yielded only error 591 (state 52, class 16) and `DONEPROC`
+with `DONE_ERROR`, even with an invalid option.
+
+**Resolution (what we do).** After wire validation, the mock models those completions without
+executing the query. Only success allocates a handle. It uses the registered shape, not SQL
+analysis: the example above uses the mock's nullable `INTN` and `nvarchar(4000)` rather than
+the server's computed `INT4` and `nvarchar(1)`. Zero columns or multiple registered sets omit
+metadata. A second statement without its own registered result cannot be detected.
+
+The mock uses deterministic `RETURNSTATUS` 0 on success, not the observed 8182 for two
+`SELECT`s or `SET`/`DECLARE` followed by a `SELECT`, nor the last error (e.g. 214) repeated
+on a reused connection. It omits statement-specific `DONEINPROC` for zero-column registrations
+(`SET NOCOUNT ON`: 0x01/0xB9; `DECLARE @i int = 1`: 0x11/0xC1). It leaves missing required
+arguments or an unregistered statement as a lookup miss, not a SQL compiler or arity check
+(the server returned 201 for fewer than three arguments). The mock's ERROR server name is empty.
+
+**Authoritative source.** SQL Server 2025 LocalDB 17.0.4025.3 only. Raw TDS 7.4 ProcID 11
+captures with a NULL output `int` and NULL declaration, plus `System.Data.SqlClient`
+stored-procedure calls checking field and row counts, output values and diagnostics.
+
+**Pinned by.** `mssql-mock-tds/src/prepared.rs` +
+`sp_prepare_returns_columns_without_rows_for_omitted_or_one`,
+`sp_prepare_describes_both_registered_columns_without_rows`,
+`sp_prepare_echoes_output_name_on_success_and_null_handle_on_error`,
+`sp_prepare_rejects_by_value_before_lookup_or_handle_allocation`,
+`sp_prepare_skips_metadata_for_empty_or_multiple_result_sets`,
+`sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

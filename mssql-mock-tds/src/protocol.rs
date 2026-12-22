@@ -4,8 +4,8 @@
 //! TDS Protocol implementation for the mock server
 
 use crate::query_response::{
-    QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+    ColumnDefinition, QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY,
+    TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
@@ -1389,6 +1389,10 @@ pub fn build_info_token(info: &crate::query_response::InfoMessage) -> BytesMut {
 }
 
 fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
+    build_error_token_with_state(number, 1, severity, message)
+}
+
+fn build_error_token_with_state(number: u32, state: u8, severity: u8, message: &str) -> BytesMut {
     let mut buf = BytesMut::new();
 
     buf.put_u8(TokenType::Error as u8);
@@ -1396,7 +1400,7 @@ fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     buf.put_u16_le(0); // placeholder for token length
 
     buf.put_u32_le(number);
-    buf.put_u8(1); // state
+    buf.put_u8(state);
     buf.put_u8(severity);
 
     put_us_varchar(&mut buf, message, "ERROR message");
@@ -1612,41 +1616,53 @@ pub fn build_procedure_results(
         TokenType::DoneInProc,
         true,
     );
-    append_procedure_end(&mut result, handle, ended_with_error);
-    frame_message(PacketType::TabularResult, result)
+    result.extend_from_slice(&build_return_status_token(0));
+    if let Some(handle) = handle {
+        append_handle(&mut result, None, Some(handle));
+    }
+    finish_procedure(result, ended_with_error)
 }
 
 /// The answer to a procedure that returns no rows, such as `sp_unprepare`.
 pub fn build_procedure_done_response() -> BytesMut {
-    build_procedure_prepare_response(None)
+    finish_procedure(build_return_status_token(0), false)
 }
 
-/// The default `sp_prepare` response (MS-TDS 2.2.6.6, 2.2.7.18–2.2.7.19):
-/// `RETURNSTATUS 0`, `@handle` `RETURNVALUE` when `handle` is given, and
-/// `DONEPROC` with no result rows.
-pub fn build_procedure_prepare_response(handle: Option<i32>) -> BytesMut {
-    let mut result = BytesMut::new();
-    append_procedure_end(&mut result, handle, false);
-    frame_message(PacketType::TabularResult, result)
-}
-
-/// `MS-TDS 2.2.6.6`: ERROR followed by DONEPROC (`DONE_ERROR`, `CurCmd` `0xE0`)
-/// for an RPC suppressed by `NoExecFlag` (`0xFE`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn build_procedure_error_done_response(
-    number: u32,
-    severity: u8,
-    message: &str,
+/// Describes columns without executing the statement or emitting rows.
+/// See `docs/protocols/spec-ambiguities.md` (MS-TDS 2.2.6.6).
+pub(crate) fn build_procedure_prepare_response(
+    columns: &[ColumnDefinition],
+    name: &[u8],
+    handle: i32,
 ) -> BytesMut {
     let mut result = BytesMut::new();
-    result.extend_from_slice(&build_error_token(number, severity, message));
-    result.extend_from_slice(&build_done_family_token(
-        TokenType::DoneProc,
-        DONE_ERROR,
-        0x00E0,
-        0,
-    ));
-    frame_message(PacketType::TabularResult, result)
+    if !columns.is_empty() {
+        append_column_metadata(&mut result, columns);
+        result.extend_from_slice(&build_done_family_token(
+            TokenType::DoneInProc,
+            DONE_MORE | 0x0010, // DONE_COUNT: zero rows (MS-TDS 2.2.7.7).
+            0x00C1,
+            0,
+        ));
+    }
+    result.extend_from_slice(&build_return_status_token(0));
+    append_handle(&mut result, Some(name), Some(handle));
+    finish_procedure(result, false)
+}
+
+/// Error 214 returns a NULL handle (MS-TDS 2.2.6.6 in `docs/protocols/spec-ambiguities.md`).
+pub(crate) fn build_procedure_error_done_response(
+    number: u16,
+    state: u8,
+    message: &str,
+    null_handle: Option<&[u8]>,
+) -> BytesMut {
+    let mut result = build_error_token_with_state(number.into(), state, 16, message);
+    if let Some(name) = null_handle {
+        result.extend_from_slice(&build_return_status_token(number.into()));
+        append_handle(&mut result, Some(name), None);
+    }
+    finish_procedure(result, true)
 }
 
 /// The answer to a request the mock has nothing registered for: a lone DONE.
@@ -1654,14 +1670,8 @@ pub fn build_done_response() -> BytesMut {
     frame_message(PacketType::TabularResult, build_done_token(0))
 }
 
-/// RETURNSTATUS 0, the `@handle` output parameter when there is one, and
-/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9. Sets
-/// `DONE_ERROR` (`MS-TDS 2.2.7.8`) when `has_error` is true.
-fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>, has_error: bool) {
-    result.extend_from_slice(&build_return_status_token(0));
-    if let Some(handle) = handle {
-        result.extend_from_slice(&build_int_return_value_token(0, "@handle", handle));
-    }
+/// DONEPROC under `CurCmd` 0xE0 (MS-TDS 2.2.7.8 and 4.9).
+fn finish_procedure(mut result: BytesMut, has_error: bool) -> BytesMut {
     let status = if has_error { DONE_ERROR } else { 0x0000 };
     result.extend_from_slice(&build_done_family_token(
         TokenType::DoneProc,
@@ -1669,6 +1679,7 @@ fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>, has_error: b
         0x00E0,
         0,
     ));
+    frame_message(PacketType::TabularResult, result)
 }
 
 /// Appends `response`'s result set, preceded by its leading error, and each of
@@ -1730,61 +1741,42 @@ fn build_return_status_token(status: i32) -> BytesMut {
 /// INTN's TYPE_INFO type (MS-TDS 2.2.5.4.3), the nullable INT of every handle.
 pub(crate) const INTN: u8 = 0x26;
 
-/// RETURNVALUE (MS-TDS 2.2.7.19) carrying the nullable INT output parameter
-/// `name` at `ordinal`.
-fn build_int_return_value_token(ordinal: u16, name: &str, value: i32) -> BytesMut {
-    let mut token = BytesMut::new();
+/// MS-TDS 2.2.7.19: sp_prepare echoes the request's B_VARCHAR, even when
+/// unnamed (docs/protocols/spec-ambiguities.md); sp_prepexec uses a fixed name.
+fn append_handle(token: &mut BytesMut, name: Option<&[u8]>, value: Option<i32>) {
     token.put_u8(TokenType::ReturnValue as u8);
-    token.put_u16_le(ordinal);
-    put_b_varchar(&mut token, name, "RETURNVALUE parameter name");
+    token.put_u16_le(0);
+    let flags = if let Some(name) = name {
+        token.put_slice(name);
+        0
+    } else {
+        put_b_varchar(token, "@handle", "RETURNVALUE parameter name");
+        1
+    };
     token.put_u8(0x01); // Status: an output parameter.
     token.put_u32_le(0); // UserType
-    token.put_u16_le(0x0001); // Flags: fNullable
+    token.put_u16_le(flags);
     token.put_u8(INTN);
     token.put_u8(4); // TYPE_INFO: maximum length
-    token.put_u8(4); // Value length
-    token.put_i32_le(value);
-    token
+    if let Some(value) = value {
+        token.put_u8(4);
+        token.put_i32_le(value);
+    } else {
+        token.put_u8(0);
+    }
 }
 
-/// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
-/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
-/// procedure) closing the set.
-fn append_result_set(
-    result: &mut BytesMut,
-    response: &crate::query_response::QueryResponse,
-    data_classification: &[u8],
-    trailing_info: &[crate::query_response::InfoMessage],
-    more: bool,
-    done: TokenType,
-) {
-    if let Some(terminal_error) = &response.terminal_error {
-        for info in &response.info_tokens {
-            result.extend_from_slice(&build_info_token(info));
-        }
-        result.extend_from_slice(&build_error_token(
-            terminal_error.number,
-            terminal_error.severity,
-            &terminal_error.message,
-        ));
-        for info in trailing_info {
-            result.extend_from_slice(&build_info_token(info));
-        }
-        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
-        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
-        return;
-    }
-
+fn append_column_metadata(result: &mut BytesMut, columns: &[ColumnDefinition]) {
     result.put_u8(TokenType::ColMetadata as u8);
     // MS-TDS 2.2.7.4 reserves 0xFFFF for NoMetaData.
-    let col_count = u16::try_from(response.columns.len())
+    let col_count = u16::try_from(columns.len())
         .ok()
         .filter(|&n| n != u16::MAX)
         .expect("ColMetadata column count must be below 0xFFFF");
     result.put_u16_le(col_count); // Column count
 
     // Serialize each column
-    for col in &response.columns {
+    for col in columns {
         result.put_u32_le(0); // UserType
         // MS-TDS 2.2.5.4.2-2.2.5.4.3 and 2.2.7.4: SQL Server sends INTN (0x26) only
         // for nullable columns, and Microsoft.Data.SqlClient 8.0.0 (TdsParser.cs:
@@ -1825,7 +1817,37 @@ fn append_result_set(
         // MS-TDS 2.2.5.1 and 2.2.7.4: B_VARCHAR length counts 16-bit units.
         put_b_varchar(result, &col.name, "ColMetadata column name");
     }
+}
 
+/// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
+/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
+/// procedure) closing the set.
+fn append_result_set(
+    result: &mut BytesMut,
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    trailing_info: &[crate::query_response::InfoMessage],
+    more: bool,
+    done: TokenType,
+) {
+    if let Some(terminal_error) = &response.terminal_error {
+        for info in &response.info_tokens {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        result.extend_from_slice(&build_error_token(
+            terminal_error.number,
+            terminal_error.severity,
+            &terminal_error.message,
+        ));
+        for info in trailing_info {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
+        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
+        return;
+    }
+
+    append_column_metadata(result, &response.columns);
     // DATACLASSIFICATION follows COLMETADATA when the query reads classified columns.
     result.extend_from_slice(data_classification);
 
@@ -2522,6 +2544,64 @@ pub(crate) mod test_oracle {
         b'S', 0, b'E', 0, b'L', 0, b'E', 0, b'C', 0, b'T', 0, b' ', 0, b'1', 0, // SELECT 1
         0, 0, 0x26, 4, 4, 1, 0, 0, 0, // @options
     ];
+
+    pub(crate) fn prepare_requests() -> [Vec<u8>; 3] {
+        let mut invalid = PREPARE_WITH_METADATA.to_vec();
+        let n = invalid.len();
+        invalid[n - 4] = 0;
+        [
+            invalid,
+            PREPARE_WITH_METADATA[..n - 9].to_vec(),
+            PREPARE_WITH_METADATA.to_vec(),
+        ]
+    }
+
+    /// SQL Server 2025 LocalDB: see MS-TDS 2.2.6.6 in docs/protocols/spec-ambiguities.md.
+    pub(crate) fn assert_prepare_columns(tokens: &[u8], column: &str, name: &str, handle: i32) {
+        // One nullable INT column in the mock's representation (MS-TDS 2.2.7.4).
+        let mut expected = vec![0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0x26, 4];
+        expected.push(column.encode_utf16().count().try_into().unwrap());
+        expected.extend(column.encode_utf16().flat_map(u16::to_le_bytes));
+        expected.extend_from_slice(&[0xff, 0x11, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x79, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0xac, 0, 0, name.encode_utf16().count().try_into().unwrap()]);
+        expected.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4]);
+        expected.extend_from_slice(&handle.to_le_bytes());
+        expected.extend_from_slice(&[0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tokens, expected);
+    }
+
+    pub(crate) fn assert_prepare_option_error(tokens: &[u8], name: &str) {
+        assert_eq!(tokens[0], 0xaa);
+        assert_eq!(&tokens[3..9], &[214, 0, 0, 0, 3, 16]);
+        let size = usize::from(u16::from_le_bytes([tokens[9], tokens[10]])) * 2;
+        let message = "Procedure expects parameter '@options' of type 'int'.";
+        assert_eq!(
+            &tokens[11..11 + size],
+            message
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        let end = 3 + usize::from(u16::from_le_bytes([tokens[1], tokens[2]]));
+        assert_eq!(&tokens[11 + size..end], &[0, 0, 1, 0, 0, 0]);
+        let mut tail = vec![
+            0x79,
+            214,
+            0,
+            0,
+            0,
+            0xac,
+            0,
+            0,
+            name.encode_utf16().count().try_into().unwrap(),
+        ];
+        tail.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        tail.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0x26, 4, 0]); // explicit NULL
+        tail.extend_from_slice(&[0xfe, 2, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&tokens[end..], tail);
+    }
 
     /// The payload of `wire`, one message framed as MS-TDS 2.2.3.1 requires:
     /// every packet within the [`MAX_PACKET_SIZE`] the mock grants, packet IDs
@@ -4260,7 +4340,12 @@ mod tests {
 
         // RETURNVALUE parameter name B_VARCHAR overflow.
         assert!(
-            std::panic::catch_unwind(|| build_int_return_value_token(0, &bmp_256, 1)).is_err(),
+            std::panic::catch_unwind(|| put_b_varchar(
+                &mut BytesMut::new(),
+                &bmp_256,
+                "RETURNVALUE parameter name"
+            ))
+            .is_err(),
             "RETURNVALUE 256-unit name must be rejected"
         );
 

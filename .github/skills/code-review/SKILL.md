@@ -615,8 +615,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   flag? Check both values of the defined flag with padding set on every sibling request.
   Could the mock emit the right error number with the wrong class? Check both against measured
   refusals, including after any leading informational token.
-  Can a parsed option disappear before dispatch? Compare default and explicit requests for
-  metadata, rows and output handles, including a sibling that uses the same slot for user data.
+  Does an optional argument imply opt-in behavior? Require server evidence for omission,
+  `DEFAULT`, `NULL`, zero and explicit values. Check metadata, rows, diagnostics and handles
+  separately, including output flags and names and a sibling using the same slot for user data.
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.

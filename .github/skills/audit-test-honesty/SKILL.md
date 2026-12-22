@@ -40,8 +40,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    result rows) instead of checking SQL Server's wire contract. *Audit question:* does the expected
    token sequence match what SQL Server actually sends for this operation? *Fix:* assert against
    hand-computed literals, spec bytes, or an independent external oracle. A procedure can return
-   metadata without rows: vary optional arguments and check column descriptions separately from
-   rows and output handles. Ignoring a requested description must fail the test.
+   metadata without rows. Measure omission independently of explicit defaults. Dropping column
+   descriptions while preserving handles, replacing a NULL output with no token or substituting
+   success for an error must fail the test.
 2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
    *Fix:* pair with a fixed-bytes test pinning exact wire bytes
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).

@@ -99,8 +99,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        malformed inputs return a distinct parse error without mutating state rather than a
        lookup-miss response. Cross ignored padding bits with each meaningful flag and its
        dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
-       Does an optional argument change the response? Cross omitted, defaulted, disabled and
-       enabled values with sibling procedures that use the same slot for ordinary data.
+       Is omission equivalent to an explicit default? Cross omission, `DEFAULT`, `NULL`, zero,
+       documented values and alternate wire types with single and multiple result sets and
+       siblings using the same slot for user data. Vary default flags independently of payloads,
+       and named versus unnamed output parameters by direction. Verify against the server.
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).

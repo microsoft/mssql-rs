@@ -4379,6 +4379,41 @@ async fn ignored_reset_request_does_not_count_reset_or_clear_prepared_plans() {
     }
 }
 
+#[tokio::test]
+async fn smp_prepare_option_error_leaves_session_ready_for_metadata() {
+    use crate::protocol::test_oracle::{
+        assert_prepare_columns, assert_prepare_option_error, prepare_requests,
+    };
+    let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+    write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+    let mut wndw = 4;
+    for (seq, body) in (1..).zip(prepare_requests()) {
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, pkt.len(), seq, wndw),
+            &pkt,
+        )
+        .await;
+        let mut wire = Vec::new();
+        read_messages(&mut client_io, seq, &mut wndw, &mut wire, 1).await;
+        let tokens = message_payload(&wire);
+        if seq == 1 {
+            assert_prepare_option_error(&tokens, "");
+        } else {
+            assert_prepare_columns(&tokens, "", "", seq as i32 - 1);
+        }
+    }
+    drop(client_io);
+    let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server exits on EOF")
+        .unwrap();
+    result.unwrap();
+    assert!(details.protocol_violations.is_empty());
+    assert_eq!(details.rpc_calls.len(), 3);
+}
+
 /// Malformed RPC targets and parameters (with valid ALL_HEADERS) must close
 /// the SMP connection immediately with EOF and record a protocol violation
 /// rather than returning a lookup-miss `DONE` or recording an `rpc_calls` entry.
@@ -4585,7 +4620,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert!(details.rpc_calls.is_empty(), "{case}");
     }
 
-    // Spec-valid unimplemented system RPCs and options
+    // Spec-valid unimplemented system RPCs
     // close with UnsupportedByMock and zero client protocol violations.
     for (case, body) in [
         (
@@ -4596,7 +4631,6 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "sp_prepexecrpc (ProcID 14)",
             [&hdrs[..], &[0xff, 0xff, 14, 0, 0, 0]].concat(),
         ),
-        ("sp_prepare RETURN_METADATA", PREPARE_WITH_METADATA.to_vec()),
     ] {
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;

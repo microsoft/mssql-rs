@@ -25,12 +25,13 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   rather than silently falling back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on
   malformed packets. Never dispatch prepare-only or unimplemented system procedures (such as
   `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a row-returning execution path that emits
-  results SQL Server never sends: either model their real response contract (e.g., `sp_prepare`
-  allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC`
-  without rows) or classify unimplemented spec-valid calls as `UnsupportedByMock`. Can an optional
-  argument change the response without executing the statement? Check metadata, rows and handles
-  separately for omitted, defaulted, disabled and enabled options by both name and ID. Reject
-  unsupported options only after validating the full request and before allocating a handle.
+  results SQL Server never sends. Model the measured response or classify unimplemented spec-valid
+  calls as `UnsupportedByMock`. Does omitting an optional argument really match explicit `DEFAULT`,
+  `NULL` or zero? Probe each separately against SQL Server alongside the documented value and wrong
+  wire types. Vary the default flag independently of the encoded payload. For both name and ID,
+  pin metadata separately from rows, diagnostics, output direction, echoed names, NULL versus
+  missing output tokens and subsequent execution. Validate the full request before reporting a
+  procedure error; it must not allocate a handle or count as malformed framing.
   When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
   parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
@@ -246,10 +247,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   with value length `0` for NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3)
   rather than checking only `len <= max_len`, and parse through the entire parameter stream and any
   trailing batch/no-exec delimiter (`BatchFlag` `0xFF`, `NoExecFlag` `0xFE`) before executing or
-  mutating connection state. Honor or explicitly reject parameter `StatusFlags` (such as `fByRefValue` `0x01` gating
-  `RETURNVALUE` output, `fDefaultValue` `0x02` — including excluding default-valued parameter bytes
-  from any raw fallback lookup — and unnegotiated `fEncrypted` `0x08`) instead of acting on raw
-  wire payloads, validate unused Unicode parameters' byte lengths and 2-byte alignment without
+  mutating connection state. Honor or explicitly reject `StatusFlags` (`fByRefValue` `0x01`
+  gating `RETURNVALUE`, `fDefaultValue` `0x02`, unnegotiated `fEncrypted` `0x08`). Exclude
+  defaulted parameter bytes from raw fallback lookup. Document any procedure-specific use of
+  defaulted payloads in `docs/protocols/spec-ambiguities.md`. Validate unused Unicode parameter
+  byte lengths and 2-byte alignment without
   UTF-16 `String` decoding (SQL Server preserves unpaired UTF-16 surrogates in user data), and
   model in/out lifecycle side effects (such as releasing a piggybacked input handle before
   preparing its replacement) only after validation and `NoExecFlag` checks. Ask whether malformed

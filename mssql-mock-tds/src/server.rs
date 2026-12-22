@@ -4869,8 +4869,35 @@ mod tests {
         }
     }
 
-    /// Non-SMP `RpcRequest` dispatch distinguishes valid unsupported batches
-    /// and procedure options from malformed tails.
+    #[tokio::test]
+    async fn non_smp_prepare_option_error_leaves_connection_ready_for_metadata() {
+        use crate::protocol::test_oracle::{
+            assert_prepare_columns, assert_prepare_option_error, message_payload, prepare_requests,
+        };
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        for (body, handle) in prepare_requests().iter().zip([None, Some(1), Some(2)]) {
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(PacketType::RpcRequest, 0x01, body));
+            let response = processor
+                .process_packet(&mut tokio::io::empty())
+                .await
+                .unwrap()
+                .unwrap();
+            let tokens = message_payload(&response);
+            if let Some(id) = handle {
+                assert_prepare_columns(&tokens, "", "", id);
+            } else {
+                assert_prepare_option_error(&tokens, "");
+            }
+            assert!(!processor.close_requested());
+        }
+    }
+
+    /// Non-SMP `RpcRequest` dispatch distinguishes unsupported batches from malformed tails.
     #[tokio::test]
     async fn non_smp_rpc_separates_valid_multi_rpc_unsupported_from_malformed_tail() {
         use crate::protocol::test_oracle::PREPARE_WITH_METADATA;
@@ -4894,7 +4921,6 @@ mod tests {
         .concat();
 
         for (case, body, expect_unsupported) in [
-            ("sp_prepare RETURN_METADATA", PREPARE_WITH_METADATA, true),
             (
                 "truncated @options",
                 &PREPARE_WITH_METADATA[..PREPARE_WITH_METADATA.len() - 1],

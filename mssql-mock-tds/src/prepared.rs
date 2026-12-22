@@ -182,27 +182,21 @@ enum RpcParamValue {
 
 struct ParsedParam<'a> {
     value: RpcParamValue,
-    is_by_ref: bool,
+    output_name: Option<&'a [u8]>,
     is_default: bool,
     unsupported: Option<String>,
     raw: &'a [u8],
     rest: &'a [u8],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RpcTerminator {
-    End,
-    BatchFlag,
-    NoExecFlag,
-}
-
 struct ParsedRpcParams<'a> {
+    count: usize,
     first_int: Option<i32>,
-    fourth_int: Option<i32>,
-    first_by_ref: bool,
+    first_output_name: Option<&'a [u8]>,
     statement: Option<String>,
     non_default_params: Vec<&'a [u8]>,
-    terminator: RpcTerminator,
+    invalid_prepare_option: bool,
+    no_exec: bool,
 }
 
 fn rpc_error(msg: impl Into<String>) -> ProtocolError {
@@ -1409,10 +1403,8 @@ fn read_typed_value(
 /// Only decodes UTF-16LE into a `String` when `decode_text` is true (lookup
 /// inputs); unused Unicode parameters still have their length and 2-byte
 /// code-unit alignment checked so unpaired UTF-16 code units preserved by SQL
-/// Server are not falsely rejected. When `StatusFlags.fDefaultValue` (`0x02`)
-/// is set, the wire parameter is still validated and skipped, but its encoded
-/// payload is discarded (`RpcParamValue::Other`) so dispatch honors the default
-/// rather than acting on the payload. Spec-valid unimplemented parameter types
+/// Server are not falsely rejected. Defaulted parameters are validated but
+/// excluded from statement and handle lookup. Spec-valid unimplemented parameter types
 /// (`UDT`, `TVP`, `SSVARIANT`, `VECTOR`) have their full metadata and value
 /// framing validated first and carry `unsupported = Some(...)` so callers can
 /// validate the rest of the RPC/batch before returning `UnsupportedByMock`.
@@ -1478,12 +1470,8 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         }
     };
     Ok(ParsedParam {
-        value: if is_default {
-            RpcParamValue::Other
-        } else {
-            value
-        },
-        is_by_ref,
+        value,
+        output_name: is_by_ref.then_some(&params[..params.len() - after_name.len()]),
         is_default,
         unsupported,
         raw: &params[..params.len() - next.len()],
@@ -1536,76 +1524,54 @@ fn parse_rpc_parameters<'a>(
     statement_index: Option<usize>,
 ) -> Result<ParsedRpcParams<'a>, ProtocolError> {
     let mut first_int = None;
-    let mut fourth_int = None;
-    let mut first_by_ref = false;
+    let mut invalid_prepare_option = false;
+    let mut first_output_name = None;
     let mut statement = None;
     let mut non_default_params = Vec::new();
     let mut first_unsupported: Option<String> = None;
-    let mut terminator = RpcTerminator::End;
     let mut index = 0usize;
 
-    while !rest.is_empty() {
-        match rest[0] {
-            RPC_BATCH_FLAG => {
-                if rest.len() == 1 {
-                    // MS-TDS 2.2.6.6: trailing BatchFlag after the last
-                    // RPCReqBatch MUST be ignored.
-                    terminator = RpcTerminator::BatchFlag;
-                    break;
-                }
-                validate_trailing_rpc_batch(&rest[1..])?;
-                return Err(ProtocolError::UnsupportedByMock(
-                    first_unsupported.unwrap_or_else(|| {
-                        "Multi-RPC batches after BatchFlag are not supported by the mock".into()
-                    }),
-                ));
-            }
-            RPC_NO_EXEC_FLAG => {
-                if rest.len() == 1 {
-                    terminator = RpcTerminator::NoExecFlag;
-                    break;
-                }
-                validate_trailing_rpc_batch(&rest[1..])?;
-                return Err(ProtocolError::UnsupportedByMock(
-                    first_unsupported.unwrap_or_else(|| {
-                        "Multi-RPC batches after NoExecFlag are not supported by the mock".into()
-                    }),
-                ));
-            }
-            _ => {
-                let param = read_rpc_param(rest, statement_index == Some(index))?;
-                if first_unsupported.is_none() {
-                    first_unsupported = param.unsupported;
-                }
-                if !param.is_default {
-                    non_default_params.push(param.raw);
-                }
-                if index == 0 {
-                    first_by_ref = param.is_by_ref;
-                }
-                match (index, param.value) {
-                    (0, RpcParamValue::Int32(handle)) => first_int = Some(handle),
-                    (3, RpcParamValue::Int32(value)) => fourth_int = Some(value),
-                    (_, RpcParamValue::Text(stmt)) => statement = Some(stmt),
-                    _ => {}
-                }
-                rest = param.rest;
-                index += 1;
-            }
+    while !matches!(rest, [] | [RPC_BATCH_FLAG | RPC_NO_EXEC_FLAG, ..]) {
+        let param = read_rpc_param(rest, statement_index == Some(index))?;
+        first_unsupported = first_unsupported.or(param.unsupported);
+        if !param.is_default {
+            non_default_params.push(param.raw);
         }
+        if index == 0 {
+            first_output_name = param.output_name;
+        }
+        match (index, param.value) {
+            (0, RpcParamValue::Int32(handle)) if !param.is_default => first_int = Some(handle),
+            // sp_prepare checks the encoded INT even with fDefaultValue (MS-TDS 2.2.6.6,
+            // docs/protocols/spec-ambiguities.md).
+            (3, value) => invalid_prepare_option = !matches!(value, RpcParamValue::Int32(1)),
+            (_, RpcParamValue::Text(stmt)) => statement = Some(stmt),
+            _ => {}
+        }
+        rest = param.rest;
+        index += 1;
     }
-
+    // MS-TDS 2.2.6.6: ignore a final BatchFlag; only a final NoExecFlag suppresses execution.
+    let no_exec = rest.first() == Some(&RPC_NO_EXEC_FLAG);
+    if rest.len() > 1 {
+        validate_trailing_rpc_batch(&rest[1..])?;
+        first_unsupported.get_or_insert_with(|| {
+            let flag = if no_exec { "NoExecFlag" } else { "BatchFlag" };
+            format!("Multi-RPC batches after {flag} are not supported by the mock")
+        });
+    }
     if let Some(msg) = first_unsupported {
         return Err(ProtocolError::UnsupportedByMock(msg));
     }
 
     Ok(ParsedRpcParams {
+        count: index,
         first_int,
-        fourth_int,
-        first_by_ref,
+        invalid_prepare_option,
+        first_output_name,
         statement,
         non_default_params,
-        terminator,
+        no_exec,
     })
 }
 
@@ -1675,12 +1641,11 @@ impl PreparedPlans {
     /// Implemented MS-TDS 2.2.6.6 system procedures (`sp_executesql`,
     /// `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_unprepare`) work
     /// identically whether encoded by `ProcID` or by `ProcName` (optionally
-    /// `sys.`/`dbo.`-qualified and bracket-delimited). `sp_prepare` with
-    /// `@options = 1` (`RETURN_METADATA`) returns `UnsupportedByMock`.
-    /// Otherwise it parses `@stmt`, allocates a handle on match without
-    /// executing, and emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (when
-    /// `fByRefValue` is set) + `DONEPROC`, or procedure error tokens without a
-    /// handle when the registration carries a `terminal_error`. `sp_prepexec`
+    /// `sys.`/`dbo.`-qualified and bracket-delimited). `sp_prepare` describes
+    /// a single registered rowset without executing it when `@options` is
+    /// omitted or INT 1. It requires an output handle (error 591); invalid
+    /// options return error 214 and a NULL handle. A registered `terminal_error`
+    /// fails preparation without allocating a handle. `sp_prepexec`
     /// allocates a handle and returns rows alongside `@handle`; `sp_execute`
     /// runs a handle's query and `sp_unprepare` frees it; `sp_executesql`
     /// matches `@stmt` exactly and runs it. Server-cursor procedures
@@ -1704,23 +1669,30 @@ impl PreparedPlans {
             proc_id,
             first_int: parsed.first_int,
         });
-        if parsed.terminator == RpcTerminator::NoExecFlag {
+        // MS-TDS 2.2.6.6: only sp_prepare has @options here (docs/protocols/spec-ambiguities.md).
+        let error = match (proc_id, parsed.first_output_name) {
+            _ if parsed.no_exec => Some((2812, 1, "RPC execution suppressed by NoExecFlag.", None)),
+            (Some(SP_PREPARE), None) if parsed.count >= 3 => Some((
+                591,
+                52,
+                "sp_prepare: The formal parameter \"@handle\" was defined as OUTPUT, \
+                 but the actual parameter was not declared as OUTPUT.",
+                None,
+            )),
+            (Some(SP_PREPARE), Some(name)) if parsed.invalid_prepare_option => Some((
+                214,
+                3,
+                "Procedure expects parameter '@options' of type 'int'.",
+                Some(name),
+            )),
+            _ => None,
+        };
+        if let Some((number, state, message, null_handle)) = error {
             return Ok(RpcAnswer {
                 call,
                 delay: None,
-                response: build_procedure_error_done_response(
-                    2812,
-                    16,
-                    "RPC execution suppressed by NoExecFlag.",
-                ),
+                response: build_procedure_error_done_response(number, state, message, null_handle),
             });
-        }
-        // Microsoft Learn, sp_prepare (Transact-SQL), "options": 0x0001 requests
-        // column descriptions. The same slot in sp_prepexec holds a user value.
-        if proc_id == Some(SP_PREPARE) && parsed.fourth_int == Some(1) {
-            return Err(ProtocolError::UnsupportedByMock(
-                "sp_prepare RETURN_METADATA is not supported by the mock".into(),
-            ));
         }
         if let Some(id @ (SP_CURSOR..=SP_CURSORCLOSE | SP_PREPEXECRPC)) = proc_id {
             return Err(ProtocolError::UnsupportedByMock(format!(
@@ -1786,35 +1758,33 @@ impl PreparedPlans {
         let data_classification = registry.data_classification(&query);
         let following = registry.following_result_sets(&query);
         let trailing_info = registry.trailing_info(&query);
-        // Default sp_prepare returns a handle without rows (MS-TDS 2.2.7.19).
-        if proc_id == Some(SP_PREPARE) {
-            let response = if registered.terminal_error.is_none() {
-                self.last_handle += 1;
-                self.queries.insert(self.last_handle, query);
-                build_procedure_prepare_response(parsed.first_by_ref.then_some(self.last_handle))
-            } else {
-                build_procedure_results(registered, data_classification, &[], trailing_info, None)
-            };
-            return Ok(RpcAnswer {
-                call,
-                delay: registered.delay,
-                response,
-            });
-        }
-        let return_handle = if proc_id == Some(SP_PREPEXEC) && registered.terminal_error.is_none() {
+        let preparing = matches!(proc_id, Some(SP_PREPARE | SP_PREPEXEC))
+            && registered.terminal_error.is_none();
+        let return_handle = if preparing {
             self.last_handle += 1;
             self.queries.insert(self.last_handle, query);
-            parsed.first_by_ref.then_some(self.last_handle)
+            parsed.first_output_name.map(|_| self.last_handle)
         } else {
             None
         };
-        let response = build_procedure_results(
-            registered,
-            data_classification,
-            following,
-            trailing_info,
-            return_handle,
-        );
+        let response = if proc_id == Some(SP_PREPARE)
+            && let (Some(name), Some(handle)) = (parsed.first_output_name, return_handle)
+        {
+            let columns = if following.is_empty() {
+                &registered.columns[..]
+            } else {
+                &[]
+            };
+            build_procedure_prepare_response(columns, name, handle)
+        } else {
+            build_procedure_results(
+                registered,
+                data_classification,
+                following,
+                trailing_info,
+                return_handle,
+            )
+        };
         Ok(RpcAnswer {
             call,
             delay: registered.delay,
@@ -1913,6 +1883,7 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::test_oracle::{assert_prepare_columns, assert_prepare_option_error};
     use crate::protocol::{PACKET_HEADER_SIZE, ProtocolError};
     use crate::query_response::{
         ColumnDefinition, ColumnValue, QueryResponse, ResultSetResponse, Row, SqlDataType,
@@ -2451,34 +2422,203 @@ mod tests {
     }
 
     #[test]
-    fn sp_prepare_return_metadata_is_unsupported_after_validation_without_allocating_a_handle() {
+    fn sp_prepare_returns_columns_without_rows_for_omitted_or_one() {
+        let registry = QueryRegistry::new();
+        let params = stmt_params(SP_PREPARE, "SELECT 1");
+        let mut named = param_prefix("@options", 0);
+        named.extend_from_slice(&[0x38, 1, 0, 0, 0]); // INT4
+        let mut default_one = int_param(1);
+        default_one[1] = 0x02; // LocalDB 17.0.4025.3 uses the encoded option even with fDefaultValue.
+        for option in [vec![], int_param(1), named, default_one] {
+            let request = [&params[..], &option].concat();
+            for body in [
+                rpc_body(11, &request),
+                named_rpc_body("[sys].[sp_prepare]", &request),
+            ] {
+                let mut plans = PreparedPlans::default();
+                let prepared = plans.answer(&body, &registry).unwrap();
+                assert_prepare_columns(payload(&prepared.response), "", "", 1);
+                let run = plans
+                    .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                    .unwrap();
+                assert_eq!(&payload(&run.response)[12..18], &[0xd1, 4, 1, 0, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn sp_prepare_echoes_output_name_on_success_and_null_handle_on_error() {
+        let registry = QueryRegistry::new();
+        let mut plans = PreparedPlans::default();
+        let mut params = null_int_param("@out", 1);
+        params.extend_from_slice(&nvarchar_param("@params", None));
+        params.extend_from_slice(&nvarchar_param("@stmt", Some("SELECT 1")));
+        let mut body = named_rpc_body("sp_prepare", &params);
+        let success = plans.answer(&body, &registry).unwrap();
+        assert_prepare_columns(payload(&success.response), "", "@out", 1);
+        body.extend_from_slice(&int_param(0));
+        let error = plans.answer(&body, &registry).unwrap();
+        assert_prepare_option_error(payload(&error.response), "@out");
+    }
+
+    /// LocalDB capture in docs/protocols/spec-ambiguities.md (MS-TDS 2.2.6.6),
+    /// with the mock's nullable INTN and NVARCHAR(4000) column definitions.
+    #[test]
+    fn sp_prepare_describes_both_registered_columns_without_rows() {
+        let sql = "SELECT 1 AS a, N'x' AS b";
         let mut registry = QueryRegistry::new();
-        registry.register("SELECT @p", rows("a", 1));
+        registry.register(
+            sql,
+            QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("a", SqlDataType::Int),
+                    ColumnDefinition::new("b", SqlDataType::NVarChar),
+                ],
+                vec![Row::new(vec![
+                    ColumnValue::Int(1),
+                    ColumnValue::NVarChar("x".into()),
+                ])],
+            ),
+        );
+        for option in [vec![], int_param(1)] {
+            let mut params = null_int_param("", 1);
+            params.extend(nvarchar_param("", None));
+            params.extend(nvarchar_param("", Some(sql)));
+            params.extend(option);
+            let answer = PreparedPlans::default()
+                .answer(&rpc_body(11, &params), &registry)
+                .unwrap();
+            assert_eq!(
+                payload(&answer.response),
+                &[
+                    0x81, 2, 0, 0, 0, 0, 0, 1, 0, 0x26, 4, 1, b'a', 0, 0, 0, 0, 0, 1, 0, 0xe7,
+                    0x40, 0x1f, 9, 4, 0xd0, 0, 0x34, 1, b'b', 0, 0xff, 0x11, 0, 0xc1, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0x79, 0, 0, 0, 0, 0xac, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4,
+                    4, 1, 0, 0, 0, 0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ]
+            );
+        }
+    }
+
+    /// LocalDB 17.0.4025.3: the output check precedes option validation and statement lookup.
+    #[test]
+    fn sp_prepare_rejects_by_value_before_lookup_or_handle_allocation() {
+        let registry = QueryRegistry::new();
+        let mut plans = PreparedPlans::default();
+        // A missing statement isn't a by-value error. The mock treats it as a lookup miss.
+        let incomplete = [null_int_param("", 0), nvarchar_param("", None)].concat();
+        let miss = plans.answer(&rpc_body(11, &incomplete), &registry).unwrap();
+        assert_eq!(
+            payload(&miss.response),
+            &[0xfd, 0, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        for stmt in [
+            nvarchar_param("", Some("SELECT 1")),
+            nvarchar_param("", None),
+            int_param(1),
+        ] {
+            let mut params = null_int_param("", 0);
+            params.extend(nvarchar_param("", None));
+            params.extend(stmt);
+            for option in [vec![], int_param(0)] {
+                let request = [&params[..], &option].concat();
+                for body in [
+                    rpc_body(11, &request),
+                    named_rpc_body("sp_prepare", &request),
+                ] {
+                    let rejected = plans.answer(&body, &registry).unwrap();
+                    let tokens = payload(&rejected.response);
+                    assert_eq!(tokens[0], 0xaa);
+                    assert_eq!(&tokens[3..9], &[0x4f, 2, 0, 0, 52, 16]);
+                    let message = utf16le(
+                        "sp_prepare: The formal parameter \"@handle\" was defined as OUTPUT, \
+                        but the actual parameter was not declared as OUTPUT.",
+                    );
+                    let end = 3 + usize::from(u16::from_le_bytes([tokens[1], tokens[2]]));
+                    assert_eq!(
+                        usize::from(u16::from_le_bytes([tokens[9], tokens[10]])) * 2,
+                        message.len()
+                    );
+                    assert_eq!(&tokens[11..end - 6], message);
+                    assert_eq!(
+                        &tokens[end..],
+                        &[0xfe, 2, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    );
+                }
+            }
+        }
+        let next = plans
+            .answer(&stmt_rpc_body(11, "SELECT 1"), &registry)
+            .unwrap();
+        assert_prepare_columns(payload(&next.response), "", "", 1);
+    }
+
+    #[test]
+    fn sp_prepare_skips_metadata_for_empty_or_multiple_result_sets() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SET NOCOUNT ON", QueryResponse::new(vec![], vec![]));
+        registry.register_result_sets(
+            "SELECT 1 AS a; SELECT 2 AS b",
+            vec![
+                ResultSetResponse::new(rows("a", 1), vec![]),
+                ResultSetResponse::new(rows("b", 2), vec![]),
+            ],
+        );
+        for sql in ["SET NOCOUNT ON", "SELECT 1 AS a; SELECT 2 AS b"] {
+            for option in [vec![], int_param(1)] {
+                let mut body = stmt_rpc_body(SP_PREPARE, sql);
+                body.extend_from_slice(&option);
+                let answer = PreparedPlans::default().answer(&body, &registry).unwrap();
+                // Mock simplifications for these shapes are listed in docs/protocols/spec-ambiguities.md.
+                assert_eq!(
+                    payload(&answer.response),
+                    &[
+                        0x79, 0, 0, 0, 0, 0xac, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4, 1, 0, 0,
+                        0, 0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT @p", rows("a", 2));
         let mut plans = PreparedPlans::default();
 
         // sp_prepexec's fourth argument is a user value. Keep its handle live.
         let mut execute = null_int_param("", 0x01);
         execute.extend_from_slice(&nvarchar_max_param("", Some("@p int")));
         execute.extend_from_slice(&nvarchar_max_param("", Some("SELECT @p")));
-        execute.extend_from_slice(&int_param(1));
+        execute.extend_from_slice(&int_param(2));
         let answer = plans
             .answer(&rpc_body(SP_PREPEXEC, &execute), &registry)
             .unwrap();
         assert_eq!(payload(&answer.response)[0], 0x81);
 
         let params = stmt_params(SP_PREPARE, "SELECT 1");
-        let mut named = param_prefix("@options", 0);
-        named.extend_from_slice(&[0x38, 1, 0, 0, 0]); // INT4
-        for option in [int_param(1), named] {
+        let mut default_zero = int_param(0);
+        default_zero[1] = 0x02;
+        for option in [
+            int_param(0),
+            int_param(2),
+            int_param(3),
+            null_int_param("", 0),
+            null_int_param("", 0x02),
+            default_zero,
+            nvarchar_param("@options", Some("1")),
+            vec![0, 0, 0x30, 1],                      // tinyint
+            vec![0, 0, 0x34, 1, 0],                   // smallint
+            vec![0, 0, 0x7f, 1, 0, 0, 0, 0, 0, 0, 0], // bigint
+        ] {
             let request = [&params[..], &option].concat();
             for mut body in [
                 rpc_body(11, &request),
                 named_rpc_body("[sys].[sp_prepare]", &request),
             ] {
-                assert!(matches!(
-                    plans.answer(&body, &registry),
-                    Err(ProtocolError::UnsupportedByMock(msg)) if msg.contains("RETURN_METADATA")
-                ));
+                let rejected = plans.answer(&body, &registry).unwrap();
+                assert_prepare_option_error(payload(&rejected.response), "");
                 body.push(0xFE); // MS-TDS 2.2.6.6: NoExecFlag suppresses the procedure.
                 let suppressed = plans.answer(&body, &registry).unwrap();
                 let error = payload(&suppressed.response);
@@ -2493,40 +2633,28 @@ mod tests {
         }
 
         let mut unregistered = stmt_rpc_body(SP_PREPARE, "SELECT 99");
-        unregistered.extend_from_slice(&int_param(1));
+        unregistered.extend_from_slice(&int_param(0));
+        assert_prepare_option_error(
+            payload(&plans.answer(&unregistered, &registry).unwrap().response),
+            "",
+        );
+        unregistered.push(0); // truncated fifth parameter, not a procedure error
         assert!(matches!(
             plans.answer(&unregistered, &registry),
-            Err(ProtocolError::UnsupportedByMock(_))
+            Err(ProtocolError::Protocol(_))
         ));
-        let run = rpc_body(SP_EXECUTE, &[int_param(1), int_param(1)].concat());
+        let run = rpc_body(SP_EXECUTE, &[int_param(1), int_param(2)].concat());
         assert_eq!(
-            payload(&plans.answer(&run, &registry).unwrap().response)[0],
-            0x81
+            &payload(&plans.answer(&run, &registry).unwrap().response)[14..20],
+            &[0xd1, 4, 2, 0, 0, 0]
         );
 
-        let mut default = int_param(1);
-        default[1] = 0x02; // fDefaultValue discards the encoded 1.
-        for (option, handle) in [(int_param(0), 2i32), (default, 4)] {
-            let request = [&params[..], &option].concat();
-            for (body, expected) in [
-                (rpc_body(11, &request), handle),
-                (named_rpc_body("sp_prepare", &request), handle + 1),
-            ] {
-                let answer = plans.answer(&body, &registry).unwrap();
-                let tokens = payload(&answer.response);
-                // MS-TDS 2.2.7.18, 2.2.7.19, 2.2.7.8: status, @handle, DONEPROC.
-                assert_eq!(tokens.len(), 5 + 32 + 13);
-                assert_eq!(&tokens[..6], &[0x79, 0, 0, 0, 0, 0xAC]);
-                assert_eq!(&tokens[33..37], &expected.to_le_bytes());
-                assert_eq!(tokens[37], 0xFE);
-            }
-        }
+        let next = plans.answer(&rpc_body(11, &params), &registry).unwrap();
+        assert_prepare_columns(payload(&next.response), "", "", 2);
     }
 
-    /// `sp_prepare` compiles without executing: it allocates a handle on the
-    /// connection, emits `RETURNSTATUS 0` + `RETURNVALUE @handle` (only when
-    /// `fByRefValue` is set) + `DONEPROC` with NO rows, and round-trips through
-    /// `sp_execute` and `sp_unprepare` across both `ProcID` and name encodings.
+    /// `sp_prepare` describes the result without rows. Handles round-trip
+    /// through `sp_execute` and `sp_unprepare` across both RPC encodings.
     #[test]
     fn sp_prepare_allocates_handle_without_rows_and_round_trips_with_execute_and_unprepare() {
         let mut registry = QueryRegistry::new();
@@ -2540,8 +2668,7 @@ mod tests {
         let mut plans = PreparedPlans::default();
 
         // 1. Named "sp_prepare" (as mssql-rs::PreparedStatement calls it) with
-        //    fByRefValue allocates handle 1 and returns NO rows (only
-        //    RETURNSTATUS 0 + RETURNVALUE @handle=1 + DONEPROC).
+        //    fByRefValue allocates handle 1 and describes the column without rows.
         let prep1 = plans
             .answer(
                 &named_rpc_body("sp_prepare", &stmt_params(SP_PREPARE, "SELECT 10")),
@@ -2555,12 +2682,7 @@ mod tests {
                 first_int: None,
             })
         );
-        let p1 = payload(&prep1.response);
-        assert_eq!(p1[0], 0x79, "default sp_prepare starts with RETURNSTATUS");
-        assert!(
-            p1.windows(2).any(|w| w == [0xAC, 0x00]),
-            "sp_prepare must emit RETURNVALUE @handle when fByRefValue is set"
-        );
+        assert_prepare_columns(payload(&prep1.response), "b", "", 1);
 
         // Executing handle 1 returns the registered rows.
         assert_eq!(
@@ -2579,7 +2701,7 @@ mod tests {
         let prep2 = plans
             .answer(&rpc_body(SP_PREPARE, &in_handle_params), &registry)
             .unwrap();
-        assert_eq!(payload(&prep2.response)[0], 0x79);
+        assert_prepare_columns(payload(&prep2.response), "a", "", 2);
         assert_eq!(
             plans
                 .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
@@ -2596,23 +2718,7 @@ mod tests {
             build_procedure_results(one, &[], &[], &[], None)
         );
 
-        // 3. sp_prepare without fByRefValue omits RETURNVALUE while still allocating handle 3.
-        let mut no_byref = null_int_param("", 0x00);
-        no_byref.extend_from_slice(&nvarchar_max_param("", Some("")));
-        no_byref.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
-        let prep3 = plans
-            .answer(&rpc_body(SP_PREPARE, &no_byref), &registry)
-            .unwrap();
-        assert_eq!(prep3.response, build_procedure_done_response());
-        assert_eq!(
-            plans
-                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
-                .unwrap()
-                .response,
-            build_procedure_results(one, &[], &[], &[], None)
-        );
-
-        // 4. Failing sp_prepare (terminal_error) emits procedure error tokens with no handle.
+        // 3. Failing sp_prepare (terminal_error) emits procedure error tokens with no handle.
         let prep_err = plans
             .answer(&stmt_rpc_body(SP_PREPARE, "SELECT BAD"), &registry)
             .unwrap();
@@ -2622,15 +2728,15 @@ mod tests {
         );
         assert_eq!(
             plans
-                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
                 .unwrap()
                 .response,
             build_done_response(),
-            "failing sp_prepare must not allocate handle 4"
+            "failing sp_prepare must not allocate handle 3"
         );
 
-        // 5. sp_unprepare frees handles 1, 2, 3.
-        for h in [1, 2, 3] {
+        // 4. sp_unprepare frees handles 1 and 2.
+        for h in [1, 2] {
             assert_eq!(
                 plans
                     .answer(&rpc_body(SP_UNPREPARE, &int_param(h)), &registry)
@@ -2734,8 +2840,8 @@ mod tests {
                 let one = registry.get("SELECT 1").unwrap();
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
-                let expected = |r, handle| match proc_id {
-                    SP_PREPARE => build_procedure_prepare_response(Some(handle)),
+                let expected = |r: &QueryResponse, handle| match proc_id {
+                    SP_PREPARE => build_procedure_prepare_response(&r.columns, &[0], handle),
                     SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
                     _ => build_procedure_results(r, &[], &[], &[], None),
                 };
@@ -4107,17 +4213,21 @@ mod tests {
                 "{name}: unregistered SELECT 10 shadowed by default SELECT 1"
             );
 
-            // User parameter carrying "SELECT 1" must not poison an unregistered @stmt.
+            // The fourth parameter of sp_prepare is @options, not a user value.
             let mut poisoned_params = stmt_params(proc_id, "SELECT @P1");
             poisoned_params.extend_from_slice(&nvarchar_param("@P1", Some("SELECT 1")));
-            assert_eq!(
-                plans
-                    .answer(&named_rpc_body(name, &poisoned_params), &default_registry)
-                    .unwrap()
-                    .response,
-                build_done_response(),
-                "{name}: user parameter poisoned lookup"
-            );
+            let poisoned = plans
+                .answer(&named_rpc_body(name, &poisoned_params), &default_registry)
+                .unwrap();
+            if proc_id == SP_PREPARE {
+                assert_prepare_option_error(payload(&poisoned.response), "");
+            } else {
+                assert_eq!(
+                    poisoned.response,
+                    build_done_response(),
+                    "{name}: user parameter poisoned lookup"
+                );
+            }
 
             for attempt in 0..10 {
                 let mut registry = QueryRegistry::new();
@@ -4126,8 +4236,8 @@ mod tests {
                 let one = registry.get("SELECT 1").unwrap();
                 let ten = registry.get("SELECT 10").unwrap();
                 let mut plans = PreparedPlans::default();
-                let expected = |r, handle| match proc_id {
-                    SP_PREPARE => build_procedure_prepare_response(Some(handle)),
+                let expected = |r: &QueryResponse, handle| match proc_id {
+                    SP_PREPARE => build_procedure_prepare_response(&r.columns, &[0], handle),
                     SP_PREPEXEC => build_procedure_results(r, &[], &[], &[], Some(handle)),
                     _ => build_procedure_results(r, &[], &[], &[], None),
                 };
@@ -4425,14 +4535,17 @@ mod tests {
         // 7. Valid multi-RPC batches (spec-valid RPC(s) after BatchFlag or NoExecFlag)
         // are classified as UnsupportedByMock (not a client protocol violation) without
         // mutating handles, while malformed trailing RPCs remain ProtocolError::Protocol.
-        for flag in [RPC_BATCH_FLAG, RPC_NO_EXEC_FLAG] {
+        for (flag, label) in [
+            (RPC_BATCH_FLAG, "BatchFlag"),
+            (RPC_NO_EXEC_FLAG, "NoExecFlag"),
+        ] {
             let mut multi = rpc_body(SP_UNPREPARE, &int_param(1));
             multi.push(flag);
             multi.extend_from_slice(&[0xFF, 0xFF, 15, 0, 0, 0]);
             assert!(
                 matches!(
                     plans.answer(&multi, &registry),
-                    Err(ProtocolError::UnsupportedByMock(_))
+                    Err(ProtocolError::UnsupportedByMock(msg)) if msg.contains(label)
                 ),
                 "valid multi-RPC with flag 0x{flag:02X} must return UnsupportedByMock"
             );
