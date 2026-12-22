@@ -12,9 +12,10 @@ use crate::protocol::{
     build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
     build_reset_connection_envchange_token, build_routing_login_response,
     build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
-    frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    frame_message, frame_packets, message_tokens, parse_fedauth_token, parse_login7,
+    parse_login7_auth, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -385,6 +386,37 @@ impl ConnectionProcessor {
         }
     }
 
+    /// Sends `tokens` up to their final DONE in non-EOM packets, then holds
+    /// that DONE back for `stall` unless an `Attention` ends the batch first
+    /// (see [`QueryRegistry::stall_before_final_done`]). Returns the packets
+    /// that finish the message.
+    async fn send_with_stalled_final_done<S>(
+        &mut self,
+        socket: &mut S,
+        mut tokens: BytesMut,
+        stall: Duration,
+    ) -> Result<Option<BytesMut>, ProtocolError>
+    where
+        S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let running = tokens.split_to(tokens.len() - build_done_token(0).len());
+        let (packets, next_id) = frame_packets(PacketType::TabularResult, &running, 1, false);
+        socket.write_all(&packets).await?;
+        socket.flush().await?;
+        Ok(
+            match self
+                .wait_out_delay_or_attention(socket, Some(stall), next_id)
+                .await?
+            {
+                DelayOutcome::Attention(ack) => Some(ack),
+                DelayOutcome::Closed => None,
+                DelayOutcome::Elapsed => {
+                    Some(frame_packets(PacketType::TabularResult, &tokens, next_id, true).0)
+                }
+            },
+        )
+    }
+
     /// Records `packet_body`'s ALL_HEADERS TransactionDescriptor header (if
     /// present) in [`Self::transaction_descriptor_headers`], so a test can
     /// assert a client honored MS-TDS 2.2.5.3.2 — "The TransactionDescriptor
@@ -693,14 +725,37 @@ impl ConnectionProcessor {
                                     DelayOutcome::Attention(ack) => Some(ack),
                                     DelayOutcome::Closed => None,
                                     DelayOutcome::Elapsed => {
-                                        let registry = self.query_registry.lock().await;
-                                        self.close_after_response =
-                                            registry.closes_connection_after(&sql);
-                                        Some(prepend_env_changes(
-                                            packet,
-                                            registry.database_change(&sql),
-                                            registry.language_change(&sql),
-                                        ))
+                                        let (packet, stall) = {
+                                            let registry = self.query_registry.lock().await;
+                                            self.close_after_response =
+                                                registry.closes_connection_after(&sql);
+                                            (
+                                                prepend_env_changes(
+                                                    packet,
+                                                    registry.database_change(&sql),
+                                                    registry.language_change(&sql),
+                                                ),
+                                                registry.final_done_stall(&sql),
+                                            )
+                                        };
+                                        match stall {
+                                            Some(stall) => {
+                                                let mut tokens = message_tokens(&packet)
+                                                    .expect("a framed batch response");
+                                                if reset_ack_pending {
+                                                    let mut acked =
+                                                        build_reset_connection_envchange_token();
+                                                    acked.extend_from_slice(&tokens);
+                                                    tokens = acked;
+                                                    reset_ack_pending = false;
+                                                }
+                                                self.send_with_stalled_final_done(
+                                                    socket, tokens, stall,
+                                                )
+                                                .await?
+                                            }
+                                            None => Some(packet),
+                                        }
                                     }
                                 }
                             } else {
@@ -2031,6 +2086,81 @@ mod tests {
             first_token_of_reply(&mut processor, &[select_one]).await.0,
             COLMETADATA
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_final_done_is_withheld_until_attention_or_the_stall_ends() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const COLMETADATA: u8 = 0x81;
+        const DONE_ATTN: u16 = 0x0020;
+
+        let unstalled = message_payload(&build_query_results(
+            &QueryResponse::select_one(),
+            &[],
+            &[],
+            &[],
+        ));
+        for attention in [true, false] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let stall = if attention {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(1)
+            };
+            registry
+                .lock()
+                .await
+                .stall_before_final_done("SELECT 1", stall);
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01,
+                &batch_body("SELECT 1"),
+            ));
+            let (mut server_io, mut client_io) = tokio::io::duplex(16_384);
+            let client_task = tokio::spawn(async move {
+                let mut early = vec![0; PACKET_HEADER_SIZE];
+                client_io.read_exact(&mut early).await.unwrap();
+                let length = usize::from(u16::from_be_bytes([early[2], early[3]]));
+                early.resize(length, 0);
+                client_io
+                    .read_exact(&mut early[PACKET_HEADER_SIZE..])
+                    .await
+                    .unwrap();
+                if attention {
+                    client_io
+                        .write_all(&packet(PacketType::Attention, 0x01, &[]))
+                        .await
+                        .unwrap();
+                }
+                // Held open so the stall can end without the connection closing.
+                (early, client_io)
+            });
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                processor.process_packet(&mut server_io),
+            )
+            .await
+            .expect("Attention or the stall's end answers the batch")
+            .unwrap()
+            .unwrap();
+            let (early, _client_io) = client_task.await.unwrap();
+
+            assert_eq!((early[1] & 0x01, early[6]), (0, 1), "running packet");
+            assert_eq!(early[PACKET_HEADER_SIZE], COLMETADATA);
+            assert_eq!((reply[1] & 0x01, reply[6]), (1, 2), "final packet");
+            let payload = message_payload(&[&early[..], &reply[..]].concat());
+            if attention {
+                let done = &payload[payload.len() - 13..];
+                assert_eq!(u16::from_le_bytes([done[1], done[2]]), DONE_ATTN);
+            } else {
+                assert_eq!(payload, unstalled);
+            }
+        }
     }
 
     #[tokio::test]

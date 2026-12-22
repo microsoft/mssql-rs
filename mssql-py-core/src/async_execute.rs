@@ -357,9 +357,10 @@ fn step_timeout(
 /// The clock is checked before every poll of `work`, so a worker resuming past
 /// the deadline cancels first and cannot let ready recovery send the statement.
 /// It is checked again after the poll that completes `work`, so a poll that
-/// outlasts the deadline is not accepted either. Work that only finishes after
-/// the deadline is reported as timed out; its cancelled handle must not reach a
-/// later read or row.
+/// outlasts the deadline is not accepted either; such work performs no further
+/// I/O, so [`with_client_deadline`] settles any batch it left open. Work that
+/// only finishes after the deadline is reported as timed out; its cancelled
+/// handle must not reach a later read or row.
 async fn with_operation_deadline<T>(
     deadline: tokio::time::Instant,
     cancel: &mssql_tds::core::CancelHandle,
@@ -405,6 +406,53 @@ fn operation_deadline(request: &ExecuteRequest<'_>) -> Option<tokio::time::Insta
     })
 }
 
+/// Runs `work` on `client` within `deadline`, then settles any batch the
+/// expired deadline left open (see [`settle_expired_batch`]).
+async fn with_client_deadline<T>(
+    client: &mut TdsClient,
+    deadline: Option<tokio::time::Instant>,
+    cancel: &mssql_tds::core::CancelHandle,
+    work: impl AsyncFnOnce(&mut TdsClient) -> Result<T, ExecuteFailure>,
+) -> Result<T, ExecuteFailure> {
+    // Boxed: the statement future is large and the callers run on worker stacks.
+    let Some(deadline) = deadline else {
+        return Box::pin(work(client)).await;
+    };
+    let mut result = with_operation_deadline(deadline, cancel, Box::pin(work(&mut *client))).await;
+    if let Err(failure) = &mut result
+        && client.has_open_batch()
+        && tokio::time::Instant::now() >= deadline
+    {
+        settle_expired_batch(client, cancel, failure).await;
+    }
+    result
+}
+
+/// Work that completes in the poll crossing its deadline may have read only
+/// the start of a response, so no further I/O stops the batch still running
+/// on the server. ATTENTION ends it; if that cannot settle, closing the
+/// transport does. Either way the connection is discarded.
+async fn settle_expired_batch(
+    client: &mut TdsClient,
+    cancel: &mssql_tds::core::CancelHandle,
+    failure: &mut ExecuteFailure,
+) {
+    failure.break_connection = true;
+    if !client.is_connection_dead() {
+        match client
+            .cancel_query(cancel.cancel_timeout_secs().unwrap_or(0))
+            .await
+        {
+            Ok(()) if !client.has_open_batch() => return,
+            Ok(()) => {}
+            Err(error) => tracing::warn!(%error, "Cancelling a timed-out batch failed"),
+        }
+    }
+    if let Err(error) = client.close_connection().await {
+        tracing::warn!(%error, "Closing a timed-out batch's transport failed");
+    }
+}
+
 async fn execute_on_client(
     client: &mut TdsClient,
     prepared_state: &Mutex<PreparedState>,
@@ -412,18 +460,15 @@ async fn execute_on_client(
     request: ExecuteRequest<'_>,
 ) -> Result<ExecuteOutcome, ExecuteFailure> {
     let deadline = operation_deadline(&request);
-    // Boxed: the statement future is large and the callers run on worker stacks.
-    let work = Box::pin(execute_steps(
+    with_client_deadline(
         client,
-        prepared_state,
-        claim,
-        request,
         deadline,
-    ));
-    match deadline {
-        Some(deadline) => with_operation_deadline(deadline, &claim.cancel_handle, work).await,
-        None => work.await,
-    }
+        &claim.cancel_handle,
+        async |client: &mut TdsClient| {
+            execute_steps(client, prepared_state, claim, request, deadline).await
+        },
+    )
+    .await
 }
 
 async fn execute_steps(
@@ -798,19 +843,24 @@ async fn execute_many_on_client(
         };
         // A row's deadline also covers buffering its results and later statements.
         let deadline = operation_deadline(&request);
-        let row = Box::pin(execute_row(
+        with_client_deadline(
             client,
-            prepared_state,
-            claim,
-            request,
             deadline,
-            &mut results,
-            &mut total,
-        ));
-        match deadline {
-            Some(deadline) => with_operation_deadline(deadline, &claim.cancel_handle, row).await,
-            None => row.await,
-        }
+            &claim.cancel_handle,
+            async |client: &mut TdsClient| {
+                execute_row(
+                    client,
+                    prepared_state,
+                    claim,
+                    request,
+                    deadline,
+                    &mut results,
+                    &mut total,
+                )
+                .await
+            },
+        )
+        .await
         .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
         client.take_dml_result_counts();
         yield_at_interval(
@@ -1809,6 +1859,107 @@ def rows(snapshot):
             } else {
                 assert!(matches!(failure.error, Error::TimeoutError(_)), "{late}");
             }
+        }
+    }
+
+    /// A batch still running when its deadline passes in the completing poll
+    /// is cancelled before the timeout is reported: ATTENTION settles it, and
+    /// when the server does not acknowledge in time, the transport is closed.
+    #[tokio::test]
+    async fn deadline_passing_during_the_completing_poll_settles_a_running_batch() {
+        use mssql_mock_tds::query_response::ATTENTION_DELAY_KEY;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{StatementResult, TdsClient};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{CancelHandle, EncryptionSetting};
+        use std::time::Duration;
+
+        for acknowledged in [true, false] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                // Without ATTENTION the batch would run for a minute.
+                registry.stall_before_final_done("SELECT 1", Duration::from_secs(60));
+                if !acknowledged {
+                    registry.register(
+                        ATTENTION_DELAY_KEY,
+                        QueryResponse::new(Vec::new(), Vec::new())
+                            .with_delay(Duration::from_secs(3)),
+                    );
+                }
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(1);
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let failure = super::with_client_deadline(
+                &mut client,
+                Some(deadline),
+                &cancel,
+                async |client: &mut TdsClient| {
+                    let first = client.execute("SELECT 1".to_string(), ()).await;
+                    // Outlast the deadline in the poll that completes the work.
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                            + Duration::from_millis(50),
+                    );
+                    let first = first.map_err(ExecuteFailure::from)?;
+                    assert_eq!(first, StatementResult::Rows);
+                    assert!(client.has_open_batch());
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("work completed after its deadline must not be published");
+
+            assert!(matches!(failure.error, Error::TimeoutError(_)));
+            assert!(failure.breaks_session(false));
+            assert!(!client.has_open_batch());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            if acknowledged {
+                // DONE_ATTN left the stream synchronized for the next request.
+                assert!(!client.is_connection_dead());
+                client.execute("SELECT 2".to_string(), ()).await.unwrap();
+                client.close_query().await.unwrap();
+            } else {
+                assert!(client.is_connection_dead());
+                let closed = async {
+                    loop {
+                        let connections = connections.lock().await;
+                        if connections
+                            .all()
+                            .keys()
+                            .all(|&id| connections.is_transport_closed(id))
+                        {
+                            break;
+                        }
+                        drop(connections);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), closed)
+                    .await
+                    .expect("the server's session ends when the transport closes");
+            }
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
         }
     }
 

@@ -119,6 +119,9 @@ and the `info_tokens` of a response registered under `TM_INFO_KEY` precede
 every transaction response. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
 query, so tests can exercise unresponsive-peer cleanup.
+`QueryRegistry::stall_before_final_done` sends a SQL batch's answer up to its
+final DONE and holds that DONE back, so the batch is still running on the
+server until the stall ends or an `Attention` ends it with `DONE_ATTN`.
 
 ### Supported data types
 
