@@ -30,7 +30,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width. |
-| `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts |
+| `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it caps no other message |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -187,12 +187,18 @@ threshold is unknown.
 **Resolution (what we do).** The mock closes the connection once the reassembled `LOGIN7` exceeds
 131,071 bytes, checking each packet as it is buffered, so it never answers a message the spec
 forbids or buffers one without bound. It enforces only the spec's limit, not the unexplained lower
-threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server closed.
+threshold, and accepts lengths from 48,354 to 131,071 bytes that SQL Server closed. It caps no
+other message: the spec gives batches and RPCs no length limit, SQL Server's documented batch
+limit is 65,536 network packets, and LocalDB ran a 2,097,188-byte batch and an RPC carrying an
+8,388,608-byte `nvarchar(max)` value.
 
 **Authoritative source.** Raw TDS 7.4 probes over named pipes against SQL Server 2025 LocalDB
-17.0.4025.3 only, a fresh connection per length.
+17.0.4025.3 only, a fresh connection per length; batches and RPCs through `System.Data.SqlClient`
+with 4,096-byte packets against the same instance;
+[maximum capacity specifications](https://learn.microsoft.com/en-us/sql/sql-server/maximum-capacity-specifications-for-sql-server).
 
-**Pinned by.** `mssql-mock-tds/src/server.rs` + `multi_packet_login7_is_capped_at_128k_minus_one`.
+**Pinned by.** `mssql-mock-tds/src/server.rs` + `multi_packet_login7_is_capped_at_128k_minus_one`,
+`batches_and_rpcs_longer_than_the_login7_cap_are_answered`.
 
 ## MS-TDS 2.2.6.6 — `sp_prepare` column descriptions and `sp_prepexec` handles
 

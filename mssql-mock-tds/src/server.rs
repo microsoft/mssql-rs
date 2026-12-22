@@ -513,7 +513,9 @@ impl ConnectionProcessor {
                     let done = crate::protocol::build_done_token_with_status(0x0002, 0); // DONE_ERROR
                     return Ok(Some(frame_message(PacketType::TabularResult, done)));
                 }
-                // Checked before buffering, so a LOGIN7 without EOM can't grow unbounded.
+                // Only LOGIN7 has a length limit (MS-TDS 2.2.6.4), checked before
+                // buffering so one without EOM can't grow unbounded. Batches and RPCs
+                // have none: SQL Server allows a batch of 65,536 packets.
                 let login_len = self.pending_batch.len().saturating_sub(PACKET_HEADER_SIZE)
                     + packet_data.len()
                     - PACKET_HEADER_SIZE;
@@ -3906,6 +3908,52 @@ mod tests {
 
         shutdown_tx.send(()).unwrap();
         let _ = task.await;
+    }
+
+    /// Only LOGIN7 is capped. SQL Server 2025 LocalDB ran a 2,097,188-byte batch and an
+    /// RPC carrying an 8 MiB value, so longer batches and RPCs are reassembled and answered.
+    #[tokio::test]
+    async fn batches_and_rpcs_longer_than_the_login7_cap_are_answered() {
+        let sql = format!("SELECT 1 /*{}*/", "x".repeat(MAX_LOGIN7_SIZE));
+        let text: Vec<u8> = sql.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // sp_executesql (ProcID 10) with an unnamed nvarchar(max) @stmt as one PLP chunk,
+        // after a Transaction Descriptor header (MS-TDS 2.2.5.3).
+        let mut rpc = vec![
+            22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+        ];
+        rpc.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xE7, 0xFF, 0xFF]);
+        rpc.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+        rpc.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        rpc.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        rpc.extend_from_slice(&text);
+        rpc.extend_from_slice(&[0; 4]);
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry
+            .lock()
+            .await
+            .register(&sql, crate::query_response::QueryResponse::select_one());
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        for (kind, body) in [
+            (PacketType::SqlBatch, batch_body(&sql)),
+            (PacketType::RpcRequest, rpc),
+        ] {
+            assert!(body.len() > 2 * MAX_LOGIN7_SIZE);
+            let chunks: Vec<_> = body.chunks(4088).collect();
+            let packets: Vec<_> = chunks
+                .iter()
+                .enumerate()
+                .map(|(i, chunk)| packet(kind, u8::from(i + 1 == chunks.len()), chunk))
+                .collect();
+            assert_eq!(
+                first_token_of_reply(&mut processor, &packets).await.0,
+                0x81,
+                "{kind:?} of {} bytes must return COLMETADATA",
+                body.len()
+            );
+        }
     }
 
     /// MS-TDS 2.2.6.5 requires `VERSION` (`0x00`, 6 bytes) as the first PRELOGIN
