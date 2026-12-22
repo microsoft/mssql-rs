@@ -101,12 +101,19 @@ therefore keeps `skips_response() == false`). Any other withdrawal answer — in
 `ENVCHANGE` (such as rollback type 10), `SESSIONSTATE`, wrong `DONE` flags, or answers exceeding 8
 KiB (whether crossed before or on the EOM packet) — fails settlement with `Error::ProtocolError`,
 marks the transport dead, and retires the shared physical connection
-(`SmpSession::retire_connection`), even if peer `FIN` accompanied the reply: `drain_unparsed`
+(`SmpSession::retire_connection`), even if peer `FIN` accompanied the reply. An answer cut short by
+peer `FIN` (or a peer `FIN` dispatched before settlement starts) fails settlement with
+`Error::ConnectionClosed`, and a drain dropped after consuming part of an answer or after peer
+`FIN` — or a session retried, closed, aborted, or dropped after peer `FIN` arrives while an
+unvalidated withdrawal is still owed — retires the shared connection the same way: `drain_unparsed`
 cannot reconcile connection-wide transaction or session-state changes, and leaving the multiplexer
 alive would let sibling sessions reuse an invalidated transaction descriptor (SQL Server Msg 3971).
-Unparsed `ATTENTION` settlement (`SmpSettlement::Attention`) already reports `skips_response() ==
-true`, so higher MARS connection layers must reconcile or retire rather than reusing shared
-transaction state across an unparsed settlement.
+After any failed or dropped settlement (including peer `FIN` while a withdrawal packet still waits
+for send credit), callers must re-read `smp_settlement()` (`Close` reports `skips_response() ==
+true`, and `Unsettleable` retires the shared connection). Unparsed `ATTENTION` settlement
+(`SmpSettlement::Attention`) already reports `skips_response() == true`, so higher MARS connection
+layers must reconcile or retire rather than reusing shared transaction state across an unparsed
+settlement.
 
 **Authoritative source.** Live SQL Server 2025:
 - `mcr.microsoft.com/mssql/server:2025-latest` (TLS off and on): driver wire traces of a 16 MiB SQL

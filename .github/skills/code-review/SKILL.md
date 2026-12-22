@@ -787,9 +787,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   carry unreconciled connection-wide state changes (such as transaction rollback `ENVCHANGE` or
   `SESSIONSTATE` tokens), ask whether clearing response-owed on EOM or peer `FIN` moving the
   session out of `Established` bypasses shared-connection retirement in either error returns or the
-  RAII drain guard; require sibling-failure tests covering those wire shapes, EOM-packet bound
-  crossings, replies bundled with peer `FIN`, consumed non-EOM prefixes followed by peer `FIN`
-  (read error and dropped guard), and truncated first packets followed by peer `FIN`.
+  RAII drain guard; when a pre-packet drop keeps the wait retryable while open, also ask whether a
+  later peer `FIN` followed by retry, close, abort, or owner drop bypasses retirement because the
+  session is no longer `Established`; require sibling-failure tests covering those wire shapes,
+  EOM-packet bound crossings, replies bundled with peer `FIN`, consumed non-EOM prefixes followed
+  by peer `FIN` (read error and dropped guard), truncated first packets followed by peer `FIN`, and
+  `poll pending -> drop wait -> peer FIN -> retry/close/abort/drop -> sibling send`.
 - **A terminal token recorded only after its framing tail leaves a failed tail looking like an
   active request.** When a token that ends a request can arrive before its message's last packet,
   ask whether the end is recorded before the tail is awaited; otherwise a missing or invalid tail

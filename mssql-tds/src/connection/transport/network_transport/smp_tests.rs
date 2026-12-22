@@ -2061,6 +2061,272 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             "{case}: sibling must not reuse connection after unvalidated withdrawal"
         );
     }
+
+    // Ordering: poll pending before any packet -> drop settle future while
+    // still Established (keeps withdrawal retryable) -> peer FIN arrives ->
+    // later retry / close / abort / drop MUST retire the shared connection
+    // because `withdrawal_owed` is still unvalidated.
+    for (prefill_bytes, follow_up) in [
+        (0usize, "retry_settle"),
+        (4usize, "retry_settle"),
+        (0usize, "drop_transport"),
+        (0usize, "close_transport"),
+        (0usize, "abort_transport"),
+    ] {
+        let case = format!("drop_before_fin(prefill={prefill_bytes},{follow_up})");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        if prefill_bytes > 0 {
+            let mut ignored = tabular_packet(b"ignored", true);
+            ignored[1] |= PacketStatusFlags::Ignore as u8;
+            transport.send(&ignored).await.unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+            let half = tabular_packet(&rollback_reply, true)[..prefill_bytes].to_vec();
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, half.len(), 1, 4).unwrap(),
+                &half,
+            )
+            .await;
+            timeout(Duration::from_secs(5), async {
+                while transport.smp_session_for_test().recv_queue_len() < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("driver queues partial first packet");
+        } else {
+            transport.send(&partial).await.unwrap();
+            assert_eq!(read_peer_frame(&mut server).await.unwrap().1, partial);
+        }
+
+        // Poll `settle_smp_session` once (sends `EOM | IGNORE` when mid-message
+        // and suspends before any complete packet), then drop while `Established`.
+        {
+            let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+            tokio::pin!(settle);
+            assert!(
+                futures::poll!(&mut settle).is_pending(),
+                "{case}: settle suspends waiting for withdrawal answer"
+            );
+        }
+        if prefill_bytes == 0 {
+            let (_, terminator) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!(
+                terminator,
+                [0x03, 0x03, 0x00, 0x08, 0x00, 0x00, 0x06, 0x00],
+                "{case}"
+            );
+        }
+        // Retryable while still `Established`.
+        assert!(!TdsTransport::connection_known_dead(&transport), "{case}");
+        assert!(!mux.is_dead(), "{case}");
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Withdrawal,
+            "{case}"
+        );
+
+        // Now peer FIN arrives after the drain future was already dropped.
+        let fin_seq = u32::from(prefill_bytes > 0);
+        write_smp_frame(&mut server, SmpHeader::fin(0, fin_seq, 4), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed after settle future dropped");
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Unsettleable,
+            "{case}: peer FIN with unvalidated withdrawal must classify Unsettleable"
+        );
+
+        match follow_up {
+            "retry_settle" => {
+                let err = transport
+                    .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, crate::error::Error::ConnectionClosed(_)),
+                    "{case}: {err:?}"
+                );
+                assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+            }
+            "drop_transport" => drop(transport),
+            "close_transport" => {
+                transport.close_transport().await.unwrap();
+                assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+            }
+            "abort_transport" => {
+                transport.abort_transport();
+                assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            mux.is_dead(),
+            "{case}: peer FIN after dropped pending withdrawal must retire shared connection"
+        );
+        assert!(TdsTransport::connection_known_dead(&sibling), "{case}");
+        assert!(
+            sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+            "{case}: sibling must not reuse connection after unvalidated withdrawal"
+        );
+    }
+
+    // Ordering (5025099740): `EOM | IGNORE` sent -> rollback answer + peer FIN
+    // queued and dispatched BEFORE `settle_smp_session` is ever called -> both
+    // `settle_smp_session` and `drop(transport)` must retire the shared
+    // connection so siblings cannot reuse invalidated connection-wide state.
+    for follow_up in ["settle_smp_session", "drop_transport"] {
+        let case = format!("ignore_answer_fin_before_{follow_up}");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        let mut ignored = tabular_packet(b"ignored", true);
+        ignored[1] |= PacketStatusFlags::Ignore as u8;
+        transport.send(&ignored).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let answer_pkt = tabular_packet(&rollback_reply, true);
+        let mut wire = Vec::new();
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, answer_pkt.len(), 1, 4)
+            .unwrap()
+            .encode(&mut hdr);
+        wire.extend_from_slice(&hdr);
+        wire.extend_from_slice(&answer_pkt);
+        SmpHeader::fin(0, 1, 4).encode(&mut hdr);
+        wire.extend_from_slice(&hdr);
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_closed_by_server() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("answer + peer FIN dispatched before settle");
+
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Unsettleable,
+            "{case}"
+        );
+        if follow_up == "settle_smp_session" {
+            let err = transport
+                .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::error::Error::ConnectionClosed(_)),
+                "{case}: {err:?}"
+            );
+            assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        } else {
+            drop(transport);
+        }
+        assert!(
+            mux.is_dead(),
+            "{case}: peer FIN before settle with unvalidated withdrawal must retire connection"
+        );
+        assert!(TdsTransport::connection_known_dead(&sibling), "{case}");
+        assert!(
+            sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+            "{case}: sibling must not reuse connection after unvalidated withdrawal"
+        );
+    }
+
+    // Sibling path: peer FIN arrives while `withdraw_unparsed`'s `EOM | IGNORE`
+    // packet is still waiting for send credit (no withdrawal packet sent). Both
+    // failing the send and dropping the wait leave `smp_settlement() == Close`
+    // (`skips_response() == true`) without retiring sibling sessions.
+    for drop_wait in [false, true] {
+        let case = format!("fin_while_withdrawal_waits_for_credit(drop={drop_wait})");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid));
+
+        for _ in 0..INITIAL_SMP_WINDOW {
+            transport.send(&partial).await.unwrap();
+            let (hdr, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, 0));
+        }
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Withdrawal,
+            "{case}"
+        );
+
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        if drop_wait {
+            {
+                let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+                tokio::pin!(settle);
+                assert!(futures::poll!(&mut settle).is_pending(), "{case}");
+                write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+                timeout(Duration::from_secs(5), async {
+                    while session.state() != SmpSessionState::FinReceived {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("peer FIN observed during credit wait");
+            }
+        } else {
+            let err = {
+                let settle = transport.settle_smp_session(Instant::now() + Duration::from_secs(5));
+                tokio::pin!(settle);
+                assert!(futures::poll!(&mut settle).is_pending(), "{case}");
+                write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+                timeout(Duration::from_secs(5), settle)
+                    .await
+                    .expect("FIN wakes credit-wait withdrawal")
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(err, crate::error::Error::ConnectionClosed(_)),
+                "{case}: {err:?}"
+            );
+            assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+        }
+
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
+        assert!(transport.smp_settlement().skips_response(), "{case}");
+        assert!(!mux.is_dead(), "{case}");
+        let ping = tabular_packet(b"sib", true);
+        sibling.send(&ping).await.expect(&case);
+        loop {
+            let (hdr, body) = read_peer_frame(&mut server).await.expect(&case);
+            if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                assert_eq!(body, ping, "{case}");
+                break;
+            }
+        }
+    }
 }
 
 /// A withdrawal's answer is kept whole to be checked, so one larger than a
@@ -3012,6 +3278,8 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                 assert!(expected, "{case}: {err:?}");
                 let _server = peer.await.unwrap();
                 assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+                assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
+                assert!(transport.smp_settlement().skips_response(), "{case}");
                 assert!(!transport.has_unapplied_attention_settlement(), "{case}");
                 assert!(!transport.attention_outstanding(), "{case}");
                 assert!(!mux.is_dead(), "{case}");
@@ -3079,6 +3347,8 @@ async fn a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_sessio
                 matches!(&next, Err(crate::error::Error::ConnectionClosed(_))),
                 "{case}: {next:?}"
             );
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
+            assert!(transport.smp_settlement().skips_response(), "{case}");
             assert!(!mux.is_dead(), "{case}");
         }
     }

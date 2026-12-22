@@ -1714,8 +1714,10 @@ pub(crate) enum SmpSettlement {
     Withdrawal,
     /// A request may still be running: cancelled with ATTENTION.
     Attention,
-    /// A request may still be running and the session cannot be settled: an
-    /// ATTENTION is already outstanding, or the transport already failed.
+    /// A request may still be running and the session cannot be settled (an
+    /// ATTENTION is already outstanding, or the transport already failed), or
+    /// the peer closed the session with `FIN` before a withdrawal's plain
+    /// `DONE_ERROR` was validated so shared connection state is unknown.
     Unsettleable,
 }
 
@@ -2365,19 +2367,24 @@ impl NetworkTransport {
         let Some(session) = self.smp_session() else {
             return;
         };
-        if session.state() != SmpSessionState::Established || !self.smp_request_may_be_active() {
+        let unvalidated_withdrawal = self.smp_request.withdrawal_owed;
+        if !unvalidated_withdrawal
+            && (session.state() != SmpSessionState::Established
+                || !self.smp_request_may_be_active())
+        {
             return;
         }
         if session.is_dead() {
             debug!(
                 sid = session.sid(),
                 "Marking a failed MARS connection retired: a session whose request may still \
-                 run {cause}"
+                 run or whose withdrawal was not validated {cause}"
             );
         } else {
             warn!(
                 sid = session.sid(),
-                "Retiring the MARS connection: a session whose request may still run {cause}"
+                "Retiring the MARS connection: a session whose request may still run or whose \
+                 withdrawal was not validated {cause}"
             );
         }
         session.retire_connection();
@@ -2423,6 +2430,7 @@ impl NetworkTransport {
             SmpSessionState::FinReceived => match self.open_session_settlement(session) {
                 SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
                 SmpSettlement::Tail => SmpSettlement::Tail,
+                _ if self.smp_request.withdrawal_owed => SmpSettlement::Unsettleable,
                 _ => SmpSettlement::Close,
             },
             SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
@@ -2724,7 +2732,11 @@ impl NetworkTransport {
     /// facts alone, all within `deadline`, so it is clean afterwards. Fails, and
     /// marks the transport known-dead, when it cannot be settled (including when
     /// a peer `FIN` or trailing unframed bytes observed during the drain leave
-    /// the session non-reusable).
+    /// the session non-reusable). After a failed or dropped settlement
+    /// (including peer `FIN` while a withdrawal packet still waits for send
+    /// credit), callers must re-read [`Self::smp_settlement`]: `Close` reports
+    /// [`SmpSettlement::skips_response`] so shared state is invalidated, and
+    /// `Unsettleable` retires the shared connection.
     #[allow(dead_code)]
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
         // Kept for a client that is gone; settling discards them unread.

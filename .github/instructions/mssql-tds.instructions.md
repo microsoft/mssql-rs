@@ -293,9 +293,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   shared connection directly for unvalidated withdrawals, even when peer `FIN` already moved the
   session out of `Established` so active-request retirement would skip) instead of letting a retry
   accept a valid trailing packet without the discarded disallowed prefix or letting siblings reuse
-  invalidated shared state; test consume-packet/drop/re-enter with disallowed prefixes, non-EOM
-  prefix + peer `FIN` (read failure and dropped guard), truncated first packet + peer `FIN`, and a
-  partial-first-packet control, and falsify by disarming the drop guard and its retirement clause.
+  invalidated shared state; when the guard preserves retryability on a pre-packet drop while the
+  session is still open, persist the unvalidated-withdrawal obligation into the retirement backstop
+  and settlement classifier so a later peer `FIN` followed by retry, close, abort, or owner drop
+  still retires the shared connection; test consume-packet/drop/re-enter with disallowed prefixes,
+  non-EOM prefix + peer `FIN` (read failure and dropped guard), truncated first packet + peer `FIN`,
+  `poll pending -> drop wait -> peer FIN -> retry/close/abort/drop -> sibling send`, and a live
+  partial-first-packet control, falsifying the drop guard, its retirement clause, and the backstop.
 - Record a terminal fact before awaiting what frames it. A token that ends a request, such as an
   ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
   last. Record that the request ended before draining the framing tail, so a tail that times out
