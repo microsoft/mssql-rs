@@ -88,6 +88,26 @@ fn paused_client(
     (client, observed, DestructionRelease(release))
 }
 
+const RENDEZVOUS: Duration = Duration::from_secs(10);
+
+async fn destruction_began(started: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(RENDEZVOUS, started)
+        .await
+        .expect("retirement never began destroying the gated client; it may still be cached")
+        .expect("gated client was dropped without signalling destruction");
+}
+
+async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+    let wait = async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    };
+    if tokio::time::timeout(RENDEZVOUS, wait).await.is_err() {
+        panic!("timed out waiting for {what}");
+    }
+}
+
 type TestManager = AsyncPoolManager<Client>;
 type Request = Pin<Box<dyn Future<Output = PoolResult<Option<SlotGuard<Client>>>> + Send>>;
 
@@ -607,8 +627,11 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
             .unwrap()
             .unwrap(),
     );
+    eventually("background retirement of the settled generation", || {
+        manager.state.lock().unwrap().pools.len() == 1
+    })
+    .await;
     let state = manager.state.lock().unwrap();
-    assert_eq!(state.pools.len(), 1);
     assert!(state.pools.contains_key(&exact_key(3)));
     assert_eq!(state.exact_families[&[255][..]].len(), 1);
     drop(state);
@@ -638,8 +661,16 @@ async fn exact_token_rotation_beats_wider_sweep_for_young_client() {
             .unwrap()
             .unwrap(),
     );
+    eventually("background retirement of the young generation", || {
+        !manager
+            .state
+            .lock()
+            .unwrap()
+            .pools
+            .contains_key(&exact_key(1))
+    })
+    .await;
     let state = manager.state.lock().unwrap();
-    assert!(!state.pools.contains_key(&exact_key(1)));
     assert!(state.pools.contains_key(&exact_key(2)));
     drop(state);
     let seen = observations.lock().unwrap();
@@ -675,22 +706,43 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
             .reserve(exact_key_in_family(11, 2), control())
             .await
     });
-    destruction_started.await.unwrap();
+    destruction_began(destruction_started).await;
+    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+        .await
+        .expect("rotation must not wait for the old generation's destruction")
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     let current = manager
         .reserve(exact_key_in_family(2, 1), control())
         .await
         .unwrap()
         .unwrap();
-    {
-        let seen = observations.lock().unwrap();
-        assert_eq!(seen.live, 1);
-        assert!(seen.destroyed.contains(&1));
-    }
-    assert!(exact_pool_in_family(&manager, 1, 1).inactive().unwrap());
+    eventually(
+        "young generation retirement during blocked destruction",
+        || {
+            let seen = observations.lock().unwrap();
+            seen.live == 1 && seen.destroyed.contains(&1)
+        },
+    )
+    .await;
+    eventually("young generation key removal", || {
+        !manager
+            .state
+            .lock()
+            .unwrap()
+            .pools
+            .contains_key(&exact_key_in_family(1, 1))
+    })
+    .await;
+    assert!(
+        exact_pool_in_family(&manager, 10, 2).counts().1 > 0,
+        "blocked generation must keep its retirement barrier"
+    );
 
     release.release();
-    drop(rotation.await.unwrap().unwrap().unwrap());
+    drop(rotated);
     drop(current);
 }
 
@@ -746,7 +798,13 @@ async fn exact_token_reacquisition_waits_for_same_key_destruction() {
 
     let rotating = manager.clone();
     let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_started.await.unwrap();
+    destruction_began(destruction_started).await;
+    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+        .await
+        .expect("rotation must not wait for the old generation's destruction")
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     let mut reacquire = Box::pin(manager.reserve(exact_key(1), control()));
     assert!(poll(reacquire.as_mut()).is_pending());
@@ -759,7 +817,6 @@ async fn exact_token_reacquisition_waits_for_same_key_destruction() {
     assert_eq!(observations.lock().unwrap().live, 1);
 
     release.release();
-    let rotated = rotation.await.unwrap().unwrap().unwrap();
     let mut replacement = reacquire.await.unwrap().unwrap();
     {
         let seen = observations.lock().unwrap();
@@ -787,7 +844,13 @@ async fn exact_token_retirement_preserves_fifo_and_max_waiting() {
 
     let rotating = manager.clone();
     let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_started.await.unwrap();
+    destruction_began(destruction_started).await;
+    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+        .await
+        .expect("rotation must not wait for the old generation's destruction")
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     let mut older = Box::pin(manager.reserve(exact_key(1), control()));
     let mut newer = Box::pin(manager.reserve(exact_key(1), control()));
@@ -801,7 +864,11 @@ async fn exact_token_retirement_preserves_fifo_and_max_waiting() {
     assert_eq!(exact_pool(&manager, 1).counts(), (2, 1, 2));
 
     release.release();
-    let rotated = rotation.await.unwrap().unwrap().unwrap();
+    let retired = exact_pool(&manager, 1);
+    eventually("background destruction to finish", || {
+        retired.counts().1 == 0
+    })
+    .await;
     assert!(poll(newer.as_mut()).is_pending());
     let older = match poll(older.as_mut()) {
         Poll::Ready(Ok(Some(older))) => older,
@@ -832,7 +899,13 @@ async fn exact_token_retirement_wait_honors_cancellation_and_disable() {
 
     let rotating = manager.clone();
     let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_started.await.unwrap();
+    destruction_began(destruction_started).await;
+    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+        .await
+        .expect("rotation must not wait for the old generation's destruction")
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     let cancellation = CancellationToken::new();
     let mut cancelled = Box::pin(
@@ -861,14 +934,13 @@ async fn exact_token_retirement_wait_honors_cancellation_and_disable() {
         Poll::Ready(Err(PoolError::Closed))
     ));
     assert_eq!(observations.lock().unwrap().live, 1);
-    assert!(!rotation.is_finished());
 
     manager.enable(config).unwrap();
     let mut next_generation = Box::pin(manager.reserve(exact_key(1), control()));
     assert!(poll(next_generation.as_mut()).is_pending());
     release.release();
-    assert!(matches!(rotation.await.unwrap(), Err(PoolError::Closed)));
     drop(next_generation.await.unwrap().unwrap());
+    drop(rotated);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -886,17 +958,35 @@ async fn shutdown_waits_for_exact_token_keyed_retirement() {
 
     let rotating = manager.clone();
     let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_started.await.unwrap();
+    destruction_began(destruction_started).await;
+    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+        .await
+        .expect("rotation must not wait for the old generation's destruction")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(rotated);
     let closing = manager.clone();
     let shutdown = tokio::spawn(async move { closing.shutdown().await });
-    while manager.state.lock().unwrap().lifecycle != Lifecycle::ShuttingDown {
-        tokio::task::yield_now().await;
-    }
-    assert!(!shutdown.is_finished());
+    eventually("shutdown to begin", || {
+        manager.state.lock().unwrap().lifecycle == Lifecycle::ShuttingDown
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown must wait for background destruction"
+    );
+    assert!(!exact_pool(&manager, 1).settled().unwrap());
+    assert_eq!(observations.lock().unwrap().live, 1);
 
     release.release();
-    assert!(matches!(rotation.await.unwrap(), Err(PoolError::Closed)));
-    shutdown.await.unwrap().unwrap();
+    tokio::time::timeout(RENDEZVOUS, shutdown)
+        .await
+        .expect("shutdown must settle once background destruction finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(observations.lock().unwrap().live, 0);
     let state = manager.state.lock().unwrap();
     assert_eq!(state.lifecycle, Lifecycle::Closed);
 }

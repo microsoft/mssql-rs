@@ -18,7 +18,7 @@ use super::config::PoolConfig;
 use super::connection::{OpenedConnection, PoolKey};
 use super::control::AcquireControl;
 use super::error::{AcquireStage, PoolError, PoolResult};
-use super::lifecycle::{AcquireSlot, PerKeyPool, SlotGuard, lock};
+use super::lifecycle::{AcquireSlot, PerKeyPool, Retirement, SlotGuard, lock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lifecycle {
@@ -89,10 +89,29 @@ impl<C: Send + 'static> State<C> {
     }
 }
 
+/// Removes a retired key only if it is still the indexed pool, unclaimed by
+/// other owners and empty. The caller's clone is the one extra reference.
+fn remove_retired<C: Send + 'static>(
+    state: &Mutex<State<C>>,
+    key: &PoolKey,
+    pool: &Arc<PerKeyPool<C>>,
+) -> PoolResult<Option<Arc<PerKeyPool<C>>>> {
+    let mut state = lock(state)?;
+    let current = state
+        .pools
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, pool));
+    if current && Arc::strong_count(pool) == 2 && pool.inactive()? {
+        Ok(state.remove_pool(key))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Pure Rust lifecycle manager. The default payload owns a TDS client by value;
 /// generic payloads let tests instrument destruction without protocol I/O.
 pub(crate) struct AsyncPoolManager<C: Send + 'static = OpenedConnection> {
-    state: Mutex<State<C>>,
+    state: Arc<Mutex<State<C>>>,
     activity: Arc<Activity>,
     runtime: Handle,
 }
@@ -104,14 +123,14 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             reason: "construction requires the owning Tokio runtime",
         })?;
         Ok(Self {
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 lifecycle: Lifecycle::Disabled,
                 generation: 0,
                 config,
                 pools: HashMap::new(),
                 exact_families: HashMap::new(),
                 last_sweep: Instant::now(),
-            }),
+            })),
             activity: Arc::default(),
             runtime,
         })
@@ -319,36 +338,25 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }
         drop(state);
         let mut error = preparation_error;
-        let mut completed_keyed = Vec::new();
+        let mut emptied = Vec::new();
         for (key, pool, retirement) in keyed_retirements {
-            if let Err(failure) = retirement.finish() {
-                error = Some(failure);
+            if retirement.destroys() {
+                self.retire_in_background(key, pool, retirement);
+            } else {
+                if let Err(failure) = retirement.finish() {
+                    error = Some(failure);
+                }
+                emptied.push((key, pool));
             }
-            completed_keyed.push((key, pool));
         }
         for retirement in retirements {
             if let Err(failure) = retirement.finish() {
                 error = Some(failure);
             }
         }
-        for (key, pool) in completed_keyed {
-            match lock(&self.state) {
-                Ok(mut state) => {
-                    let current = state.pools.get(&key);
-                    let inactive = match pool.inactive() {
-                        Ok(inactive) => inactive,
-                        Err(failure) => {
-                            error = Some(failure);
-                            false
-                        }
-                    };
-                    let removable = current.is_some_and(|current| Arc::ptr_eq(current, &pool))
-                        && Arc::strong_count(&pool) == 2
-                        && inactive;
-                    if removable {
-                        evicted.extend(state.remove_pool(&key));
-                    }
-                }
+        for (key, pool) in emptied {
+            match remove_retired(&self.state, &key, &pool) {
+                Ok(removed) => evicted.extend(removed),
                 Err(failure) => error = Some(failure),
             }
         }
@@ -357,6 +365,29 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }
         drop(evicted);
         Ok(Some((request, admission)))
+    }
+
+    /// Destroys a retired exact-token generation off the admission path. The
+    /// armed retirement keeps the key's barrier and shutdown accounting until
+    /// destruction finishes; the empty key is then removed unless reclaimed.
+    fn retire_in_background(
+        &self,
+        key: PoolKey,
+        pool: Arc<PerKeyPool<C>>,
+        retirement: Retirement<C>,
+    ) {
+        let state = self.state.clone();
+        drop(self.runtime.spawn(async move {
+            if let Err(error) = retirement.finish() {
+                tracing::error!(%error, "exact-token retirement failed");
+            }
+            match remove_retired(&state, &key, &pool) {
+                Ok(removed) => drop(removed),
+                Err(error) => {
+                    tracing::error!(%error, "retired exact-token key could not be removed");
+                }
+            }
+        }));
     }
 
     pub(crate) async fn shutdown(&self) -> PoolResult<()> {
