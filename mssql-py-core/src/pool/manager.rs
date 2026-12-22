@@ -370,6 +370,8 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
     /// Destroys a retired exact-token generation off the admission path. The
     /// armed retirement keeps the key's barrier and shutdown accounting until
     /// destruction finishes; the empty key is then removed unless reclaimed.
+    /// Destruction is synchronous, so it runs on the blocking pool rather than
+    /// occupying an async worker.
     fn retire_in_background(
         &self,
         key: PoolKey,
@@ -377,7 +379,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         retirement: Retirement<C>,
     ) {
         let state = self.state.clone();
-        drop(self.runtime.spawn(async move {
+        drop(self.runtime.spawn_blocking(move || {
             if let Err(error) = retirement.finish() {
                 tracing::error!(%error, "exact-token retirement failed");
             }

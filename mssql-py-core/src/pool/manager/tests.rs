@@ -991,6 +991,69 @@ async fn shutdown_waits_for_exact_token_keyed_retirement() {
     assert_eq!(state.lifecycle, Lifecycle::Closed);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn exact_token_retirement_destruction_does_not_stall_a_current_thread_runtime() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let (client, destruction_started, release) = paused_client(1, &observations);
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(client).unwrap();
+    cached.return_quiescent().unwrap();
+
+    // If destruction ran on the only worker, nothing below could make progress;
+    // the watchdog then unblocks it so the test fails instead of hanging.
+    let watchdog_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (disarm, disarmed) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let gate = release.0.clone();
+        let fired = watchdog_fired.clone();
+        std::thread::spawn(move || {
+            if disarmed.recv_timeout(RENDEZVOUS).is_err() {
+                fired.store(true, Ordering::SeqCst);
+                DestructionRelease(gate).release();
+            }
+        })
+    };
+
+    let rotated = manager
+        .reserve(exact_key(2), control())
+        .await
+        .unwrap()
+        .unwrap();
+    destruction_began(destruction_started).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let other = manager.reserve(key(3), control()).await.unwrap().unwrap();
+    let mut reacquire = Box::pin(manager.reserve(exact_key(1), control()));
+    assert!(poll(reacquire.as_mut()).is_pending());
+    assert_eq!(observations.lock().unwrap().live, 1);
+    assert!(
+        !watchdog_fired.load(Ordering::SeqCst),
+        "retirement destruction blocked the current-thread runtime"
+    );
+
+    release.release();
+    let replacement = tokio::time::timeout(RENDEZVOUS, reacquire)
+        .await
+        .expect("reacquisition must proceed once destruction finishes")
+        .unwrap()
+        .unwrap();
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 0);
+        assert_eq!(seen.destroyed, [1]);
+    }
+    disarm.send(()).unwrap();
+    watchdog.join().unwrap();
+    assert!(!watchdog_fired.load(Ordering::SeqCst));
+    drop(replacement);
+    drop(other);
+    drop(rotated);
+}
+
 #[tokio::test]
 async fn stable_keys_bypass_exact_token_family_index() {
     let manager = manager(config(1, None, 600));
