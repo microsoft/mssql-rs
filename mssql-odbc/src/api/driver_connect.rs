@@ -970,14 +970,80 @@ mod tests {
         let mut context = ClientContext::default();
         apply_connection_params(&mut context, &overridden);
         assert_eq!(context.server_spn, None);
+    }
 
-        let mut reset = params;
-        overrides.authentication.explicit = false;
-        apply_vendor_overrides(&mut reset, &overrides);
-        assert_eq!(
-            reset.authentication.as_deref(),
-            Some("ActiveDirectoryPassword")
-        );
+    #[test]
+    fn authentication_reset_restores_keyword_precedence_at_login() {
+        use crate::api::exports::{
+            SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
+        };
+        use crate::api::odbc_types::{
+            SQL_AU_AD_PASSWORD, SQL_AU_PASSWORD, SQL_AU_RESET, SQL_COPT_SS_AUTHENTICATION,
+            SqlInteger, SqlPointer,
+        };
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, shutdown, task)
+        });
+        let input: Vec<u16> = cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;Authentication=SqlPassword;",
+            address.ip(),
+            address.port()
+        ))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let setters = [
+            SQLSetConnectAttrW,
+            #[cfg(not(windows))]
+            crate::api::exports::SQLSetConnectAttr,
+        ];
+        let attr = SQL_COPT_SS_AUTHENTICATION;
+        for set in setters {
+            let handles = TestHandles::with_env_dbc();
+            for value in [SQL_AU_AD_PASSWORD, SQL_AU_RESET] {
+                assert_eq!(
+                    unsafe { set(handles.dbc, attr, value as usize as SqlPointer, 0) },
+                    SQL_SUCCESS
+                );
+            }
+            let result = unsafe {
+                SQLDriverConnectW(
+                    handles.dbc,
+                    std::ptr::null_mut(),
+                    input.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
+            let mut value = u32::MAX;
+            assert_eq!(
+                unsafe {
+                    SQLGetConnectAttrW(
+                        handles.dbc,
+                        attr,
+                        (&mut value as *mut u32).cast(),
+                        size_of::<u32>() as SqlInteger,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(value, SQL_AU_PASSWORD);
+            assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
     }
 
     #[test]

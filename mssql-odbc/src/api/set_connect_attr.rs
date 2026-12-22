@@ -91,10 +91,8 @@ pub(crate) unsafe fn sql_set_connect_attr_w(
 
 /// Unix ANSI entry point used by unixODBC to replay pre-connect attributes.
 ///
-/// unixODBC stores an attribute passed to `SQLSetConnectAttrW` before it knows
-/// the target driver as ANSI bytes. Once the driver is loaded, it prefers the
-/// unsuffixed setter for replay. The native Linux msodbcsql driver exports this
-/// symbol alongside `SQLSetConnectAttrW` for the same path.
+/// unixODBC converts `SQL_NTS` strings to ANSI but can replay explicit-length
+/// wide strings byte-for-byte through this entry point.
 ///
 /// # Safety
 /// `connection_handle` must be null or point to a live `DbcHandle`. For
@@ -159,6 +157,7 @@ unsafe fn sql_set_connect_attr_impl(
     {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(connection_handle) };
         let Ok(mut state) = dbc.inner.lock() else {
+            error!("SQLSetConnectAttr: dbc mutex poisoned");
             return SQL_ERROR;
         };
         free_errors(&mut state);
@@ -183,28 +182,24 @@ unsafe fn sql_set_connect_attr_impl(
         // SAFETY: a nonnegative explicit length requires that many readable bytes.
         unsafe { std::slice::from_raw_parts(value_ptr.cast(), byte_len) }
     };
-    // unixODBC can replay explicit-length W attributes through the ANSI symbol.
-    if matches!(
-        attribute,
-        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT
-    ) && string_length >= 0
-        && bytes
-            .split_last()
-            .is_some_and(|(_, head)| head.contains(&0))
-    {
-        return unsafe {
-            sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
-        };
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let limit = if attribute == SQL_COPT_SS_SERVER_SPN {
-        MAX_SPN
-    } else {
-        SYSNAMELEN
+    let limit = match attribute {
+        SQL_COPT_SS_SERVER_SPN => MAX_SPN,
+        SQL_COPT_SS_APPLICATION_INTENT => DEFAULT_APPLICATION_INTENT_ATTR.len(),
+        _ => SYSNAMELEN,
     };
-    let mut wide: Vec<SqlWChar> = text.encode_utf16().take(limit + 1).collect();
-    let wide_byte_len =
-        SqlInteger::try_from(wide.len() * std::mem::size_of::<SqlWChar>()).unwrap_or_default();
+    let mut wide: Vec<SqlWChar> = if string_length >= 0
+        && matches!(
+            attribute,
+            SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT
+        ) {
+        decode_vendor_string_replay(bytes, limit)
+    } else {
+        String::from_utf8_lossy(bytes)
+            .encode_utf16()
+            .take(limit + 1)
+            .collect()
+    };
+    let wide_byte_len = (wide.len() * size_of::<SqlWChar>()) as SqlInteger;
     // SERVER_SPN is read up to its NUL terminator rather than by length.
     wide.push(0);
 
@@ -218,13 +213,37 @@ unsafe fn sql_set_connect_attr_impl(
     }
 }
 
+#[cfg(not(windows))]
+fn decode_vendor_string_replay(bytes: &[u8], limit: usize) -> Vec<SqlWChar> {
+    let (text, padding) = bytes.split_at(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
+    // Both ANSI and wide calls replay through the same symbol with no encoding tag.
+    // Prefer valid UTF-8 with optional NUL padding when the bytes are ambiguous.
+    if let Ok(ansi) = std::str::from_utf8(text)
+        && padding.iter().all(|&b| b == 0)
+    {
+        return ansi.encode_utf16().take(limit + 1).collect();
+    }
+
+    let (units, _) = bytes.as_chunks::<2>();
+    if units.is_empty() {
+        return String::from_utf8_lossy(text).encode_utf16().collect();
+    }
+    units
+        .iter()
+        .copied()
+        .map(SqlWChar::from_ne_bytes)
+        .take_while(|&unit| unit != 0)
+        .take(limit + 1)
+        .collect()
+}
+
 /// # Safety
 /// `connection_handle` must be null or point to a live `DbcHandle`. For
 /// `SQL_COPT_SS_ACCESS_TOKEN`, `value_ptr` must point to a four-byte
 /// native-endian length followed by that many readable token bytes. For
-/// `SQL_ATTR_CURRENT_CATALOG`, it must be readable for `string_length` bytes of
-/// UTF-16, or through a NUL terminator when `string_length` is `SQL_NTS`; the
-/// same holds for the vendor character attributes.
+/// character attributes, it must be readable for `string_length` bytes or
+/// through a wide NUL when `string_length` is `SQL_NTS` or the attribute is
+/// `SQL_COPT_SS_SERVER_SPN`.
 unsafe fn sql_set_connect_attr_w_impl(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -2263,40 +2282,84 @@ mod tests {
     #[test]
     fn vendor_character_attributes_accept_unixodbc_ansi_and_wide_replay() {
         let h = TestHandles::with_env_dbc();
-        let mut ansi = *b"ReadOnly\0";
-        assert_eq!(
-            unsafe {
-                sql_set_connect_attr(
-                    h.dbc,
-                    SQL_COPT_SS_APPLICATION_INTENT,
-                    ansi.as_mut_ptr().cast(),
-                    i32::from(SQL_NTS),
-                )
-            },
-            SQL_SUCCESS
-        );
-        let mut wide: Vec<u16> = "MSSQLSvc/host".encode_utf16().chain([0]).collect();
-        assert_eq!(
-            unsafe {
-                sql_set_connect_attr(
-                    h.dbc,
-                    SQL_COPT_SS_SERVER_SPN,
-                    wide.as_mut_ptr().cast(),
-                    ((wide.len() - 1) * size_of::<u16>()) as i32,
-                )
-            },
-            SQL_SUCCESS
-        );
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let state = dbc.inner.lock().unwrap();
-        assert_eq!(
-            state.vendor_overrides.application_intent.as_deref(),
-            Some("ReadOnly")
-        );
-        assert_eq!(
-            state.vendor_overrides.server_spn.as_deref(),
-            Some("MSSQLSvc/host")
-        );
+        let wide_bytes = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>()
+        };
+        for (attribute, mut bytes, expected) in [
+            (
+                SQL_COPT_SS_APPLICATION_INTENT,
+                b"ReadOnly\0\0".to_vec(),
+                "ReadOnly",
+            ),
+            (
+                SQL_COPT_SS_APPLICATION_INTENT,
+                wide_bytes("rEaDwRiTe"),
+                "rEaDwRiTe",
+            ),
+            (
+                SQL_COPT_SS_SERVER_SPN,
+                b"MSSQLSvc/caf\xc3\xa9\0\0".to_vec(),
+                "MSSQLSvc/caf\u{e9}",
+            ),
+            (
+                SQL_COPT_SS_SERVER_SPN,
+                wide_bytes("MSSQLSvc/caf\u{e9}"),
+                "MSSQLSvc/caf\u{e9}",
+            ),
+            (SQL_COPT_SS_SERVER_SPN, wide_bytes("\u{e9}"), "\u{e9}"),
+        ] {
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr(
+                        h.dbc,
+                        attribute,
+                        bytes.as_mut_ptr().cast(),
+                        bytes.len() as SqlInteger,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let state = dbc.inner.lock().unwrap();
+            let actual = if attribute == SQL_COPT_SS_SERVER_SPN {
+                &state.vendor_overrides.server_spn
+            } else {
+                &state.vendor_overrides.application_intent
+            };
+            assert_eq!(actual.as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unterminated_wide_spn_replay_enforces_limit() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        for (len, expected) in [(MAX_SPN, SQL_SUCCESS), (MAX_SPN + 1, SQL_ERROR)] {
+            let mut wide = vec![u16::from(b'x'); len].into_boxed_slice();
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr(
+                        h.dbc,
+                        SQL_COPT_SS_SERVER_SPN,
+                        wide.as_mut_ptr().cast(),
+                        (len * size_of::<SqlWChar>()) as SqlInteger,
+                    )
+                },
+                expected
+            );
+            let state = dbc.inner.lock().unwrap();
+            if expected == SQL_SUCCESS {
+                assert_eq!(
+                    state.vendor_overrides.server_spn.as_deref(),
+                    Some("x".repeat(len).as_str())
+                );
+            } else {
+                assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_HY090);
+            }
+        }
     }
 
     #[test]

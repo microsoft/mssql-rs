@@ -23,6 +23,8 @@ pub(crate) fn keyword_from_auth_attribute(value: u32) -> Option<&'static str> {
         .find_map(|&(code, keyword)| (code == value).then_some(keyword))
 }
 
+/// Reports a native `SQL_AU_*` mode, not the negotiated authentication method.
+/// Keywords without a native attribute code report `SQL_AU_NONE`.
 pub(crate) fn auth_attribute_from_keyword(keyword: Option<&str>) -> u32 {
     let Some(keyword) = keyword else {
         return SQL_AU_NONE;

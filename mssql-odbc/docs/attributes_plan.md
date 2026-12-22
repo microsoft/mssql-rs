@@ -82,8 +82,20 @@ their measured not-implemented diagnostic; an unknown identifier returns `HY092`
 
 The Server SPN and application-intent getters return the stored spelling,
 including the resolved keyword while connected. With neither set, they return
-an empty string and `READWRITE`, respectively. All three setters return
+an empty string and `READWRITE`, respectively. Disconnect clears keyword-derived
+strings but preserves attributes set explicitly. All three setters return
 `HY011` after connecting.
+
+On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
+same entry point without identifying the encoding. When the bytes are valid UTF-8
+with optional trailing NUL padding, the driver interprets them as ANSI. Use
+`SQL_NTS` or the connection-string keywords to avoid ambiguous wide replay.
+
+Authentication readback reports the native `SQL_AU_*` code, not the negotiated
+authentication method. `ActiveDirectoryDefault`, `ActiveDirectoryDeviceCodeFlow`,
+and `ActiveDirectoryWorkloadIdentity` do not have a native attribute code and
+report `SQL_AU_NONE`; login attempts using those unsupported keyword modes
+return `HYC00`.
 
 ### Statement (§4.2.3)
 

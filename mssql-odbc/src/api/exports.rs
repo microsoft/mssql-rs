@@ -120,8 +120,9 @@ pub unsafe extern "C" fn SQLSetConnectAttrW(
 
 /// Sets a connection attribute through the Unix ANSI entry point.
 ///
-/// unixODBC converts character-valued attributes set before driver selection to
-/// ANSI, then replays them through this symbol when the driver is loaded.
+/// unixODBC replays pre-connect attributes through this symbol when the driver
+/// is loaded. It converts `SQL_NTS` strings to ANSI but may replay
+/// explicit-length wide strings unchanged.
 /// `SQLSetConnectAttr` is the standard ANSI entry point, so the symbol is
 /// exported on every non-Windows target; the replay behavior motivating the
 /// conversion was measured with unixODBC.
