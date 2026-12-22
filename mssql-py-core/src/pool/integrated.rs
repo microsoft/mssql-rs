@@ -14,7 +14,7 @@ use mssql_tds::core::CancelHandle;
 use mssql_tds::error::Error as TdsError;
 use mssql_tds::security::{
     IntegratedAuthConfig, IntegratedIdentity, SecurityContext, SecurityContextProvider,
-    SecurityError, create_security_context, current_credential_cache, current_integrated_identity,
+    SecurityError, create_security_context, current_integrated_identity,
 };
 
 use super::connection::{
@@ -24,11 +24,14 @@ use super::error::{OpenError, PoolError, PoolResult};
 
 /// Reads the identity off the async runtime: a Kerberos credential cache read can block.
 pub(crate) async fn resolve_identity() -> PoolResult<IntegratedIdentity> {
-    tokio::task::spawn_blocking(current_integrated_identity)
+    resolve_with(current_integrated_identity).await
+}
+
+/// A failed worker is an operational failure, like one that fails a login.
+async fn resolve_with(resolve: Resolve) -> PoolResult<IntegratedIdentity> {
+    tokio::task::spawn_blocking(resolve)
         .await
-        .map_err(|_| PoolError::Internal {
-            reason: "integrated identity lookup failed",
-        })?
+        .map_err(|error| PoolError::Open(OpenError::Provider(Box::new(error))))?
         .map_err(|error| PoolError::Open(OpenError::Tds(Box::new(TdsError::from(error)))))
 }
 
@@ -37,40 +40,35 @@ pub(crate) async fn resolve_identity() -> PoolResult<IntegratedIdentity> {
 enum Binding {
     /// SSPI logs in as the creating thread's identity, so it must be the one.
     Thread,
-    /// GSSAPI acquires the principal's own credentials from the keyed cache,
-    /// never the cache default's.
+    /// GSSAPI acquires the identity's own credentials from its own cache,
+    /// whatever the default cache is by then.
     Initiator,
 }
 
 type Resolve = fn() -> Result<IntegratedIdentity, SecurityError>;
-type Cache = fn() -> String;
 type Create =
     fn(&IntegratedAuthConfig, &str, u16) -> Result<Box<dyn SecurityContext>, SecurityError>;
 
 /// Supplies the login's security context only for the prepared identity, and
 /// records that it did, so a login that never asked for one cannot pass as bound.
 struct BoundIdentity {
-    principal: String,
-    credential_cache: String,
+    identity: IntegratedIdentity,
     binding: Binding,
     resolve: Resolve,
-    cache: Cache,
     create: Create,
     bound: AtomicBool,
 }
 
 impl BoundIdentity {
-    fn for_platform(principal: String, credential_cache: String) -> Self {
+    fn for_platform(identity: IntegratedIdentity) -> Self {
         Self {
-            principal,
-            credential_cache,
+            identity,
             binding: if cfg!(windows) {
                 Binding::Thread
             } else {
                 Binding::Initiator
             },
             resolve: current_integrated_identity,
-            cache: current_credential_cache,
             create: create_security_context,
             bound: AtomicBool::new(false),
         }
@@ -90,7 +88,7 @@ impl SecurityContextProvider for BoundIdentity {
     ) -> Result<Box<dyn SecurityContext>, SecurityError> {
         let config = match self.binding {
             Binding::Thread => {
-                if (self.resolve)()?.principal() != self.principal {
+                if (self.resolve)()? != self.identity {
                     return Err(SecurityError::AcquireCredentialsFailed {
                         code: 0,
                         message: "the login thread's identity is not the pooled connection's"
@@ -99,15 +97,7 @@ impl SecurityContextProvider for BoundIdentity {
                 }
                 config.clone()
             }
-            Binding::Initiator => {
-                if (self.cache)() != self.credential_cache {
-                    return Err(SecurityError::AcquireCredentialsFailed {
-                        code: 0,
-                        message: "the credential cache is not the pooled connection's".to_string(),
-                    });
-                }
-                config.clone().with_initiator(self.principal.clone())
-            }
+            Binding::Initiator => config.clone().with_initiator(self.identity.clone()),
         };
         let context = (self.create)(&config, server, port)?;
         self.bound.store(true, Ordering::SeqCst);
@@ -135,15 +125,12 @@ impl ConnectionFactory for IntegratedConnectionFactory {
         spec: &ConnectSpec,
         cancel: &CancelHandle,
     ) -> Result<OpenedConnection, OpenError> {
-        let principal = spec.integrated_principal().ok_or_else(|| {
+        let identity = spec.integrated_identity().ok_or_else(|| {
             OpenError::Tds(Box::new(TdsError::from(SecurityError::InternalError(
                 "the pooled connection has no integrated identity".to_string(),
             ))))
         })?;
-        let identity = Arc::new(BoundIdentity::for_platform(
-            principal.to_owned(),
-            spec.integrated_credential_cache().to_owned(),
-        ));
+        let identity = Arc::new(BoundIdentity::for_platform(identity.clone()));
         open_bound(spec, cancel, identity).await
     }
 }
@@ -194,23 +181,20 @@ mod tests {
 
     thread_local! {
         // Per test thread: the provider creates contexts on the calling thread.
-        static CREATED: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+        static CREATED: RefCell<Vec<Option<IntegratedIdentity>>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn created() -> Vec<Option<String>> {
+    fn created() -> Vec<Option<IntegratedIdentity>> {
         CREATED.with(|created| created.borrow().clone())
     }
 
-    fn keyed_cache() -> String {
-        "FILE:/tmp/keyed".to_string()
-    }
-
-    fn switched_cache() -> String {
-        "FILE:/tmp/switched".to_string()
+    fn keyed() -> IntegratedIdentity {
+        IntegratedIdentity::new("alice".to_string())
+            .with_credential_cache("DIR::/tmp/tickets/tkt1".to_string())
     }
 
     fn alice() -> Result<IntegratedIdentity, SecurityError> {
-        Ok(IntegratedIdentity::new("alice".to_string()))
+        Ok(keyed())
     }
 
     fn bob() -> Result<IntegratedIdentity, SecurityError> {
@@ -240,11 +224,9 @@ mod tests {
 
     fn provider(binding: Binding, resolve: Resolve, create: Create) -> BoundIdentity {
         BoundIdentity {
-            principal: "alice".to_string(),
-            credential_cache: keyed_cache(),
+            identity: keyed(),
             binding,
             resolve,
-            cache: keyed_cache,
             create,
             bound: AtomicBool::new(false),
         }
@@ -278,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kerberos_login_requires_the_prepared_principal_whatever_the_cache_default() {
+    fn a_kerberos_login_requires_the_prepared_identity_whatever_the_default_cache() {
         // The resolver is never consulted: the credentials themselves are bound.
         let bound = provider(Binding::Initiator, unreadable, mock);
         assert!(
@@ -287,7 +269,7 @@ mod tests {
                 .is_ok()
         );
         assert!(bound.bound());
-        assert_eq!(created(), [Some("alice".to_string())]);
+        assert_eq!(created(), [Some(keyed())]);
 
         let missing = provider(Binding::Initiator, unreadable, refuse);
         assert!(
@@ -296,19 +278,17 @@ mod tests {
                 .is_err()
         );
         assert!(!missing.bound());
+    }
 
-        let switched = BoundIdentity {
-            cache: switched_cache,
-            ..provider(Binding::Initiator, unreadable, mock)
-        };
-        let Err(SecurityError::AcquireCredentialsFailed { message, .. }) =
-            switched.create_context(&IntegratedAuthConfig::new(), "sql", 1433)
-        else {
-            panic!("another credential cache must not log in for this key");
-        };
-        assert!(!message.contains("tmp"));
-        assert!(!switched.bound());
-        assert_eq!(created(), [Some("alice".to_string())]);
+    #[tokio::test]
+    async fn a_failed_identity_worker_is_an_operational_failure_not_an_internal_one() {
+        fn crashes() -> Result<IntegratedIdentity, SecurityError> {
+            panic!("worker-secret")
+        }
+        let error = resolve_with(crashes).await.unwrap_err();
+        assert!(matches!(&error, PoolError::Open(OpenError::Provider(_))));
+        assert!(!format!("{error} {error:?}").contains("worker-secret"));
+        assert_eq!(resolve_with(alice).await.unwrap(), keyed());
     }
 
     #[test]
@@ -327,12 +307,7 @@ mod tests {
     #[test]
     fn an_unbound_login_cannot_verify_as_the_prepared_binding() {
         let expected = AuthBinding::new(Box::new(*b"prepared")).unwrap();
-        let spec = ConnectSpec::integrated(
-            ClientContext::default(),
-            expected.clone(),
-            "alice".to_string(),
-            keyed_cache(),
-        );
+        let spec = ConnectSpec::integrated(ClientContext::default(), expected.clone(), keyed());
         let identity = provider(Binding::Initiator, alice, mock);
         let unbound = AuthMetadata {
             binding: login_binding(&spec, &identity),
@@ -364,8 +339,7 @@ mod tests {
         ConnectSpec::integrated(
             context,
             AuthBinding::new(Box::new(*b"prepared")).unwrap(),
-            "alice".to_string(),
-            keyed_cache(),
+            keyed(),
         )
     }
 
@@ -378,10 +352,8 @@ mod tests {
             |context| context.password = "secret".to_string(),
             |context| context.access_token = Some("token".to_string()),
             |context| {
-                context.security_context_provider = Some(Arc::new(BoundIdentity::for_platform(
-                    "alice".to_string(),
-                    keyed_cache(),
-                )))
+                context.security_context_provider =
+                    Some(Arc::new(BoundIdentity::for_platform(keyed())))
             },
             |context| context.tds_authentication_method = TdsAuthenticationMethod::Password,
         ] {
@@ -390,15 +362,14 @@ mod tests {
         let empty = ConnectSpec::integrated(
             sspi_context(),
             AuthBinding::new(Box::new(*b"prepared")).unwrap(),
-            String::new(),
-            keyed_cache(),
+            IntegratedIdentity::new(String::new()),
         );
         assert!(empty.validate_pool().is_err());
     }
 
     #[test]
     fn the_platform_binding_matches_how_its_context_logs_in() {
-        let identity = BoundIdentity::for_platform("alice".to_string(), keyed_cache());
+        let identity = BoundIdentity::for_platform(keyed());
         assert_eq!(
             identity.binding,
             if cfg!(windows) {

@@ -222,6 +222,7 @@ jobs:
           echo "Configuring Kerberos authentication (once)"
           echo "=============================================="
           
+          set -e
           cd kerberos-test
           ./configure-kerberos.sh
           

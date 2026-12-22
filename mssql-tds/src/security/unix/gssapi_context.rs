@@ -49,14 +49,13 @@ use super::gssapi_ffi::{
     GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_CONTEXT, GSS_C_NO_CREDENTIAL, GSS_C_NO_OID,
     GSS_C_SEQUENCE_FLAG, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc, GssCredIdT,
     GssCtxIdT, GssNameT, GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
-    gss_acquire_cred, gss_delete_sec_context, gss_import_name, gss_init_sec_context,
-    gss_release_buffer, gss_release_cred, gss_release_name, kerberos_principal_name,
-    spnego_mechanism,
+    gss_delete_sec_context, gss_import_name, gss_init_sec_context, gss_release_buffer,
+    gss_release_cred, gss_release_name, kerberos_principal_name, spnego_mechanism,
 };
 use crate::security::error::gssapi_status;
 use crate::security::{
-    IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
-    spn::make_spn_canonicalized,
+    IntegratedAuthConfig, IntegratedIdentity, Negotiation, SecurityContext, SecurityError,
+    SspiAuthToken, spn::make_spn_canonicalized,
 };
 use std::ptr;
 
@@ -100,15 +99,22 @@ unsafe impl Send for GssCredHandle {}
 unsafe impl Sync for GssCredHandle {}
 
 impl GssCredHandle {
-    /// The credential cache's credentials for `principal`, so that the login
-    /// uses them rather than whichever principal the cache names as its
-    /// default. Fails when no ticket for `principal` is available.
-    fn for_principal(principal: &str) -> Result<Self, SecurityError> {
+    /// The identity's own credentials, from its own credential cache, so that
+    /// the login uses them whatever the default cache is by then. Fails when
+    /// that cache no longer holds the principal's tickets.
+    fn for_identity(identity: &IntegratedIdentity) -> Result<Self, SecurityError> {
+        let cache = std::ffi::CString::new(identity.credential_cache())
+            .ok()
+            .filter(|cache| !cache.is_empty())
+            .ok_or_else(|| {
+                SecurityError::InternalError(
+                    "the required Kerberos identity names no credential cache".to_string(),
+                )
+            })?;
         let mut minor: GssOmUint32 = 0;
-        let mut release_minor: GssOmUint32 = 0;
         let mut name: GssNameT = ptr::null_mut();
-        let mut buffer = GssBufferDesc::from_str(principal);
-        // SAFETY: `buffer` borrows `principal`, which outlives the call;
+        let mut buffer = GssBufferDesc::from_str(identity.principal());
+        // SAFETY: `buffer` borrows the principal, which outlives the call;
         // `name` receives a name this releases below.
         let major = unsafe {
             gss_import_name(
@@ -122,40 +128,15 @@ impl GssCredHandle {
             return Err(SecurityError::GssapiError {
                 major,
                 minor,
-                message: format!(
-                    "Failed to import the required Kerberos principal: {}",
-                    get_gssapi_error(major, minor)
-                ),
+                message: "Failed to import the required Kerberos principal".to_string(),
             });
         }
-        let mut credential: GssCredIdT = GSS_C_NO_CREDENTIAL;
-        // SAFETY: `name` was imported above; `credential` receives a handle
-        // this owns on success.
-        let major = unsafe {
-            gss_acquire_cred(
-                &mut minor,
-                name,
-                0,               // GSS_C_INDEFINITE
-                ptr::null_mut(), // GSS_C_NO_OID_SET: default mechanisms
-                1,               // GSS_C_INITIATE
-                &mut credential,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        // SAFETY: `name` is a name this imported.
-        unsafe { gss_release_name(&mut release_minor, &mut name) };
-        if major != GSS_S_COMPLETE {
-            return Err(SecurityError::GssapiError {
-                major,
-                minor,
-                message: format!(
-                    "No Kerberos credentials for the required principal: {}",
-                    get_gssapi_error(major, minor)
-                ),
-            });
+        // SAFETY: `name` was imported above, and released once, after its use.
+        unsafe {
+            let credential = gssapi_ffi::acquire_cred_from_cache(name, &cache);
+            gss_release_name(&mut minor, &mut name);
+            credential.map(Self)
         }
-        Ok(Self(credential))
     }
 }
 
@@ -291,8 +272,8 @@ impl GssapiContext {
             .unwrap_or_else(|| make_spn_canonicalized(server, None, port));
         let credential = config
             .initiator
-            .as_deref()
-            .map(GssCredHandle::for_principal)
+            .as_ref()
+            .map(GssCredHandle::for_identity)
             .transpose()?;
         let (imported_name, target_name) = import_name(&spn)?;
 
@@ -825,15 +806,18 @@ mod tests {
     /// a name is shown dotted.
     #[test]
     fn a_required_principal_without_credentials_makes_no_context() {
-        let config = IntegratedAuthConfig::new()
-            .with_initiator("nobody-pooled@NO-SUCH-REALM.INVALID".to_string());
+        let config = IntegratedAuthConfig::new().with_initiator(
+            IntegratedIdentity::new("nobody-pooled@NO-SUCH-REALM.INVALID".to_string())
+                .with_credential_cache("FILE:/nonexistent/pooled-ccache".to_string()),
+        );
         match GssapiContext::new(&config, "server.contoso.com", 1433) {
             Ok(_) => panic!("a principal without credentials must not yield a context"),
             Err(SecurityError::GssapiError { message, .. }) => {
                 assert!(message.contains("required"), "{message}");
                 assert!(!message.contains("nobody-pooled"), "{message}");
+                assert!(!message.contains("pooled-ccache"), "{message}");
             }
-            Err(SecurityError::LoadLibraryFailed(_)) => {}
+            Err(SecurityError::LoadLibraryFailed(_) | SecurityError::NotSupported(_)) => {}
             Err(other) => panic!("unexpected error: {other}"),
         }
     }

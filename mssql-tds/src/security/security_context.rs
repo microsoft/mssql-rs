@@ -111,13 +111,13 @@ pub struct IntegratedAuthConfig {
     /// to allow NTLM fallback.
     pub is_loopback: bool,
 
-    /// The Kerberos principal (`user@REALM`) whose credentials the login must
-    /// use (GSSAPI only). `None` uses the default credentials, as `kinit` left
-    /// them. When set, a login whose credential cache has no ticket for this
-    /// principal fails instead of authenticating as someone else, so a
-    /// caller that chose the principal beforehand can rely on it. Windows
-    /// ignores it: SSPI logs in as the thread's identity.
-    pub initiator: Option<String>,
+    /// The Kerberos identity whose credentials the login must use (GSSAPI
+    /// only), from the credential cache it names. `None` uses the default
+    /// credentials, as `kinit` left them. When set, a login fails if that cache
+    /// no longer has the principal's tickets instead of authenticating as
+    /// someone else, so a caller that chose the identity beforehand can rely
+    /// on it. Windows ignores it: SSPI logs in as the thread's identity.
+    pub initiator: Option<super::IntegratedIdentity>,
 }
 
 impl IntegratedAuthConfig {
@@ -152,10 +152,10 @@ impl IntegratedAuthConfig {
         self
     }
 
-    /// Requires the login to use this Kerberos principal's credentials
-    /// (GSSAPI only); see [`initiator`](Self::initiator).
-    pub fn with_initiator(mut self, principal: String) -> Self {
-        self.initiator = Some(principal);
+    /// Requires the login to use this Kerberos identity's credentials (GSSAPI
+    /// only); see [`initiator`](Self::initiator).
+    pub fn with_initiator(mut self, identity: super::IntegratedIdentity) -> Self {
+        self.initiator = Some(identity);
         self
     }
 

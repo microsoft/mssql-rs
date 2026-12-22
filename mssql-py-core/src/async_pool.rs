@@ -549,7 +549,7 @@ impl Preparation {
                     .await
                     .map_err(map_pool_error)?;
                 pending
-                    .bind(&identity)
+                    .bind(identity)
                     .map(|prepared| prepared.into_parts())
                     .map_err(|_| {
                         InternalError::new_err("Failed to prepare pooled connection options")

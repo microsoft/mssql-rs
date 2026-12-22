@@ -250,7 +250,7 @@ mod e2e {
     use mssql_tds::connection::tds_client::{ResultSet, TdsClient};
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
     use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
-    use mssql_tds::security::SecurityError;
+    use mssql_tds::security::{IntegratedIdentity, SecurityError};
 
     /// Creates a ClientContext configured for Kerberos/SSPI authentication.
     fn create_kerberos_context() -> ClientContext {
@@ -702,11 +702,11 @@ mod e2e {
         }
     }
 
-    /// The built-in context bound to one principal's credentials, as a pooled
+    /// The built-in context bound to one identity's credentials, as a pooled
     /// integrated login is.
-    struct BoundToPrincipal(String);
+    struct BoundToIdentity(IntegratedIdentity);
 
-    impl mssql_tds::security::SecurityContextProvider for BoundToPrincipal {
+    impl mssql_tds::security::SecurityContextProvider for BoundToIdentity {
         fn create_context(
             &self,
             config: &IntegratedAuthConfig,
@@ -721,10 +721,12 @@ mod e2e {
         }
     }
 
-    async fn bound_login(principal: &str) -> Result<TdsClient, mssql_tds::error::Error> {
+    async fn bound_login(
+        identity: &IntegratedIdentity,
+    ) -> Result<TdsClient, mssql_tds::error::Error> {
         let mut context = create_kerberos_context();
         context.security_context_provider =
-            Some(std::sync::Arc::new(BoundToPrincipal(principal.to_string())));
+            Some(std::sync::Arc::new(BoundToIdentity(identity.clone())));
         TdsConnectionProvider {}
             .create_client(context, "sql.example.local,1433", None)
             .await
@@ -760,7 +762,7 @@ mod e2e {
             identity.principal().to_ascii_lowercase(),
             "testuser@example.local"
         );
-        let mut client = bound_login(identity.principal())
+        let mut client = bound_login(&identity)
             .await
             .expect("a login bound to the ticket's principal");
         assert!(login_name(&mut client).await.contains("testuser"));
@@ -775,73 +777,118 @@ mod e2e {
             return;
         }
         assert!(has_valid_credentials(), "No valid Kerberos credentials.");
-        match bound_login("nosuchuser@EXAMPLE.LOCAL").await {
+        let cache = mssql_tds::security::current_integrated_identity()
+            .expect("the ticket's identity")
+            .credential_cache()
+            .to_string();
+        let absent = IntegratedIdentity::new("nosuchuser@EXAMPLE.LOCAL".to_string())
+            .with_credential_cache(cache.clone());
+        match bound_login(&absent).await {
             Ok(_) => panic!("a principal without a ticket logged in"),
             Err(error) => {
                 let rendered = format!("{error:?}");
                 assert!(rendered.contains("required principal"), "{rendered}");
+                assert!(!rendered.contains("nosuchuser"), "{rendered}");
+                assert!(!rendered.contains(&cache), "{rendered}");
             }
         }
     }
 
-    /// After the default cache switches to another principal, as `kinit` as
-    /// someone else does, that principal is a different identity, and a login
-    /// bound to the first principal cannot proceed on the second's ticket.
+    /// After the default cache changes to another principal's, that principal is
+    /// a different identity, and a login bound to either identity still uses its
+    /// own cache's ticket.
     #[test]
     #[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
-    fn test_kerberos_bound_login_survives_a_switched_credential_cache() {
+    fn test_kerberos_bound_login_ignores_a_changed_default_cache() {
         if env::var("KERBEROS_TEST").is_err() {
             return;
         }
-        let Ok(second_cache) = env::var("KERBEROS_SECOND_CCACHE") else {
-            println!("Skipping - set KERBEROS_SECOND_CCACHE to a second principal's cache");
+        let Some(second_cache) = own_process_variable("KERBEROS_SECOND_CCACHE") else {
             return;
         };
-        if env::var("NEXTEST").is_err() {
-            println!("Skipping - changes KRB5CCNAME, so needs nextest's process per test");
+        let first = mssql_tds::security::current_integrated_identity().expect("first identity");
+        // SAFETY: nextest runs this test alone in its process, and no other
+        // thread has started yet.
+        unsafe { env::set_var("KRB5CCNAME", second_cache) };
+        let second = mssql_tds::security::current_integrated_identity().expect("second identity");
+        assert_ne!(first, second);
+
+        on_runtime(async {
+            for (identity, login) in [(&first, "testuser"), (&second, "pooluser")] {
+                let mut client = bound_login(identity).await.expect("its own ticket");
+                assert!(login_name(&mut client).await.contains(login));
+            }
+        });
+
+        // `kinit` as someone else replaced the principal in the second cache.
+        let replaced = IntegratedIdentity::new(first.principal().to_string())
+            .with_credential_cache(second.credential_cache().to_string());
+        on_runtime(async {
+            assert!(
+                bound_login(&replaced).await.is_err(),
+                "a cache holding another principal's ticket must not log in"
+            );
+        });
+    }
+
+    /// One principal's tickets in two caches of a collection are two
+    /// identities: `KRB5CCNAME` stays the same while the primary cache changes.
+    #[test]
+    #[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
+    fn test_kerberos_identity_names_the_primary_cache_of_a_collection() {
+        if env::var("KERBEROS_TEST").is_err() {
             return;
         }
-        let first =
-            mssql_tds::security::current_integrated_identity().expect("the first principal");
-        // SAFETY (for each set_var below): nextest runs this test alone in its
-        // process, and no other thread has started yet.
-        if let Ok(copy_cache) = env::var("KERBEROS_SAME_PRINCIPAL_CCACHE") {
-            let default_cache = env::var("KRB5CCNAME").unwrap_or_default();
-            unsafe { env::set_var("KRB5CCNAME", copy_cache) };
-            let copy = mssql_tds::security::current_integrated_identity()
-                .expect("the first principal from its second cache");
-            assert_eq!(copy.principal(), first.principal());
-            assert_ne!(
-                copy, first,
-                "one principal's tickets in two caches are two credential contexts"
-            );
-            unsafe { env::set_var("KRB5CCNAME", default_cache) };
-        }
-        unsafe { env::set_var("KRB5CCNAME", second_cache) };
-        let second =
-            mssql_tds::security::current_integrated_identity().expect("the second principal");
+        let Some(collection) = own_process_variable("KERBEROS_COLLECTION") else {
+            return;
+        };
+        let directory = collection
+            .strip_prefix("DIR:")
+            .expect("a DIR: collection")
+            .to_string();
+        // SAFETY: as above, no other thread has started yet.
+        unsafe { env::set_var("KRB5CCNAME", &collection) };
+        let primary = |cache: &str| {
+            let cache = format!("DIR::{directory}/{cache}");
+            let switched = std::process::Command::new("kswitch")
+                .args(["-c", &cache])
+                .status()
+                .expect("kswitch");
+            assert!(switched.success());
+            let identity =
+                mssql_tds::security::current_integrated_identity().expect("the primary's identity");
+            assert_eq!(identity.credential_cache(), cache);
+            identity
+        };
+        let first = primary("tkt1");
+        let second = primary("tkt2");
+        assert_eq!(first.principal(), second.principal());
         assert_ne!(first, second);
-        assert!(
-            second
-                .principal()
-                .to_ascii_lowercase()
-                .starts_with("pooluser@"),
-            "the second cache holds pooluser's ticket"
-        );
+        assert_eq!(primary("tkt1"), first);
 
+        // Bound to the cache that is no longer primary.
+        on_runtime(async {
+            let mut client = bound_login(&second).await.expect("the keyed cache");
+            assert!(login_name(&mut client).await.contains("testuser"));
+        });
+    }
+
+    /// The variable, for a test that changes `KRB5CCNAME` and so needs
+    /// nextest's process per test. CI must supply both.
+    fn own_process_variable(name: &str) -> Option<String> {
+        let value = env::var(name).ok();
+        if env::var("NEXTEST").is_ok() && value.is_some() {
+            return value;
+        }
+        println!("Skipping - run with nextest and set {name}");
+        None
+    }
+
+    fn on_runtime(future: impl Future<Output = ()>) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async {
-                assert!(
-                    bound_login(first.principal()).await.is_err(),
-                    "the first principal's key must not log in on the second's ticket"
-                );
-                let mut client = bound_login(second.principal())
-                    .await
-                    .expect("a login bound to the second principal");
-                assert!(login_name(&mut client).await.contains("pooluser"));
-            });
+            .block_on(future);
     }
 }

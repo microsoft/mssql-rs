@@ -966,7 +966,7 @@ fn as_principal(principal: &str) -> IntegratedIdentity {
 fn prepared_integrated(options: &Bound<'_, PyDict>, principal: &str) -> PreparedSqlConnection {
     prepare_integrated_connection(options)
         .unwrap()
-        .bind(&as_principal(principal))
+        .bind(as_principal(principal))
         .unwrap()
 }
 
@@ -982,8 +982,8 @@ fn integrated_keys_and_bindings_partition_by_identity() {
             TdsAuthenticationMethod::SSPI
         );
         assert_eq!(
-            alice.spec.integrated_principal(),
-            Some("alice@EXAMPLE.LOCAL")
+            alice.spec.integrated_identity(),
+            Some(&as_principal("alice@EXAMPLE.LOCAL"))
         );
 
         let bob = prepared_integrated(&integrated_options(py), "bob@EXAMPLE.LOCAL");
@@ -1007,7 +1007,7 @@ fn integrated_keys_and_bindings_partition_by_identity() {
         let cache = |name: &str| {
             prepare_integrated_connection(&integrated_options(py))
                 .unwrap()
-                .bind(&as_principal("alice@EXAMPLE.LOCAL").with_credential_cache(name.to_string()))
+                .bind(as_principal("alice@EXAMPLE.LOCAL").with_credential_cache(name.to_string()))
                 .unwrap()
         };
         let first_cache = cache("FILE:/tmp/krb5cc_a");
@@ -1017,8 +1017,11 @@ fn integrated_keys_and_bindings_partition_by_identity() {
             assert_ne!(first_cache.spec.expected_auth(), other.spec.expected_auth());
         }
         assert_eq!(
-            first_cache.spec.integrated_credential_cache(),
-            "FILE:/tmp/krb5cc_a"
+            first_cache.spec.integrated_identity(),
+            Some(
+                &as_principal("alice@EXAMPLE.LOCAL")
+                    .with_credential_cache("FILE:/tmp/krb5cc_a".to_string())
+            )
         );
 
         let database = integrated_options(py);
@@ -1087,14 +1090,14 @@ fn integrated_preparation_fails_closed() {
 
         let cache_with_nul = prepare_integrated_connection(&integrated_options(py))
             .unwrap()
-            .bind(&as_principal("alice@EXAMPLE.LOCAL").with_credential_cache("FILE:\0".to_string()))
+            .bind(as_principal("alice@EXAMPLE.LOCAL").with_credential_cache("FILE:\0".to_string()))
             .unwrap_err();
         assert!(cache_with_nul.is_instance_of::<PyValueError>(py));
 
         for principal in ["", "alice\0@EXAMPLE.LOCAL"] {
             let error = prepare_integrated_connection(&integrated_options(py))
                 .unwrap()
-                .bind(&as_principal(principal))
+                .bind(as_principal(principal))
                 .unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py));
         }
@@ -1108,7 +1111,7 @@ fn integrated_principal_is_redacted_from_diagnostics() {
         assert_eq!(format!("{pending:?}"), "PendingIntegrated([REDACTED])");
         let prepared = pending
             .bind(
-                &as_principal("alice@EXAMPLE.LOCAL")
+                as_principal("alice@EXAMPLE.LOCAL")
                     .with_credential_cache("FILE:/tmp/cc".to_string()),
             )
             .unwrap();

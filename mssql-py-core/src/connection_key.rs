@@ -91,12 +91,9 @@ enum PooledAuth {
     ServicePrincipal {
         tenant: String,
     },
-    /// The OS identity (Windows SID and logon session, or Kerberos principal)
-    /// read before lookup; each login is bound to it.
-    Integrated {
-        principal: String,
-        credential_cache: String,
-    },
+    /// The OS identity (Windows SID and logon session, or Kerberos principal
+    /// and credential cache) read before lookup; each login is bound to it.
+    Integrated(IntegratedIdentity),
 }
 
 /// A validated integrated-authentication context whose key waits for the
@@ -113,21 +110,16 @@ impl fmt::Debug for PendingIntegrated {
 
 impl PendingIntegrated {
     /// Keys the connection by `identity`; needs no Python state.
-    pub(crate) fn bind(self, identity: &IntegratedIdentity) -> PyResult<PreparedSqlConnection> {
-        let principal = identity.principal();
-        if principal.is_empty() || principal.contains('\0') {
-            return Err(invalid_options());
-        }
-        let credential_cache = identity.credential_cache();
-        if credential_cache.contains('\0') {
+    pub(crate) fn bind(self, identity: IntegratedIdentity) -> PyResult<PreparedSqlConnection> {
+        if identity.principal().is_empty()
+            || identity.principal().contains('\0')
+            || identity.credential_cache().contains('\0')
+        {
             return Err(invalid_options());
         }
         fingerprint(
             self.context,
-            PooledAuth::Integrated {
-                principal: principal.to_owned(),
-                credential_cache: credential_cache.to_owned(),
-            },
+            PooledAuth::Integrated(identity),
             process_key()?,
         )
     }
@@ -379,12 +371,10 @@ fn fingerprint(
             Some(tenant.as_str()),
             None,
         ),
-        PooledAuth::Integrated { principal, .. } => ("integrated", None, Some(principal.as_str())),
+        PooledAuth::Integrated(identity) => ("integrated", None, Some(identity.principal())),
     };
     let credential_cache = match &auth {
-        PooledAuth::Integrated {
-            credential_cache, ..
-        } => Some(credential_cache.as_str()),
+        PooledAuth::Integrated(identity) => Some(identity.credential_cache()),
         _ => None,
     };
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
@@ -496,14 +486,11 @@ fn fingerprint(
             &context.user_name,
             credential_fingerprint.as_ref(),
         )),
-        PooledAuth::Integrated {
-            principal,
-            credential_cache,
-        } => serde_json::to_vec(&(
+        PooledAuth::Integrated(identity) => serde_json::to_vec(&(
             "mssql-python/integrated/v1",
             if cfg!(windows) { "sspi" } else { "gssapi" },
-            principal,
-            credential_cache,
+            identity.principal(),
+            identity.credential_cache(),
         )),
     }
     .map_err(|_| invalid_options())?;
@@ -531,10 +518,7 @@ fn fingerprint(
             context.password = client_secret.take().ok_or_else(invalid_options)?;
             ConnectSpec::service_principal(context, binding, tenant)
         }
-        PooledAuth::Integrated {
-            principal,
-            credential_cache,
-        } => ConnectSpec::integrated(context, binding, principal, credential_cache),
+        PooledAuth::Integrated(identity) => ConnectSpec::integrated(context, binding, identity),
     };
     Ok(PreparedSqlConnection { key, spec })
 }

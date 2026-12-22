@@ -12,6 +12,7 @@ use mssql_tds::connection::{
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::CancelHandle;
+use mssql_tds::security::IntegratedIdentity;
 use tokio::time::Instant;
 
 use super::auth::RecoveryAuth;
@@ -129,8 +130,7 @@ pub(crate) struct ConnectSpec {
     expected_auth: AuthBinding,
     entra_tenant: Option<String>,
     managed_identity_principal_id: Option<String>,
-    integrated_principal: Option<String>,
-    integrated_credential_cache: String,
+    integrated_identity: Option<IntegratedIdentity>,
 }
 
 impl ConnectSpec {
@@ -141,26 +141,23 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: None,
             managed_identity_principal_id: None,
-            integrated_principal: None,
-            integrated_credential_cache: String::new(),
+            integrated_identity: None,
         }
     }
 
-    /// The principal and credential cache are the caller's integrated
-    /// identity, read before lookup; a physical login must use them.
+    /// `identity` is the caller's, read before lookup; a physical login must
+    /// use it.
     pub(crate) fn integrated(
         context: ClientContext,
         expected_auth: AuthBinding,
-        principal: String,
-        credential_cache: String,
+        identity: IntegratedIdentity,
     ) -> Self {
         Self {
             context,
             expected_auth,
             entra_tenant: None,
             managed_identity_principal_id: None,
-            integrated_principal: Some(principal),
-            integrated_credential_cache: credential_cache,
+            integrated_identity: Some(identity),
         }
     }
 
@@ -176,8 +173,7 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: Some(tenant),
             managed_identity_principal_id: principal_id,
-            integrated_principal: None,
-            integrated_credential_cache: String::new(),
+            integrated_identity: None,
         }
     }
 
@@ -191,8 +187,7 @@ impl ConnectSpec {
             expected_auth,
             entra_tenant: Some(tenant),
             managed_identity_principal_id: None,
-            integrated_principal: None,
-            integrated_credential_cache: String::new(),
+            integrated_identity: None,
         }
     }
 
@@ -204,12 +199,8 @@ impl ConnectSpec {
         self.managed_identity_principal_id.as_deref()
     }
 
-    pub(crate) fn integrated_principal(&self) -> Option<&str> {
-        self.integrated_principal.as_deref()
-    }
-
-    pub(crate) fn integrated_credential_cache(&self) -> &str {
-        &self.integrated_credential_cache
+    pub(crate) fn integrated_identity(&self) -> Option<&IntegratedIdentity> {
+        self.integrated_identity.as_ref()
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -225,12 +216,12 @@ impl ConnectSpec {
             TdsAuthenticationMethod::Password => {
                 self.entra_tenant.is_none()
                     && self.managed_identity_principal_id.is_none()
-                    && self.integrated_principal.is_none()
+                    && self.integrated_identity.is_none()
             }
             TdsAuthenticationMethod::SSPI => {
-                self.integrated_principal
-                    .as_deref()
-                    .is_some_and(|principal| !principal.is_empty())
+                self.integrated_identity
+                    .as_ref()
+                    .is_some_and(|identity| !identity.principal().is_empty())
                     && self.entra_tenant.is_none()
                     && self.managed_identity_principal_id.is_none()
                     && context.user_name.is_empty()
@@ -239,7 +230,7 @@ impl ConnectSpec {
             }
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
                 self.entra_tenant.is_some()
-                    && self.integrated_principal.is_none()
+                    && self.integrated_identity.is_none()
                     && context.password.is_empty()
                     && if context.user_name.is_empty() {
                         self.managed_identity_principal_id
@@ -255,7 +246,7 @@ impl ConnectSpec {
             TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
                 self.entra_tenant.is_some()
                     && self.managed_identity_principal_id.is_none()
-                    && self.integrated_principal.is_none()
+                    && self.integrated_identity.is_none()
                     && uuid::Uuid::try_parse(&context.user_name)
                         .is_ok_and(|client_id| !client_id.is_nil())
                     && !context.password.is_empty()

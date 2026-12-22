@@ -44,10 +44,7 @@ mod spn;
 
 // Re-export public types
 pub use error::SecurityError;
-pub use identity::{
-    IntegratedIdentity, current_credential_cache, current_integrated_identity,
-    current_thread_impersonates,
-};
+pub use identity::{IntegratedIdentity, current_integrated_identity, current_thread_impersonates};
 pub use security_context::{
     IntegratedAuthConfig, Negotiation, SecurityContext, SecurityContextProvider, SecurityPackage,
     SspiAuthToken,

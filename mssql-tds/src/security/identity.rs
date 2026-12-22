@@ -30,23 +30,24 @@ impl IntegratedIdentity {
     }
 
     /// The identity with its credentials held in `credential_cache`, as
-    /// [`current_credential_cache`] names it.
+    /// [`credential_cache`](Self::credential_cache) returns it.
     pub fn with_credential_cache(mut self, credential_cache: String) -> Self {
         self.credential_cache = credential_cache;
         self
     }
 
-    /// The credential cache the identity's credentials were read from: the
-    /// `KRB5CCNAME` value, empty for the library default. Two caches holding
-    /// one principal's tickets are distinct credential contexts. Empty on
-    /// Windows, where the logon session is part of the principal.
+    /// The full name of the credential cache the identity's credentials were
+    /// read from; for a collection such as `DIR:` or `KCM:`, the cache in it
+    /// that was primary. Two caches holding one principal's tickets are
+    /// distinct credential contexts. Empty on Windows, where the logon session
+    /// is part of the principal.
     pub fn credential_cache(&self) -> &str {
         &self.credential_cache
     }
 
     /// The identity's name: on Windows `sid:<hex>;logon:<hex>`, so two logon
     /// sessions of one user (such as `runas /netonly`) differ; elsewhere the
-    /// Kerberos principal, which is what a GSSAPI login can be bound to with
+    /// Kerberos principal. A GSSAPI login can be bound to the identity with
     /// [`IntegratedAuthConfig::initiator`](super::IntegratedAuthConfig::initiator).
     pub fn principal(&self) -> &str {
         &self.principal
@@ -65,16 +66,6 @@ impl fmt::Debug for IntegratedIdentity {
 /// credential cache can block, so call this off an async runtime's threads.
 pub fn current_integrated_identity() -> Result<IntegratedIdentity, SecurityError> {
     platform::current_integrated_identity()
-}
-
-/// The credential cache a GSSAPI login uses now: the `KRB5CCNAME` value, or
-/// empty for the library default. Always empty on Windows.
-pub fn current_credential_cache() -> String {
-    if cfg!(windows) {
-        String::new()
-    } else {
-        std::env::var("KRB5CCNAME").unwrap_or_default()
-    }
 }
 
 /// Whether the current thread impersonates another identity (Windows). A
@@ -222,12 +213,9 @@ mod platform {
     use super::{IntegratedIdentity, SecurityError};
 
     pub(super) fn current_integrated_identity() -> Result<IntegratedIdentity, SecurityError> {
-        // The cache first: if it changes before the principal is read, the
-        // login's own check against this cache refuses the mismatch.
-        let credential_cache = super::current_credential_cache();
-        super::super::unix::default_principal_name().map(|principal| {
-            IntegratedIdentity::new(principal).with_credential_cache(credential_cache)
-        })
+        // Both are read from one open cache, so they describe the same tickets.
+        let (principal, credential_cache) = super::super::unix::default_credential_cache()?;
+        Ok(IntegratedIdentity::new(principal).with_credential_cache(credential_cache))
     }
 
     pub(super) fn current_thread_impersonates() -> Result<bool, SecurityError> {

@@ -44,22 +44,23 @@ echo "Configuring Kerberos authentication..."
 # pooluser is a second principal: pooled integrated logins must never use
 # one principal's ticket for another's pool key.
 create_ad_user() {
-    local name="$1"
+    local name="$1" error=""
     echo -e "${YELLOW}Creating $name in AD...${NC}"
     for attempt in $(seq 1 10); do
         if docker exec samba-dc samba-tool user list 2>/dev/null | grep -qix "$name"; then
             echo -e "${GREEN}✓ $name ready${NC}"
             return 0
         fi
-        if docker exec samba-dc samba-tool user create "$name" "$TEST_USER_PASSWORD" \
-            --given-name="Test" --surname="User" 2>/dev/null; then
+        # The full name must differ per user: AD names the account object by it.
+        if error=$(docker exec samba-dc samba-tool user create "$name" "$TEST_USER_PASSWORD" \
+            --given-name="Test" --surname="$name" 2>&1); then
             echo -e "${GREEN}✓ $name ready${NC}"
             return 0
         fi
         echo "  Attempt $attempt/10: $name not ready yet, retrying in 3s..."
         sleep 3
     done
-    echo "ERROR: Failed to create or verify $name in AD after 10 attempts"
+    echo "ERROR: Failed to create or verify $name in AD after 10 attempts: $error"
     exit 1
 }
 create_ad_user testuser
