@@ -1641,33 +1641,20 @@ fn tls_mars_client(addr: std::net::SocketAddr, strict: bool, split_login: bool) 
     let mut cancel = frame(8, 0, 2, 4, &BATCH_B);
     cancel.extend(frame(8, 0, 3, 4, &[6, 1, 0, 8, 0, 0, 1, 0]));
     tls.write_all(&cancel).unwrap();
-    let (mut saw_ack, mut saw_attention) = (false, false);
-    for _ in 0..2 {
-        let mut header = [0; 16];
-        tls.read_exact(&mut header).unwrap();
-        match header[1] {
-            2 => {
-                assert_eq!(header, [0x53, 2, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
-                assert!(!saw_ack);
-                saw_ack = true;
-            }
-            8 => {
-                assert_eq!(header, [0x53, 8, 0, 0, 37, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0]);
-                let mut payload = [0; 21];
-                tls.read_exact(&mut payload).unwrap();
-                assert_eq!(
-                    payload,
-                    [
-                        4, 1, 0, 21, 0, 0, 1, 0, 0xfd, 0x20, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                    ]
-                );
-                assert!(!saw_attention);
-                saw_attention = true;
-            }
-            _ => panic!("unexpected SMP frame {header:02x?}"),
-        }
-    }
-    assert!(saw_ack && saw_attention);
+    // MC-SMP 3.1.5.1.2: an ACK repeats the last DATA SEQNUM sent, so it
+    // precedes DONE_ATTN.
+    tls.read_exact(&mut header).unwrap();
+    assert_eq!(header, [0x53, 2, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
+    tls.read_exact(&mut header).unwrap();
+    assert_eq!(header, [0x53, 8, 0, 0, 37, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0]);
+    let mut done_attn = [0; 21];
+    tls.read_exact(&mut done_attn).unwrap();
+    assert_eq!(
+        done_attn,
+        [
+            4, 1, 0, 21, 0, 0, 1, 0, 0xfd, 0x20, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
     tls.write_all(&frame(8, 0, 4, 4, &BATCH_A)).unwrap();
     tls.read_exact(&mut header).unwrap();
     assert_eq!(header, [0x53, 8, 0, 0, 63, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0]);
@@ -1683,6 +1670,7 @@ fn tls_mars_client(addr: std::net::SocketAddr, strict: bool, split_login: bool) 
 async fn tls_mars_login_query_and_attention_on_sid_0() {
     for (strict, split_login) in [(false, false), (false, true), (true, false), (true, true)] {
         let case = format!("strict={strict} split_login={split_login}");
+        eprintln!("{case}");
         let server = if strict {
             MockTdsServer::new_with_strict_tls("127.0.0.1:0", test_identity()).await
         } else {

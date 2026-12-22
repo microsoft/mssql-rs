@@ -3824,7 +3824,7 @@ fn sequence_numbers_compare_across_the_wrap() {
 }
 
 /// Prepared RPC lifecycle across multiple MARS SIDs: `sp_prepexec` prepares a
-/// connection-wide handle (`RETURNVALUE @handle` gated on `fByRefValue`,
+/// connection-wide handle (returned in `RETURNVALUE` for an OUTPUT `@handle`,
 /// procedure completion tokens `DONEINPROC + RETURNSTATUS + DONEPROC`),
 /// another SID executes that handle via `sp_execute`, a piggybacked live handle
 /// on `sp_prepexec` releases the old plan, `sp_unprepare` frees the new plan,
@@ -3910,7 +3910,7 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     assert_eq!(payload[0], 0x81);
     assert!(
         payload.contains(&0xAC),
-        "fByRefValue=1 sp_prepexec must emit RETURNVALUE @handle"
+        "fByRefValue=1 sp_prepexec must emit RETURNVALUE"
     );
     assert_eq!(
         payload[payload.len() - 13],
