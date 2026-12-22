@@ -304,7 +304,7 @@ mod tests {
         let error = block_on(connect(Box::new(transport))).err().unwrap();
         assert!(matches!(error, ContainerError::IncompatibleApi { .. }));
         assert!(error.to_string().contains("1.30"), "{error}");
-        assert!(error.to_string().contains("1.41"), "{error}");
+        assert!(error.to_string().contains("1.40"), "{error}");
     }
 
     fn client(scripts: impl IntoIterator<Item = Script>) -> EngineClient {

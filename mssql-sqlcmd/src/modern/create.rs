@@ -125,7 +125,8 @@ pub struct CreateMssql {
 
     /// Container runtime to create the container in: docker, podman, auto
     /// (the default), or the address of a Docker-compatible runtime, such as
-    /// npipe:////./pipe/podman-machine-default
+    /// npipe:////./pipe/podman-machine-default (Windows) or
+    /// unix:///run/user/1000/podman/podman.sock (Linux)
     #[arg(long, default_value = "auto")]
     pub runtime: RuntimeRequest,
 }
