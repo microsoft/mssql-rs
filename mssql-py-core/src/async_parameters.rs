@@ -736,7 +736,7 @@ fn execute_parameter(
         let declaration = tvp.get();
         let metadata = sql_type_metadata(&SqlType::Table(declaration.type_name.clone(), None));
         let parameter = RpcParameter::data_at_exec_table(
-            Some(name.as_str().into()),
+            Some(name.clone().into()),
             StatusFlags::NONE,
             declaration.type_name.clone(),
             declaration.wire_columns(),

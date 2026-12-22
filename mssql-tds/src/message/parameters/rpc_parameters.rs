@@ -1565,7 +1565,7 @@ mod tests {
             )
         };
 
-        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("abc"));
+        let parameter = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, utf8("abc"));
         let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
         let Cow::Borrowed(SqlType::Varchar(Some(borrowed), 3)) = value else {
             panic!("expected the value itself");
@@ -1573,7 +1573,7 @@ mod tests {
         assert_eq!(borrowed.bytes, b"abc");
         assert!(!had_loss);
 
-        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("ab  "));
+        let parameter = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, utf8("ab  "));
         let (value, _) = parameter.value_for_encryption(&collation).unwrap();
         let Cow::Owned(SqlType::Varchar(Some(fitted), 3)) = value else {
             panic!("expected a fitted copy");
@@ -1598,7 +1598,7 @@ mod tests {
             )))
         };
 
-        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("abcd"));
+        let parameter = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, max("abcd"));
         let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
         let Cow::Borrowed(SqlType::VarcharMax(Some(borrowed))) = value else {
             panic!("expected the value itself");
@@ -1606,8 +1606,7 @@ mod tests {
         assert_eq!(borrowed.bytes, b"abcd");
         assert!(!had_loss);
 
-        let parameter =
-            RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("caf\u{e9}"));
+        let parameter = RpcParameter::new(Some("@p".into()), StatusFlags::NONE, max("caf\u{e9}"));
         let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
         let Cow::Owned(SqlType::VarcharMax(Some(encoded))) = value else {
             panic!("expected the cp1252 encoding");

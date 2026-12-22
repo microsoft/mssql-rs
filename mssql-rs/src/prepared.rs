@@ -340,6 +340,35 @@ mod tests {
     }
 
     #[test]
+    fn prepare_declarations_name_multi_digit_ordinals() {
+        let params = [&0i32 as &dyn ToSql; 11];
+        let declaration = PreparedStatement::parameter_declaration(&params, true)
+            .expect("eleven int parameters are valid");
+        assert!(
+            declaration.ends_with("@P9 int, @P10 int, @P11 int"),
+            "{declaration}"
+        );
+    }
+
+    #[test]
+    fn unnameable_ordinals_are_usage_errors() {
+        let params = vec![&0i32 as &dyn ToSql; 65_536];
+        for result in [
+            PreparedStatement::parameter_declaration(&params, true).map(drop),
+            crate::query::build_params(&params).map(drop),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Tds(mssql_tds::error::Error::UsageError(ref message)))
+                        if message.contains("65536")
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn prepare_declarations_preserve_lengths_precision_and_scale() {
         use mssql_tds::datatypes::column_values::SqlTime;
         use mssql_tds::datatypes::decoder::DecimalParts;

@@ -335,7 +335,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   drivers use to unenlist. Code that constructs or matches `Propagate` must change;
   this is a breaking public API change (#1174).
 
-- `mssql-tds`: RPC parameter names are a public `ParameterName`.
+- `mssql-tds`: RPC parameter names are a public, `#[non_exhaustive]` `ParameterName`.
   `RpcParameter::new`, `RpcParameter::data_at_exec` and
   `RpcParameter::data_at_exec_table` take `Option<ParameterName>` instead of
   `Option<String>`, and `StreamedParamStatus::NeedData { param_name }` is a
