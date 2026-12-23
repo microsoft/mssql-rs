@@ -5,6 +5,7 @@
 //! user, and an optional database restored from a backup on the web.
 
 use std::path::Path;
+use std::time::Duration;
 
 use clap::Args;
 use reqwest::Url;
@@ -30,8 +31,16 @@ const TDS_PORT: u16 = 1433;
 /// Where the container's SQL Server keeps the backup it restores from.
 const BACKUP_FOLDER: &str = "/var/opt/mssql/backup";
 
-/// Where the container's SQL Server keeps the files of its databases.
-const DATA_FOLDER: &str = "/var/opt/mssql/data";
+/// Where the files of a restored database go: a folder of their own, so that
+/// their names cannot be those of a database `--user-database` made in the
+/// folder where SQL Server keeps its own.
+const RESTORE_FOLDER: &str = "/var/opt/mssql/data/restored";
+
+/// How long a backup has to be downloaded into the container, and how long
+/// SQL Server has to restore it. Both are far beyond what the other steps
+/// are given: the time they take follows the size of the backup.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Args, Clone, Debug)]
 pub struct CreateMssql {
@@ -636,7 +645,12 @@ fn discard_container(
                 ("id", &container.as_str()),
                 (
                     "command",
-                    &format!("{} rm --force {container}", runtime.tool()),
+                    &CommandLine::from_words(&runtime.manual_command(&[
+                        "rm",
+                        "--force",
+                        container.as_str(),
+                    ]))
+                    .text(),
                 ),
             ],
         )]),
@@ -658,18 +672,19 @@ fn restore_database(
     } = backup;
 
     out.info(&tr("modern.create.downloading_file", &[("file", file)]));
-    // Fails when the folder exists, which is no reason to stop.
-    runtime.exec(container, &["mkdir", BACKUP_FOLDER])?;
+    // The backup's folder may exist, which is no reason to stop.
+    runtime.exec(container, &["mkdir", "-p", BACKUP_FOLDER, RESTORE_FOLDER])?;
     let destination = format!("{BACKUP_FOLDER}/{file}");
     // The URL can carry a signature, so it reaches the container in its
     // environment and not on a command line.
-    let download = runtime.exec_with_env(
+    let download = runtime.exec_with_env_within(
         container,
         &[
             EnvVar::new("BACKUP_URL", url),
             EnvVar::new("BACKUP_FILE", &destination),
         ],
         &["sh", "-c", r#"wget -O "$BACKUP_FILE" "$BACKUP_URL""#],
+        DOWNLOAD_TIMEOUT,
     )?;
     if download.exit_code != Some(0) {
         let base_url = url.split('?').next().unwrap_or(url);
@@ -687,7 +702,7 @@ fn restore_database(
     }
 
     out.info(&tr("modern.create.restoring", &[("database", database)]));
-    query(sql, &restore_script(database, file), out)?;
+    sql.query_within(&restore_script(database, file), out, RESTORE_TIMEOUT)?;
     query(
         sql,
         &format!(
@@ -773,7 +788,7 @@ SET @sql = N'RESTORE DATABASE [' + REPLACE(@database, N']', N']]') + N'] FROM DI
 -- does not promise to build from every row.
 SELECT @sql = @sql + STRING_AGG(CAST(
     N' MOVE N''' + REPLACE(LogicalName, N'''', N'''''') + N''' TO N'''
-    + REPLACE(N'{DATA_FOLDER}/' + @prefix + N'_' + CAST(FileID AS NVARCHAR(20))
+    + REPLACE(N'{RESTORE_FOLDER}/' + @prefix + N'_' + CAST(FileID AS NVARCHAR(20))
         + CASE WHEN [Type] = 'L' THEN N'.ldf' WHEN FileID = 1 THEN N'.mdf' ELSE N'.ndf' END, N'''', N'''''')
     + N'''' AS NVARCHAR(MAX)), N',') WITHIN GROUP (ORDER BY FileID)
 FROM @fileListTable
@@ -1359,13 +1374,21 @@ mod tests {
         };
         assert_eq!(
             mkdir,
-            &format!("exec {CONTAINER_ID} mkdir /var/opt/mssql/backup")
+            &format!(
+                "exec {CONTAINER_ID} mkdir -p /var/opt/mssql/backup /var/opt/mssql/data/restored"
+            )
         );
         // The URL is in the environment, not in the command.
         assert_eq!(
             wget,
             &format!("exec {CONTAINER_ID} sh -c wget -O \"$BACKUP_FILE\" \"$BACKUP_URL\"")
         );
+        // The download and the restore are not held to the short limits.
+        assert_eq!(
+            harness.runtime.exec_timeouts.borrow().last(),
+            Some(&DOWNLOAD_TIMEOUT)
+        );
+        assert_eq!(*harness.sql.limits.borrow(), [RESTORE_TIMEOUT]);
         assert_eq!(
             harness.runtime.exec_envs.borrow().last().unwrap(),
             &[
@@ -1545,8 +1568,35 @@ mod tests {
         // The names reach the statements the script builds through variables.
         assert!(script.contains("REPLACE(@backup, N'''', N'''''')"));
         assert!(script.contains("REPLACE(@database, N']', N']]')"));
-        assert!(script.contains("/var/opt/mssql/data/' + @prefix + N'_' + CAST(FileID"));
+        assert!(script.contains("/var/opt/mssql/data/restored/' + @prefix + N'_' + CAST(FileID"));
         assert!(!script.contains("RIGHT(PhysicalName"));
+    }
+
+    #[test]
+    fn restored_files_do_not_share_a_folder_with_a_user_database() {
+        let mut harness = accepted();
+        run(
+            &mut harness,
+            &[
+                "--user-database",
+                "Sales_1",
+                "--using",
+                "https://example.com/Sales.bak",
+            ],
+        )
+        .unwrap();
+        let queries = harness.queries();
+        let restore = queries
+            .iter()
+            .find(|query| query.contains("RESTORE DATABASE"))
+            .unwrap();
+        // The database made in SQL Server's own folder keeps `Sales_1.mdf`
+        // there; the backup's files, `Sales_<n>`, go to another folder.
+        assert!(
+            restore.contains("N'/var/opt/mssql/data/restored/' + @prefix"),
+            "{restore}"
+        );
+        assert!(!restore.contains("N'/var/opt/mssql/data/' + @prefix"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use mssql_sqlcmd::container::{
-    ContainerId, ContainerRuntime, ContainerState, RuntimeCatalog, RuntimeRequest,
+    ContainerError, ContainerId, ContainerRuntime, ContainerState, RuntimeCatalog, RuntimeRequest,
 };
 use mssql_sqlcmd::modern::run;
 
@@ -69,22 +69,31 @@ fn runtime_at(address: &str) -> Option<Rc<dyn ContainerRuntime>> {
         .map(|selected| selected.runtime)
 }
 
-/// What the runtime says about the container `reference`, an id or a name.
-fn state_of(runtime: &dyn ContainerRuntime, reference: &str) -> Option<ContainerState> {
-    runtime
-        .inspect(&ContainerId::new(reference).ok()?)
-        .ok()
-        .flatten()
+/// What the runtime says about the container `reference`, an id or a name:
+/// `None` only when the runtime says there is no such container. An engine
+/// that cannot be asked is an error, which is not the same as a container
+/// that is gone.
+fn state_of(
+    runtime: &dyn ContainerRuntime,
+    reference: &str,
+) -> Result<Option<ContainerState>, ContainerError> {
+    runtime.inspect(&ContainerId::new(reference)?)
 }
 
 /// Stops and removes the container `reference` through the runtime, whatever
-/// state it is in. Returns whether it was there.
+/// state it is in. Returns whether it was there, or could not be told not to
+/// be: a container that cannot be inspected is still tried.
 fn remove_container(runtime: &dyn ContainerRuntime, reference: &str) -> bool {
-    let Some(state) = state_of(runtime, reference) else {
-        return false;
+    let running = match state_of(runtime, reference) {
+        Ok(None) => return false,
+        Ok(Some(state)) => state.running,
+        Err(error) => {
+            println!("!! could not inspect container {reference}: {error}");
+            true
+        }
     };
     let id = ContainerId::new(reference).unwrap();
-    if state.running {
+    if running {
         let _ = runtime.stop(&id);
     }
     if let Err(error) = runtime.remove(&id) {
@@ -190,14 +199,14 @@ fn the_commands_make_stop_start_and_delete_sql_server_on_each_runtime() {
 
         assert_eq!(sqlcmd(&config, &["stop"]), 0, "stop on {runtime}");
         assert_eq!(
-            state_of(engine.as_ref(), &container_id),
+            state_of(engine.as_ref(), &container_id).unwrap(),
             Some(ContainerState { running: false }),
             "stop on {runtime} stopped the container"
         );
         // Start waits until the saved login works.
         assert_eq!(sqlcmd(&config, &["start"]), 0, "start on {runtime}");
         assert_eq!(
-            state_of(engine.as_ref(), &container_id),
+            state_of(engine.as_ref(), &container_id).unwrap(),
             Some(ContainerState { running: true })
         );
 
@@ -213,7 +222,7 @@ fn the_commands_make_stop_start_and_delete_sql_server_on_each_runtime() {
                 .unwrap()
                 .contains("currentcontext: mssql")
         );
-        assert!(state_of(engine.as_ref(), &container_id).is_some());
+        assert!(state_of(engine.as_ref(), &container_id).unwrap().is_some());
 
         assert_eq!(
             sqlcmd(&config, &["delete", "--yes", "--force"]),
@@ -228,7 +237,7 @@ fn the_commands_make_stop_start_and_delete_sql_server_on_each_runtime() {
 
         // The container is gone from the runtime itself.
         assert_eq!(
-            state_of(engine.as_ref(), &container_id),
+            state_of(engine.as_ref(), &container_id).unwrap(),
             None,
             "the container is gone from {runtime}"
         );
@@ -287,7 +296,7 @@ fn a_container_that_is_stopped_is_not_deleted_silently_on_each_runtime() {
                 .contains("currentcontext: mssql")
         );
         assert_eq!(
-            state_of(engine.as_ref(), &container_id),
+            state_of(engine.as_ref(), &container_id).unwrap(),
             Some(ContainerState { running: false })
         );
 
@@ -304,14 +313,14 @@ fn a_container_that_is_stopped_is_not_deleted_silently_on_each_runtime() {
             "the context is gone:\n{after}"
         );
         assert_eq!(
-            state_of(engine.as_ref(), &container_id),
+            state_of(engine.as_ref(), &container_id).unwrap(),
             Some(ContainerState { running: false }),
             "the container was left on {runtime}"
         );
 
         // As the warning says, the container is removed by hand.
         assert!(remove_container(engine.as_ref(), &container_id));
-        assert_eq!(state_of(engine.as_ref(), &container_id), None);
+        assert_eq!(state_of(engine.as_ref(), &container_id).unwrap(), None);
         println!("================ {runtime} done");
     }
 }

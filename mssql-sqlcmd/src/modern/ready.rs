@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::environment::{Clock, Environment};
 use super::error::CommandError;
 use super::output::Output;
+use super::shell::CommandLine;
 use super::sql::{CONNECT_TIMEOUT, SqlError, SqlLogin, SqlSession};
 use crate::container::{ContainerError, ContainerId, ContainerRuntime, LogWait};
 use crate::i18n::tr;
@@ -94,10 +95,8 @@ impl ReadyError {
 
 /// How to look at a container that SQL Server does not come up in.
 pub fn check_suggestions(runtime: &dyn ContainerRuntime, container: &ContainerId) -> Vec<String> {
-    vec![tr(
-        "modern.ready.hint_check",
-        &[("command", &format!("{} logs {container}", runtime.tool()))],
-    )]
+    let logs = CommandLine::from_words(&runtime.manual_command(&["logs", container.as_str()]));
+    vec![tr("modern.ready.hint_check", &[("command", &logs.text())])]
 }
 
 /// A wait for SQL Server, on a deadline that is shared by everything it waits
@@ -165,12 +164,13 @@ impl<'a> Wait<'a> {
     ) -> Result<Box<dyn SqlSession>, ReadyError> {
         let mut last = None;
         loop {
-            let Some(remaining) = self.deadline.remaining() else {
-                return Err(ReadyError::TimedOut {
-                    after: self.deadline.total(),
-                    last,
-                });
+            let timed_out = |last| ReadyError::TimedOut {
+                after: self.deadline.total(),
+                last,
             };
+            if self.deadline.remaining().is_none() {
+                return Err(timed_out(last));
+            }
             if let Some((runtime, container)) = self.container {
                 match runtime.inspect(container) {
                     Ok(Some(state)) if state.running => {}
@@ -178,6 +178,11 @@ impl<'a> Wait<'a> {
                     Err(error) => return Err(ReadyError::Container(error)),
                 }
             }
+            // Asking the runtime took time of its own, so what is left is
+            // worked out after it.
+            let Some(remaining) = self.deadline.remaining() else {
+                return Err(timed_out(last));
+            };
             match self.env.sql.connect(login, remaining.min(CONNECT_TIMEOUT)) {
                 Ok(session) => return Ok(session),
                 // A server that is still starting refuses, or does not answer.
@@ -299,6 +304,23 @@ mod tests {
             wait_for(&mut harness, READY_TIMEOUT),
             Err(ReadyError::Exited)
         ));
+    }
+
+    #[test]
+    fn a_slow_inspection_comes_out_of_the_time_the_login_is_given() {
+        let mut harness = Harness::new();
+        harness.runtime.inspect_takes.set(Duration::from_secs(285));
+        wait_for(&mut harness, READY_TIMEOUT).ok().unwrap();
+        assert_eq!(*harness.sql.within.borrow(), [Duration::from_secs(15)]);
+
+        // Inspection that uses the whole time leaves none to log in with.
+        let mut harness = Harness::new();
+        harness.runtime.inspect_takes.set(Duration::from_secs(301));
+        let Err(error) = wait_for(&mut harness, READY_TIMEOUT) else {
+            panic!("logged in after the deadline");
+        };
+        assert!(matches!(error, ReadyError::TimedOut { .. }), "{error:?}");
+        assert!(harness.sql.logins.borrow().is_empty());
     }
 
     #[test]

@@ -45,6 +45,19 @@ impl CommandLine {
         }
     }
 
+    /// The line for `words`, the program first and then what it is given,
+    /// which is quoted as values are.
+    ///
+    /// # Panics
+    ///
+    /// When there are no words.
+    pub fn from_words(words: &[String]) -> Self {
+        let (program, arguments) = words.split_first().expect("a command has a program");
+        arguments
+            .iter()
+            .fold(Self::new(program), |line, argument| line.value(argument))
+    }
+
     /// Adds `word`, which is written as it is: a flag or a verb.
     #[must_use]
     pub fn word(mut self, word: &str) -> Self {
