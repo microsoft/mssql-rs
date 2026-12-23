@@ -1006,8 +1006,9 @@ impl io::Write for Pieces {
 }
 
 /// Renders the document [`mssql_sqlcmd_json_render`] returns, but passes it to
-/// `write` in pieces, in order, so that its text is never all in memory at
-/// once. `context` is handed to `write` as it is.
+/// `write` in pieces, in order, and never builds its whole text in memory. The
+/// arguments before `write`, `end` included, are the ones
+/// [`mssql_sqlcmd_json_render`] takes; `context` is handed to `write` as it is.
 ///
 /// Returns [`MSSQL_SQLCMD_OK`] only when `write` wrote every piece. After a
 /// piece it could not write, `write` is not called again and the status is

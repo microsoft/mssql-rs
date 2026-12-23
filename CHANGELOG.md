@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: the C function `mssql_sqlcmd_json_write`, which passes the
+  `--format json` document to a callback in pieces of UTF-16 text and never
+  builds the whole text in memory, unlike `mssql_sqlcmd_json_render`, which is
+  unchanged. When the callback reports that it could not write a piece, writing
+  stops with the new status `MSSQL_SQLCMD_WRITE_FAILED` (7). Native sqlcmd does
+  not call it yet (AB#48997).
+
 - `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) reports a known dead
   connection or probes an available, probe-capable client without waiting
   for the liveness interval. A false result can also mean liveness could not
@@ -325,6 +332,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
+
+- `mssql-sqlcmd`: until sqlcmd exits, the rows of a `--format json` document are
+  kept as JSON text instead of as separate values, which takes less memory. The
+  document itself is unchanged (AB#48997).
 
 - `mssql-tds`: `TransactionManagementType::Propagate` now holds the DTC
   propagation cookie as `Vec<u8>` and sends it unchanged with its 16-bit byte

@@ -284,14 +284,15 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 typedef int32_t (MSSQL_SQLCMD_CALL *MssqlSqlcmdWriteText)(void* context, MssqlSqlcmdText piece);
 
 /* Renders the document mssql_sqlcmd_json_render returns, but passes it to write
-   in pieces, in order and on the calling thread, so that its text is never all
-   in memory at once. context is handed to write as it is. The document still
-   has to be freed. Returns MSSQL_SQLCMD_OK only when write wrote every
-   piece. After a piece it could not write, write is not called again and the
-   status is MSSQL_SQLCMD_WRITE_FAILED. write is not called at all when document,
-   version or write is NULL (MSSQL_SQLCMD_NULL_ARGUMENT) or end is unknown
-   (MSSQL_SQLCMD_INVALID_ARGUMENT); after any other failure, the pieces written
-   are an incomplete document. */
+   in pieces, in order and on the calling thread, and never builds its whole
+   text in memory. The arguments before write, end included, are the ones
+   mssql_sqlcmd_json_render takes; context is handed to write as it is. The
+   document still has to be freed. Returns MSSQL_SQLCMD_OK only when write wrote
+   every piece. After a piece it could not write, write is not called again and
+   the status is MSSQL_SQLCMD_WRITE_FAILED. write is not called at all when
+   document, version or write is NULL (MSSQL_SQLCMD_NULL_ARGUMENT) or end is
+   unknown (MSSQL_SQLCMD_INVALID_ARGUMENT); after any other failure, the pieces
+   written are an incomplete document. */
 int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_write(
     MssqlSqlcmdJsonDocument* document,
     MssqlSqlcmdText version,

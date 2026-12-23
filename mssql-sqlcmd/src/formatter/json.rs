@@ -8,8 +8,9 @@
 //! sets and their rows, row counts, and server messages. When sqlcmd exits it
 //! calls [`JsonDocument::render`] with the connection details, the exit code
 //! and whether the run was canceled or rejected, and prints the one JSON
-//! document that returns. `serde_json` writes it, indented, with each row and
-//! column description on one line:
+//! document that returns, or has [`JsonDocument::write`] pass it on in pieces.
+//! `serde_json` writes it, indented, with each row and column description on
+//! one line:
 //!
 //! ```json
 //! {
@@ -123,11 +124,12 @@
 //! server sends while a result set's rows are still arriving therefore follows
 //! that whole result set, not the row it arrived after.
 //!
-//! The whole document is held in memory until `render`, because it starts with
-//! details only known at exit (the exit code, the duration) and must stay one
-//! valid JSON value even when sqlcmd stops part-way. Peak memory is a few times
-//! the size of the output; text output remains the way to stream very large
-//! results.
+//! The document is written at exit, because it starts with details only known
+//! then (the exit code, the duration) and must stay one valid JSON value even
+//! when sqlcmd stops part-way. Until then each row is kept as the line of JSON
+//! it is written as, so memory grows with the output. `write` never builds the
+//! whole text; `render` returns it as one string. Text output remains the way
+//! to stream very large results.
 
 use std::io;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -319,8 +321,8 @@ enum Output {
 
 /// A result set's rows, kept only as the JSON text they are written as, one row
 /// per line: a line break inside a value is escaped, so none can be mistaken
-/// for the end of a row. The text is held in segments that are never
-/// reallocated, so adding a row doesn't copy the ones before it.
+/// for the end of a row. The text is held in segments that never grow, so
+/// adding a row doesn't copy the ones before it.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Rows {
     segments: Vec<String>,
@@ -714,8 +716,8 @@ impl JsonDocument {
         self.render_at(version, connection, exit_code, end, Instant::now())
     }
 
-    /// Writes to `out` what [`render`](Self::render) returns, without holding
-    /// all of it in memory at once, and flushes `out`.
+    /// Writes to `out` what [`render`](Self::render) returns, without building
+    /// it in memory first, and flushes `out`.
     pub fn write(
         &self,
         version: &str,
