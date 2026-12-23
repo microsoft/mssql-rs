@@ -715,6 +715,10 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
         .unwrap()
         .unwrap()
         .unwrap();
+    let sweep = exact_pool_in_family(&manager, 1, 1)
+        .maintain(Instant::now(), false)
+        .unwrap();
+    assert!(!sweep.destroys());
 
     let current = manager
         .reserve(exact_key_in_family(2, 1), control())
@@ -729,18 +733,30 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
         },
     )
     .await;
-    eventually("young generation key removal", || {
+    let young = Arc::downgrade(&exact_pool_in_family(&manager, 1, 1));
+    assert!(
+        exact_pool_in_family(&manager, 10, 2).counts().1 > 0,
+        "blocked generation must keep its retirement barrier"
+    );
+    drop(sweep);
+    eventually("young generation retirement to release its pool", || {
+        young.strong_count() <= 1
+    })
+    .await;
+
+    drop(current);
+    let current = manager
+        .reserve(exact_key_in_family(2, 1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
         !manager
             .state
             .lock()
             .unwrap()
             .pools
             .contains_key(&exact_key_in_family(1, 1))
-    })
-    .await;
-    assert!(
-        exact_pool_in_family(&manager, 10, 2).counts().1 > 0,
-        "blocked generation must keep its retirement barrier"
     );
 
     release.release();
