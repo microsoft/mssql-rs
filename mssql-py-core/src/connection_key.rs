@@ -688,6 +688,7 @@ fn connection_descriptor(
             context.keep_alive_interval_in_ms,
             context.connect_timeout,
             context.login_timeout,
+            context.liveness_check_interval,
         ),
         (
             "recovery",

@@ -733,6 +733,9 @@ fn exact_token_key_partitions_every_admitted_physical_setting() {
         ("connect_retry_interval", |context| {
             context.connect_retry_interval = 11
         }),
+        ("liveness_check_interval", |context| {
+            context.liveness_check_interval = Duration::from_secs(1)
+        }),
         ("ssrp_timeout", |context| context.ssrp_timeout_ms = 2_000),
         ("library_name", |context| {
             context.library_name = "different-library".into()
@@ -785,6 +788,30 @@ fn exact_token_key_partitions_every_admitted_physical_setting() {
     )
     .unwrap();
     assert_ne!(enabled.key, disabled.key, "multi_subnet_failover");
+}
+
+#[test]
+fn exact_token_key_partitions_liveness_check_interval() {
+    let token = opaque_token(5);
+    let prepare = |interval| {
+        let mut context = exact_context();
+        context.liveness_check_interval = interval;
+        prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap()
+    };
+    let probing = prepare(Duration::ZERO);
+    let skipping = prepare(Duration::from_secs(1));
+    assert_ne!(probing.key, skipping.key);
+    assert_eq!(skipping.key, prepare(Duration::from_secs(1)).key);
+    let (_, spec) = skipping.into_parts();
+    assert_eq!(
+        spec.context().liveness_check_interval,
+        Duration::from_secs(1)
+    );
 }
 
 struct NeverSecurityContextProvider;
