@@ -26,6 +26,7 @@ extern "C" {
 #define MSSQL_SQLCMD_INVALID_ARGUMENT 4
 #define MSSQL_SQLCMD_UNSUPPORTED 5 /* not in this build: diagnostics when 32-bit */
 #define MSSQL_SQLCMD_TELEMETRY_TIMEOUT 6
+#define MSSQL_SQLCMD_WRITE_FAILED 7 /* mssql_sqlcmd_json_write: write failed */
 
 /* How the run ended: the end argument of mssql_sqlcmd_json_render. With the
    exit code and the errors recorded it decides executionStatus and
@@ -273,6 +274,32 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_render(
 
 /* text and len (UTF-16 code units) exactly as mssql_sqlcmd_json_render returned them. */
 void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
+
+/* Writes the next piece of the document mssql_sqlcmd_json_write renders.
+   Returns MSSQL_SQLCMD_OK, or any other value when the piece could not be
+   written. Keep the reason in context: mssql_sqlcmd_json_write only reports
+   that a write failed. A piece has 1 to 32,768 code units, never splits a
+   surrogate pair, and is valid only until the callback returns. The callback
+   must not use the document being written or let a C++ exception escape. */
+typedef int32_t (MSSQL_SQLCMD_CALL *MssqlSqlcmdWriteText)(void* context, MssqlSqlcmdText piece);
+
+/* Renders the document mssql_sqlcmd_json_render returns, but passes it to write
+   in pieces, in order and on the calling thread, so that its text is never all
+   in memory at once. context is handed to write as it is. The document still
+   has to be freed. Returns MSSQL_SQLCMD_OK only when write wrote every
+   piece. After a piece it could not write, write is not called again and the
+   status is MSSQL_SQLCMD_WRITE_FAILED. write is not called at all when document,
+   version or write is NULL (MSSQL_SQLCMD_NULL_ARGUMENT) or end is unknown
+   (MSSQL_SQLCMD_INVALID_ARGUMENT); after any other failure, the pieces written
+   are an incomplete document. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_write(
+    MssqlSqlcmdJsonDocument* document,
+    MssqlSqlcmdText version,
+    MssqlSqlcmdConnection connection,
+    int32_t exit_code,
+    int32_t end,
+    MssqlSqlcmdWriteText write,
+    void* context);
 
 /* sqlcmd diagnose -------------------------------------------------------- */
 

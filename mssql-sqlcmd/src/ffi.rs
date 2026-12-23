@@ -12,8 +12,10 @@
 //! [`mssql_sqlcmd_json_new`] and [`mssql_sqlcmd_json_free`]. A handle is not
 //! thread-safe: calls on one handle, including the final free, must not run
 //! concurrently (native sqlcmd makes them all from one thread). Different
-//! handles are independent. The rendered document is a separate allocation,
-//! released with [`mssql_sqlcmd_free_text`]. Every function that can fail returns an
+//! handles are independent. [`mssql_sqlcmd_json_write`] passes the rendered
+//! document to a callback in pieces; [`mssql_sqlcmd_json_render`] returns it
+//! whole, as a separate allocation released with
+//! [`mssql_sqlcmd_free_text`]. Every function that can fail returns an
 //! [`MSSQL_SQLCMD_OK`]-style status rather than unwinding: a panic is caught at
 //! the boundary and reported as [`MSSQL_SQLCMD_INTERNAL_ERROR`]. The host
 //! process's panic hook still runs first, so the panic message goes to stderr;
@@ -24,6 +26,7 @@
 //!
 //! The header for C and C++ callers is `include/mssql_sqlcmd.h`.
 
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(target_pointer_width = "64")]
@@ -55,6 +58,8 @@ pub const MSSQL_SQLCMD_INVALID_ARGUMENT: i32 = 4;
 pub const MSSQL_SQLCMD_UNSUPPORTED: i32 = 5;
 /// Telemetry flush did not complete before its bounded timeout.
 pub const MSSQL_SQLCMD_TELEMETRY_TIMEOUT: i32 = 6;
+/// The callback given to [`mssql_sqlcmd_json_write`] could not write a piece.
+pub const MSSQL_SQLCMD_WRITE_FAILED: i32 = 7;
 
 /// [`mssql_sqlcmd_json_render`]'s `end`: sqlcmd ran to its end, and the exit
 /// code and the errors recorded say whether the work succeeded.
@@ -851,6 +856,40 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_render(
     // SAFETY: both were checked non-null and are writable, per the caller;
     // the rest is forwarded from the caller's guarantees.
     unsafe {
+        with_render_input(
+            document,
+            version,
+            connection,
+            end,
+            |document, version, connection, end| {
+                let rendered: Box<[u16]> = document
+                    .render(version, connection, exit_code, end)
+                    .map_err(|_| MSSQL_SQLCMD_INTERNAL_ERROR)?
+                    .encode_utf16()
+                    .collect();
+                *out_len = rendered.len();
+                *out = Box::into_raw(rendered).cast::<u16>().cast_const();
+                Ok(())
+            },
+        )
+    }
+}
+
+/// [`with_document`] for the calls that render the document: `body` also gets
+/// the inputs they share, checked.
+///
+/// # Safety
+/// `document` as for [`with_document`]; `version` and the texts in
+/// `connection` follow [`MssqlSqlcmdText`].
+unsafe fn with_render_input(
+    document: *mut MssqlSqlcmdJsonDocument,
+    version: MssqlSqlcmdText,
+    connection: MssqlSqlcmdConnection,
+    end: i32,
+    body: impl FnOnce(&JsonDocument, &str, &Connection, RunEnd) -> Result<(), i32>,
+) -> i32 {
+    // SAFETY: forwarded from the caller's guarantees.
+    unsafe {
         with_document(document, |document| {
             let end = run_end_from(end).ok_or(MSSQL_SQLCMD_INVALID_ARGUMENT)?;
             let version = read_text(version).ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?;
@@ -863,14 +902,7 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_render(
                 trust_server_certificate: flag_from(connection.trust_server_certificate),
                 user: read_optional_text(connection.user),
             };
-            let rendered: Box<[u16]> = document
-                .render(&version, &connection, exit_code, end)
-                .map_err(|_| MSSQL_SQLCMD_INTERNAL_ERROR)?
-                .encode_utf16()
-                .collect();
-            *out_len = rendered.len();
-            *out = Box::into_raw(rendered).cast::<u16>().cast_const();
-            Ok(())
+            body(document, &version, &connection, end)
         })
     }
 }
@@ -890,6 +922,115 @@ pub unsafe extern "C" fn mssql_sqlcmd_free_text(text: *const u16, len: usize) {
         let text =
             unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(text.cast_mut(), len)) };
         let _ = catch_unwind(AssertUnwindSafe(|| drop(text)));
+    }
+}
+
+/// Writes the next piece of the document [`mssql_sqlcmd_json_write`] renders.
+/// Returns [`MSSQL_SQLCMD_OK`], or any other value when the piece could not be
+/// written. `piece` is neither empty nor split inside a surrogate pair, and is
+/// valid only during the call.
+pub type MssqlSqlcmdWriteText = Option<MssqlSqlcmdWriteTextFn>;
+
+pub type MssqlSqlcmdWriteTextFn =
+    unsafe extern "C" fn(context: *mut std::ffi::c_void, piece: MssqlSqlcmdText) -> i32;
+
+/// The UTF-16 code units in every piece but the last, or one less where a
+/// surrogate pair would be split. Native code copies each piece to write it:
+/// with varying pieces of about 1 MB, the macOS allocator kept some 250 MB of
+/// freed copies.
+const PIECE_UNITS: usize = 32 * 1024;
+
+/// Passes the text written to it on to a callback, as UTF-16 in pieces of
+/// [`PIECE_UNITS`].
+struct Pieces {
+    write: MssqlSqlcmdWriteTextFn,
+    context: *mut std::ffi::c_void,
+    piece: Vec<u16>,
+    /// Whether the callback failed, as opposed to the rendering.
+    refused: bool,
+}
+
+impl io::Write for Pieces {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        for character in str::from_utf8(text).map_err(io::Error::other)?.chars() {
+            if self.piece.len() + character.len_utf16() > PIECE_UNITS {
+                self.flush()?;
+            }
+            self.piece
+                .extend_from_slice(character.encode_utf16(&mut [0; 2]));
+        }
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.piece.is_empty() {
+            return Ok(());
+        }
+        let piece = MssqlSqlcmdText {
+            data: self.piece.as_ptr(),
+            len: self.piece.len(),
+        };
+        // SAFETY: the caller of mssql_sqlcmd_json_write supplied the callback
+        // and its context; the piece outlives the call.
+        let status = unsafe { (self.write)(self.context, piece) };
+        self.piece.clear();
+        self.refused = status != MSSQL_SQLCMD_OK;
+        if self.refused {
+            return Err(io::Error::other("the callback could not write a piece"));
+        }
+        Ok(())
+    }
+}
+
+/// Renders the document [`mssql_sqlcmd_json_render`] returns, but passes it to
+/// `write` in pieces, in order, so that its text is never all in memory at
+/// once. `context` is handed to `write` as it is.
+///
+/// Returns [`MSSQL_SQLCMD_OK`] only when `write` wrote every piece. After a
+/// piece it could not write, `write` is not called again and the status is
+/// [`MSSQL_SQLCMD_WRITE_FAILED`]. The inputs are checked before the first
+/// piece; after any later failure, the pieces written are an incomplete
+/// document. The document itself is unchanged and still has to be freed.
+///
+/// # Safety
+/// `document`, `version` and `connection` as for [`mssql_sqlcmd_json_render`];
+/// `write` must be null or safe to call with `context` from this thread until
+/// this call returns. It must not use `document` or unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_json_write(
+    document: *mut MssqlSqlcmdJsonDocument,
+    version: MssqlSqlcmdText,
+    connection: MssqlSqlcmdConnection,
+    exit_code: i32,
+    end: i32,
+    write: MssqlSqlcmdWriteText,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: forwarded from the caller's guarantees.
+    unsafe {
+        with_render_input(
+            document,
+            version,
+            connection,
+            end,
+            |document, version, connection, end| {
+                let mut pieces = Pieces {
+                    write: write.ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?,
+                    context,
+                    piece: Vec::with_capacity(PIECE_UNITS),
+                    refused: false,
+                };
+                document
+                    .write(version, connection, exit_code, end, &mut pieces)
+                    .map_err(|_| {
+                        if pieces.refused {
+                            MSSQL_SQLCMD_WRITE_FAILED
+                        } else {
+                            MSSQL_SQLCMD_INTERNAL_ERROR
+                        }
+                    })
+            },
+        )
     }
 }
 
@@ -1960,7 +2101,92 @@ mod tests {
             String::from_utf16(unsafe { std::slice::from_raw_parts(out, out_len) }).unwrap();
         // SAFETY: exactly what render returned, freed once.
         unsafe { mssql_sqlcmd_free_text(out, out_len) };
+        let mut written = Collected::default();
+        let status = write_with(document, connection, exit_code, end, &mut written);
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        assert_eq!(
+            without_durations(&written.texts().concat()),
+            without_durations(&rendered)
+        );
         rendered
+    }
+
+    /// The pieces [`mssql_sqlcmd_json_write`] hands over, until the callback
+    /// fails with the status in `refuse` at the piece with that index.
+    #[derive(Default)]
+    struct Collected {
+        pieces: Vec<Vec<u16>>,
+        refuse: Option<(usize, i32)>,
+    }
+
+    impl Collected {
+        /// Each piece decoded on its own, so a surrogate pair split between two
+        /// pieces fails here.
+        fn texts(&self) -> Vec<String> {
+            self.pieces
+                .iter()
+                .map(|piece| String::from_utf16(piece).unwrap())
+                .collect()
+        }
+
+        fn sizes(&self) -> Vec<usize> {
+            self.pieces.iter().map(Vec::len).collect()
+        }
+    }
+
+    /// # Safety
+    /// `context` must point to a live [`Collected`], and `piece` must be valid
+    /// for the call.
+    unsafe extern "C" fn collect(context: *mut std::ffi::c_void, piece: MssqlSqlcmdText) -> i32 {
+        // SAFETY: forwarded from the caller's guarantees; nothing else uses the
+        // Collected during the call.
+        let (collected, piece) = unsafe {
+            (
+                &mut *context.cast::<Collected>(),
+                std::slice::from_raw_parts(piece.data, piece.len),
+            )
+        };
+        let index = collected.pieces.len();
+        collected.pieces.push(piece.to_vec());
+        match collected.refuse {
+            Some((refused, status)) if refused == index => status,
+            _ => MSSQL_SQLCMD_OK,
+        }
+    }
+
+    fn write_with(
+        document: *mut MssqlSqlcmdJsonDocument,
+        connection: MssqlSqlcmdConnection,
+        exit_code: i32,
+        end: i32,
+        collected: &mut Collected,
+    ) -> i32 {
+        let version = utf16("18.5");
+        // SAFETY: test pointers are valid for the call, and `collect` takes the
+        // Collected it is given.
+        unsafe {
+            mssql_sqlcmd_json_write(
+                document,
+                text(&version),
+                connection,
+                exit_code,
+                end,
+                Some(collect),
+                std::ptr::from_mut(collected).cast(),
+            )
+        }
+    }
+
+    /// The text with every `durationMs`, which depends on when a document is
+    /// rendered, set to 0.
+    fn without_durations(json: &str) -> String {
+        let mut parts = json.split("\"durationMs\": ");
+        let mut text = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            text.push_str("\"durationMs\": 0");
+            text.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+        }
+        text
     }
 
     /// A message with only its text and the required numbers set.
@@ -2498,6 +2724,173 @@ mod tests {
         }
     }
 
+    /// A surrogate pair that does not fit in a piece starts the next one, and an
+    /// exactly full piece is not followed by an empty one.
+    #[test]
+    fn pieces_never_split_a_surrogate_pair() {
+        let a = |count| "a".repeat(count);
+        for (written, expected) in [
+            (
+                a(PIECE_UNITS - 1) + "😀b",
+                vec![a(PIECE_UNITS - 1), "😀b".to_string()],
+            ),
+            (a(PIECE_UNITS - 2) + "😀", vec![a(PIECE_UNITS - 2) + "😀"]),
+            (a(PIECE_UNITS), vec![a(PIECE_UNITS)]),
+            (a(PIECE_UNITS + 1), vec![a(PIECE_UNITS), a(1)]),
+        ] {
+            let mut collected = Collected::default();
+            let mut pieces = Pieces {
+                write: collect,
+                context: std::ptr::from_mut(&mut collected).cast(),
+                piece: Vec::new(),
+                refused: false,
+            };
+            io::Write::write_all(&mut pieces, written.as_bytes()).unwrap();
+            io::Write::flush(&mut pieces).unwrap();
+            assert!(!pieces.refused);
+            assert!(collected.texts() == expected, "{:?}", collected.sizes());
+        }
+    }
+
+    /// A document with three pieces. Before the value, the text has a few
+    /// hundred units. Then come 20,000 pairs, an `a` and 20,000 more pairs, so
+    /// the second piece ends inside the second run of pairs, after an odd
+    /// number of units.
+    fn document_in_three_pieces() -> (*mut MssqlSqlcmdJsonDocument, String) {
+        let pairs = "😀".repeat(20_000);
+        let value = format!("{pairs}a{pairs}");
+        let document = mssql_sqlcmd_json_new();
+        begin_result_set(document, &["v"]);
+        add_row(document, &[Some(&value)]);
+        (document, value)
+    }
+
+    #[test]
+    fn a_large_document_is_written_in_whole_pieces() {
+        let (document, value) = document_in_three_pieces();
+        let rendered = render(document, NO_CONNECTION);
+        let mut collected = Collected::default();
+        let status = write_with(
+            document,
+            NO_CONNECTION,
+            0,
+            MSSQL_SQLCMD_RUN_FINISHED,
+            &mut collected,
+        );
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        let sizes = collected.sizes();
+        assert_eq!(sizes.len(), 3, "{sizes:?}");
+        assert!(
+            (PIECE_UNITS - 1..=PIECE_UNITS).contains(&sizes[0]),
+            "{sizes:?}"
+        );
+        assert_eq!(sizes[1], PIECE_UNITS - 1, "{sizes:?}");
+        let written = collected.texts().concat();
+        assert!(
+            written.ends_with(&format!(
+                "\"rows\": [\n        [\"{value}\"]\n      ]\n    }}\n  ]\n}}\n"
+            )),
+            "{sizes:?}"
+        );
+        assert!(without_durations(&written) == without_durations(&rendered));
+    }
+
+    /// Whichever piece the callback cannot write, and whatever it returns, the
+    /// write stops there and says so; the document is unchanged.
+    #[test]
+    fn a_piece_that_cannot_be_written_stops_the_write() {
+        let (large, _) = document_in_three_pieces();
+        let small = mssql_sqlcmd_json_new();
+        for (document, index, status) in [
+            (large, 0, -1),
+            (large, 1, 1),
+            (large, 2, i32::MIN),
+            (small, 0, MSSQL_SQLCMD_WRITE_FAILED),
+        ] {
+            let before = render(document, NO_CONNECTION);
+            let mut collected = Collected {
+                refuse: Some((index, status)),
+                ..Collected::default()
+            };
+            let status = write_with(
+                document,
+                NO_CONNECTION,
+                0,
+                MSSQL_SQLCMD_RUN_FINISHED,
+                &mut collected,
+            );
+            assert_eq!(status, MSSQL_SQLCMD_WRITE_FAILED);
+            assert_eq!(collected.pieces.len(), index + 1);
+            assert!(
+                without_durations(&render(document, NO_CONNECTION)) == without_durations(&before)
+            );
+        }
+        for document in [large, small] {
+            // SAFETY: each is freed once.
+            unsafe { mssql_sqlcmd_json_free(document) };
+        }
+    }
+
+    /// Inputs that cannot be used are reported before the callback is called.
+    #[test]
+    fn a_write_with_unusable_inputs_hands_over_nothing() {
+        let document = mssql_sqlcmd_json_new();
+        let version = utf16("18.5");
+        let version = text(&version);
+        let finished = MSSQL_SQLCMD_RUN_FINISHED;
+        for (document, version, end, write, expected) in [
+            (
+                std::ptr::null_mut(),
+                version,
+                finished,
+                Some(collect as MssqlSqlcmdWriteTextFn),
+                MSSQL_SQLCMD_NULL_ARGUMENT,
+            ),
+            (
+                document,
+                NULL_TEXT,
+                finished,
+                Some(collect),
+                MSSQL_SQLCMD_NULL_ARGUMENT,
+            ),
+            (
+                document,
+                version,
+                99,
+                Some(collect),
+                MSSQL_SQLCMD_INVALID_ARGUMENT,
+            ),
+            (
+                document,
+                version,
+                finished,
+                None,
+                MSSQL_SQLCMD_NULL_ARGUMENT,
+            ),
+        ] {
+            let mut collected = Collected::default();
+            // SAFETY: test pointers are valid for the call; nulls are what is
+            // under test.
+            let status = unsafe {
+                mssql_sqlcmd_json_write(
+                    document,
+                    version,
+                    NO_CONNECTION,
+                    0,
+                    end,
+                    write,
+                    std::ptr::from_mut(&mut collected).cast(),
+                )
+            };
+            assert_eq!(status, expected);
+            assert!(collected.pieces.is_empty());
+        }
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+    }
+
     #[test]
     fn an_unknown_run_end_is_rejected_and_clears_the_outputs() {
         let document = mssql_sqlcmd_json_new();
@@ -2853,6 +3246,18 @@ mod tests {
                     0,
                     MSSQL_SQLCMD_RUN_FINISHED,
                     std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                MSSQL_SQLCMD_NULL_ARGUMENT
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_write(
+                    std::ptr::null_mut(),
+                    text(&one),
+                    NO_CONNECTION,
+                    0,
+                    MSSQL_SQLCMD_RUN_FINISHED,
+                    None,
                     std::ptr::null_mut(),
                 ),
                 MSSQL_SQLCMD_NULL_ARGUMENT
@@ -4092,6 +4497,7 @@ mod tests {
                 "MSSQL_SQLCMD_TELEMETRY_TIMEOUT",
                 MSSQL_SQLCMD_TELEMETRY_TIMEOUT,
             ),
+            ("MSSQL_SQLCMD_WRITE_FAILED", MSSQL_SQLCMD_WRITE_FAILED),
             ("MSSQL_SQLCMD_RUN_FINISHED", MSSQL_SQLCMD_RUN_FINISHED),
             ("MSSQL_SQLCMD_RUN_CANCELED", MSSQL_SQLCMD_RUN_CANCELED),
             (

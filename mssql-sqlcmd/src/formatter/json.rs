@@ -705,6 +705,20 @@ impl JsonDocument {
         self.render_at(version, connection, exit_code, end, Instant::now())
     }
 
+    /// Writes to `out` what [`render`](Self::render) returns, without holding
+    /// all of it in memory at once, and flushes `out`.
+    pub fn write(
+        &self,
+        version: &str,
+        connection: &Connection,
+        exit_code: i32,
+        end: RunEnd,
+        out: impl io::Write,
+    ) -> io::Result<()> {
+        let document = self.view(version, connection, exit_code, end, Instant::now());
+        write_json(&document, ONE_LINE_DEPTH, out)
+    }
+
     fn render_at(
         &self,
         version: &str,
@@ -713,6 +727,19 @@ impl JsonDocument {
         end: RunEnd,
         now: Instant,
     ) -> Result<String, serde_json::Error> {
+        let document = self.view(version, connection, exit_code, end, now);
+        to_json_string(&document, ONE_LINE_DEPTH)
+    }
+
+    /// The document as it is written at `now`.
+    fn view<'a>(
+        &'a self,
+        version: &'a str,
+        connection: &'a Connection,
+        exit_code: i32,
+        end: RunEnd,
+        now: Instant,
+    ) -> DocumentView<'a> {
         let produced_error = self
             .output
             .iter()
@@ -720,7 +747,7 @@ impl JsonDocument {
         let (execution_status, operation_outcome) =
             status_and_outcome(end, exit_code, produced_error);
         let session = self.connect_ms.is_some();
-        let document = DocumentView {
+        DocumentView {
             contract_version: CONTRACT_VERSION,
             sqlcmd: SqlcmdView::new(version),
             connection: ConnectionView {
@@ -754,8 +781,7 @@ impl JsonDocument {
                     OutputView::new(item, running)
                 })
                 .collect(),
-        };
-        to_json_string(&document, ONE_LINE_DEPTH)
+        }
     }
 }
 
@@ -774,7 +800,7 @@ pub(crate) fn to_json_string<T: Serialize + ?Sized>(
     String::from_utf8(out).map_err(serde::ser::Error::custom)
 }
 
-/// [`to_json_string`] into `out`.
+/// [`to_json_string`] into `out`, which is flushed.
 fn write_json<T: Serialize + ?Sized>(
     value: &T,
     one_line_depth: usize,
@@ -783,7 +809,8 @@ fn write_json<T: Serialize + ?Sized>(
     let mut serializer =
         serde_json::Serializer::with_formatter(&mut out, Layout::new(one_line_depth));
     value.serialize(&mut serializer)?;
-    out.write_all(b"\n")
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 /// serde_json's indented layout, except that anything nested `one_line_depth`
