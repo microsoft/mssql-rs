@@ -6492,6 +6492,21 @@
           "expr": "seconds"
         }
       ]
+    },
+    {
+      "id": "modern.sql.unsupported_value",
+      "message": "SQL Server returned a value that cannot be read as text ({type})",
+      "translation": "SQL Server returned a value that cannot be read as text ({type})",
+      "placeholders": [
+        {
+          "id": "type",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "column_type"
+        }
+      ]
     }
   ]
 }
