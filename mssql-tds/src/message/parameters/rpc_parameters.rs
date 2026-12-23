@@ -1574,6 +1574,41 @@ mod tests {
         assert_eq!(fitted.bytes, b"ab ");
     }
 
+    /// An unbounded `varchar(max)` has no limit to fit, so its plaintext is
+    /// the whole encoded value: borrowed for ASCII, re-encoded otherwise.
+    #[test]
+    fn encrypted_unbounded_varchar_max_keeps_the_whole_value() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        let max = |text: &str| {
+            SqlType::VarcharMax(Some(SqlString::new(
+                text.as_bytes().to_vec(),
+                EncodingType::Utf8,
+            )))
+        };
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("abcd"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Borrowed(SqlType::VarcharMax(Some(borrowed))) = value else {
+            panic!("expected the value itself");
+        };
+        assert_eq!(borrowed.bytes, b"abcd");
+        assert!(!had_loss);
+
+        let parameter =
+            RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("caf\u{e9}"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Owned(SqlType::VarcharMax(Some(encoded))) = value else {
+            panic!("expected the cp1252 encoding");
+        };
+        assert_eq!(encoded.bytes, b"caf\xe9");
+        assert!(!had_loss);
+    }
+
     #[test]
     fn encrypted_preencoded_narrow_value_uses_fitted_prefix() {
         let collation = SqlCollation {
