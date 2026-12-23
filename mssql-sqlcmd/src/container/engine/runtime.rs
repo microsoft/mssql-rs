@@ -643,9 +643,11 @@ mod tests {
     fn a_pull_without_a_tag_asks_for_latest_and_a_digest_asks_for_no_tag() {
         let (runtime, transport) =
             engine(vec![Script::chunked(200, &[]), Script::chunked(200, &[])]);
-        runtime.pull("alpine", &platform(), &mut |_| {}).unwrap();
         runtime
-            .pull("alpine@sha256:abc123", &platform(), &mut |_| {})
+            .pull("alpine", Some(&platform()), &mut |_| {})
+            .unwrap();
+        runtime
+            .pull("alpine@sha256:abc123", Some(&platform()), &mut |_| {})
             .unwrap();
         assert_eq!(
             request(&transport, 1).0,
