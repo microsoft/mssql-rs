@@ -303,84 +303,10 @@ async fn request_snapshots_do_not_signal_transport_closure() {
     }
 }
 
-/// Relays TDS between the client and `server`. Once the second connection's
-/// (the recovery's) login acknowledgement has been written to the client socket
-/// in full, the relay writes one byte to the returned probe socket.
-///
-/// The probe byte is sent after the acknowledgement, so when this runtime's I/O
-/// driver reports the probe readable it has also recorded the client socket as
-/// readable: the client's next poll reads the acknowledgement without waiting.
-async fn relay_reporting_recovery_login_ack(
-    server: std::net::SocketAddr,
-) -> (std::net::SocketAddr, tokio::net::TcpStream) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let probe = tokio::net::TcpStream::connect(probe_listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (probe_writer, _) = probe_listener.accept().await.unwrap();
-    probe_writer.set_nodelay(true).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut probe_writer = Some(probe_writer);
-        for connection in 0.. {
-            let Ok((client, _)) = listener.accept().await else {
-                return;
-            };
-            let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
-            // Nagle's algorithm could hold back part of a message after its write returns.
-            client.set_nodelay(true).unwrap();
-            let (mut client_read, mut client_write) = client.into_split();
-            let (mut server_read, mut server_write) = upstream.into_split();
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
-                let _ = server_write.shutdown().await;
-            });
-            let mut probe_writer = if connection == 1 {
-                probe_writer.take()
-            } else {
-                None
-            };
-            tokio::spawn(async move {
-                let mut messages = 0;
-                loop {
-                    let mut header = [0; 8];
-                    if server_read.read_exact(&mut header).await.is_err() {
-                        break;
-                    }
-                    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-                    let mut packet = header.to_vec();
-                    packet.resize(length.max(header.len()), 0);
-                    if server_read
-                        .read_exact(&mut packet[header.len()..])
-                        .await
-                        .is_err()
-                        || client_write.write_all(&packet).await.is_err()
-                    {
-                        break;
-                    }
-                    // End of message: the pre-login response, then the login response.
-                    if header[1] & 0x01 != 0 {
-                        messages += 1;
-                        if messages == 2
-                            && let Some(mut probe_writer) = probe_writer.take()
-                        {
-                            probe_writer.write_all(&[1]).await.unwrap();
-                        }
-                    }
-                }
-                let _ = client_write.shutdown().await;
-            });
-        }
-    });
-    (addr, probe)
-}
-
 #[tokio::test]
 async fn recovery_finishing_after_cancellation_sends_no_request() {
-    use std::task::{Context, Waker};
+    use mssql_tds::test_client_support::{WakeRecorder, relay_holding_login_ack};
+    use std::task::Context;
 
     let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
     let connections = server.connection_store();
@@ -389,7 +315,8 @@ async fn recovery_finishing_after_cancellation_sends_no_request() {
         let mut registry = registry.lock().await;
         registry.set_session_recovery(true);
     }
-    let (relay, probe) = relay_reporting_recovery_login_ack(server.local_addr()).await;
+    // Connection one is the recovery's.
+    let (relay, mut held, release) = relay_holding_login_ack(server.local_addr(), 1).await;
     let (shutdown, shutdown_rx) = oneshot::channel();
     let handle = tokio::spawn(server.run_with_shutdown(shutdown_rx));
     let mut context = ClientContext::default();
@@ -408,28 +335,31 @@ async fn recovery_finishing_after_cancellation_sends_no_request() {
     {
         let mut request =
             Box::pin(client.execute("SELECT 1".into(), ExecuteOptions::new().cancel(&cancel)));
-        let mut cx = Context::from_waker(Waker::noop());
-        // Drive recovery until its whole login acknowledgement is readable by the
-        // client, then stop polling.
+        let wakes = Arc::new(WakeRecorder::default());
+        let waker = wakes.waker();
+        let mut cx = Context::from_waker(&waker);
+        // Drive recovery until the server has acknowledged its login.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 assert!(request.as_mut().poll(&mut cx).is_pending());
                 tokio::select! {
                     biased;
-                    ready = probe.readable() => {
-                        ready.unwrap();
-                        if probe.try_read(&mut [0]).is_ok_and(|read| read == 1) {
-                            break;
-                        }
-                    }
+                    held = &mut held => break held.unwrap(),
                     () = tokio::time::sleep(Duration::from_millis(5)) => {}
                 }
             }
         })
         .await
         .unwrap();
-        // Cancel while the acknowledgement waits unread, so the next poll finds
-        // recovery complete and cancellation set together.
+        // Recovery now waits only on its own transport's read of that acknowledgement.
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        wakes.reset();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wakes.woken())
+            .await
+            .expect("the client transport never reported the acknowledgement readable");
+        // Cancel before the next poll, which then finds recovery complete and
+        // cancellation set together.
         cancel.cancel();
         assert!(matches!(
             request.await,

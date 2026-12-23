@@ -2190,7 +2190,8 @@ def rows(snapshot):
         use mssql_mock_tds::MockTdsServer;
         use mssql_tds::connection::client_context::ClientContext;
         use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
-        use std::task::{Context, Waker};
+        use mssql_tds::test_client_support::{WakeRecorder, relay_holding_login_ack};
+        use std::task::Context;
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
 
@@ -2200,7 +2201,9 @@ def rows(snapshot):
 
         for many in [false, true] {
             let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
-            let address = server.local_addr();
+            // Connection one is the recovery's.
+            let (address, mut held, release) =
+                relay_holding_login_ack(server.local_addr(), 1).await;
             let connections = server.connection_store();
             {
                 let registry = server.query_registry();
@@ -2304,27 +2307,39 @@ def rows(snapshot):
                         .map(|_| ())
                     }
                 });
-                // Drive recovery until its login reaches the server, then stop polling.
-                let mut cx = Context::from_waker(Waker::noop());
+                let wakes = Arc::new(WakeRecorder::default());
+                let waker = wakes.waker();
+                let mut cx = Context::from_waker(&waker);
+                let first_poll = tokio::time::Instant::now();
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                let expired = tokio::time::Instant::now() + Duration::from_secs(1);
+                // Drive recovery until the server has acknowledged its login.
                 tokio::time::timeout(budget, async {
                     loop {
-                        assert!(work.as_mut().poll(&mut cx).is_pending());
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        let store = connections.lock().await;
-                        if store.all().keys().any(|id| {
-                            store
-                                .login_details(*id)
-                                .is_some_and(|login| login.recovery_login)
-                        }) {
-                            break;
+                        tokio::select! {
+                            biased;
+                            held = &mut held => break held.unwrap(),
+                            () = tokio::time::sleep(Duration::from_millis(5)) => {}
                         }
-                        drop(store);
+                        assert!(work.as_mut().poll(&mut cx).is_pending());
                     }
                 })
                 .await
                 .unwrap();
-                // The deadline passes while the login acknowledgement waits unread.
-                tokio::time::sleep(Duration::from_millis(1_300)).await;
+                // Recovery now waits only on its own transport's read of that acknowledgement.
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                wakes.reset();
+                release.send(()).unwrap();
+                tokio::time::timeout(budget, wakes.woken())
+                    .await
+                    .expect("the client transport never reported the acknowledgement readable");
+                assert!(
+                    tokio::time::Instant::now() < first_poll + Duration::from_secs(1),
+                    "many={many}: a timer, not the client transport, woke recovery"
+                );
+                // The deadline passes before the next poll, which then finds
+                // recovery complete and the deadline expired together.
+                tokio::time::sleep_until(expired).await;
                 let failure = work.await.expect_err("late recovery must time out");
                 assert!(
                     matches!(failure.error, Error::TimeoutError(_)),
