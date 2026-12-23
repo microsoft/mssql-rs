@@ -1521,6 +1521,10 @@ pub struct ServerInfo {
     pub encrypted: Option<bool>,
     /// From session validation: `SERVERPROPERTY('EngineEdition')`.
     pub engine_edition: Option<i32>,
+    /// How long the connection that opened this session took, in
+    /// milliseconds, from the connect itself: the check's own duration also
+    /// holds the diagnostics that follow it. `None` when it is not known.
+    pub connect_ms: Option<u64>,
 }
 
 impl ServerInfo {
@@ -4548,6 +4552,7 @@ impl Diagnosis {
                 encrypted: matches!(self.request.encrypt, Encrypt::Mandatory | Encrypt::Strict)
                     .then_some(true),
                 engine_edition: None,
+                connect_ms: Some(connect_ms),
             });
             // sqlcmd connected over another transport: the TCP path is not
             // its path, so what was found on it does not count.
@@ -6797,6 +6802,7 @@ impl Diagnosis {
                     let encryption = encryption_name(encryption).to_string();
                     check.fields.push(Field::plain("encryption", encryption));
                 }
+                let connect_ms = check.duration_ms;
                 self.checks.push(check);
                 self.authentication = Some(AuthOutcome::Succeeded);
                 self.server = Some(ServerInfo {
@@ -6805,6 +6811,7 @@ impl Diagnosis {
                     database: client.database().to_string(),
                     encrypted: Some(client.is_encrypted()),
                     engine_edition: None,
+                    connect_ms,
                 });
             }
             // Stopped: below this depth, so not reached.
@@ -8776,6 +8783,7 @@ pub(crate) mod tests {
                 database: String::new(),
                 encrypted: Some(true),
                 engine_edition: Some(edition),
+                connect_ms: None,
             }
             .target_type()
         };
@@ -11148,6 +11156,39 @@ pub(crate) mod tests {
         assert!(server.database.is_empty());
     }
 
+    /// An established session reports the connection time the driver measured
+    /// for the connect, not the connection-attempt check's duration, which
+    /// also holds the diagnostics that follow it; and the name the server gave
+    /// itself, beside the `-S` value.
+    #[test]
+    fn a_session_reports_its_own_connect_time_and_server_name() {
+        // Serialized with the telemetry tests: a connected run records the
+        // server's edition in the process-wide session.
+        let _env = crate::telemetry::tests::TestEnv::new(None);
+        let (_listener, server) = silent_listener();
+        let outcome = driver::DriverOutcome {
+            connected: true,
+            connect_ms: 37,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        };
+        // The driver takes longer than the connect it measured.
+        let hook = driver::DriverHook::new(move |_query, _seconds| {
+            std::thread::sleep(Duration::from_millis(80));
+            outcome.clone()
+        });
+        let mut request = request(&server, Depth::SessionValidation);
+        request.driver = Some(hook);
+        let report = run(request);
+        let value: serde_json::Value =
+            serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+        let connection = &value["connection"];
+        assert_eq!(connection["connectMs"], 37, "{value:#}");
+        assert_eq!(connection["serverVersion"], "17.0.4085");
+        assert_eq!(connection["serverName"], "db01");
+        assert_eq!(connection["authenticationOutcome"], "succeeded");
+    }
+
     #[test]
     fn native_success_supersedes_preliminary_failure_for_all_transport_evidence() {
         for (transport, expected_transport, reason) in [
@@ -11535,6 +11576,31 @@ pub(crate) mod tests {
             assert!(!rendered.contains("SQL authentication"), "{rendered}");
             assert!(rendered.contains("Login failed for user"), "{rendered}");
             assert!(rendered.contains("Cannot open database"), "{rendered}");
+            // The JSON agrees with the diagnosis: the login succeeded, so no
+            // record of the chain is an authentication failure (the 18456 keeps
+            // its number and SQLSTATE), and with no session there is no
+            // connection time or other fact of one.
+            let value: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
+            for key in [
+                "connectMs",
+                "serverVersion",
+                "encrypt",
+                "targetType",
+                "serverName",
+            ] {
+                assert!(value["connection"].get(key).is_none(), "{key}: {value:#}");
+            }
+            let errors = report::elements(&value, "error");
+            let errors = errors.as_array().unwrap();
+            let refused = errors.iter().find(|e| e["number"] == 18456).unwrap();
+            assert_eq!(refused["sqlState"], "28000");
+            assert_eq!(refused["category"], "connection", "{refused}");
+            assert!(
+                errors.iter().all(|e| e["category"] != "authentication"),
+                "{errors:#?}"
+            );
         }
 
         // The SSPI refusal 18452 with a database error adds no limitation

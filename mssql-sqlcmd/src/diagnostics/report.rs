@@ -1948,33 +1948,25 @@ pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Erro
         .filter(|database| !database.is_empty())
         .or(request.database.as_deref())
         .map(|database| r.name(Category::Database, database));
-    let connected =
-        report.server.is_some() || report.authentication == Some(super::AuthOutcome::Succeeded);
-    let connect_ms = report
-        .checks
-        .iter()
-        .rev()
-        .find(|check| check.id == super::CheckId::ConnectionAttempt)
-        .and_then(|check| check.duration_ms)
-        .filter(|_| connected);
+    // The connection time and the other facts of a session are the session's
+    // own: without one (a login that was accepted but whose database could not
+    // be opened, say) there are none, whatever became of the login.
+    let session = report.server.as_ref();
     let connection = ConnectionView {
         server: Some(&server),
         database: database.as_deref(),
         authentication: Some(request.authentication.name()),
         user: user.as_deref(),
-        encrypt: report.server.as_ref().and_then(|server| server.encrypted),
+        encrypt: session.and_then(|server| server.encrypted),
         encrypt_mode: Some(request.encrypt.name()),
         trust_server_certificate: Some(request.trust_server_certificate),
-        server_version: report
-            .server
-            .as_ref()
-            .and_then(|server| server.version.as_deref()),
-        connect_ms,
-        target_type: report
-            .server
-            .as_ref()
-            .and_then(super::ServerInfo::target_type),
+        server_version: session.and_then(|server| server.version.as_deref()),
+        connect_ms: session.and_then(|server| server.connect_ms),
+        target_type: session.and_then(super::ServerInfo::target_type),
         extras: DiagnoseConnection {
+            server_name: session
+                .and_then(|server| server.name.as_deref())
+                .map(|name| r.name(Category::Server, name)),
             authentication_outcome: report.authentication.map(super::AuthOutcome::name),
             host_name_in_certificate: request
                 .host_name_in_certificate
@@ -2062,11 +2054,22 @@ fn output_elements<'a>(
 ) -> Vec<OutputView<'a>> {
     let request = &report.request;
     let mut output = Vec::new();
+    // SQL Server accepted the login but could not open the database: the 18456
+    // that comes with the 4060 is the same failure, not a refused login, so
+    // the chain's diagnosis (`authenticationOutcome` succeeded) decides over
+    // what each record says alone.
+    let login_accepted = report.authentication == Some(super::AuthOutcome::Succeeded)
+        && report.errors.iter().any(|error| {
+            error
+                .number
+                .is_some_and(|n| super::DATABASE_ERRORS.contains(&n))
+        });
     let element_of_error = |error: &'a super::ErrorRecord, r: &mut Redactor| {
         let printed = render(&error.message, locale, r);
-        // The words of the error, as the user would read them: sqlcmd's own
-        // complaint about the invocation comes as the line it printed, without
-        // its `Sqlcmd: Error:` label.
+        // The words of the error, as the user would read them (`text`); and
+        // the line sqlcmd printed for it, when it printed one: a driver record
+        // of sqlcmd's own connection, or sqlcmd's complaint about the
+        // invocation, whose `Sqlcmd: Error:` label is not part of `text`.
         let (text, printed_text) = if error.code.as_deref() == Some("invalidInvocation") {
             let clean = invocation_message(&printed).to_string();
             let line = printed.trim().to_string();
@@ -2075,11 +2078,17 @@ fn output_elements<'a>(
             (
                 printed.trim().to_string(),
                 error
-                    .text
-                    .as_ref()
-                    .map(|printed| render(printed, locale, r).trim().to_string()),
+                    .printed
+                    .as_deref()
+                    .map(|line| r.text(&printed_line(line))),
             )
         };
+        let category = error_category(error)
+            .map(|category| match category {
+                ErrorCategory::Authentication if login_accepted => ErrorCategory::Connection,
+                other => other,
+            })
+            .map(ErrorCategory::name);
         OutputView::Error(ErrorView {
             source: error.source,
             // No check, when the run ended before it ran one.
@@ -2095,7 +2104,7 @@ fn output_elements<'a>(
             os_error: error.os_error,
             code: error.code.as_deref(),
             sql_state: error.sql_state.as_deref(),
-            category: error_category(error).map(ErrorCategory::name),
+            category,
             printed_text: printed_text.filter(|printed| *printed != text),
             text,
             superseded: error.superseded,
@@ -2280,11 +2289,14 @@ struct ReportView<'a> {
     output: Vec<OutputView<'a>>,
 }
 
-/// What diagnose adds to the shared `connection` object: what became of the
-/// login, and the connection options of the request.
+/// What diagnose adds to the shared `connection` object: the name the server
+/// reported for itself, what became of the login, and the connection options
+/// of the request.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DiagnoseConnection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     authentication_outcome: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2519,8 +2531,9 @@ struct ErrorView<'a> {
     /// The words of the error, as the query output's `error` elements have
     /// them.
     text: String,
-    /// What a normal sqlcmd run prints for the same event, when it has such a
-    /// line and it differs from `text`.
+    /// The line sqlcmd printed for the event, as sqlcmd's own connection
+    /// prints it, when it printed one and it differs from `text`; none for an
+    /// error that sqlcmd did not print.
     #[serde(skip_serializing_if = "Option::is_none")]
     printed_text: Option<String>,
     /// From a transport the client then moved past; a normal run does not
@@ -3126,6 +3139,7 @@ mod tests {
                 database: "master".to_string(),
                 encrypted: Some(true),
                 engine_edition: Some(3),
+                connect_ms: Some(140),
             }),
             domain: None,
             tracing_guide: None,
@@ -3663,7 +3677,8 @@ Limitations:
             "\"encryptMode\": \"mandatory\"",
             "\"trustServerCertificate\": true",
             "\"serverVersion\": \"17.0.4085\"",
-            "\"connectMs\": 150",
+            "\"connectMs\": 140",
+            "\"serverName\": \"DB01\"",
             "\"user\": \"user-1\"",
             "\"authenticationOutcome\": \"succeeded\"",
             "\"executionStatus\": \"completed\"",
@@ -4389,6 +4404,18 @@ Limitations:
         assert!(!text.contains("Changed database context"), "{text}");
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(elements(&value, "error")[0]["sqlState"], "28000");
+        // The line the connection printed is `printedText`, as the text report
+        // shows it (redacted the same way); `text` is the words alone. A
+        // record it did not print has none.
+        assert_eq!(
+            elements(&value, "error")[0]["text"],
+            "Login failed for user 'user-1'."
+        );
+        assert_eq!(
+            elements(&value, "error")[0]["printedText"],
+            "Sqlcmd: Error: Login failed for user 'user-1'."
+        );
+        assert!(elements(&value, "error")[1].get("printedText").is_none());
         assert_eq!(elements(&value, "error")[1]["number"], 5701);
     }
 
@@ -4528,14 +4555,12 @@ Limitations:
         );
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(elements(&value, "error")[0]["superseded"], true);
-        // What a normal run prints differs from the message here, so it is
-        // kept as `printedText`; the message is the one `text`.
+        // What a normal run prints differs from the message here, but it is a
+        // line the connection never printed (no captured line), so there is
+        // no `printedText`; the message is the one `text`.
         let pipe = &elements(&value, "error")[1];
         assert_eq!(pipe["text"], "pipe not found");
-        assert_eq!(
-            pipe["printedText"],
-            "Named Pipes Provider: Could not open a connection to SQL Server [53]."
-        );
+        assert!(pipe.get("printedText").is_none(), "{value}");
         assert!(
             elements(&value, "error")[1].get("superseded").is_none(),
             "{value}"

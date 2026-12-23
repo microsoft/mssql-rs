@@ -690,7 +690,8 @@ apply). The report adds:
   same line, ending in one period; any other error is printed with its
   identifiers (SQL Server error, state and class, operating-system error,
   symbolic code). The JSON report keeps every error with its identifiers, the
-  driver's wording as `printedText` when it differs from `text`, and `fromMessageText` where a
+  line sqlcmd printed for it as `printedText` (when sqlcmd printed one and it
+  differs from `text`), and `fromMessageText` where a
   classification relied on message text. After a failed connection the chain
   ends with the driver's summaries, as `client` errors:
   `networkRelatedError` when the transport did not open,
@@ -735,8 +736,8 @@ could change without a migration):
   "sqlcmd": { "version": "18.7.0002.1", "platform": "win-x64" },
   "connection": { "server": "tcp:db01,1433", "database": "database-1", "authentication": "SqlPassword",
                   "user": "user-1", "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
-                  "serverVersion": "17.00.4085", "connectMs": 150, "targetType": "sqlServer",
-                  "authenticationOutcome": "succeeded" },
+                  "serverVersion": "17.00.4085", "connectMs": 140, "targetType": "sqlServer",
+                  "serverName": "DB01", "authenticationOutcome": "succeeded" },
   "startTime": "2026-12-23T06:41:13.669Z",
   "durationMs": 170,
   "executionStatus": "completed",
@@ -779,10 +780,16 @@ could change without a migration):
   login name of a SQL login, a label unless `--local-detail`; the query output
   has the name itself), `encrypt` (whether the session was encrypted; left out
   when no session was established or the driver did not say), `encryptMode`
-  (what was asked for), `trustServerCertificate`, and once connected
-  `serverVersion` (as the session validation's connection reports it),
-  `connectMs` (the connection attempt's time) and `targetType`, when known.
-  Diagnose adds `authenticationOutcome` (`succeeded`, `failed` or
+  (what was asked for), `trustServerCertificate`, and, only when a session was
+  established, `serverVersion` (as the session validation's connection reports
+  it), `connectMs` (the time the connect itself took, not the connection
+  attempt check's `durationMs`, which also holds the diagnostics that follow
+  it) and `targetType`, when known. A login that SQL Server accepted but whose
+  database could not be opened opened no session: its `authenticationOutcome`
+  is `succeeded` and none of these appear.
+  Diagnose adds `serverName` (the name the server reported for itself, when it
+  did; `server` is what `-S` named), `authenticationOutcome` (`succeeded`,
+  `failed` or
   `notEvaluated`: what became of the login) and the connection options of the
   request, each left out at its default (`hostNameInCertificate`,
   `applicationIntent`, `multiSubnetFailover`, `packetSize`,
@@ -796,8 +803,9 @@ could change without a migration):
   `error` in the order it occurred (`source`, `check`, `number`,
   `nativeError`, `state`, `class`, `osError`, `code`, `sqlState`, a `category`,
   the error's words as `text`, always present, trimmed and named as in the
-  query output's `error` elements, and `printedText`, what a normal sqlcmd run
-  prints for the event, only when it exists and differs from `text`;
+  query output's `error` elements, and `printedText`, the line sqlcmd printed
+  for the event (`Sqlcmd: Error: ...`, as the text report shows it), only when
+  sqlcmd printed one and it differs from `text`;
   `superseded`), each linked to its check by its `check` field, not by
   position (an error before any check ran, such as one about the command line,
   has no `check`); then the `finding`s, which are
@@ -823,7 +831,10 @@ could change without a migration):
   or `query` (session validation's query). It is derived as the
   [query output's](json-output.md#json-output) is: from the error's
   identifiers first, then from the check it arose in; an error of sqlcmd's own
-  about the input has none.
+  about the input has none. The whole chain decides over a record seen alone:
+  when SQL Server accepted the login but could not open the database (4060,
+  4064), the 18456 that comes with it is a `connection` error, not an
+  `authentication` one, and keeps its number and SQLSTATE.
 
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
