@@ -1202,7 +1202,9 @@ mod tests {
         line.extend(std::iter::repeat_n(b'x', 2 * LINE_LIMIT));
         line.extend_from_slice(b"\"}\n");
         let (runtime, _) = engine(vec![Script::stream(200, &line)]);
-        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        let error = runtime
+            .pull("x:1", Some(&platform()), &mut |_| {})
+            .unwrap_err();
         assert!(
             matches!(
                 error,
