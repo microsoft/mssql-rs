@@ -179,6 +179,15 @@ pub const LOGIN_NAMING_ERRORS: [u32; 12] = [
 /// The login succeeded but the database could not be opened.
 pub const DATABASE_ERRORS: [u32; 2] = [4060, 4064];
 
+/// Whether an ODBC SQLSTATE says the driver could not be loaded or used for
+/// a connection (data source not found, driver not found or not loadable,
+/// environment or connection allocation failed). Other `IM` states are not
+/// about connecting: `IM001`, the driver not supporting a function, can come
+/// from a statement after the connection was made.
+pub fn driver_load_failure(state: &str) -> bool {
+    matches!(state, "IM002" | "IM003" | "IM004" | "IM005" | "IM014")
+}
+
 /// `trustServerCertificate` as a document reports it: whether the server's
 /// certificate is trusted without validation. Strict encryption validates it
 /// whatever `-C` or a data source asked, so it is `false` there; `None` (no
@@ -241,7 +250,7 @@ impl ErrorCategory {
             Some(ErrorCategory::Timeout)
         } else if state == "HY008" {
             Some(ErrorCategory::Cancellation)
-        } else if state.starts_with("08") || state.starts_with("IM") {
+        } else if state.starts_with("08") || driver_load_failure(state) {
             Some(ErrorCategory::Connection)
         } else {
             None
@@ -277,6 +286,13 @@ mod tests {
         assert_eq!(
             ErrorCategory::from_identifiers(Some(207), Some("42S22")),
             None
+        );
+        // `IM001` (a function the driver does not support) is not about
+        // loading it, and can come from a statement.
+        assert_eq!(ErrorCategory::from_identifiers(None, Some("IM001")), None);
+        assert_eq!(
+            ErrorCategory::from_identifiers(None, Some("IM014")),
+            Some(ErrorCategory::Connection)
         );
         assert_eq!(ErrorCategory::from_identifiers(None, None), None);
     }

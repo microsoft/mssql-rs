@@ -266,26 +266,23 @@ fn redactor(report: &Report) -> Redactor {
         r.name(Category::User, user);
     }
     // The login a message names, and the user's own account, which a message
-    // can quote without the request ever naming it (an integrated login).
-    // Nothing is looked up with local detail, which shows every name, or when
-    // there is no text to find one in.
+    // can quote without the request ever naming it (an integrated login). The
+    // account names were resolved during the run (see `Report::accounts`), so
+    // nothing is looked up here.
     let texts = free_texts(report);
     for name in login_names(report, &texts) {
         r.name(Category::User, &name);
     }
-    if !report.request.local_detail && !texts.is_empty() {
-        let with_upn = texts.iter().any(|text| text.contains('@'));
-        for name in super::identity::account_names(with_upn) {
-            if name.contains(['\\', '@']) {
-                if texts.iter().any(|text| redact::mentions(text, &name)) {
-                    r.name(Category::User, &name);
-                }
-            } else if texts
-                .iter()
-                .any(|text| redact::mentions_as_name(text, &name))
-            {
-                r.account_name(&name);
+    for name in &report.accounts {
+        if name.contains(['\\', '@']) {
+            if texts.iter().any(|text| redact::mentions(text, name)) {
+                r.name(Category::User, name);
             }
+        } else if texts
+            .iter()
+            .any(|text| redact::mentions_as_name(text, name))
+        {
+            r.account_name(name);
         }
     }
     for check in &report.checks {
@@ -3168,6 +3165,7 @@ mod tests {
         ];
         Report {
             sqlcmd_version: None,
+            accounts: Vec::new(),
             request,
             start_unix_ms: 1_791_000_000_123,
             duration_ms: 170,
@@ -4343,6 +4341,7 @@ Limitations:
             return;
         }
         let mut report = failing_report();
+        report.accounts = accounts.clone();
         report.request.authentication = crate::diagnostics::Authentication::Integrated;
         let quoted = accounts
             .iter()

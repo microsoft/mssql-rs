@@ -167,7 +167,7 @@ pub(crate) fn transport_name(net_transport: &str) -> &'static str {
 }
 
 pub(crate) fn driver_load_failure(state: &str) -> bool {
-    matches!(state, "IM002" | "IM003" | "IM004" | "IM005" | "IM014")
+    crate::formatter::contract::driver_load_failure(state)
 }
 
 #[cfg(test)]

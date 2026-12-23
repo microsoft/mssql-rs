@@ -320,8 +320,9 @@ pub struct JsonDocument {
     connecting: Option<Instant>,
     /// A connection attempt is under way: its errors are the connection's.
     connecting_now: bool,
-    /// Index in `output` of the first entry of the current connection attempt.
-    attempt_start: usize,
+    /// Where in `output` the errors of the current connection attempt are whose
+    /// category was derived here, not supplied by the host.
+    derived_in_attempt: Vec<usize>,
     /// SQL Server accepted the login in the current attempt and could not open
     /// the database: its refusal, wherever it comes, is not about the
     /// credentials.
@@ -365,7 +366,7 @@ impl JsonDocument {
             start,
             connecting: None,
             connecting_now: false,
-            attempt_start: 0,
+            derived_in_attempt: Vec::new(),
             login_accepted: false,
             server_version: None,
             connect_ms: None,
@@ -387,7 +388,7 @@ impl JsonDocument {
     fn connecting_at(&mut self, now: Instant) {
         self.connecting = Some(now);
         self.connecting_now = true;
-        self.attempt_start = self.output.len();
+        self.derived_in_attempt.clear();
         self.login_accepted = false;
     }
 
@@ -533,11 +534,15 @@ impl JsonDocument {
     /// Records a server message or error. An error that has no category yet
     /// gets the one that can be derived from it and from where the run is.
     pub fn add_message(&mut self, mut message: Message) {
-        if message.is_error && message.category.is_none() {
+        let derived = message.is_error && message.category.is_none();
+        if derived {
             message.category = self.classify(&message);
         }
         if message.is_error && self.connecting_now {
-            self.settle_accepted_login(&mut message);
+            self.settle_accepted_login(&mut message, derived);
+            if derived {
+                self.derived_in_attempt.push(self.output.len());
+            }
         }
         self.output.push(Output::Message(message));
     }
@@ -546,24 +551,23 @@ impl JsonDocument {
     /// returns the login's 18456 with the database's 4060 or 4064, in either
     /// order. The refusal is then not about the credentials, so, as in the
     /// diagnose report ([`ErrorCategory::when_login_accepted`]), it is a
-    /// connection error, whichever of the two came first in the attempt.
-    fn settle_accepted_login(&mut self, message: &mut Message) {
-        let number = u32::try_from(message.number).ok();
+    /// connection error, whichever of the two came first in the attempt. Only a
+    /// category derived here is settled: one the host supplied stands.
+    fn settle_accepted_login(&mut self, message: &mut Message, derived: bool) {
         let is_refusal = |m: &Message| {
             u32::try_from(m.number).is_ok_and(|n| LOGIN_ERRORS.contains(&n))
                 && m.category == Some(ErrorCategory::Authentication)
         };
-        if number.is_some_and(|n| DATABASE_ERRORS.contains(&n)) {
+        if u32::try_from(message.number).is_ok_and(|n| DATABASE_ERRORS.contains(&n)) {
             self.login_accepted = true;
-            for earlier in self.output.iter_mut().skip(self.attempt_start) {
-                if let Output::Message(earlier) = earlier
-                    && earlier.is_error
+            for &index in &self.derived_in_attempt {
+                if let Some(Output::Message(earlier)) = self.output.get_mut(index)
                     && is_refusal(earlier)
                 {
                     earlier.category = earlier.category.map(ErrorCategory::when_login_accepted);
                 }
             }
-        } else if self.login_accepted && is_refusal(message) {
+        } else if self.login_accepted && derived && is_refusal(message) {
             message.category = message.category.map(ErrorCategory::when_login_accepted);
         }
     }
@@ -1508,6 +1512,20 @@ mod tests {
         }
         // Without a database error the refusal is the credentials'.
         assert_eq!(categories(vec![login()]), ["authentication"]);
+
+        // A category the host supplied stands, in either order.
+        let supplied = || Message {
+            category: Some(ErrorCategory::Authentication),
+            ..login()
+        };
+        assert_eq!(
+            categories(vec![supplied(), database(4060)]),
+            ["authentication", "connection"]
+        );
+        assert_eq!(
+            categories(vec![database(4060), supplied()]),
+            ["connection", "authentication"]
+        );
 
         // A new attempt starts over: the earlier one's database error does
         // not change a later refusal.

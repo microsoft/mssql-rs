@@ -1677,6 +1677,9 @@ pub struct Report {
     pub limitations: Vec<LocalizedText>,
     /// sqlcmd's own version, for the Client line; set by the caller.
     pub sqlcmd_version: Option<String>,
+    /// The names the current user is known by, which the report redacts where
+    /// an error or a finding quotes one; empty with local detail.
+    pub accounts: Vec<String>,
 }
 
 impl Report {
@@ -1888,6 +1891,7 @@ fn run_prepared(
                     if stopped || canceled() {
                         diagnosis.canceled().await;
                     }
+                    diagnosis.resolve_accounts(canceled).await;
                 }),
                 Err(error) => {
                     diagnosis.status = ExecutionStatus::Failed;
@@ -1953,6 +1957,10 @@ struct Diagnosis {
     /// Whether the evidence login the diagnostic client made after sqlcmd's
     /// own driver failed ended in a way that calls for looking its SPN up.
     evidence_wants_spn_lookup: bool,
+    /// The names the operating system knows the current user by, for
+    /// redacting an account an error or finding quotes: resolved once, within
+    /// a bound, by [`Diagnosis::resolve_accounts`].
+    accounts: Vec<String>,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -2179,6 +2187,7 @@ impl Diagnosis {
                 kerberos::spn_directory()
             },
             evidence_wants_spn_lookup: false,
+            accounts: Vec::new(),
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -7412,6 +7421,39 @@ impl Diagnosis {
         self.checks.push(check);
     }
 
+    /// Resolves the current user's account names, which the report redacts
+    /// where an error or a finding quotes one. The names that need no
+    /// directory are read at once; the user principal name can need a domain
+    /// controller, so it is asked for on its own thread within the time limit
+    /// (at most [`ACCOUNT_LOOKUP_BOUND`]) and not after a cancel. Nothing is
+    /// read with local detail, which shows every name, or when the run has no
+    /// text to find one in.
+    async fn resolve_accounts(&mut self, canceled: &dyn Fn() -> bool) {
+        if self.request.local_detail || (self.errors.is_empty() && self.findings.is_empty()) {
+            return;
+        }
+        self.accounts = identity::account_names(false);
+        if canceled() {
+            return;
+        }
+        let budget = self.request.timeout().min(ACCOUNT_LOOKUP_BOUND);
+        let caller = identity::CallerIdentity::capture();
+        let lookup = within(budget, move || {
+            caller
+                .and_then(|caller| caller.run(|| identity::account_names(true)))
+                .ok()
+        });
+        tokio::select! {
+            biased;
+            () = wait_until(canceled) => {}
+            found = lookup => {
+                if let Some(Some(names)) = found {
+                    self.accounts = names;
+                }
+            }
+        }
+    }
+
     fn finish(mut self, start_unix_ms: u64, duration_ms: u64) -> Report {
         // The report describes the request; the password was only for logging
         // in, so it is not kept.
@@ -7476,6 +7518,7 @@ impl Diagnosis {
             outcome,
             limitations: self.limitations,
             sqlcmd_version: None,
+            accounts: self.accounts,
         }
     }
 }
@@ -8346,6 +8389,10 @@ fn classify_connection_error(
         limitations: Vec::new(),
     }
 }
+
+/// The longest the user principal name lookup, which can need a domain
+/// controller, may take (see [`Diagnosis::resolve_accounts`]).
+const ACCOUNT_LOOKUP_BOUND: Duration = Duration::from_secs(2);
 
 /// Runs `work`, which may block (on DNS, say), on its own thread and waits
 /// for it at most `budget`, without blocking the runtime, so a cancel is
@@ -10418,6 +10465,7 @@ pub(crate) mod tests {
         );
         let mut report = Report {
             sqlcmd_version: None,
+            accounts: Vec::new(),
             request: request("tcp:db01,1433", Depth::NetworkReachability),
             start_unix_ms: 0,
             duration_ms: 0,
