@@ -935,9 +935,9 @@ pub type MssqlSqlcmdWriteTextFn =
     unsafe extern "C" fn(context: *mut std::ffi::c_void, piece: MssqlSqlcmdText) -> i32;
 
 /// The UTF-16 code units in every piece but the last, or one less where a
-/// surrogate pair would be split. Native code copies each piece to write it:
-/// with varying pieces of about 1 MB, the macOS allocator kept some 250 MB of
-/// freed copies.
+/// surrogate pair would be split. Small and fixed, because native code copies
+/// each piece to write it and macOS's allocator keeps large freed blocks: pieces
+/// of up to 2 MB that varied in size took up to 120 MB more memory.
 const PIECE_UNITS: usize = 32 * 1024;
 
 /// Passes the text written to it on to a callback, as UTF-16 in pieces of
@@ -2808,11 +2808,9 @@ mod tests {
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let sizes = collected.sizes();
         assert_eq!(sizes.len(), 3, "{sizes:?}");
-        assert!(
-            (PIECE_UNITS - 1..=PIECE_UNITS).contains(&sizes[0]),
-            "{sizes:?}"
-        );
-        assert_eq!(sizes[1], PIECE_UNITS - 1, "{sizes:?}");
+        // The header promises at most 32,768 code units.
+        assert!((32_767..=32_768).contains(&sizes[0]), "{sizes:?}");
+        assert_eq!(sizes[1], 32_767, "{sizes:?}");
         let written = collected.texts().concat();
         assert!(
             written.ends_with(&format!(
