@@ -841,6 +841,14 @@ impl AsyncConnectionState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_operation_id(&self) -> Option<OperationId> {
+        self.lock()
+            .active_operation
+            .as_ref()
+            .map(|active| active.operation_id)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn lifecycle(&self) -> ConnectionLifecycle {
         self.lock().lifecycle

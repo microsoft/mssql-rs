@@ -1081,14 +1081,17 @@ pub(crate) fn execute<'py>(
     let (operation, rpc_parameters, parameter_signature) =
         bind_parameters(operation, parameters, input_sizes.as_deref(), &mut streams)?;
     let streams = prepare_streams(py, streams)?;
-    // Before the claim: a failed credential scope retires the connection instead.
-    let operation_auth = {
-        let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
-        client.operation_auth(py)?
-    };
+    client.operation_loop(py)?;
+    // A refused claim must not build, or fail to build, a scope that retires
+    // the lease another cursor holds.
     let claim = session_state
         .claim_execute(cursor_id)
         .map_err(map_claim_error)?;
+    let operation_auth = {
+        let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
+        client.operation_auth(py)
+    }
+    .inspect_err(|_| session_state.release_operation(claim.operation_id))?;
     let mut request = ExecuteRequest {
         operation: Cow::Owned(operation),
         rpc_parameters,
@@ -1299,10 +1302,7 @@ pub(crate) fn executemany<'py>(
         buffered_results,
     } = resources;
     let seq_of_parameters = seq_of_parameters.clone().unbind();
-    let operation_auth = {
-        let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
-        client.operation_auth(py)?
-    };
+    let operation_loop = client.operation_loop(py)?;
     let trace_dispatch = dispatch.clone();
     let task_state = session_state.clone();
     let query_control = QueryControl::for_delivery(
@@ -1372,6 +1372,18 @@ pub(crate) fn executemany<'py>(
             .claim_execute(cursor_id)
             .map_err(map_claim_error)?;
         let operation_id = claim.operation_id;
+        // Built only once claimed, on the caller's loop, as execute does.
+        let operation_auth = match operation_loop {
+            Some(locals) => {
+                let client = client.clone();
+                pyo3_async_runtimes::tokio::scope(locals, async move {
+                    Python::attach(|py| client.operation_auth(py))
+                })
+                .await
+            }
+            None => Ok(None),
+        }
+        .inspect_err(|_| session_state.release_operation(operation_id))?;
         worker_control.register_execute(operation_id);
         let execution = async move {
             fetch_state.set(FetchStatus::NoResultSet);

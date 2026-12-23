@@ -952,7 +952,7 @@ impl PyAsyncCursor {
     /// Returns an awaitable resolving to `None`. Closing an already closed
     /// cursor is a no-op.
     fn close<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (cleanup, cleanup_started, dispatch) = {
+        let (mut cleanup, cleanup_started, dispatch) = {
             let mut cursor = slf.borrow_mut(py);
             if matches!(
                 cursor.session_state.ensure_open(),
@@ -981,22 +981,11 @@ impl PyAsyncCursor {
                     Python::attach(|py| Ok(py.None()))
                 });
             }
-            let mut cleanup = cursor.cleanup()?;
-            let auth = {
-                let _guard = cursor
-                    .tracing_dispatch
-                    .as_ref()
-                    .map(tracing::dispatcher::set_default);
-                cleanup.client.operation_auth(py)
-            };
-            cleanup.auth = match auth {
-                Ok(auth) => auth,
-                Err(error) => {
-                    // The retired parent lets a later close finish locally.
-                    cursor.cleanup_started.store(false, Ordering::Release);
-                    return Err(error);
-                }
-            };
+            let cleanup = cursor.cleanup()?;
+            if let Err(error) = cleanup.client.operation_loop(py) {
+                cursor.cleanup_started.store(false, Ordering::Release);
+                return Err(error);
+            }
             (
                 cleanup,
                 cursor.cleanup_started.clone(),
@@ -1020,6 +1009,19 @@ impl PyAsyncCursor {
             }
         };
         let operation_id = claim.operation_id;
+        let auth = {
+            let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
+            cleanup.client.operation_auth(py)
+        };
+        cleanup.auth = match auth {
+            Ok(auth) => auth,
+            Err(error) => {
+                session_state.release_operation(operation_id);
+                // The retired parent lets a later close finish locally.
+                cleanup_started.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
         let cursor_id = cleanup.cursor_id;
         let future = async move {
             cleanup.run(claim).await.inspect_err(|error| {

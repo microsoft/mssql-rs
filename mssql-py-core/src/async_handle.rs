@@ -12,6 +12,7 @@ use mssql_tds::core::TdsResult;
 use mssql_tds::error::{Error, TimeoutErrorType};
 use mssql_tds::security::SecurityError;
 use pyo3::prelude::*;
+use pyo3_async_runtimes::TaskLocals;
 use tokio::sync::{Mutex, MutexGuard, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::instrument::WithSubscriber;
@@ -307,10 +308,22 @@ impl LogicalConnection {
         );
     }
 
-    /// Builds the credential bridge for one operation on the caller's running loop.
-    /// `Ok(None)` when no scope applies: a non-Entra or recovery-disabled lease,
-    /// or a closed connection. A scope that cannot be built retires the
-    /// connection, so it is never left to fail later as an inactive callback.
+    /// The caller's running loop, which a pooled Entra operation's credential
+    /// scope runs on; `Ok(None)` when no scope applies. Checked before the
+    /// operation is claimed: a missing loop is a usage error, not a credential
+    /// failure, and leaves the connection usable.
+    pub(crate) fn operation_loop(&self, py: Python<'_>) -> PyResult<Option<TaskLocals>> {
+        if self.pooled_auth().is_none() {
+            return Ok(None);
+        }
+        pyo3_async_runtimes::tokio::get_current_locals(py).map(Some)
+    }
+
+    /// Builds the credential bridge for one claimed operation on the caller's
+    /// running loop. `Ok(None)` when no scope applies: a non-Entra or
+    /// recovery-disabled lease, or a closed connection. A scope that cannot be
+    /// built retires the connection, so it is never left to fail later as an
+    /// inactive callback; the caller releases its claim.
     pub(crate) fn operation_auth(
         &self,
         py: Python<'_>,

@@ -1878,6 +1878,8 @@ struct BoundConnection {
     logical: Arc<LogicalConnection>,
     transport: Arc<std::sync::Mutex<Vec<u8>>>,
     reads: Arc<std::sync::Mutex<Vec<BindingRead>>>,
+    /// Scope builds from this zero-based attempt on fail as a missing dependency does.
+    fail_builds_from: Arc<AtomicUsize>,
 }
 
 /// A managed-identity lease whose scope's binding reader changes after
@@ -1966,12 +1968,23 @@ fn bound_entra_connection(
     });
     let provider = Arc::new(provider);
     let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_builds_from = Arc::new(AtomicUsize::new(usize::MAX));
+    let builds = AtomicUsize::new(0);
     let auth = PooledEntraAuth::new(
-        Arc::new(move |py| {
-            crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory::new(
-                py,
-                provider.clone_ref(py),
-            )
+        Arc::new({
+            let fail_builds_from = fail_builds_from.clone();
+            move |py| {
+                if builds.fetch_add(1, Ordering::SeqCst) >= fail_builds_from.load(Ordering::SeqCst)
+                {
+                    return Err(pyo3::exceptions::PyImportError::new_err(
+                        "azure-identity is not installed",
+                    ));
+                }
+                crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory::new(
+                    py,
+                    provider.clone_ref(py),
+                )
+            }
         }),
         {
             let reads = reads.clone();
@@ -1997,6 +2010,7 @@ fn bound_entra_connection(
         logical,
         transport,
         reads,
+        fail_builds_from,
     }
 }
 
@@ -2080,6 +2094,7 @@ fn credential_binding_change_after_successful_work_never_publishes_success() {
             logical,
             transport,
             reads,
+            ..
         } = bound_entra_connection(bound_operation_tokens(operation), activation + 1);
         let outcome = Python::attach(|py| {
             let outcome = run_bound_operation(py, &logical, operation).unwrap_or_else(|| {
@@ -2128,6 +2143,7 @@ fn credential_binding_change_before_work_is_an_operational_error() {
             logical,
             transport,
             reads,
+            ..
         } = bound_entra_connection(bound_operation_tokens(operation), activation);
         let message = Python::attach(|py| {
             let outcome = run_bound_operation(py, &logical, operation)
@@ -2151,6 +2167,222 @@ fn credential_binding_change_before_work_is_an_operational_error() {
         assert_eq!(transport.lock().unwrap().len(), refused.sent, "{operation}");
         assert!(logical.state.is_broken());
         assert!(logical.state.must_discard());
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+fn run_scoped_script<'py>(
+    py: Python<'py>,
+    logical: &Arc<LogicalConnection>,
+    operation: &str,
+    script: &std::ffi::CStr,
+) -> Bound<'py, PyDict> {
+    let globals = PyDict::new(py);
+    globals.set_item("operation", operation).unwrap();
+    globals
+        .set_item(
+            "connection",
+            Py::new(
+                py,
+                PyAsyncConnection::from_logical(logical.clone(), None, true),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    py.run(script, Some(&globals), None).unwrap();
+    globals
+}
+
+#[test]
+fn busy_operation_neither_builds_a_scope_nor_retires_the_held_lease() {
+    for operation in ["execute", "executemany", "close"] {
+        let BoundConnection {
+            manager,
+            logical,
+            fail_builds_from,
+            ..
+        } = bound_entra_connection(bound_operation_tokens("close"), usize::MAX);
+        // Only the pending cursor's execute can build a scope.
+        fail_builds_from.store(1, Ordering::SeqCst);
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def run():
+    pending = connection.cursor()
+    await pending.execute('SELECT 1; SELECT 2', use_prepare=False)
+    other = connection.cursor()
+    try:
+        if operation == 'execute':
+            await other.execute('SELECT 3', use_prepare=False)
+        elif operation == 'executemany':
+            await other.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await other.close()
+    except Exception as error:
+        refused = error
+    else:
+        refused = None
+    advanced = await pending.nextset()
+    await connection.close()
+    return refused, advanced
+refused, advanced = asyncio.run(run())
+",
+            );
+            let refused = globals.get_item("refused").unwrap().unwrap();
+            assert!(
+                refused.is_instance_of::<crate::async_errors::InterfaceError>(),
+                "{operation}: {refused}"
+            );
+            assert!(
+                refused.to_string().contains("busy"),
+                "{operation}: {refused}"
+            );
+            // The held lease still served its cursor.
+            assert!(
+                globals
+                    .get_item("advanced")
+                    .unwrap()
+                    .unwrap()
+                    .is_truthy()
+                    .unwrap(),
+                "{operation}"
+            );
+        });
+        assert!(!logical.state.is_broken(), "{operation}");
+        assert!(!logical.state.must_discard(), "{operation}");
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+#[test]
+fn scope_setup_failure_after_a_claim_releases_it_and_retires_the_lease() {
+    for operation in ["execute", "executemany", "close"] {
+        let (tokens, first_failing_build) = if operation == "close" {
+            (bound_operation_tokens("close"), 1)
+        } else {
+            (vec![done_no_more()], 0)
+        };
+        let BoundConnection {
+            manager,
+            logical,
+            transport,
+            fail_builds_from,
+            ..
+        } = bound_entra_connection(tokens, usize::MAX);
+        fail_builds_from.store(first_failing_build, Ordering::SeqCst);
+        let sent = transport.lock().unwrap().len();
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def run():
+    cursor = connection.cursor()
+    if operation == 'close':
+        await cursor.execute('SELECT 1; SELECT 2', use_prepare=False)
+    try:
+        if operation == 'execute':
+            await cursor.execute('SELECT 1', use_prepare=False)
+        elif operation == 'executemany':
+            await cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await cursor.close()
+    except Exception as error:
+        return error
+failure = asyncio.run(run())
+",
+            );
+            let failure = globals.get_item("failure").unwrap().unwrap();
+            assert!(
+                failure.is_instance_of::<OperationalError>(),
+                "{operation}: {failure}"
+            );
+            assert!(
+                failure
+                    .to_string()
+                    .contains("credential scope setup failed"),
+                "{operation}: {failure}"
+            );
+        });
+        assert_eq!(logical.state.active_operation_id(), None, "{operation}");
+        assert!(logical.state.is_broken(), "{operation}");
+        if operation != "close" {
+            assert_eq!(transport.lock().unwrap().len(), sent, "{operation}");
+        }
+        Python::attach(|py| {
+            run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def close():
+    await connection.close()
+asyncio.run(close())
+",
+            );
+        });
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+#[test]
+fn missing_caller_loop_is_a_usage_error_that_keeps_the_connection() {
+    for operation in ["execute", "executemany", "close"] {
+        let tokens = if operation == "close" {
+            vec![done_no_more()]
+        } else {
+            bound_operation_tokens(operation)
+        };
+        let BoundConnection {
+            manager, logical, ..
+        } = bound_entra_connection(tokens, usize::MAX);
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+cursor = connection.cursor()
+def start():
+    if operation == 'execute':
+        return cursor.execute('SELECT 1', use_prepare=False)
+    if operation == 'executemany':
+        return cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+    return cursor.close()
+try:
+    start()
+except Exception as error:
+    no_loop = error
+else:
+    no_loop = None
+async def run():
+    await start()
+    await connection.close()
+asyncio.run(run())
+",
+            );
+            let no_loop = globals.get_item("no_loop").unwrap().unwrap();
+            assert!(
+                no_loop.is_exact_instance_of::<pyo3::exceptions::PyRuntimeError>(),
+                "{operation}: {no_loop}"
+            );
+        });
+        assert!(!logical.state.is_broken(), "{operation}");
+        assert!(!logical.state.must_discard(), "{operation}");
         pyo3_async_runtimes::tokio::get_runtime()
             .block_on(manager.shutdown())
             .unwrap();
