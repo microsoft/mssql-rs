@@ -7,16 +7,20 @@
 // 2,100-parameter limit counts the wrapper procedure's own arguments: three for
 // sp_prepexec (@handle, @params, @stmt) and two for sp_executesql.
 //
+// Results are sums of each value times its position, so a value delivered to
+// the wrong ordinal fails the test.
+//
 // - PreparedReexecuteAtLimit: SQLPrepare with 2,097 parameters, then
 //   SQLExecute twice (sp_prepexec, then sp_execute with new values); each
-//   returns the sum.
-// - ExecDirectAtLimit: SQLExecDirect with 2,098 parameters returns the sum.
+//   returns the weighted sum.
+// - ExecDirectAtLimit: SQLExecDirect with 2,098 parameters returns the
+//   weighted sum.
 // - DataAtExecutionAtLastOrdinal: parameter 2,097 is streamed with SQLPutData;
-//   the sum of the other 2,096 and the streamed length are returned.
+//   the weighted sum of the other 2,096 and the streamed length are returned.
 // - OutputParametersAtTwoDigitOrdinals: outputs @P11 and @P12 are written back
 //   after the first and the reused execute.
 // - TableValuedParameterAtLastOrdinal: parameter 2,097 is a TVP; the procedure
-//   returns the sum of the other 2,096 and the TVP's row count.
+//   returns the weighted sum of the other 2,096 and the TVP's row count.
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -50,13 +54,15 @@ std::string Markers(int count) {
     return text;
 }
 
-std::string SumOfValues(const std::string& value_marker, int count) {
-    std::string text = "SELECT SUM(CAST(v AS bigint)) FROM (VALUES ";
-    for (int i = 0; i < count; ++i) {
-        if (i != 0) text += ",";
-        text += "(" + value_marker + ")";
+// Each value is weighted by its 1-based position, so a value bound to the
+// wrong ordinal changes the result.
+std::string WeightedSumOfValues(int count) {
+    std::string text = "SELECT SUM(CAST(i AS bigint) * v) FROM (VALUES ";
+    for (int i = 1; i <= count; ++i) {
+        if (i != 1) text += ",";
+        text += "(" + std::to_string(i) + ",?)";
     }
-    return text + ") AS t(v)";
+    return text + ") AS t(i, v)";
 }
 
 }  // namespace
@@ -107,21 +113,27 @@ protected:
     static std::int64_t Sum(const std::vector<SQLINTEGER>& values) {
         return std::accumulate(values.begin(), values.end(), std::int64_t{0});
     }
+
+    static std::int64_t WeightedSum(const std::vector<SQLINTEGER>& values) {
+        std::int64_t sum = 0;
+        for (size_t i = 0; i < values.size(); ++i) sum += static_cast<std::int64_t>(i + 1) * values[i];
+        return sum;
+    }
 };
 
 ODBC_TEST_F(ManyParamsTest, PreparedReexecuteAtLimit) {
     const SQLINTEGER base = 1 + Worker() * 10'000 + Iteration() * 100;
     std::vector<SQLINTEGER> values(kPreparedMax);
     std::iota(values.begin(), values.end(), base);
-    ASSERT_SQL_OK(Prepare(SumOfValues("?", kPreparedMax)), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(Prepare(WeightedSumOfValues(kPreparedMax)), SQL_HANDLE_STMT, stmt_);
     BindInputs(values);
 
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
-    ExpectSingleRow(Sum(values));
+    ExpectSingleRow(WeightedSum(values));
 
     for (auto& value : values) value *= 2;
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
-    ExpectSingleRow(Sum(values));
+    ExpectSingleRow(WeightedSum(values));
 }
 
 ODBC_TEST_F(ManyParamsTest, ExecDirectAtLimit) {
@@ -130,8 +142,8 @@ ODBC_TEST_F(ManyParamsTest, ExecDirectAtLimit) {
     std::iota(values.begin(), values.end(), base);
     BindInputs(values);
 
-    ASSERT_SQL_OK(Direct(SumOfValues("?", kDirectMax)), SQL_HANDLE_STMT, stmt_);
-    ExpectSingleRow(Sum(values));
+    ASSERT_SQL_OK(Direct(WeightedSumOfValues(kDirectMax)), SQL_HANDLE_STMT, stmt_);
+    ExpectSingleRow(WeightedSum(values));
 }
 
 ODBC_TEST_F(ManyParamsTest, DataAtExecutionAtLastOrdinal) {
@@ -139,7 +151,7 @@ ODBC_TEST_F(ManyParamsTest, DataAtExecutionAtLastOrdinal) {
     std::vector<SQLINTEGER> values(kPreparedMax - 1);
     std::iota(values.begin(), values.end(), base);
     const std::string payload(37 + Worker(), 'x');
-    ASSERT_SQL_OK(Prepare("SELECT (" + SumOfValues("?", kPreparedMax - 1) + "), LEN(?)"),
+    ASSERT_SQL_OK(Prepare("SELECT (" + WeightedSumOfValues(kPreparedMax - 1) + "), LEN(?)"),
                   SQL_HANDLE_STMT, stmt_);
     BindInputs(values);
     SQLPOINTER token = reinterpret_cast<SQLPOINTER>(static_cast<std::intptr_t>(kPreparedMax));
@@ -156,7 +168,7 @@ ODBC_TEST_F(ManyParamsTest, DataAtExecutionAtLastOrdinal) {
                              static_cast<SQLLEN>(payload.size())),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLParamData(stmt_, &returned), SQL_HANDLE_STMT, stmt_);
-    ExpectSingleRow(Sum(values), static_cast<SQLLEN>(payload.size()));
+    ExpectSingleRow(WeightedSum(values), static_cast<SQLLEN>(payload.size()));
 }
 
 ODBC_TEST_F(ManyParamsTest, OutputParametersAtTwoDigitOrdinals) {
@@ -222,11 +234,11 @@ protected:
         std::string args, values;
         for (int i = 1; i < kPreparedMax; ++i) {
             args += "@a" + std::to_string(i) + " int, ";
-            values += (i == 1 ? "(@a" : ",(@a") + std::to_string(i) + ")";
+            values += (i == 1 ? "(" : ",(") + std::to_string(i) + ",@a" + std::to_string(i) + ")";
         }
         ASSERT_SQL_OK(Direct("CREATE PROCEDURE dbo.[" + proc_name_ + "] " + args + "@t dbo.[" +
-                             type_name_ + "] READONLY AS SET NOCOUNT ON; SELECT (SELECT SUM(CAST(v AS "
-                             "bigint)) FROM (VALUES " + values + ") AS x(v)), (SELECT COUNT(*) FROM @t)"),
+                             type_name_ + "] READONLY AS SET NOCOUNT ON; SELECT (SELECT SUM(CAST(i AS "
+                             "bigint) * v) FROM (VALUES " + values + ") AS x(i, v)), (SELECT COUNT(*) FROM @t)"),
                       SQL_HANDLE_STMT, stmt_);
     }
 
@@ -284,5 +296,5 @@ TEST_F(ManyParamsTvpTest, TableValuedParameterAtLastOrdinal) {
     Focus(0);
 
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
-    ExpectSingleRow(Sum(values), 3);
+    ExpectSingleRow(WeightedSum(values), 3);
 }

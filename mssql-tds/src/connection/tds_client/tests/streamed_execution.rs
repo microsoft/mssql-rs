@@ -1929,7 +1929,8 @@ mod value_binding {
         client.current_command_ce_setting = ExecutionColumnEncryptionSetting::Enabled;
         let cek = [0x2a_u8; 32];
         insert_test_cek(&mut client, "@P2", cek.to_vec());
-        client.output_names_by_ordinal = vec![(3, ParameterName::Text("@P2".into()))];
+        // The ODBC driver records its output names as ordinals.
+        client.output_names_by_ordinal = vec![(3, ParameterName::positional(2))];
         let cipher = AeadAes256CbcHmacSha256::new(&cek)
             .unwrap()
             .encrypt(&987_654_i64.to_le_bytes(), ColumnEncryptionType::Randomized)

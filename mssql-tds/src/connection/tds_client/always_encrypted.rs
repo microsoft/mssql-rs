@@ -49,8 +49,7 @@ impl TdsClient {
         params: &[&mut RpcParameter],
         info: &crate::security::describe_parameter_encryption::ParameterEncryptionInfo,
     ) -> Option<usize> {
-        // Parsed once: rendering each ordinal name per comparison made this
-        // search, run per describe entry, quadratic in renders.
+        // Parse the describe name once, so ordinal-named parameters compare as integers.
         let wanted = info.parameter_name.as_str();
         let wanted_ordinal = ParameterName::parse_ordinal(wanted);
         params
