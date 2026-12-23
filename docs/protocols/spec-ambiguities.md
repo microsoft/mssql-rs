@@ -33,6 +33,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves that range, in every container, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
+| `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -362,6 +363,43 @@ OUTPUT, named empty, `@handle` and `@h`.
 `sp_prepare_skips_metadata_for_empty_or_multiple_result_sets`,
 `sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`,
 `prepexec_echoes_output_handle_and_refuses_by_value`.
+
+## MS-TDS 2.2.6.9 — Transaction manager names
+
+**What the spec says / leaves open.** The transaction and savepoint name fields
+are `B_VARBYTE` (one-byte length in bytes), but the section does not specify the
+encoding or identifier limit.
+
+**What really happens.** Using `System.Data.SqlClient`, SQL Server 2019 LocalDB
+(15.0.4382.1) accepted 32 UTF-16 code units for named begin and save requests,
+including 16 supplementary characters. At 33 units, named begin, save, and
+rollback returned error 103, including for 17 Unicode scalar values (16
+supplementary characters followed by one BMP character). Separately, the
+`Microsoft.Data.SqlClient` request writer encodes the UTF-16LE byte count with
+an unchecked byte cast, which can wrap at 128 code units or more. Its commit
+request sends no name.
+
+The driver integration tests also verified supplementary-character restart
+names for both commit-and-begin and rollback-and-begin on LocalDB.
+
+**Resolution (what we do).** Encode names with their UTF-16 byte count.
+Reject names over 32 units before starting a command or writing a request
+instead of relying on server rejection. The same limit for a named commit or
+the new name in commit/rollback-and-begin is driver policy; the probes did not
+establish the upper bound for those server paths. Reject an explicit empty rollback name rather
+than encoding it as an unnamed full rollback.
+
+**Authoritative source.** Live LocalDB using `System.Data.SqlClient` named
+`BeginTransaction`, `Save`, and `Rollback` APIs;
+[`Microsoft.Data.SqlClient` `TdsParser.TdsExecuteTransactionManagerRequest`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
+for request framing and [`SqlInternalTransaction.Rollback(string)`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/SqlInternalTransaction.cs)
+for empty-name rejection.
+
+**Pinned by.** `transaction_names_use_utf16_byte_lengths`,
+`transaction_name_utf16_limit`, `rollback_distinguishes_empty_from_absent_name`,
+`rejected_transaction_names_leave_connection_usable`, `test_req_savepoint`,
+`test_req_commit_new_transaction_named`, and `test_req_rollback_new_transaction_named`
+in `mssql-tds`.
 
 ## MS-TDS 2.2.6.9 — `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact`
 

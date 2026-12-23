@@ -21,6 +21,13 @@ workspace = true
 mssql-tds = { path = "../mssql-tds", features = ["azure-authentication"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing = { version = "0.1.43", features = ["log"] }
+# Already dependencies of `tracing` / `tracing-subscriber`, named directly for
+# the thread-teardown gate in tracing_init.rs: `span::Current` is the type it
+# delegates, and its probe must share the subscriber's `thread_local` thread
+# ids. 1.1.10 is the first release whose `ThreadLocal::get` cannot panic once
+# the thread's id has been released.
+tracing-core = "0.1"
+thread_local = "1.1.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["clock"] }
 # `RowWriter` exposes UUID values without first boxing them as `ColumnValues`.
