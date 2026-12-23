@@ -339,6 +339,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Transaction examples can assume ownership they don't have.** Can a helper commit or undo
   caller-owned work on a borrowed session? State whether it requires no active transaction and
   trace the example's success and error branches with one already open.
+- **Empty input can collide with an omission sentinel.** Does that change which operation is
+  sent, or can a binding normalize the two inputs into one? Test explicit empty input and the
+  omitted control at the wire and through bindings that expose both forms. If the operation can
+  release an active resource, verify its identity survives rejection before releasing it normally.
+  For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
+  name-sensitive operation and a wrong-name control.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
@@ -417,6 +423,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call
   site, and falsify it by removing the protection from one caller.
+- **A branch picked before a call's own mode switch keeps the old assumptions.** When a call can
+  flip a process-wide mode itself, such as a first call that installs a sink, ask which code
+  after the switch still runs under the branch chosen before it. Require a test whose call
+  performs the switch, starting from the off state in a fresh process.
+- **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
+  skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
+  ran before the guard tripped and the second half after. If the guard defers the second half,
+  ask what runs in between: a close or release it still forwards can remove the state the
+  deferred half needs. Require a test that holds the first half across the trip at every
+  position of the teardown order, then checks the state the next user of that storage sees.
+- **A teardown guard covers only state its own path registered.** When a guard arms after the
+  first use of a thread-local, ask what else on the thread could have registered that state
+  first, such as std's thread handle read by any `std::thread::current` caller. That state is
+  destroyed with no guard armed, so the thread's first guarded use after teardown still reaches
+  it. Require a test whose first guarded call comes after teardown on a thread where other
+  code used that state, and keep the guarded path off state it does not register itself.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure
