@@ -1551,7 +1551,7 @@ fn fill_rowset(
     // re-derive which branch was taken or assume the helper's closure ran:
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
-    let mut output_rc = SQL_SUCCESS;
+    let mut output_rc = Ok(SQL_SUCCESS);
     let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
         if fetch_error.is_some() {
             let lease_return = if batch_continues {
@@ -1666,7 +1666,7 @@ fn fill_rowset(
         debug!("SQLFetchScroll: end of rowset");
         // A parameter set that completed with an error and no status array to
         // carry it fails the fetch that read its DONE, as msodbcsql's OnDone does.
-        return if array_failed || output_rc == SQL_ERROR {
+        return if array_failed || matches!(output_rc, Ok(SQL_ERROR) | Err(())) {
             SQL_ERROR
         } else {
             SQL_NO_DATA
@@ -1703,6 +1703,9 @@ fn fill_rowset(
     // An output conversion follows the same rule as a row issue: msodbcsql
     // returns `22018` as SQL_ERROR from a single-row fetch and demotes it on a
     // block fetch (measured on 18.07.0001).
+    let Ok(output_rc) = output_rc else {
+        return SQL_ERROR;
+    };
     if worst.issue().is_some() || output_rc != SQL_SUCCESS {
         if row_array_size == 1 && (matches!(worst, RowOutcome::Error(_)) || output_rc == SQL_ERROR)
         {
@@ -1863,8 +1866,10 @@ fn finish_exhausted_fetch(
     };
     // Outputs a buffered row left parked are read with the set's DONE here.
     let rc = if rc == SQL_NO_DATA
-        && super::output_params::deliver_pending_output_params(stmt) == SQL_ERROR
-    {
+        && matches!(
+            super::output_params::deliver_pending_output_params(stmt),
+            Ok(SQL_ERROR) | Err(())
+        ) {
         SQL_ERROR
     } else {
         rc
@@ -7153,12 +7158,12 @@ mod tests {
 
     #[test]
     fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
-        for rows in [vec![], vec![vec![1], vec![2]]] {
-            assert_unbound_fetch_output_failure(rows);
+        for (row_count, poison_ipd) in [(0, false), (1, false), (1, true), (2, false)] {
+            assert_unbound_fetch_output_failure(row_count, poison_ipd);
         }
     }
 
-    fn assert_unbound_fetch_output_failure(rows: Vec<Vec<i32>>) {
+    fn assert_unbound_fetch_output_failure(row_count: usize, poison_ipd: bool) {
         use crate::api::bind_param::sql_bind_parameter;
         use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
         use mssql_tds::datatypes::column_values::ColumnValues;
@@ -7170,7 +7175,7 @@ mod tests {
         use mssql_tds::token::tokenitems::ReturnValueStatus;
 
         let h = TestHandles::with_env_dbc_stmt();
-        let has_rows = !rows.is_empty();
+        let has_rows = row_count != 0;
         if has_rows {
             set_row_array_size(&h, 2);
         }
@@ -7216,7 +7221,7 @@ mod tests {
             done_proc_no_more(),
         ];
         let mut client = if has_rows {
-            tds_client_from_int_rows_with_trailing_tokens(rows, tail)
+            tds_client_from_int_rows_with_trailing_tokens(vec![vec![1]; row_count], tail)
         } else {
             tds_client_from_tokens(std::iter::once(col_metadata_empty()).chain(tail).collect())
         };
@@ -7230,7 +7235,7 @@ mod tests {
         }
 
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        if has_rows {
+        if row_count == 2 {
             assert_eq!(
                 unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
                 SQL_SUCCESS
@@ -7240,13 +7245,35 @@ mod tests {
             assert_eq!(state.rows_returned, 2);
             assert!(state.diag_records.is_empty());
         }
+        let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(stmt.ipd) };
+        if poison_ipd {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = ipd.inner.lock().unwrap();
+                    panic!("poison the IPD lock");
+                }))
+                .is_err()
+            );
+        }
+        let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+        if poison_ipd {
+            ipd.inner.clear_poison();
+        }
         assert_eq!(
-            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
-            SQL_ERROR
+            rc,
+            if row_count == 1 && !poison_ipd {
+                SQL_SUCCESS_WITH_INFO
+            } else {
+                SQL_ERROR
+            }
         );
-        assert_eq!(indicator, 0);
+        assert_eq!((value, indicator), (-1, if poison_ipd { -1 } else { 0 }));
         let state = stmt.inner.lock().unwrap();
-        assert_eq!(state.diag_records[0].sql_state, *b"22018");
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            if poison_ipd { *b"HY000" } else { *b"22018" }
+        );
         assert!(state.pending_output_params.is_none());
     }
 

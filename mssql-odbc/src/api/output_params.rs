@@ -9,7 +9,7 @@
 //! Values arrive as TDS `RETURNVALUE` (0xAC) tokens plus the `RETURNSTATUS`
 //! (0x79) token, both already collected by `mssql-tds`.
 
-use tracing::debug;
+use tracing::{debug, error};
 
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::query::result::ReturnValue;
@@ -131,25 +131,30 @@ pub(crate) unsafe fn write_back_output_params(
 /// left for `SQLGetData`, or the execute or `SQLMoreResults` that reaches an
 /// empty final row set. Under a block cursor the outputs stay parked for the
 /// terminal `SQLMoreResults` (`outputs_await_more_results`). Returns
-/// `SQL_SUCCESS` when nothing is delivered.
-pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> SqlReturn {
+/// `Ok(SQL_SUCCESS)` when nothing is delivered, and `Err(())` for an internal
+/// failure that callers must not downgrade to a conversion warning.
+pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> Result<SqlReturn, ()> {
     match stmt.inner.lock() {
         Ok(stmt_state)
             if stmt_state.pending_output_params.is_none()
                 || stmt_state.outputs_await_more_results =>
         {
-            return SQL_SUCCESS;
+            return Ok(SQL_SUCCESS);
         }
         Ok(_) => {}
-        Err(_) => return SQL_ERROR,
+        Err(_) => {
+            error!("deliver pending outputs: stmt mutex poisoned");
+            return Err(());
+        }
     }
     // DESC locks must not nest beneath STMT.
     let snapshot = snapshot_bound_params(stmt);
     let Ok(mut stmt_state) = stmt.inner.lock() else {
-        return SQL_ERROR;
+        error!("deliver pending outputs: stmt mutex poisoned after snapshot");
+        return Err(());
     };
     let Some((values, status)) = stmt_state.pending_output_params.take() else {
-        return SQL_SUCCESS;
+        return Ok(SQL_SUCCESS);
     };
     let Ok(bound_params) = snapshot else {
         post_sql_error(
@@ -158,9 +163,9 @@ pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> SqlReturn {
             0,
             "Internal error snapshotting output parameter bindings",
         );
-        return SQL_ERROR;
+        return Err(());
     };
-    unsafe {
+    Ok(unsafe {
         write_back_output_params(
             &mut stmt_state,
             &bound_params.params,
@@ -168,7 +173,7 @@ pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> SqlReturn {
             &values,
             status,
         )
-    }
+    })
 }
 
 /// Writes one value into a bound parameter buffer.
@@ -433,7 +438,7 @@ mod tests {
             }))
             .is_err()
         );
-        assert_eq!(deliver_pending_output_params(stmt), SQL_ERROR);
+        assert_eq!(deliver_pending_output_params(stmt), Err(()));
         dbc.inner.clear_poison();
 
         assert_eq!(output, -1);

@@ -206,6 +206,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- When a block operation softens per-item conversion errors, can it also soften
+  an internal failure? Keep those outcomes separate. Test a partial block with
+  a failed descriptor read and a conversion error separately; pin both return
+  codes, diagnostics and output-buffer effects.
 - For best-effort cleanup before another command, did the connection check admit
   the cleanup? Propagate pre-admission failures by phase, not by an error list.
   Reject a recovery login and assert one attempt, the original diagnostic, a

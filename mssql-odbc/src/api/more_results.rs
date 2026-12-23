@@ -309,7 +309,8 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             }
             debug!("SQLMoreResults: advanced to next result set");
             // As on the execute that reaches an empty final row set.
-            let output_rc = super::output_params::deliver_pending_output_params(stmt);
+            let output_rc =
+                super::output_params::deliver_pending_output_params(stmt).unwrap_or(SQL_ERROR);
             if output_rc == SQL_ERROR {
                 super::exec_common::present_failed_outputs(stmt);
                 return SQL_ERROR;

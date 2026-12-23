@@ -2368,7 +2368,7 @@ pub(super) fn finish_execute(
     // (measured on 18.07.0001). Under a block cursor they wait for
     // `SQLMoreResults` instead (`outputs_await_more_results`).
     let output_rc = if batch_exhausted {
-        crate::api::output_params::deliver_pending_output_params(stmt)
+        crate::api::output_params::deliver_pending_output_params(stmt).unwrap_or(SQL_ERROR)
     } else {
         SQL_SUCCESS
     };
