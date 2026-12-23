@@ -588,6 +588,9 @@ impl JsonDocument {
                 actual: values.len(),
             });
         }
+        // A panic in the middle of a row, which the C boundary turns into a
+        // status, leaves the start of that row here.
+        self.line.clear();
         // A row on its own is the outermost value, so its line starts at depth 1.
         write_json(&values, 1, &mut self.line).expect("a row always serializes");
         rows.push(str::from_utf8(&self.line).expect("serde_json writes only UTF-8"));
@@ -2643,6 +2646,17 @@ mod tests {
         document.end_result_set(None).unwrap();
         let last = segments(&document.output[0]).last().unwrap();
         assert_eq!(last.capacity(), last.len());
+    }
+
+    /// The C boundary turns a panic into a status, after which the document can
+    /// still be used, so part of a row must not end up in the next one.
+    #[test]
+    fn a_row_starts_without_what_a_failed_one_left() {
+        let (mut document, _) = document();
+        document.begin_result_set(vec![column("v")]).unwrap();
+        document.line.extend_from_slice(b"[\"unfinished");
+        document.add_row(vec![Some("1".to_string())]).unwrap();
+        assert_eq!(segments(&document.output[0]), ["[\"1\"]\n"]);
     }
 
     /// `FOR JSON` output is ordinary rows: one string per row the server sent,
