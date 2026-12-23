@@ -338,6 +338,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Does an error assertion pin the promised error kind?** When an API promises a specific
   failure variant, could `is_err()` still pass for a timeout or protocol error? Require an exact
   variant assertion and falsify it with an alternate-error mutant.
+- **Can a cleanup warning claim an action that was skipped?** Check exemption paths and assert
+  the logged outcome alongside the actual resource state.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.

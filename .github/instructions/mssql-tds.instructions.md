@@ -274,7 +274,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   transaction-manager responses, a returned read failure must also abort the transport after
   `retire_after_failed_drain` marks it dead: some
   transaction APIs send without checking the cached dead flag. Preserve the settled-ATTENTION
-  exemption. Test this on a real local transport by queuing an unexpected token followed by a valid
+  exemption. Does the warning claim retirement even when ATTENTION settled? Log the actual
+  retirement outcome and assert it alongside connection liveness in the settled-cancellation test.
+  Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
   instead of accepting that DONE.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including

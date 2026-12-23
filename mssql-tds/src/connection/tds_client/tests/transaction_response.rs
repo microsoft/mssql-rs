@@ -224,6 +224,7 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
 #[tokio::test(start_paused = true)]
 async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::instrument::WithSubscriber;
     let mut first = error_token_bytes(3902, 16, "no matching BEGIN");
     first.extend(done_bytes(DONE_MORE_ERROR));
     let (mut client, mut peer) = transaction_client_over_live_peer(&first).await;
@@ -248,10 +249,18 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
         std::future::pending::<()>().await;
     });
 
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,mssql_tds=warn")
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
     let error = tokio::time::timeout(
         Duration::from_secs(30),
         client.commit_transaction_with_options(None, None, ExecuteOptions::new().cancel(&cancel)),
     )
+    .with_subscriber(subscriber)
     .await
     .expect("a settled cancellation must not hang")
     .unwrap_err();
@@ -261,6 +270,13 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
     assert_eq!(diagnostics.errors[0].number, 3902);
     assert!(!client.is_connection_dead());
     assert!(client.is_session_recovery_enabled());
+    let logs = std::fs::read_to_string(logs.path()).unwrap();
+    assert!(
+        logs.lines().any(|line| line.contains(
+            "Transaction response drain failed after server errors connection_retired=false"
+        )),
+        "{logs}"
+    );
 }
 
 async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {

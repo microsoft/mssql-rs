@@ -314,7 +314,8 @@ impl TdsClient {
         self.transaction_response_pending = false;
         if let Err(error) = drained {
             self.retire_after_failed_drain(&error);
-            if self.transport.connection_known_dead() {
+            let connection_retired = self.transport.connection_known_dead();
+            if connection_retired {
                 // Transaction APIs that send directly may not consult the dead
                 // flag before writing. Drop the stream so they cannot consume
                 // this failed response's trailing tokens as their own.
@@ -328,7 +329,7 @@ impl TdsClient {
             // already decided how the connection is retired. That includes a
             // timeout or cancellation whose ATTENTION settled: the stream is in
             // sync and the request failed on the server before it was cut short.
-            warn!(error = ?error, "Transaction response drain failed after server errors; retiring the connection");
+            warn!(connection_retired, error = ?error, "Transaction response drain failed after server errors");
         }
         if errors.is_empty() {
             Ok(())
