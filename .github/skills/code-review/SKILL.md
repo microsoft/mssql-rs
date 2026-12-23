@@ -90,7 +90,7 @@ happen to be reviewing. Skill maintenance is not that author's problem.
    One search for a name like `mark_known_dead` surfaces the thread that already
    settled it, far cheaper than re-reading the whole history.
 
-   *If* an automated **Code Coverage Report** comment is present, read it before
+   *If* the **Code Coverage Report** comment is present, read it before
    writing any coverage finding; its absence is usually expected rather than a CI
    failure. Both under "Verify Before You Claim".
 4. Verify claims against the actual code — do not assume. Read surrounding code when
@@ -255,16 +255,16 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
   redaction test whose secret rendered as `[171, 171, 171, 171]` and was never
   asserted against. Also check whether it passes on `$BASE` — a cursor the fix was
   meant to sweep had already been swept by the setup.
-- **Coverage**: when the automated "Code Coverage Report" comment is present, read it
-  rather than computing your own. A local `cargo llvm-cov --lib` badly understates the
-  CI number for `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite
-  into it — one PR measured 83.9% locally and 97% in CI. The report also says diff
-  coverage is *reported, not enforced*.
-  - **Its absence is usually expected, not a CI failure.** `pr-code-coverage.yml`
-    mirrors the ADO path excludes, so a PR touching only `.github/**`, `docs/**`,
-    `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE` or
-    `es-metadata.yml` never generates one; fork PRs need a maintainer to comment
-    `/coverage`. Read the workflow's `paths-ignore` before reporting a missing report.
+- **Coverage**: when the Code Coverage Report comment is present, read it rather
+  than computing your own. A local `cargo llvm-cov --lib` badly understates the CI number for
+  `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite into it — one
+  PR measured 83.9% locally and 97% in CI. The comment shows diff and overall
+  coverage against an 85% diff target that is *reported, not enforced*.
+  - **Its absence is usually expected, not a CI failure.** The ADO PR validation build
+    posts it as `azure-pipelines[bot]`. A PR touching only `.github/**`,
+    `docs/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+    `LICENSE` or `es-metadata.yml` (which ADO skips) never gets one. Fork PR
+    builds do not run the comment job.
 - **Coverage gaps**: don't assert one, prove it. Introduce the bug the missing test
   would catch, run the affected crate's suite, show it still passes, then restore.
   One incremental build and a suite run converts a concern into a fact.
@@ -324,6 +324,27 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Empty input can collide with an omission sentinel.** Does that change which operation is
+  sent, or can a binding normalize the two inputs into one? Test explicit empty input and the
+  omitted control at the wire and through bindings that expose both forms. If the operation can
+  release an active resource, verify its identity survives rejection before releasing it normally.
+  For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
+  name-sensitive operation and a wrong-name control.
+- **Escaping disjoint pairs can leave an overlapping command prefix.** For
+  CI logs with untrusted text, check the emitted output, not just the input
+  replacement. Probe two, three, and longer consecutive hashes in ordinary
+  output and warning text, and require no command prefix in either payload.
+- **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
+  which wrappers survive TLS removal? Check real entry points and verify that transparent
+  wrappers preserve both kinds of write-boundary behavior.
+- **Does a base image upgrade still provide every prerequisite on each architecture?**
+  Build the real prerequisite layers without private credentials and run the installed tools;
+  a Dockerfile syntax check cannot catch a missing package.
+- **Which interpreter does each consumer actually launch after a language minimum changes?**
+  Trace native builds, lint, opt-in suites, and nested `PATH` changes in the published image.
+  Exercise both fresh and reused local environments: reject an old interpreter before creating
+  the environment and reject a reused environment missing a required module. Verify that installs
+  use the environment's Python even if a tool launcher is missing and another copy is on `PATH`.
 - **Non-PR tool setup can escape green PR validation.** Would reverting only the runner
   image leave tool setup broken but PR checks green? Require a wiring test that derives the
   expected tool architecture from the selected image, checks task passthrough and unchanged
@@ -387,6 +408,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call
   site, and falsify it by removing the protection from one caller.
+- **A branch picked before a call's own mode switch keeps the old assumptions.** When a call can
+  flip a process-wide mode itself, such as a first call that installs a sink, ask which code
+  after the switch still runs under the branch chosen before it. Require a test whose call
+  performs the switch, starting from the off state in a fresh process.
+- **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
+  skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
+  ran before the guard tripped and the second half after. If the guard defers the second half,
+  ask what runs in between: a close or release it still forwards can remove the state the
+  deferred half needs. Require a test that holds the first half across the trip at every
+  position of the teardown order, then checks the state the next user of that storage sees.
+- **A teardown guard covers only state its own path registered.** When a guard arms after the
+  first use of a thread-local, ask what else on the thread could have registered that state
+  first, such as std's thread handle read by any `std::thread::current` caller. That state is
+  destroyed with no guard armed, so the thread's first guarded use after teardown still reaches
+  it. Require a test whose first guarded call comes after teardown on a thread where other
+  code used that state, and keep the guarded path off state it does not register itself.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure
@@ -483,11 +520,66 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
+- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver or inline stream helper
+  can bypass fairness, and peer EOF at a command-budget boundary can preempt a queued graceful
+  shutdown.**
+  When a driver or inline stream-borrowing helper enforces a per-poll frame budget and coalescing
+  byte cap on normal commands, ask whether graceful shutdown fan-out, driver or inline partial
+  `poll_read`/`poll_write` loops (with counters hoisted outside the outer poll loop and incomplete
+  inline reads charged against the shared budget without advancing catch-up state), or repeated
+  `Interrupted` retries check and charge that same per-poll budget while holding the stream lock,
+  whether the write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
+  `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when
+  `cmd_rx` still holds uninspected commands past the poll budget can abort a queued graceful
+  shutdown before it is reached — whether recording deferred EOF also stops inline I/O so an
+  intervening inline read cannot turn persistent peer EOF into a fatal error before shutdown runs,
+  whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
+  incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
+  command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
+  multi-poll teardown tests (> 2× cap), driver and inline single- and multi-frame partial-read/write
+  + repeated `Interrupted` budget tests (checking handoff/self-wake, cancellation fairness, and
+  unmodified catch-up state, and using `#[tokio::test(start_paused = true)]` +
+  `tokio::time::advance` for any synchronous `Sleep`/watchdog poll rather than real-clock
+  `Instant::now() - 1ms`), and a graceful-shutdown past-budget + half-closed-peer EOF test
+  (including an intervening inline read) paired with both a drained non-shutdown control and a
+  continuous-enqueue post-EOF control.
+- **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
+  When sessions are registered in a shared table before their opening handshake frame reaches the
+  wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
+  or follow-up frame for an entity whose opening frame is still queued behind shutdown or unsent;
+  require a test queuing shutdown before a concurrent open plus direct unstamped commands,
+  asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
+- **Full-duplex graceful shutdown deadlocks backpressured peers if physical reads stop early,
+  aborts on peer half-close if staged shutdowns stay in normal read mode, and active-write or
+  graceful-teardown states hang if `cmd_rx` is polled only in `Idle`.** When a background I/O
+  driver stops reading on graceful shutdown, stages commands during active writes, or skips
+  `cmd_rx` during pending writes or graceful teardown, ask whether a peer blocked writing its
+  response deadlocks shutdown, whether peer EOF while graceful shutdown is staged behind a pending
+  write or flush aborts outbound teardown, whether dropping the last command sender during a
+  pending no-deadline write or flush wedges the task forever, and whether an explicit ungraceful
+  shutdown can preempt a wedged teardown write, flush, or `poll_shutdown` (failing both shutdown
+  waiters without treating sender drop as fatal); require a small-duplex backpressured-peer
+  shutdown test, peer half-close tests for staged shutdown behind both pending `Writing` and
+  `Flushing` (checking FIFO order), last-sender-drop tests during wedged `Writing` and `Flushing`,
+  and ungraceful-escalation tests during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
+- **Coalesced duplicate close commands and rejected/drained unstamped-entry cleanups must release
+  table registrations by session instance identity, not recycled numeric ID.** When a batching
+  driver attaches a duplicate close waiter to the active batch flush, rejects a late open command
+  during graceful teardown, or drains queued open commands on exit, ask whether rejected unstamped
+  open commands leak their shared-table registrations, whether a recycled numeric ID can let a
+  stale entry evict a live session or inherit its batch error, or whether a duplicate close resolves
+  before its own batch flushes; require coalesced duplicate-close tests across pending/failing
+  writes, late-open teardown, terminal-drain, and isolated direct pre-open close tests asserting
+  immediate table removal and pre-registered reader/send-window waiter wakeups, a post-flush
+  immediate-success control, and recycled-ID stale-entry controls falsifying `Arc::ptr_eq` /
+  instance-identity matching.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
-  deadline`; require checking expiration before mutating accounting or writing and a regression
-  pinning zero bytes written plus unskipped sequence on the next valid call.
+  deadline` — including when contention on a blocking session/state lock crosses the deadline or
+  cancel/abort/retire/death arrives after an entry check; require checking expiration, cancellation,
+  and liveness both at entry and under the lock before mutating accounting or writing, plus
+  regressions pinning zero bytes written and unskipped sequence.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -514,7 +606,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   total time stays within budget with a timeout error while in-budget rows succeed, plus
   a charge-source × carrying-path (e.g., session kind) × clock-start (before wait, after
   wait, none) matrix asserting the request ends at the one deadline and failing under a
-  double-charge mutant. For retry loops, check that a
+  double-charge mutant. For shared `&mut budget` frame/operation caps split across direct-queued
+  and inline-dispatched paths, ask whether removing the direct charge, overcharging via
+  `saturating_sub(2)`, or dropping the no-double-charge flag still passes every test; require exact
+  post-call remaining-budget assertions on both paths starting from `budget >= 2` (plus `budget = 1`
+  yielding with self-wake on exhaustion) and independent falsification of all three mutants. For
+  retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
@@ -696,6 +793,20 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
   step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
   the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
+- **Catch-up barriers and synchronous reuse predicates that trust a cached epoch, idle flag, or
+  non-empty read buffer can certify unread/incomplete events or dead transports as safe.** When an
+  async barrier waits on the current epoch without minting a fresh generation, a synchronous reuse
+  check short-circuits on `acknowledged == current` / idle state without checking liveness and
+  draining inline, or a read pass acknowledges catch-up / returns `WouldBlock` on `Poll::Pending`
+  while partial inbound frame bytes remain in `rx`, ask whether initial epoch 0, streaming entry,
+  a prior catch-up, a newly arrived frame/EOF on an idle stream, or a split `FIN` header buffered
+  in `rx` lets the check return `true` prematurely; require minting a fresh generation per async
+  wait, synchronous draining + liveness/busy rejection (including `is_connection_dead` on `Pending`
+  for stale `current_thread` EOF), `yield_now` *before* minting the catch-up epoch in async
+  catch-up barriers so an already-runnable driver cannot acknowledge it before `current_thread`
+  `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
+  acknowledgment, and regressions for every case including real loopback `TcpStream` on a
+  `current_thread` runtime with both idle and already-runnable drivers.
 
 ## Reviewing Alongside Other Reviewers
 

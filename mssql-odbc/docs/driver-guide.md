@@ -551,6 +551,21 @@ system temporary directory. Configuration is captured on the first ODBC call: a
 relative directory is resolved to an absolute path at that point, and the
 settings cannot be changed while the driver stays loaded.
 
+Calls made on a thread whose thread-local storage has already been destroyed
+behave normally but may emit no trace events. This includes calls from
+`atexit` handlers and C++ static destructors on glibc-based Linux and macOS,
+where `exit` destroys the calling thread's thread-locals first. A trace can
+therefore end before the application's final `SQLFreeHandle` calls.
+
+Freeing a statement there returns `SQL_ERROR`, with or without tracing, when
+the free must talk to the server: its result has not been fully read, or it was
+prepared and executed, so the free releases the server's prepared statement.
+That needs the driver's async runtime, whose per-thread context is already
+destroyed, and the runtime prints a panic message to stderr. Nothing aborts,
+and `SQLDisconnect` and the DBC and ENV frees that follow succeed. Free
+statement handles before exit to avoid it; closing the cursor is not enough for
+a prepared statement. AB#52257 tracks making this free succeed.
+
 ### Correlation
 
 Connection-scoped events include `dbc` (process-local connection handle ID) and
@@ -563,7 +578,8 @@ For example:
 ```
 
 Filter by `cid` to find the connection directly, or by `dbc`, `stmt`, and `exec`
-to isolate an execution. Local IDs are scoped to one driver load/process; retain
+to isolate an execution. The field after the timestamp numbers the calling
+thread within the process. Local IDs are scoped to one driver load/process; retain
 the process-identifying filenames when combining captures. A reconnect changes
 `cid` but retains `dbc`. Pool reset without reconnect retains `cid`. Startup,
 environment-wide calls, invalid handles, and connection attempts before PRELOGIN

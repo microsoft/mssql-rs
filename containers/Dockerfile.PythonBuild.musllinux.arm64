@@ -24,9 +24,6 @@ RUN PYTHON_BIN=$(ls /opt/python/cp312-*/bin/python 2>/dev/null | head -n1) && \
     if [ -z "$PYTHON_BIN" ]; then \
         PYTHON_BIN=$(ls /opt/python/cp311-*/bin/python 2>/dev/null | head -n1); \
     fi && \
-    if [ -z "$PYTHON_BIN" ]; then \
-        PYTHON_BIN=$(ls /opt/python/cp310-*/bin/python 2>/dev/null | head -n1); \
-    fi && \
     echo "Installing maturin using: $PYTHON_BIN" && \
     $PYTHON_BIN -m pip install --no-cache-dir maturin && \
     $PYTHON_BIN -m pip show maturin

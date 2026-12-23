@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 #include "odbc_test_fixture.h"
+#include "odbc_concurrent_test.h"
 #include "odbc_sql_server_types.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +18,10 @@
 namespace {
 constexpr SQLSMALLINT kSqlSsTable = -153;
 constexpr SQLINTEGER kParamFocus = 1236;
+// SetUp negotiates VectorTypeSupport on its own connection, so a lent DBC
+// (SharedDbc) lacks it and SharedStmt has no Connect() to observe.
+constexpr unsigned kVectorModes = odbc_concurrency::kSingle |
+    odbc_concurrency::kCrossThread | odbc_concurrency::kSharedEnv;
 
 // SQLBindParameter has no W form, but the driver always reads a TVP type name as UTF-16.
 std::vector<SQLWCHAR> ToSqlW(const std::string& text) {
@@ -55,18 +61,27 @@ protected:
     }
 
     void RequireVectorType() {
-        auto probe = ODBCTestUtils::ToSqlTStr(
-            "SELECT COUNT(*) FROM sys.types WHERE name = N'vector' AND is_user_defined = 0");
-        ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(probe.c_str()), SQL_NTS),
-                      SQL_HANDLE_STMT, stmt_);
-        SQLINTEGER supported = 0;
-        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &supported, 0, nullptr),
-                      SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
-        if (supported == 0) {
+        if (!HasVectorType()) {
             GTEST_SKIP() << "Server does not provide the native vector type";
         }
+    }
+
+    // For ODBC_TEST_F bodies, which must GTEST_SKIP themselves: a concurrent
+    // worker cannot read IsSkipped() from a helper's skip.
+    bool HasVectorType() {
+        auto probe = ODBCTestUtils::ToSqlTStr(
+            "SELECT COUNT(*) FROM sys.types WHERE name = N'vector' AND is_user_defined = 0");
+        SQLINTEGER supported = 0;
+        const bool ok =
+            SQL_SUCCEEDED(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(probe.c_str()), SQL_NTS)) &&
+            SQL_SUCCEEDED(SQLFetch(stmt_)) &&
+            SQL_SUCCEEDED(SQLGetData(stmt_, 1, SQL_C_SLONG, &supported, 0, nullptr));
+        if (!ok) {
+            ADD_FAILURE() << "vector probe: "
+                          << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        return ok && supported != 0;
     }
 
     // FLOAT16 sends fail with 22031 on both drivers when the server acknowledged v1.
@@ -241,6 +256,215 @@ TEST_F(VectorTest, VariantColumnsDeferVectorConversionUntilFetchValues) {
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
     }
+}
+
+// The bound-column checks msodbcsql runs before reading a row (sqlccurs.cpp:1453)
+// reject these targets with 07006 and leave the row for the next fetch.
+ODBC_TEST_F_MODES(VectorTest, CharacterTargetsOnABoundVectorColumnAreRestrictedBeforeTheRowIsRead,
+                  kVectorModes) {
+    if (!HasVectorType()) {
+        GTEST_SKIP() << "Server does not provide the native vector type";
+    }
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 2>{SQL_C_CHAR, SQL_C_WCHAR}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT CAST('[1,-2,3.5]' AS VECTOR(3))"), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, 64> output;
+        output.fill(0xCD);
+        SQLLEN indicator = -99;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, output.data(), output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_ERROR(SQLFetch(stmt_));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        EXPECT_EQ(-99, indicator);
+        EXPECT_TRUE(std::all_of(output.begin(), output.end(),
+                                [](unsigned char byte) { return byte == 0xCD; }));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// The result has no vector column, so only the binding can reveal this 07006.
+ODBC_TEST_F_MODES(VectorTest, VectorTargetOnABoundNonVectorColumnIsRestrictedBeforeTheRowIsRead,
+                  kVectorModes) {
+    ASSERT_SQL_OK(Exec("SELECT CAST(7 AS INT)"), SQL_HANDLE_STMT, stmt_);
+    std::array<float, 3> elements;
+    elements.fill(99.0f);
+    SQL_SS_VECTOR_STRUCT header = {};
+    header.dimension = 77;
+    header.data.f32 = elements.data();
+    SQLLEN indicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SS_VECTOR, &header,
+                             sizeof(header) + sizeof(elements), &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_ERROR(SQLFetch(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+    EXPECT_EQ(-99, indicator);
+    EXPECT_EQ(77, header.dimension);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER value = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(7, value);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+ODBC_TEST_F_MODES(VectorTest, NumericAndDateTargetsOnABoundVectorColumnFailTheFetch,
+                  kVectorModes) {
+    if (!HasVectorType()) {
+        GTEST_SKIP() << "Server does not provide the native vector type";
+    }
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 3>{SQL_C_SLONG, SQL_C_FLOAT,
+                                                         SQL_C_TYPE_TIMESTAMP}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT CAST('[1]' AS VECTOR(1))"), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, 64> output = {};
+        SQLLEN indicator = 0;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, output.data(), output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_ERROR(SQLFetch(stmt_));
+        // TIMESTAMP is refused before the row is read (sqlcresl.cpp:497-508);
+        // SLONG and FLOAT reach the vector converter's CVT_ILLEGAL (07006).
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+ODBC_TEST_F_MODES(VectorTest, BoundVectorBufferOneElementShortFailsWith22027AndAFittingOneDelivers,
+                  kVectorModes) {
+    if (!HasVectorType()) {
+        GTEST_SKIP() << "Server does not provide the native vector type";
+    }
+    const std::array<float, 3> expected = {1.0f, -2.0f, 3.5f};
+    constexpr SQLLEN fits = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    constexpr SQLLEN short_by_one = fits - sizeof(float);
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 2>{SQL_C_SS_VECTOR, SQL_C_BINARY}) {
+        for (SQLLEN length : {short_by_one, fits}) {
+            SCOPED_TRACE(::testing::Message() << "C type=" << target << " length=" << length);
+            ASSERT_SQL_OK(Exec("SELECT CAST('[1,-2,3.5]' AS VECTOR(3))"), SQL_HANDLE_STMT, stmt_);
+            std::array<float, 3> elements = {};
+            SQL_SS_VECTOR_STRUCT header = {};
+            header.data.f32 = elements.data();
+            std::array<unsigned char, fits> bytes = {};
+            SQLPOINTER buffer = target == SQL_C_SS_VECTOR ? static_cast<SQLPOINTER>(&header)
+                                                          : static_cast<SQLPOINTER>(bytes.data());
+            SQLLEN indicator = -99;
+            ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, buffer, length, &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            if (length == short_by_one) {
+                EXPECT_SQL_ERROR(SQLFetch(stmt_));
+                EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
+            } else {
+                ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(fits, indicator);
+                if (target == SQL_C_BINARY) {
+                    std::memcpy(&header, bytes.data(), sizeof(header));
+                    std::memcpy(elements.data(), bytes.data() + sizeof(header), sizeof(elements));
+                }
+                EXPECT_EQ(3, header.dimension);
+                EXPECT_EQ(expected, elements);
+            }
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        }
+    }
+}
+
+// One binding across results: the vector buffer check applies to the vector
+// result only, and leaves no error behind for the result after it.
+ODBC_TEST_F_MODES(VectorTest, BindingSpanningPlainAndVectorResultsChecksOnlyTheVectorResult,
+                  kVectorModes) {
+    if (!HasVectorType()) {
+        GTEST_SKIP() << "Server does not provide the native vector type";
+    }
+    ASSERT_SQL_OK(Exec("SELECT CAST(0x01020304 AS VARBINARY(8)); "
+                       "SELECT CAST('[1,-2,3.5]' AS VECTOR(3)); "
+                       "SELECT CAST(0x05060708 AS VARBINARY(8))"),
+                  SQL_HANDLE_STMT, stmt_);
+    // Room for two elements: enough for the binary values, one short of the vector.
+    std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT) + 2 * sizeof(float)> bytes = {};
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_BINARY, bytes.data(), bytes.size(), &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    const auto expectBinary = [&](std::array<unsigned char, 4> expected) {
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(static_cast<SQLLEN>(expected.size()), indicator);
+        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), bytes.begin()));
+    };
+    expectBinary({1, 2, 3, 4});
+    ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_ERROR(SQLFetch(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22027");
+    ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+    expectBinary({5, 6, 7, 8});
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// Ports msodbcsql's API_FetchScroll_Contiguous / _UnContiguous: one fetch of a
+// four-row rowset into SQL_C_BINARY slots, and into SQL_C_SS_VECTOR structs
+// whose elements live in separate arrays.
+ODBC_TEST_F_MODES(VectorTest, BoundVectorRowsetDeliversEveryRow, kVectorModes) {
+    if (!HasVectorType()) {
+        GTEST_SKIP() << "Server does not provide the native vector type";
+    }
+    constexpr SQLULEN kRows = 4;
+    constexpr SQLLEN kSize = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    const std::array<std::array<float, 3>, kRows> expected = {{
+        {1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}, {-1.0f, 0.5f, 8.0f}, {2.5f, -3.0f, 7.0f}}};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 2>{SQL_C_BINARY, SQL_C_SS_VECTOR}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT v FROM (VALUES (1, CAST('[1,2,3]' AS VECTOR(3))), "
+                           "(2, CAST('[4,5,6]' AS VECTOR(3))), "
+                           "(3, CAST('[-1,0.5,8]' AS VECTOR(3))), "
+                           "(4, CAST('[2.5,-3,7]' AS VECTOR(3)))) AS t(id, v) ORDER BY id"),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                     reinterpret_cast<SQLPOINTER>(kRows), 0),
+                      SQL_HANDLE_STMT, stmt_);
+        std::array<std::array<float, 3>, kRows> elements = {};
+        std::array<SQL_SS_VECTOR_STRUCT, kRows> headers = {};
+        for (SQLULEN i = 0; i < kRows; ++i) {
+            headers[i].data.f32 = elements[i].data();
+        }
+        std::vector<unsigned char> bytes(kRows * kSize);
+        std::array<SQLLEN, kRows> lengths = {};
+        SQLPOINTER buffer = target == SQL_C_SS_VECTOR ? static_cast<SQLPOINTER>(headers.data())
+                                                      : static_cast<SQLPOINTER>(bytes.data());
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, buffer, kSize, lengths.data()),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(kRows, fetched);
+        for (SQLULEN i = 0; i < kRows; ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(kSize, lengths[i]);
+            if (target == SQL_C_BINARY) {
+                const unsigned char* slot = bytes.data() + i * kSize;
+                std::memcpy(&headers[i], slot, sizeof(headers[i]));
+                std::memcpy(elements[i].data(), slot + sizeof(headers[i]), sizeof(elements[i]));
+            }
+            EXPECT_EQ(3, headers[i].dimension);
+            EXPECT_EQ(expected[i], elements[i]);
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(1), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, nullptr, 0),
+                  SQL_HANDLE_STMT, stmt_);
 }
 
 TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {

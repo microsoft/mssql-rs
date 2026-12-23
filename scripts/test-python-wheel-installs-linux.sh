@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-PYTHON_TAGS=(cp310 cp311 cp312 cp313 cp314)
+PYTHON_TAGS=(cp311 cp312 cp313 cp314)
 PLATFORM_TAGS=(manylinux_2_34 manylinux_2_28 musllinux_1_2)
 
 if [ "${1:-}" = "--container" ]; then
@@ -9,13 +9,13 @@ if [ "${1:-}" = "--container" ]; then
     platform_tag="$3"
     architecture="$4"
 
-    # The wheel is a single stable-ABI (cp310-abi3) build per platform,
+    # The wheel is a single stable-ABI (cp311-abi3) build per platform,
     # forward-compatible with every interpreter below - it is not rebuilt or
     # reselected per Python version.
     mapfile -t wheels < <(find "$wheel_dir" -maxdepth 1 -type f \
-        -name "mssql_python_rs-*-cp310-abi3-${platform_tag}_${architecture}.whl")
+        -name "mssql_python_rs-*-cp311-abi3-${platform_tag}_${architecture}.whl")
     if [ "${#wheels[@]}" -ne 1 ]; then
-        echo "Expected one cp310-abi3 ${platform_tag}_${architecture} wheel, found ${#wheels[@]}" >&2
+        echo "Expected one cp311-abi3 ${platform_tag}_${architecture} wheel, found ${#wheels[@]}" >&2
         printf '  %s\n' "${wheels[@]}" >&2
         exit 1
     fi

@@ -86,6 +86,10 @@ stages:
       # service connection.
       ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         macOSRemoteSql: true
+    # Comment only when this YAML builds the GitHub repo, whichever ADO project
+    # the definition lives in. The ADO mirror (2204) builds the TfsGit repo
+    # `mssql-rs`, which has no GitHub PR to comment on.
+    postCoverageComment: ${{ eq(variables['Build.Repository.Name'], 'microsoft/mssql-rs') }}
     # PR validation for internal ADO and GitHub PRs. GitHub PRs run in the public
     # project, which lacks 'Magnitude Test', so exclude the infra stages here.
     includeInfraStages: false
