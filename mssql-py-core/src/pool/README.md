@@ -150,6 +150,13 @@ limit while they wait, and shutdown waits for it through the same per-key
 retirement count. The task then removes the empty key only when no waiter
 claimed it.
 
+A rotation family groups exact tokens by physical settings, not by credential
+source, and keeps one settled key. Callers that share one pool across several
+token identities with identical settings retire each other's idle clients, so
+sequential checkouts miss even when no token rotated. Tokens are never reused
+across keys. Use a separate pool per identity; a bounded multi-key family may
+follow if shared pools need it.
+
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
 using the legacy direct adapter's fallback. A physical factory consumes the
