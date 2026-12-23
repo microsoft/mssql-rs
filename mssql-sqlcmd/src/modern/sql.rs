@@ -72,6 +72,14 @@ pub enum SqlError {
     /// SQL Server rejected a batch, or the connection failed while it ran.
     #[error("{0}")]
     Batch(#[from] Error),
+
+    /// A row's first column holds a NULL or a type that has no text form here.
+    #[error("{}", unsupported_value(.column_type))]
+    UnsupportedValue { column_type: String },
+}
+
+fn unsupported_value(column_type: &str) -> String {
+    tr("modern.sql.unsupported_value", &[("type", &column_type)])
 }
 
 fn connect_timed_out(server: &str, after: &Duration) -> String {
@@ -95,7 +103,8 @@ pub trait SqlSession {
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError>;
 
     /// Runs `text` as one batch and returns the first column of every row it
-    /// returns, as text.
+    /// returns, as text. Strings, integers, bits and uniqueidentifiers have a
+    /// text form; a NULL or any other type is an error, not a guess.
     fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError>;
 }
 
@@ -119,10 +128,7 @@ fn connect_tds(
     within: Duration,
     query_timeout: Duration,
 ) -> Result<Box<dyn SqlSession>, SqlError> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(SqlError::Runtime)?;
+    let runtime = BackgroundRuntime::new().map_err(SqlError::Runtime)?;
     let server = format!("tcp:{},{}", login.address, login.port);
     tracing::trace!("Connecting to server {server}");
     let provider = TdsConnectionProvider::new();
@@ -164,8 +170,37 @@ fn client_context(login: &SqlLogin) -> ClientContext {
     context
 }
 
+/// A runtime that is shut down without waiting for blocking work in flight.
+/// Dropping a [`Runtime`] waits for it, and a name lookup the operating
+/// system has not answered would keep a timed-out connection from returning.
+struct BackgroundRuntime(Option<Runtime>);
+
+impl BackgroundRuntime {
+    fn new() -> io::Result<Self> {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|runtime| Self(Some(runtime)))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0
+            .as_ref()
+            .expect("the runtime is only taken when it is dropped")
+            .block_on(future)
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 struct TdsSession {
-    runtime: Runtime,
+    runtime: BackgroundRuntime,
     client: TdsClient,
     query_timeout: Duration,
     /// A batch timed out, so the connection is in the middle of something.
@@ -175,12 +210,12 @@ struct TdsSession {
 impl TdsSession {
     /// What a batch that was given the query timeout came to. A session that
     /// was cut off is not used again.
-    fn finish<T>(
+    fn finish<T, E: Into<SqlError>>(
         &mut self,
-        finished: Result<Result<T, Error>, tokio::time::error::Elapsed>,
+        finished: Result<Result<T, E>, tokio::time::error::Elapsed>,
     ) -> Result<T, SqlError> {
         match finished {
-            Ok(result) => result.map_err(SqlError::from),
+            Ok(result) => result.map_err(Into::into),
             Err(_) => {
                 self.broken = true;
                 Err(SqlError::QueryTimedOut {
@@ -217,6 +252,11 @@ impl SqlSession for TdsSession {
             )
             .await
         });
+        // The messages of a batch that failed or was cut off stay with the
+        // client until the next command clears them.
+        for message in self.client.take_info_messages() {
+            out.line(&message.message);
+        }
         self.finish(finished)
     }
 
@@ -245,24 +285,51 @@ impl Drop for TdsSession {
 }
 
 /// Runs the batch to its end and collects the first column of its rows.
-async fn read_first_column(client: &mut TdsClient, text: &str) -> Result<Vec<String>, Error> {
+async fn read_first_column(client: &mut TdsClient, text: &str) -> Result<Vec<String>, SqlError> {
     let mut values = Vec::new();
+    // The batch is read to its end even after a value that cannot be used,
+    // so the connection can take the next one.
+    let mut unsupported = None;
     let mut result = client.execute(text.to_string(), ()).await?;
     loop {
         if matches!(result, StatementResult::Rows) {
             while let Some(row) = client.next_row().await? {
-                match row.first() {
-                    Some(ColumnValues::String(text)) => values.push(text.to_utf8_string()),
-                    Some(other) => values.push(format!("{other:?}")),
-                    None => {}
+                if let Some(value) = row.first() {
+                    match column_text(value) {
+                        Ok(text) => values.push(text),
+                        Err(error) => {
+                            unsupported.get_or_insert(error);
+                        }
+                    }
                 }
             }
         }
         if matches!(result, StatementResult::End) {
-            return Ok(values);
+            return match unsupported {
+                Some(error) => Err(error),
+                None => Ok(values),
+            };
         }
         result = client.advance().await?;
     }
+}
+
+fn column_text(value: &ColumnValues) -> Result<String, SqlError> {
+    Ok(match value {
+        ColumnValues::String(text) => text.to_utf8_string(),
+        ColumnValues::TinyInt(number) => number.to_string(),
+        ColumnValues::SmallInt(number) => number.to_string(),
+        ColumnValues::Int(number) => number.to_string(),
+        ColumnValues::BigInt(number) => number.to_string(),
+        ColumnValues::Bit(bit) => u8::from(*bit).to_string(),
+        ColumnValues::Uuid(id) => id.to_string().to_uppercase(),
+        other => {
+            // Only the type's name: the value itself can be anything.
+            let debug = format!("{other:?}");
+            let column_type = debug.split('(').next().unwrap_or_default().to_string();
+            return Err(SqlError::UnsupportedValue { column_type });
+        }
+    })
 }
 
 /// Runs the batch to its end, printing the messages the server sends and
@@ -289,6 +356,7 @@ mod tests {
 
     use mssql_mock_tds::{
         ColumnDefinition, ColumnValue, InfoMessage, MockTdsServer, QueryResponse, Row, SqlDataType,
+        TerminalError,
     };
 
     use super::super::output::{Verbosity, tests::output};
@@ -330,6 +398,35 @@ mod tests {
                                 Row::new(vec![ColumnValue::NVarChar("Ünïcode".into())]),
                             ],
                         ),
+                    );
+                    registry.register(
+                        "SELECT numbers".to_string(),
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+                            vec![
+                                Row::new(vec![ColumnValue::Int(1)]),
+                                Row::new(vec![ColumnValue::Int(-20)]),
+                            ],
+                        ),
+                    );
+                    registry.register(
+                        "SELECT nulls".to_string(),
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("n", SqlDataType::Int)],
+                            vec![Row::new(vec![ColumnValue::Null])],
+                        ),
+                    );
+                    registry.register(
+                        "SELECT bytes".to_string(),
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("b", SqlDataType::VarBinaryMax)],
+                            vec![Row::new(vec![ColumnValue::VarBinaryMax(vec![vec![1, 2]])])],
+                        ),
+                    );
+                    registry.register(
+                        "PRINT 'noted' THEN FAIL".to_string(),
+                        QueryResponse::error_only(TerminalError::new(50000, 16, "failed"))
+                            .with_info_tokens(vec![InfoMessage::new(0, 0, "noted")]),
                     );
                     registry.register(
                         "SELECT slow".to_string(),
@@ -463,6 +560,65 @@ mod tests {
         let (mut out, _) = output(Verbosity::INFO);
         let error = session.query("PRINT 'second'", &mut out).unwrap_err();
         assert!(matches!(error, SqlError::QueryTimedOut { .. }), "{error}");
+    }
+
+    #[test]
+    fn numbers_come_back_as_their_text() {
+        let server = MockServer::start();
+        let mut session = TdsConnector
+            .connect(&login(server.port), CONNECT_TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            session.first_column("SELECT numbers").unwrap(),
+            ["1", "-20"]
+        );
+    }
+
+    #[test]
+    fn a_null_or_a_type_without_text_is_an_error_not_debug_output() {
+        let server = MockServer::start();
+        let mut session = TdsConnector
+            .connect(&login(server.port), CONNECT_TIMEOUT)
+            .unwrap();
+        for query in ["SELECT nulls", "SELECT bytes"] {
+            let error = session.first_column(query).unwrap_err();
+            assert!(
+                matches!(error, SqlError::UnsupportedValue { .. }),
+                "{error}"
+            );
+            assert!(!error.to_string().contains('['), "{error}");
+        }
+        assert_eq!(
+            session.first_column("SELECT numbers").unwrap(),
+            ["1", "-20"]
+        );
+    }
+
+    #[test]
+    fn messages_sent_before_an_error_are_printed_too() {
+        let server = MockServer::start();
+        let mut session = TdsConnector
+            .connect(&login(server.port), CONNECT_TIMEOUT)
+            .unwrap();
+        let (mut out, printed) = output(Verbosity::INFO);
+        let error = session
+            .query("PRINT 'noted' THEN FAIL", &mut out)
+            .unwrap_err();
+        assert!(matches!(error, SqlError::Batch(_)), "{error}");
+        assert_eq!(printed.text(), "noted\n");
+    }
+
+    #[test]
+    fn a_runtime_is_left_without_waiting_for_blocking_work() {
+        let runtime = BackgroundRuntime::new().unwrap();
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(|| thread::sleep(Duration::from_secs(5)));
+            // Let the blocking thread start.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let start = std::time::Instant::now();
+        drop(runtime);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

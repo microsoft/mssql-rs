@@ -139,28 +139,51 @@ fn ensure_end_of_line(message: &str) -> String {
 /// Hides what a T-SQL `PASSWORD = N'...'` line quotes, which commands print
 /// when they show the statements they run.
 pub fn mask_secrets(text: &str) -> String {
-    text.split_inclusive('\n')
-        .map(mask_line)
-        .collect::<Vec<_>>()
-        .concat()
+    // ASCII uppercasing keeps every byte offset, so matches map back onto `text`.
+    let upper = text.to_ascii_uppercase();
+    let mut masked = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (found, keyword) in upper.match_indices("PASSWORD") {
+        if found < copied {
+            continue;
+        }
+        let Some(open) = literal_start(text, found + keyword.len()) else {
+            continue;
+        };
+        let close = literal_end(text, open);
+        masked.push_str(&text[copied..open]);
+        masked.push_str("********");
+        copied = close;
+    }
+    masked.push_str(&text[copied..]);
+    masked
 }
 
-fn mask_line(line: &str) -> String {
-    let Some(start) = line.find("PASSWORD") else {
-        return line.to_string();
-    };
-    let Some(equals) = line[start..].find('=').map(|offset| start + offset) else {
-        return line.to_string();
-    };
-    // The text between the last two quotes after the equals sign.
-    let quotes: Vec<usize> = line[equals..]
-        .match_indices('\'')
-        .map(|(offset, _)| equals + offset)
-        .collect();
-    let [.., open, close] = quotes[..] else {
-        return line.to_string();
-    };
-    format!("{}********{}", &line[..=open], &line[close..])
+/// The offset just past the opening quote of the literal that follows
+/// `PASSWORD =`, or `None` when no literal does.
+fn literal_start(text: &str, from: usize) -> Option<usize> {
+    let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix(['N', 'n']).unwrap_or(rest);
+    rest.strip_prefix('\'')?;
+    Some(text.len() - rest.len() + 1)
+}
+
+/// The offset of the quote that closes the literal opened before `from`, or
+/// the end of the text when it is never closed. A doubled quote stays inside.
+fn literal_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            return index;
+        }
+        index += 1;
+    }
+    bytes.len()
 }
 
 #[cfg(test)]
@@ -273,6 +296,34 @@ pub(crate) mod tests {
         assert_eq!(
             mask_secrets("ALTER LOGIN [sa] WITH PASSWORD = N'hunter2';"),
             "ALTER LOGIN [sa] WITH PASSWORD = N'********';"
+        );
+    }
+
+    #[test]
+    fn a_password_literal_is_masked_whole() {
+        assert_eq!(
+            mask_secrets("WITH PASSWORD = N'it''s'' a ''secret', DEFAULT_LANGUAGE = N'us_english'"),
+            "WITH PASSWORD = N'********', DEFAULT_LANGUAGE = N'us_english'"
+        );
+        assert_eq!(
+            mask_secrets("WITH PASSWORD='a''', CHECK_POLICY=OFF, NAME='keep'"),
+            "WITH PASSWORD='********', CHECK_POLICY=OFF, NAME='keep'"
+        );
+        assert_eq!(
+            mask_secrets("with password = N'one\ntwo', x"),
+            "with password = N'********', x"
+        );
+        assert_eq!(
+            mask_secrets("PASSWORD = N'first' OLD_PASSWORD = N'second'"),
+            "PASSWORD = N'********' OLD_PASSWORD = N'********'"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_password_literal_is_masked_to_the_end() {
+        assert_eq!(
+            mask_secrets("WITH PASSWORD = N'start of\nsecret"),
+            "WITH PASSWORD = N'********"
         );
     }
 
