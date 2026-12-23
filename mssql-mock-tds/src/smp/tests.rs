@@ -1086,47 +1086,71 @@ async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fai
 }
 
 /// Over MARS, an injected 3902 (`TM_COMMIT_ERROR_KEY`) on a COMMIT with
-/// `fBeginXact` must not install the restart transaction name.
+/// `fBeginXact` returns 3902 (state 3, no ENVCHANGE 10) both when idle and
+/// beside an unread reader, and must not install the restart transaction name.
 #[tokio::test]
 async fn mars_commit_error_with_begin_xact_does_not_install_restart_name() {
-    let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-    registry.lock().await.register(
-        crate::query_response::TM_COMMIT_ERROR_KEY,
-        QueryResponse::new(Vec::new(), Vec::new()),
-    );
-    let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
-    write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-    write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
-    let mut seq = 0;
+    for beside_pending in [false, true] {
+        let case = format!("beside_pending={beside_pending}");
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                crate::query_response::TM_COMMIT_ERROR_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()),
+            );
+            if beside_pending {
+                let rows: Vec<Row> = (0..10_000)
+                    .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                    .collect();
+                reg.register(
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+                );
+            }
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+        if beside_pending {
+            let big = build_sql_batch_packet("SELECT BIG");
+            write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+        }
+        let mut seq = 0;
 
-    let commit_next = [tm_name(""), vec![1, 0], tm_name("nt")].concat();
-    let (names, payload, _) = tm_ask(
-        &mut client_io,
-        &mut seq,
-        tm_request(TM_COMMIT_XACT, 0x55, &commit_next),
-    )
-    .await;
-    assert_eq!(names, ["ERROR 3902", "DONE"]);
-    assert!(payload.ends_with(&TM_DONE_ERROR));
+        let commit_next = [tm_name(""), vec![1, 0], tm_name("nt")].concat();
+        let (names, payload, _) = tm_ask(
+            &mut client_io,
+            &mut seq,
+            tm_request(TM_COMMIT_XACT, 0, &commit_next),
+        )
+        .await;
+        assert_eq!(names, ["ERROR 3902", "DONE"], "{case}");
+        assert_tm_refusal(&payload, 3);
+        assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
 
-    let rollback_nt = [tm_name("nt"), vec![0]].concat();
-    let (names, payload, _) = tm_ask(
-        &mut client_io,
-        &mut seq,
-        tm_request(TM_ROLLBACK_XACT, 0x55, &rollback_nt),
-    )
-    .await;
-    assert_eq!(
-        names,
-        ["ERROR 6401", "DONE"],
-        "refused MARS COMMIT +nt must not install restart name nt"
-    );
-    assert!(payload.ends_with(&TM_DONE_ERROR));
+        let rollback_nt = [tm_name("nt"), vec![0]].concat();
+        let (names, payload, _) = tm_ask(
+            &mut client_io,
+            &mut seq,
+            tm_request(TM_ROLLBACK_XACT, 0x55, &rollback_nt),
+        )
+        .await;
+        assert_eq!(
+            names,
+            ["ERROR 6401", "DONE"],
+            "refused MARS COMMIT +nt must not install restart name nt ({case})"
+        );
+        assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
 
-    drop(client_io);
-    let (result, details) = server_task.await.unwrap();
-    result.unwrap();
-    assert!(details.protocol_violations.is_empty(), "{details:?}");
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: {details:?}"
+        );
+    }
 }
 
 /// A transaction response that outgrows one packet, here through a long
@@ -4219,6 +4243,15 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     assert_eq!((hdr.sid, hdr.flags), (1, SmpFlags::Data));
     let noexec_payload = message_payload(&body);
     assert_eq!(noexec_payload[0], 0xAA, "NoExecFlag must emit ERROR");
+    assert_eq!(
+        &noexec_payload[3..7],
+        &590u32.to_le_bytes(),
+        "NoExecFlag must emit error 590"
+    );
+    assert_eq!(
+        noexec_payload[7], 1,
+        "NoExecFlag error 590 must use state 1"
+    );
     assert_eq!(
         noexec_payload[noexec_payload.len() - 13],
         0xFE,

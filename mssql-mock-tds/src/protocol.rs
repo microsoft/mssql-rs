@@ -1510,11 +1510,12 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
 const COMMIT_WITHOUT_TRANSACTION_MESSAGE: &str =
     "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.";
 
-/// Tokens SQL Server answers a COMMIT with when no transaction is active.
+/// Tokens SQL Server answers a COMMIT with when no transaction is active
+/// (error 3902, state 3, class 16; docs/protocols/spec-ambiguities.md).
 pub fn build_commit_without_transaction_tokens() -> BytesMut {
     build_transaction_manager_error_tokens(
         &crate::query_response::TerminalError::new(3902, 16, COMMIT_WITHOUT_TRANSACTION_MESSAGE),
-        1,
+        3,
         Rollback::None,
     )
 }
@@ -1651,6 +1652,13 @@ impl TransactionNames {
                 Rollback::None,
             );
         }
+        if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() {
+            // Injected error 3902: no transaction is active, so SQL Server
+            // answers 3902 (state 3) even beside pending MARS output, without
+            // ENVCHANGE 10 or installing any fBeginXact restart name
+            // (docs/protocols/spec-ambiguities.md).
+            return TmAnswer::fail(3902, 3, COMMIT_WITHOUT_TRANSACTION_MESSAGE, Rollback::None);
+        }
         // State 1 for COMMIT, 2 for SAVE and 3 for a savepoint rollback.
         let state = match request_type {
             TM_COMMIT_XACT => Some(1),
@@ -1687,10 +1695,6 @@ impl TransactionNames {
                 "Beginning a new transaction after rollback to save point is not allowed.",
                 Rollback::AfterError,
             )
-        } else if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() {
-            // Injected error 3902: no commit ran and no fBeginXact transaction
-            // began, so leave tracked transaction/savepoint names untouched.
-            return TmAnswer::fail(3902, 1, COMMIT_WITHOUT_TRANSACTION_MESSAGE, Rollback::None);
         } else {
             match request_type {
                 TM_SAVE_XACT => self.savepoints.push(key),
@@ -4063,6 +4067,18 @@ mod tests {
         for (case, step, names, completion_delay) in [
             ("COMMIT", "COMMIT", ["ERROR 3902", "DONE"], None),
             ("COMMIT +nt", "COMMIT +nt", ["ERROR 3902", "DONE"], None),
+            (
+                "COMMIT beside pending",
+                "!COMMIT",
+                ["ERROR 3902", "DONE"],
+                None,
+            ),
+            (
+                "COMMIT +nt beside pending",
+                "!COMMIT +nt",
+                ["ERROR 3902", "DONE"],
+                None,
+            ),
             ("ROLLBACK", "ROLLBACK", ["ENVCHANGE 10", "DONE"], None),
             ("BEGIN", "BEGIN", ["ENVCHANGE 8", "DONE"], Some(delay)),
             ("refused BEGIN", "!BEGIN", ["ERROR 3988", "DONE"], None),

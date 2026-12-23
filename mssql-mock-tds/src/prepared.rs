@@ -1770,7 +1770,7 @@ impl PreparedPlans {
         });
         // MS-TDS 2.2.6.6: only sp_prepare has @options here (docs/protocols/spec-ambiguities.md).
         let error = match (proc_id, parsed.first_output_name) {
-            _ if parsed.no_exec => Some((2812, 1, "RPC execution suppressed by NoExecFlag.", None)),
+            _ if parsed.no_exec => Some((590, 1, "RPC was aborted without execution.", None)),
             (Some(SP_PREPARE), None) if parsed.count >= 3 => Some((
                 591,
                 52,
@@ -1793,6 +1793,21 @@ impl PreparedPlans {
             )),
             _ => None,
         };
+        let held = call
+            .and_then(|call| call.first_int)
+            .filter(|handle| self.queries.contains_key(handle));
+        if matches!(proc_id, Some(SP_PREPARE | SP_PREPEXEC))
+            && !parsed.no_exec
+            && parsed.count >= 3
+            && parsed.first_output_name.is_some()
+            && let Some(old_handle) = held
+        {
+            // MS-TDS 2.2.6.6: SQL Server 2025 frees a live OUTPUT @handle on
+            // both sp_prepare and sp_prepexec (with >= 3 args and without
+            // NoExecFlag) even when the call subsequently fails with 214 or
+            // 208 (docs/protocols/spec-ambiguities.md).
+            self.queries.remove(&old_handle);
+        }
         if let Some((number, state, message, null_handle)) = error {
             return Ok(RpcAnswer {
                 call,
@@ -1806,25 +1821,14 @@ impl PreparedPlans {
             )));
         }
         let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
-        let held = call
-            .and_then(|call| call.first_int)
-            .filter(|handle| self.queries.contains_key(handle));
-        if proc_id == Some(SP_PREPEXEC)
-            && parsed.count >= 3
-            && parsed.first_output_name.is_some()
-            && let Some(old_handle) = held
-        {
-            // sp_prepexec's @handle is in/out: passing a prior live handle
-            // with the required arguments and OUTPUT direction releases that
-            // plan before preparing its replacement.
-            self.queries.remove(&old_handle);
-        }
         let query = match target {
             RpcTarget::ProcId {
                 proc_id: SP_UNPREPARE,
                 ..
             } => {
-                if let Some(handle) = held {
+                if parsed.count == 1
+                    && let Some(handle) = held
+                {
                     self.queries.remove(&handle);
                     return Ok(RpcAnswer {
                         call,
@@ -2741,7 +2745,8 @@ mod tests {
                 let suppressed = plans.answer(&body, &registry).unwrap();
                 let error = payload(&suppressed.response);
                 assert_eq!(error[0], 0xAA);
-                assert_eq!(&error[3..7], &2812u32.to_le_bytes());
+                assert_eq!(&error[3..7], &590u32.to_le_bytes());
+                assert_eq!(error[7], 1);
                 body.push(0xFF); // truncated NameLenProcID of the following RPC
                 assert!(matches!(
                     plans.answer(&body, &registry),
@@ -2811,8 +2816,8 @@ mod tests {
             build_procedure_results(ten, &[], &[], &[], None)
         );
 
-        // 2. ProcID SP_PREPARE passing a live handle (1) does NOT drop handle 1
-        //    (sp_prepare's @handle is output-only, unlike sp_prepexec's in/out).
+        // 2. ProcID SP_PREPARE passing a live OUTPUT handle (1) frees handle 1
+        //    and allocates handle 2 (measured on SQL Server 2025 LocalDB).
         let mut in_handle_params = vec![0, 0x01, INTN, 4, 4, 1, 0, 0, 0];
         in_handle_params.extend_from_slice(&nvarchar_max_param("", Some("")));
         in_handle_params.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
@@ -2825,8 +2830,8 @@ mod tests {
                 .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
                 .unwrap()
                 .response,
-            build_procedure_results(ten, &[], &[], &[], None),
-            "sp_prepare must not free an existing live handle passed in @handle"
+            build_done_response(),
+            "sp_prepare with a live OUTPUT handle must free handle 1"
         );
         assert_eq!(
             plans
@@ -2836,9 +2841,89 @@ mod tests {
             build_procedure_results(one, &[], &[], &[], None)
         );
 
-        // 3. Failing sp_prepare (terminal_error) emits procedure error tokens with no handle.
+        // 2b. Incomplete (< 3 args), by-value (591), and NoExecFlag (590)
+        //     sp_prepare calls keep live handle 2 intact.
+        for incomplete in [
+            vec![0, 0x01, INTN, 4, 4, 2, 0, 0, 0],
+            [
+                &[0, 0x01, INTN, 4, 4, 2, 0, 0, 0][..],
+                &nvarchar_max_param("", Some("")),
+            ]
+            .concat(),
+        ] {
+            assert_eq!(
+                plans
+                    .answer(&rpc_body(SP_PREPARE, &incomplete), &registry)
+                    .unwrap()
+                    .response,
+                build_done_response()
+            );
+        }
+        let mut by_val = vec![0, 0x00, INTN, 4, 4, 2, 0, 0, 0];
+        by_val.extend_from_slice(&nvarchar_max_param("", Some("")));
+        by_val.extend_from_slice(&nvarchar_max_param("", Some("SELECT 10")));
+        assert_eq!(
+            &payload(
+                &plans
+                    .answer(&rpc_body(SP_PREPARE, &by_val), &registry)
+                    .unwrap()
+                    .response
+            )[3..7],
+            &591u32.to_le_bytes()
+        );
+        let mut no_exec = vec![0, 0x01, INTN, 4, 4, 2, 0, 0, 0];
+        no_exec.extend_from_slice(&nvarchar_max_param("", Some("")));
+        no_exec.extend_from_slice(&nvarchar_max_param("", Some("SELECT 10")));
+        let mut no_exec_body = rpc_body(SP_PREPARE, &no_exec);
+        no_exec_body.push(RPC_NO_EXEC_FLAG);
+        assert_eq!(
+            &payload(&plans.answer(&no_exec_body, &registry).unwrap().response)[3..7],
+            &590u32.to_le_bytes()
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None),
+            "handle 2 must survive incomplete, by-value, and NoExecFlag sp_prepare"
+        );
+
+        // 2c. sp_prepare with live OUTPUT handle 2 and invalid @options = 0
+        //     returns error 214 and still frees handle 2, as SQL Server 2025 does.
+        let mut bad_opt = vec![0, 0x01, INTN, 4, 4, 2, 0, 0, 0];
+        bad_opt.extend_from_slice(&nvarchar_max_param("", Some("")));
+        bad_opt.extend_from_slice(&nvarchar_max_param("", Some("SELECT 10")));
+        bad_opt.extend_from_slice(&int_param(0));
+        assert_prepare_option_error(
+            payload(
+                &plans
+                    .answer(&rpc_body(SP_PREPARE, &bad_opt), &registry)
+                    .unwrap()
+                    .response,
+            ),
+            "",
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "sp_prepare returning 214 must still free the live OUTPUT handle"
+        );
+
+        // 3. Prepare handle 3, then verify failing sp_prepare (terminal_error
+        //    208) with live OUTPUT handle 3 frees handle 3 without allocating 4.
+        let prep3 = plans
+            .answer(&stmt_rpc_body(SP_PREPARE, "SELECT 10"), &registry)
+            .unwrap();
+        assert_prepare_columns(payload(&prep3.response), "b", "", 3);
+        let mut bad_sql = vec![0, 0x01, INTN, 4, 4, 3, 0, 0, 0];
+        bad_sql.extend_from_slice(&nvarchar_max_param("", Some("")));
+        bad_sql.extend_from_slice(&nvarchar_max_param("", Some("SELECT BAD")));
         let prep_err = plans
-            .answer(&stmt_rpc_body(SP_PREPARE, "SELECT BAD"), &registry)
+            .answer(&rpc_body(SP_PREPARE, &bad_sql), &registry)
             .unwrap();
         assert_eq!(
             prep_err.response,
@@ -2850,11 +2935,28 @@ mod tests {
                 .unwrap()
                 .response,
             build_done_response(),
-            "failing sp_prepare must not allocate handle 3"
+            "failing sp_prepare with live OUTPUT handle must free handle 3"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "failing sp_prepare must not allocate handle 4"
         );
 
-        // 4. sp_unprepare frees handles 1 and 2.
-        for h in [1, 2] {
+        // 4. Fresh NULL-handle prepares allocate handles 4 and 5, and
+        //    sp_unprepare frees both.
+        let prep4 = plans
+            .answer(&stmt_rpc_body(SP_PREPARE, "SELECT 1"), &registry)
+            .unwrap();
+        assert_prepare_columns(payload(&prep4.response), "a", "", 4);
+        let prep5 = plans
+            .answer(&stmt_rpc_body(SP_PREPARE, "SELECT 10"), &registry)
+            .unwrap();
+        assert_prepare_columns(payload(&prep5.response), "b", "", 5);
+        for h in [4, 5] {
             assert_eq!(
                 plans
                     .answer(&rpc_body(SP_UNPREPARE, &int_param(h)), &registry)
@@ -4612,6 +4714,12 @@ mod tests {
         let suppressed = plans.answer(&no_exec_prep, &registry).unwrap();
         let suppressed_tokens = payload(&suppressed.response);
         assert_eq!(suppressed_tokens[0], 0xAA, "NoExecFlag starts with ERROR");
+        assert_eq!(
+            &suppressed_tokens[3..7],
+            &590u32.to_le_bytes(),
+            "NoExecFlag emits SQL Server error 590"
+        );
+        assert_eq!(suppressed_tokens[7], 1, "NoExecFlag error 590 uses state 1");
         let doneproc_err = [0xFE, 0x02, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(
             suppressed_tokens.ends_with(&doneproc_err),
@@ -5609,6 +5717,42 @@ mod tests {
                 .unwrap()
                 .response,
             build_procedure_results(two, &[], &[], &[], None)
+        );
+
+        // sp_unprepare with an extra argument keeps live handle 4 intact (SQL
+        // Server returns 8144 and leaves the handle live); 1-arg sp_unprepare
+        // frees it.
+        let extra_unprepare = [int_param(4), int_param(1)].concat();
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_UNPREPARE, &extra_unprepare), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "sp_unprepare with 2 arguments must not free handle 4"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], None),
+            "handle 4 must remain executable after 2-arg sp_unprepare"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_UNPREPARE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "1-arg sp_unprepare must free handle 4"
         );
     }
 

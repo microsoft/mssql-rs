@@ -29,8 +29,8 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside unsent output on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981` and the rollback `ENVCHANGE`), outer `TM_BEGIN` (`3988`) and a full `TM_ROLLBACK` with `fBeginXact` (rollback `ENVCHANGE`, then `3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did; it also refuses beside a request with nothing sent yet, which SQL Server waits for. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
-| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width; it rejects sign byte 2 and odd widths, which SQL Server accepted. |
-| `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves that range, in every container, as SQL Server 2025 did. |
+| `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width; it rejects sign byte 2 and noncanonical widths (6, 8, 10, 16), which SQL Server accepted. |
+| `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves years 0001 to 9999, in every container, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
@@ -323,6 +323,16 @@ the usual `DEFAULT` with NULL payload failed, but an encoded `int` 1 succeeded.
 Passing the handle by value yielded only error 591 (state 52, class 16) and `DONEPROC`
 with `DONE_ERROR`, even with an invalid option.
 
+`sp_prepare` also freed a live `int` handle passed as OUTPUT (by ProcID 11 or by name) whenever
+at least three arguments were supplied — on success, on invalid `@options = 0` (`214`), and on a
+failing SQL statement (`208`) — so a subsequent `sp_execute` got `8179`. With fewer than three
+arguments (`201`), a by-value handle (`591`), or a trailing `NoExecFlag` (`0xFE`), the handle
+stayed live. `NoExecFlag` returned error `590` (state 1, class 16, `"RPC was aborted without
+execution."`) and `DONEPROC` (`DONE_ERROR`) on `sp_prepare`, `sp_prepexec`, and `sp_unprepare`.
+`sp_unprepare` with a second argument returned error `8144` (state 5) and kept the handle live.
+When `@handle` carried `fDefaultValue` (`0x02`/`0x03`) alongside an encoded live handle, SQL
+Server still used that value on `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare`.
+
 `sp_prepexec` passed a by-value handle (NULL or 5, by ProcID or name) yielded only error 591
 (state 53, class 16) and `DONEPROC` with `DONE_ERROR`: no `RETURNSTATUS`, and nothing ran.
 A live handle passed by value stayed usable. Passed as OUTPUT, a live handle was released
@@ -331,11 +341,16 @@ A live handle passed by value stayed usable. Passed as OUTPUT, a live handle was
 The 591 `ProcName` was empty for a ProcID call and `sp_prepexec` for a call by name.
 
 **Resolution (what we do).** After wire validation, the mock models those completions without
-executing the query. Only success allocates a handle. It uses the registered shape, not SQL
-analysis: the example above uses the mock's nullable `INTN` and `nvarchar(4000)` rather than
-the server's computed `INT4` and `nvarchar(1)`. Zero columns or multiple registered sets omit
-metadata. Multiple registered sets return `RETURNSTATUS` 8182, as two `SELECT`s did. A second
-statement without its own registered result cannot be detected.
+executing the query. Only success allocates a handle. Both `sp_prepare` and `sp_prepexec` free a
+live OUTPUT handle whenever `>= 3` arguments are present and `NoExecFlag` is absent (including on
+`214` and `208`), and keep it on `< 3` arguments, by-value `591`, and `NoExecFlag` (`590` state 1).
+`sp_unprepare` frees a handle only when `count == 1` (leaving extra-argument calls as lookup-miss
+`DONE` with the handle intact rather than `8144`). The mock keeps ignoring `fDefaultValue` on
+`@handle` and `@stmt` (`default_value_flag_discards_handle_and_statement_payloads`). It uses the
+registered shape, not SQL analysis: the example above uses the mock's nullable `INTN` and
+`nvarchar(4000)` rather than the server's computed `INT4` and `nvarchar(1)`. Zero columns or
+multiple registered sets omit metadata. Multiple registered sets return `RETURNSTATUS` 8182, as
+two `SELECT`s did. A second statement without its own registered result cannot be detected.
 
 Otherwise the mock returns `RETURNSTATUS` 0 on success. It doesn't return the observed 8182 for
 `SET`/`DECLARE` followed by a `SELECT` (registered as one rowset), nor the last error (e.g. 214)
@@ -456,8 +471,9 @@ units (error 103, see the `2.2.6.9` names entry above); names set by `SAVE TRAN`
 `DONE` it sends for a transaction manager request it reads, success or error, carries `CurCmd`
 0xFD as measured, including with `3981` and `3988` (`2.2.5.3.2` above). A request withdrawn by
 `EOM | IGNORE`, or rejected for its Trace Activity header before it is read (`2.2.5.3.3` above),
-gets the mock's generic `DONE` with 0xC1. Errors other than `3981` carry state 1, as `6401`,
-`3978` and `3988` did; the state of `3902` was not measured.
+gets the mock's generic `DONE` with 0xC1. Errors `6401`, `3978`, and `3988` carry state 1; `3902`
+carries state 3 (including beside an unread MARS reader with no active transaction, where SQL
+Server answered `3902` rather than `3981`, matching the mock's `TM_COMMIT_ERROR_KEY` priority).
 
 **Authoritative source.** The raw TDS 7.4 measurement on SQL Server 2025 LocalDB described above.
 
