@@ -81,11 +81,16 @@ impl<H: Host> EngineProvider<H> {
     }
 
     /// `endpoint` as one runtime is reached however it was written: a socket
-    /// by the path its links lead to.
+    /// by the path its links lead to, and a pipe or a host without the case
+    /// it was typed in, which neither Windows nor DNS tells apart.
     fn canonical(&self, endpoint: &Endpoint) -> Endpoint {
         match endpoint {
             Endpoint::Unix(path) => Endpoint::Unix(self.host.resolve(path)),
-            other => other.clone(),
+            Endpoint::NamedPipe(name) => Endpoint::NamedPipe(name.to_ascii_lowercase()),
+            Endpoint::Tcp { host, port } => Endpoint::Tcp {
+                host: host.to_ascii_lowercase(),
+                port: *port,
+            },
         }
     }
 
@@ -114,6 +119,25 @@ impl<H: Host> EngineProvider<H> {
         found.addresses.push(identity);
         found.candidates.push(self.candidate(&endpoint, origin));
     }
+    /// Adds what the user's settings name, if they name anything, to `found`.
+    fn add_configured(&self, found: &mut Found) {
+        let Some(setting) = configured(&self.host) else {
+            return;
+        };
+        match setting.endpoint {
+            Ok(endpoint) => self.add(found, &endpoint, Origin::Configured(setting.source)),
+            // A setting that points nowhere is still the user's choice, and
+            // is reported as one.
+            Err(reason) => found.candidates.push(Candidate {
+                destination: Destination {
+                    provider: PROVIDER_ID.to_string(),
+                    address: setting.source.clone(),
+                },
+                origin: Origin::Configured(setting.source),
+                state: Err(reason),
+            }),
+        }
+    }
 }
 
 /// What a discovery has found so far.
@@ -135,26 +159,17 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
 
     fn discover(&self) -> Vec<Candidate> {
         let mut found = Found::default();
-
-        if let Some(setting) = configured(&self.host) {
-            match setting.endpoint {
-                Ok(endpoint) => self.add(&mut found, &endpoint, Origin::Configured(setting.source)),
-                // A setting that points nowhere is still the user's choice,
-                // and is reported as one.
-                Err(reason) => found.candidates.push(Candidate {
-                    destination: Destination {
-                        provider: PROVIDER_ID.to_string(),
-                        address: setting.source.clone(),
-                    },
-                    origin: Origin::Configured(setting.source),
-                    state: Err(reason),
-                }),
-            }
-        }
+        self.add_configured(&mut found);
         for endpoint in well_known(&self.host) {
             self.add(&mut found, &endpoint, Origin::Detected);
         }
         found.candidates
+    }
+
+    fn configured(&self) -> Option<Candidate> {
+        let mut found = Found::default();
+        self.add_configured(&mut found);
+        found.candidates.pop()
     }
 
     fn candidate_at(&self, address: &str) -> Option<Result<Candidate, AddressRefused>> {
@@ -264,7 +279,7 @@ mod tests {
             summary,
             [
                 (
-                    "npipe:////./pipe/dockerDesktopLinuxEngine".to_string(),
+                    "npipe:////./pipe/dockerdesktoplinuxengine".to_string(),
                     "docker".to_string(),
                     true
                 ),
@@ -365,8 +380,22 @@ mod tests {
                 .state
                 .as_ref()
                 .unwrap_err()
-                .contains("dockerDesktopLinuxEngine")
+                .contains("dockerdesktoplinuxengine")
         );
+    }
+
+    #[test]
+    fn spellings_of_one_pipe_or_host_select_one_destination() {
+        let host = FakeHost::new(HostOs::Windows)
+            .engine("npipe:////./pipe/docker_engine", vec![docker(), docker()])
+            .engine("tcp://localhost:2375", vec![docker(), docker()]);
+        let provider = EngineProvider::with_host(host);
+        let at = |address: &str| provider.candidate_at(address).unwrap().unwrap().destination;
+        assert_eq!(
+            at("npipe:////./pipe/Docker_Engine"),
+            at("npipe:////./pipe/docker_engine")
+        );
+        assert_eq!(at("tcp://LOCALHOST:2375"), at("tcp://localhost:2375"));
     }
 
     #[test]

@@ -77,6 +77,13 @@ pub trait RuntimeProvider {
     /// the user's settings name first, each already asked what it is.
     fn discover(&self) -> Vec<Candidate>;
 
+    /// The runtime the user's own settings name, asked what it is, without
+    /// looking for any other. `None` when the settings name none, or the
+    /// adapter has no settings.
+    fn configured(&self) -> Option<Candidate> {
+        None
+    }
+
     /// A candidate for an address the user typed. `None` when this adapter
     /// does not deal in addresses of that kind.
     fn candidate_at(&self, address: &str) -> Option<Result<Candidate, AddressRefused>>;

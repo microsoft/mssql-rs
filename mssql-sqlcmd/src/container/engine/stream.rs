@@ -125,6 +125,7 @@ impl Decoder {
 pub struct LineSplitter {
     pending: Vec<u8>,
     limit: usize,
+    truncated: bool,
 }
 
 impl LineSplitter {
@@ -132,7 +133,14 @@ impl LineSplitter {
         Self {
             pending: Vec::new(),
             limit,
+            truncated: false,
         }
+    }
+
+    /// Whether a line was ever cut to the limit, so that what was kept of it
+    /// is not the whole line.
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// The lines `bytes` completes, without their line endings.
@@ -144,6 +152,7 @@ impl LineSplitter {
             } else {
                 self.pending.push(byte);
                 if self.pending.len() > self.limit {
+                    self.truncated = true;
                     let excess = self.pending.len() - self.limit;
                     self.pending.drain(..excess);
                 }
@@ -338,7 +347,9 @@ mod tests {
     #[test]
     fn a_line_that_never_ends_keeps_its_tail() {
         let mut lines = LineSplitter::new(4);
+        assert!(!lines.truncated());
         lines.push(b"abcdefgh");
+        assert!(lines.truncated());
         assert_eq!(lines.push(b"ij\n"), vec!["ghij"]);
     }
 

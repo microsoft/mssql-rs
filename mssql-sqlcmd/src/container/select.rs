@@ -160,7 +160,7 @@ impl RuntimeCatalog {
                 }
                 self.select_named(name, self.discover())
             }
-            RuntimeRequest::Auto => self.select_automatically(self.discover()),
+            RuntimeRequest::Auto => self.select_auto(),
         }
     }
 
@@ -238,6 +238,23 @@ impl RuntimeCatalog {
                 found: usable(&candidates).map(|(c, i)| found(c, i)).collect(),
             }),
         }
+    }
+
+    /// What the user's own settings name is the choice, and is opened without
+    /// looking for others, which would wait on every engine that is down. Only
+    /// when it does not answer, or nothing is configured, is the rest looked
+    /// for.
+    fn select_auto(&self) -> Result<Selected, SelectError> {
+        let configured = self
+            .providers
+            .iter()
+            .find_map(|provider| provider.configured());
+        if let Some(configured) = configured
+            && configured.state.is_ok()
+        {
+            return self.open(&configured, Vec::new());
+        }
+        self.select_automatically(self.discover())
     }
 
     fn select_automatically(&self, candidates: Vec<Candidate>) -> Result<Selected, SelectError> {
@@ -379,6 +396,8 @@ mod tests {
         candidates: Vec<Candidate>,
         address: Option<Result<Candidate, AddressRefused>>,
         opened: RefCell<Vec<String>>,
+        /// How many times every runtime was looked for.
+        discoveries: Rc<std::cell::Cell<usize>>,
     }
 
     impl FakeProvider {
@@ -393,6 +412,7 @@ mod tests {
                 candidates,
                 address: None,
                 opened: RefCell::default(),
+                discoveries: Rc::default(),
             }
         }
     }
@@ -405,7 +425,14 @@ mod tests {
             self.names
         }
         fn discover(&self) -> Vec<Candidate> {
+            self.discoveries.set(self.discoveries.get() + 1);
             self.candidates.clone()
+        }
+        fn configured(&self) -> Option<Candidate> {
+            self.candidates
+                .iter()
+                .find(|candidate| matches!(candidate.origin, Origin::Configured(_)))
+                .cloned()
         }
         fn candidate_at(&self, _: &str) -> Option<Result<Candidate, AddressRefused>> {
             self.address.clone()
@@ -492,19 +519,27 @@ mod tests {
 
     #[test]
     fn with_nothing_asked_the_users_own_setting_is_used_and_nothing_else_is_looked_at() {
-        let catalog = catalog(vec![
-            candidate("engine", "pipe-podman", "podman", Origin::Detected),
-            candidate(
-                "engine",
-                "pipe-docker",
-                "docker",
-                Origin::Configured("DOCKER_HOST".into()),
-            ),
-        ]);
+        let provider = FakeProvider::new(
+            "engine",
+            &["docker", "podman"],
+            vec![
+                candidate("engine", "pipe-podman", "podman", Origin::Detected),
+                candidate(
+                    "engine",
+                    "pipe-docker",
+                    "docker",
+                    Origin::Configured("DOCKER_HOST".into()),
+                ),
+            ],
+        );
+        let discoveries = Rc::clone(&provider.discoveries);
+        let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
         let selected = catalog.select(&RuntimeRequest::Auto).ok().unwrap();
         assert_eq!(selected.destination.address, "pipe-docker");
         assert_eq!(selected.origin, Origin::Configured("DOCKER_HOST".into()));
-        assert_eq!(selected.others.len(), 1);
+        // Looking for the others would wait on every engine that is down.
+        assert_eq!(discoveries.get(), 0);
+        assert!(selected.others.is_empty());
     }
 
     #[test]
