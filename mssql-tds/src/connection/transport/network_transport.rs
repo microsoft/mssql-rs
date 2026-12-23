@@ -3790,21 +3790,37 @@ impl NetworkTransport {
     ) -> TdsResult<bool> {
         self.attention_settlement = None;
         let deadline = Instant::now() + attention_timeout;
-        match timeout_at(deadline, self.cancel_read_stream()).await {
+        let send_result = if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            let mut attention = [0u8; PacketWriter::PACKET_HEADER_SIZE];
+            PacketWriter::build_header(
+                &mut &mut attention[..],
+                PacketWriter::PACKET_HEADER_SIZE,
+                PacketType::Attention,
+                1,
+                true,
+                false,
+                ResetConnectionMode::None,
+            )?;
+            timeout_at(deadline, self.send_until(&attention, Some(deadline))).await
+        } else {
+            timeout_at(deadline, self.cancel_read_stream()).await
+        };
+        match send_result {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.set_known_dead();
-                return Err(e);
-            }
-            Err(_elapsed) => {
-                // A stalled write leaves a partial packet on the wire, so the
-                // stream can never be resynchronised.
+            Ok(Err(TimeoutError(_))) | Err(_) => {
+                // A stalled write leaves a partial packet on the wire, and an
+                // expired SMP attention leaves any active request running, so
+                // the session cannot be resynchronised.
                 warn!(
                     timeout = ?attention_timeout,
                     "Timed out sending the attention packet; marking the connection dead"
                 );
                 self.set_known_dead();
                 return Ok(false);
+            }
+            Ok(Err(e)) => {
+                self.set_known_dead();
+                return Err(e);
             }
         }
 

@@ -1687,6 +1687,230 @@ async fn a_settlement_past_its_deadline_writes_nothing() {
         let next = read_peer_frame(&mut server).await;
         assert!(next.is_none(), "{case}: wrote {next:?}");
     }
+
+    // Standalone cancellation (`TdsTransport::send_attention_with_timeout`)
+    // must enforce the same absolute commit deadline on SMP — both when
+    // starting with an exhausted (`Duration::ZERO`) budget and when send
+    // credit arrives after expiry — returning `Ok(false)` with zero wire
+    // bytes written, retiring the shared connection when a request is active
+    // and sparing siblings when the session is idle.
+    for (state, expired) in [
+        ("active", "at its start"),
+        ("idle", "at its start"),
+        ("active", "awaiting credit"),
+    ] {
+        let case = format!("standalone attention ({state}, {expired})");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
+
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        if state == "active" {
+            let requests = if expired == "awaiting credit" {
+                INITIAL_SMP_WINDOW
+            } else {
+                1
+            };
+            for sent in 1..=requests {
+                let request = tabular_packet(b"request", sent == requests);
+                transport.send(&request).await.unwrap();
+                assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+            }
+        }
+
+        let ctx = ParserContext::None(());
+        let acked = if expired == "at its start" {
+            TdsTransport::send_attention_with_timeout(&mut transport, &ctx, Duration::ZERO).await
+        } else {
+            let cancel = TdsTransport::send_attention_with_timeout(
+                &mut transport,
+                &ctx,
+                Duration::from_millis(50),
+            );
+            tokio::pin!(cancel);
+            assert!(futures::poll!(&mut cancel).is_pending(), "{case}: waits");
+            write_smp_frame(&mut server, SmpHeader::ack(0, 0, 8), &[]).await;
+            timeout(Duration::from_secs(5), async {
+                while session.peer_window() < 8 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver dispatches the grant");
+            tokio::time::advance(Duration::from_millis(60)).await;
+            match futures::poll!(&mut cancel) {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => panic!("{case}: still pending"),
+            }
+        };
+        assert!(
+            matches!(acked, Ok(false)),
+            "{case}: expected Ok(false), got {acked:?}"
+        );
+        assert!(
+            TdsTransport::connection_known_dead(&transport),
+            "{case}: transport marked dead"
+        );
+        assert!(
+            !session.attention_outstanding(),
+            "{case}: expired attention must not commit"
+        );
+        if state == "active" {
+            assert!(
+                mux.is_dead(),
+                "{case}: active request retires shared connection"
+            );
+            let next = read_peer_frame(&mut server).await;
+            assert!(next.is_none(), "{case}: wrote {next:?}");
+        } else {
+            assert!(
+                !mux.is_dead(),
+                "{case}: idle session timeout must spare healthy siblings"
+            );
+            let next = read_peer_frame_within(&mut server, Duration::from_millis(50)).await;
+            assert!(next.is_none(), "{case}: wrote {next:?}");
+            let sib_req = tabular_packet(b"sib", true);
+            sibling.send(&sib_req).await.unwrap();
+            let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!(
+                (hdr.flags, hdr.sid, payload),
+                (SmpFlags::Data, sibling_sid, sib_req)
+            );
+        }
+    }
+
+    // End-to-end `TdsClient::send_attention_with_timeout(Duration::ZERO)` on a
+    // fully sent request (matching `TdsClient::retract_partial_request` when
+    // the cancellation budget is already exhausted).
+    {
+        use crate::connection::execution_context::ExecutionContext;
+        use crate::connection::tds_client::TdsClient;
+        use crate::connection::transport::any_transport::AnyTransport;
+        use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+
+        let (transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        {
+            use crate::io::packet_writer::TdsPacketWriter;
+            let mut writer = PacketWriter::new(
+                PacketType::RpcRequest,
+                client.transport.as_writer(),
+                None,
+                None,
+            );
+            writer.write_async(&[0xABu8; 16]).await.unwrap();
+            writer.finalize().await.unwrap();
+        }
+        let _req = read_peer_frame(&mut server).await.unwrap();
+        let acked = client
+            .send_attention_with_timeout(Duration::ZERO)
+            .await
+            .expect("zero-budget attention times out cleanly with Ok(false)");
+        assert!(!acked);
+        assert!(client.is_connection_dead());
+        assert!(mux.is_dead());
+        assert!(!session.attention_outstanding());
+        let next = read_peer_frame(&mut server).await;
+        assert!(
+            next.is_none(),
+            "zero-budget TdsClient attention wrote {next:?}"
+        );
+    }
+
+    // Duplicate-ATTENTION re-entry must still reject with `ConnectionClosed`
+    // and retire even when `attention_timeout` is `Duration::ZERO`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        transport
+            .send(&tabular_packet(b"request", true))
+            .await
+            .unwrap();
+        let _req = read_peer_frame(&mut server).await.unwrap();
+        session.set_attention_outstanding(true);
+        let err = TdsTransport::send_attention_with_timeout(
+            &mut transport,
+            &ParserContext::None(()),
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("duplicate attention must fail closed even at Duration::ZERO");
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "expected ConnectionClosed, got {err:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport));
+        assert!(mux.is_dead());
+        let next = read_peer_frame(&mut server).await;
+        assert!(next.is_none(), "duplicate attention wrote {next:?}");
+    }
+
+    // Sibling `send_attention_packet` (interruptible-read path) also writes
+    // nothing past its deadline at entry and after waiting for credit.
+    for expired in ["at its start", "awaiting credit"] {
+        let case = format!("send_attention_packet ({expired})");
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        if expired == "awaiting credit" {
+            for sent in 1..=INITIAL_SMP_WINDOW {
+                let request = tabular_packet(b"request", sent == INITIAL_SMP_WINDOW);
+                transport.send(&request).await.unwrap();
+                assert_eq!(read_peer_frame(&mut server).await.unwrap().1, request);
+            }
+        }
+        let sender = transport.attention_sender().unwrap();
+        let result = if expired == "at its start" {
+            let deadline = Instant::now();
+            tokio::time::advance(Duration::from_millis(50)).await;
+            send_attention_packet(sender, deadline).await
+        } else {
+            let fut = send_attention_packet(sender, Instant::now() + Duration::from_millis(50));
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending(), "{case}: waits");
+            write_smp_frame(&mut server, SmpHeader::ack(0, 0, 8), &[]).await;
+            timeout(Duration::from_secs(5), async {
+                while session.peer_window() < 8 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver dispatches the grant");
+            tokio::time::advance(Duration::from_millis(60)).await;
+            match futures::poll!(&mut fut) {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => panic!("{case}: still pending"),
+            }
+        };
+        assert!(
+            matches!(result, Err(TimeoutError(_))),
+            "{case}: expected TimeoutError, got {result:?}"
+        );
+        assert!(!session.attention_outstanding(), "{case}");
+        let next = read_peer_frame_within(&mut server, Duration::from_millis(50)).await;
+        assert!(next.is_none(), "{case}: wrote {next:?}");
+    }
 }
 
 /// A settlement's drain stops at its deadline even while the server keeps

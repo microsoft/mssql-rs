@@ -176,7 +176,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Test with a deadline already past at entry and with one that passes during a wait ending on the
   poll that would commit, and with a cancellation delivered with the credit before one poll,
   asserting zero bytes written or the bytes recorded as sent, and falsify by passing no deadline,
-  polling the send first or dropping the record.
+  polling the send first or dropping the record. When introducing a deadline-enforcing backend
+  behind an existing untimed send trait or helper, audit every pre-existing `timeout`/`timeout_at`
+  caller that routes through that untimed helper (standalone cancellation and retraction entry
+  points included), not only newly written callers. *Audit question:* does any pre-existing
+  `timeout_at` wrapper still invoke an untimed send helper instead of forwarding its absolute
+  deadline into the commit path? *Required test shape:* cross zero/expired-at-entry and
+  credit-after-expiry deadlines across every standalone and settlement entry point (both active and
+  idle sessions, verifying zero wire bytes, unchanged timeout return, active retirement, and idle
+  sibling survival) and falsify by dropping the forwarded deadline.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation

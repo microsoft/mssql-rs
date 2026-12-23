@@ -587,7 +587,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   regressions pinning zero bytes written and unskipped sequence. A send wrapped in `timeout_at`
   that is not given the deadline can still commit after it, because `timeout_at` polls its future
   first: ask whether the deadline reaches the point where the send commits, or a late commit is
-  recorded as sent.
+  recorded as sent — including every pre-existing `timeout_at` caller that routes through an
+  untimed send trait or helper after a new backend adds commit-time deadline checks, requiring
+  zero-write expired-at-entry and credit-after-expiry tests on each standalone entry point across
+  both active and idle sessions.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -624,12 +627,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&mut budget` and waking the driver at zero, requiring exact-exhaustion and partial-remaining
   sibling-frame regressions. For async `poll_*` / `poll_fn` operations backed by in-memory queues,
   coalesced byte buffers, or non-blocking enqueues, ask whether multi-packet callers can drain
-  > 128 ready items in one poll without calling `tokio::task::coop::poll_proceed` (or whether a
-  nested `RestoreOnPending` wraps inner Tokio I/O and erases its decrements on drop), starving
-  sibling tasks, cancellations, and `timeout_at` deadlines; require > 128-item sibling-fairness,
-  expired-deadline, sibling-cancellation, and coalesced-buffer byte-preservation regressions
-  falsifying each coop guard and re-park step independently. For retry loops, check that a
-  deadline stop is not reported as exhaustion — compare exact diagnostics before,
+  more than 128 ready items in one poll without calling `tokio::task::coop::poll_proceed` (or
+  whether a nested `RestoreOnPending` wraps inner Tokio I/O and erases its decrements on drop),
+  starving sibling tasks, cancellations, and `timeout_at` deadlines; require > 128-item
+  sibling-fairness, expired-deadline, sibling-cancellation, and coalesced-buffer byte-preservation
+  regressions falsifying each coop guard and re-park step independently. For retry loops, check that
+  a deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
 - **A test server must be a strict oracle by default in both directions, and every
