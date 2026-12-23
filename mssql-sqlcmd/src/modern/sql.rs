@@ -102,6 +102,15 @@ pub trait SqlSession {
     /// sqlcmd does. The batches the modern commands run return no rows.
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError>;
 
+    /// Like [`query`](Self::query), for a batch that takes longer than the
+    /// others do, such as a restore: the server has `within` to finish it.
+    fn query_within(
+        &mut self,
+        text: &str,
+        out: &mut Output,
+        within: Duration,
+    ) -> Result<(), SqlError>;
+
     /// Runs `text` as one batch and returns the first column of every row it
     /// returns, as text. Strings, integers, bits and uniqueidentifiers have a
     /// text form; a NULL or any other type is an error, not a guess.
@@ -213,14 +222,13 @@ impl TdsSession {
     fn finish<T, E: Into<SqlError>>(
         &mut self,
         finished: Result<Result<T, E>, tokio::time::error::Elapsed>,
+        within: Duration,
     ) -> Result<T, SqlError> {
         match finished {
             Ok(result) => result.map_err(Into::into),
             Err(_) => {
                 self.broken = true;
-                Err(SqlError::QueryTimedOut {
-                    after: self.query_timeout,
-                })
+                Err(SqlError::QueryTimedOut { after: within })
             }
         }
     }
@@ -237,6 +245,16 @@ impl TdsSession {
 
 impl SqlSession for TdsSession {
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError> {
+        let within = self.query_timeout;
+        self.query_within(text, out, within)
+    }
+
+    fn query_within(
+        &mut self,
+        text: &str,
+        out: &mut Output,
+        within: Duration,
+    ) -> Result<(), SqlError> {
         self.check_usable()?;
         // Only what kind of statement it is: a batch can carry a password.
         let kind: Vec<&str> = text.split_whitespace().take(2).collect();
@@ -246,30 +264,23 @@ impl SqlSession for TdsSession {
             text.len()
         );
         let finished = self.runtime.block_on(async {
-            tokio::time::timeout(
-                self.query_timeout,
-                Box::pin(run_batch(&mut self.client, text, out)),
-            )
-            .await
+            tokio::time::timeout(within, Box::pin(run_batch(&mut self.client, text, out))).await
         });
         // The messages of a batch that failed or was cut off stay with the
         // client until the next command clears them.
         for message in self.client.take_info_messages() {
             out.line(&message.message);
         }
-        self.finish(finished)
+        self.finish(finished, within)
     }
 
     fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError> {
         self.check_usable()?;
+        let within = self.query_timeout;
         let finished = self.runtime.block_on(async {
-            tokio::time::timeout(
-                self.query_timeout,
-                Box::pin(read_first_column(&mut self.client, text)),
-            )
-            .await
+            tokio::time::timeout(within, Box::pin(read_first_column(&mut self.client, text))).await
         });
-        self.finish(finished)
+        self.finish(finished, within)
     }
 }
 
@@ -619,6 +630,29 @@ mod tests {
         let start = std::time::Instant::now();
         drop(runtime);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_batch_given_longer_than_the_default_is_not_cut_off_at_the_default() {
+        let server = MockServer::start();
+        let mut session = connect_tds(
+            &login(server.port),
+            CONNECT_TIMEOUT,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let (mut out, _) = output(Verbosity::INFO);
+        // The batch takes two seconds, ten times the session's own limit.
+        session
+            .query_within("SELECT slow", &mut out, Duration::from_secs(20))
+            .unwrap();
+        let error = session
+            .query_within("SELECT slow", &mut out, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(
+            matches!(error, SqlError::QueryTimedOut { after } if after == Duration::from_millis(100)),
+            "{error}"
+        );
     }
 
     #[test]
