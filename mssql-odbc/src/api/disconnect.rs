@@ -163,6 +163,7 @@ pub(super) fn clear_session(dbc: &DbcHandle, state: &mut DbcState) {
     dbc.publish_data_classification_version(None);
     dbc.publish_vector_version(0);
     state.identity = ConnectionIdentity::default();
+    state.connect_retry = None;
     dbc.trace.clear();
     state.database_user_name = None;
     state.database_read_only = None;
