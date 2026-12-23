@@ -347,6 +347,13 @@ impl Rows {
         segment.push_str(line);
         self.segments.push(segment);
     }
+
+    /// Gives back what the last segment reserved for rows that didn't come.
+    fn shrink_to_fit(&mut self) {
+        if let Some(last) = self.segments.last_mut() {
+            last.shrink_to_fit();
+        }
+    }
 }
 
 impl Serialize for Rows {
@@ -591,6 +598,7 @@ impl JsonDocument {
     /// none (`SET NOCOUNT ON`). Rows can no longer be added to it.
     pub fn end_result_set(&mut self, rows_affected: Option<i64>) -> Result<(), FormatError> {
         let Some(Output::ResultSet {
+            rows,
             rows_affected: count,
             ..
         }) = self
@@ -600,6 +608,7 @@ impl JsonDocument {
         else {
             return Err(FormatError::NoResultSet);
         };
+        rows.shrink_to_fit();
         *count = rows_affected;
         Ok(())
     }
@@ -2561,7 +2570,7 @@ mod tests {
         let sizes: Vec<_> = segments.map(String::capacity).collect();
         let full = sizes.iter().filter(|size| **size == SEGMENT_BYTES).count();
         let longer = sizes.iter().filter(|size| **size > SEGMENT_BYTES).count();
-        assert!(full >= 3 && longer == 1, "{sizes:?}");
+        assert!(full >= 2 && longer == 1, "{sizes:?}");
         // The row longer than a segment has one of its own length.
         assert!(
             sizes.iter().all(|size| *size < 2 * SEGMENT_BYTES),
@@ -2628,6 +2637,10 @@ mod tests {
         }
         // The segments grow, so that they stay few as well.
         assert!(segments(&document.output[0]).len() < 10);
+
+        document.end_result_set(None).unwrap();
+        let last = segments(&document.output[0]).last().unwrap();
+        assert_eq!(last.capacity(), last.len());
     }
 
     /// `FOR JSON` output is ordinary rows: one string per row the server sent,
