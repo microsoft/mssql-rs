@@ -7,8 +7,10 @@
 //! Both start with the same header, in this order: `contractVersion`, `sqlcmd`,
 //! `connection`, `startTime`, `durationMs`, `executionStatus`, the outcome
 //! (`operationOutcome` for a query, `diagnosticOutcome` for diagnose) and
-//! `exitCode`; everything produced during the run follows in one ordered
-//! `output` array of typed elements. The `sqlcmd` and `connection` objects and
+//! `exitCode`; everything produced during the run follows in one `output`
+//! array of typed elements (a query's in the order they began, diagnose's
+//! grouped by kind: checks, errors, findings, limitations, observations). The
+//! `sqlcmd` and `connection` objects and
 //! the error `category` are defined here, once, so the two writers cannot
 //! drift apart.
 

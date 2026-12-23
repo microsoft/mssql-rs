@@ -3178,7 +3178,7 @@ mod tests {
         );
         let errors = crate::diagnostics::report::elements(&value, "error");
         assert!(
-            !errors[0]["message"]
+            !errors[0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("is not a port number from 0 to 65535"),

@@ -2054,10 +2054,10 @@ pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Erro
     to_json_string(&document, ONE_LINE_DEPTH)
 }
 
-/// Everything the run produced, in the order it happened: each check, then the
-/// errors it raised and the findings about it (and the out-of-scope
-/// observations of it), then the limitations of the run. What names no check
-/// that ran follows the checks, in the order it was recorded.
+/// Everything the run produced, grouped by kind: every check first, in the
+/// order they ran (one timeline of phases), then every error in the order it
+/// occurred (each names its check), then the findings, the limitations and the
+/// out-of-scope observations, each in the order it was recorded.
 fn output_elements<'a>(
     report: &'a Report,
     observations: &'a [super::OutOfScopeObservation],
@@ -2065,16 +2065,9 @@ fn output_elements<'a>(
     locale: &str,
 ) -> Vec<OutputView<'a>> {
     let request = &report.request;
-    // A check can run twice (a transport the client moved past, then the one
-    // it used): what it names belongs after the last run.
-    let last = |id: super::CheckId| report.checks.iter().rposition(|check| check.id == id);
-    let mut errors: Vec<Option<&super::ErrorRecord>> = report.errors.iter().map(Some).collect();
-    let mut findings: Vec<Option<&Finding>> = report.findings.iter().map(Some).collect();
-    let mut observations: Vec<Option<&super::OutOfScopeObservation>> =
-        observations.iter().map(Some).collect();
-
     let mut output = Vec::new();
     let element_of_error = |error: &'a super::ErrorRecord, r: &mut Redactor| {
+        let text = render(&error.message, locale, r);
         OutputView::Error(ErrorView {
             source: error.source,
             check: error.check.name(),
@@ -2086,8 +2079,12 @@ fn output_elements<'a>(
             code: error.code.as_deref(),
             sql_state: error.sql_state.as_deref(),
             category: error_category(error).map(ErrorCategory::name),
-            message: render(&error.message, locale, r),
-            text: error.text.as_ref().map(|text| render(text, locale, r)),
+            printed_text: error
+                .text
+                .as_ref()
+                .map(|printed| render(printed, locale, r))
+                .filter(|printed| *printed != text),
+            text,
             superseded: error.superseded,
             from_message_text: error.from_message_text,
         })
@@ -2120,48 +2117,27 @@ fn output_elements<'a>(
         })
     };
 
-    for (index, check) in report.checks.iter().enumerate() {
+    for check in &report.checks {
         output.push(OutputView::Check(Box::new(CheckView::new(
             check,
             &request.sources,
             r,
             locale,
         ))));
-        if last(check.id) != Some(index) {
-            continue;
-        }
-        for slot in &mut errors {
-            if let Some(error) = (*slot).filter(|error| error.check == check.id) {
-                output.push(element_of_error(error, r));
-                *slot = None;
-            }
-        }
-        for slot in &mut findings {
-            if let Some(finding) = (*slot).filter(|finding| finding.check == check.id) {
-                output.push(element_of_finding(finding, r));
-                *slot = None;
-            }
-        }
-        for slot in &mut observations {
-            if let Some(observation) = (*slot).filter(|observation| observation.check == check.id) {
-                output.push(element_of_observation(observation, r));
-                *slot = None;
-            }
-        }
     }
-    for error in errors.into_iter().flatten() {
+    for error in &report.errors {
         output.push(element_of_error(error, r));
     }
-    for finding in findings.into_iter().flatten() {
+    for finding in &report.findings {
         output.push(element_of_finding(finding, r));
-    }
-    for observation in observations.into_iter().flatten() {
-        output.push(element_of_observation(observation, r));
     }
     for limitation in &report.limitations {
         output.push(OutputView::Limitation(LimitationView {
             text: r.text(&limitation.render(locale)),
         }));
+    }
+    for observation in observations {
+        output.push(element_of_observation(observation, r));
     }
     output
 }
@@ -2503,10 +2479,13 @@ struct ErrorView<'a> {
     /// `cancellation`, `timeout` or `unsupportedOperation`.
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
-    message: String,
-    /// What a normal sqlcmd run prints for the same event.
+    /// The words of the error, as the query output's `error` elements have
+    /// them.
+    text: String,
+    /// What a normal sqlcmd run prints for the same event, when it has such a
+    /// line and it differs from `text`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
+    printed_text: Option<String>,
     /// From a transport the client then moved past; a normal run does not
     /// print it.
     #[serde(skip_serializing_if = "is_false")]
@@ -2880,20 +2859,16 @@ mod tests {
         assert!(elements(&document, "check").as_array().unwrap().iter().any(
             |entry| entry["check"] == "sessionValidation" && entry["status"] == "inconclusive"
         ));
-        // An observation follows the check it is about, and no other kind of
-        // element: it is not a finding, and does not move the outcome.
+        // Observations come last, after the limitations: they are not
+        // findings, and do not move the outcome.
         let kinds: Vec<&str> = document["output"]
             .as_array()
             .unwrap()
             .iter()
             .map(|element| element["type"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds.last(), Some(&"limitation"));
-        let at = kinds
-            .iter()
-            .position(|kind| *kind == "observation")
-            .unwrap();
-        assert_eq!(kinds[at - 1], "check");
+        assert_eq!(kinds.last(), Some(&"observation"));
+        assert_eq!(kinds[kinds.len() - 2], "limitation");
         assert_eq!(document["diagnosticOutcome"], outcome.name());
         let text = text_in(&report, "en-US");
         assert!(text.contains("Out-of-scope observations"));
@@ -3739,7 +3714,7 @@ Limitations:
             json.contains("\"diagnosticOutcome\": \"issueDetected\""),
             "{json}"
         );
-        assert!(json.contains("{ \"type\": \"error\", \"source\": \"os\", \"check\": \"tcpConnect\", \"osError\": 10061, \"code\": \"refused\", \"category\": \"connection\", \"message\": \"10.0.0.1:1433: connection refused by db01\" }"), "{json}");
+        assert!(json.contains("{ \"type\": \"error\", \"source\": \"os\", \"check\": \"tcpConnect\", \"osError\": 10061, \"code\": \"refused\", \"category\": \"connection\", \"text\": \"10.0.0.1:1433: connection refused by db01\" }"), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             value["specialistDomain"],
@@ -3987,9 +3962,11 @@ Limitations:
             elements(&value, "error")[0]["text"],
             "Login failed for user 'user-1'."
         );
-        assert_eq!(
-            elements(&value, "error")[0]["message"],
-            "Login failed for user 'user-1'."
+        // The message and what sqlcmd prints are one `text` when they agree.
+        assert!(
+            elements(&value, "error")[0].get("message").is_none()
+                && elements(&value, "error")[0].get("printedText").is_none(),
+            "{value}"
         );
         // The login failure is classified: by its number and SQLSTATE here.
         assert_eq!(elements(&value, "error")[0]["category"], "authentication");
@@ -4346,11 +4323,11 @@ Limitations:
         assert!(rendered.contains(check_line), "{rendered}");
         assert!(!rendered.contains("ODBC"), "{rendered}");
         assert!(rendered.find(own_line) < rendered.find(check_line));
-        // JSON keeps each record's source, each after the check it is about:
-        // the TCP connect comes before the connection attempt.
+        // JSON keeps each record's source, in the order the errors occurred
+        // (not the checks' order).
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
-        assert_eq!(elements(&value, "error")[0]["source"], "os");
-        assert_eq!(elements(&value, "error")[1]["source"], "driver");
+        assert_eq!(elements(&value, "error")[0]["source"], "driver");
+        assert_eq!(elements(&value, "error")[1]["source"], "os");
 
         let server_line = "Msg 4060, Level 11, State 1, Server db01 : Cannot open database.";
         assert_eq!(printed_line(server_line), server_line);
@@ -4437,7 +4414,7 @@ Limitations:
             "{rendered}"
         );
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
-        assert_eq!(elements(&value, "error")[0]["message"], encryption.as_str());
+        assert_eq!(elements(&value, "error")[0]["text"], encryption.as_str());
     }
 
     #[test]
@@ -4457,6 +4434,14 @@ Limitations:
         );
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(elements(&value, "error")[0]["superseded"], true);
+        // What a normal run prints differs from the message here, so it is
+        // kept as `printedText`; the message is the one `text`.
+        let pipe = &elements(&value, "error")[1];
+        assert_eq!(pipe["text"], "pipe not found");
+        assert_eq!(
+            pipe["printedText"],
+            "Named Pipes Provider: Could not open a connection to SQL Server [53]. "
+        );
         assert!(
             elements(&value, "error")[1].get("superseded").is_none(),
             "{value}"
@@ -4780,10 +4765,13 @@ Limitations:
         );
         let value: serde_json::Value =
             serde_json::from_str(&json(&failing_report()).unwrap()).unwrap();
-        assert!(
-            elements(&value, "error")[0].get("text").is_none(),
-            "{value}"
+        let errors = elements(&value, "error");
+        assert_eq!(
+            errors[0]["text"],
+            "10.0.0.1:1433: connection refused by db01"
         );
+        assert!(errors[0].get("printedText").is_none(), "{value}");
+        assert!(errors[0].get("message").is_none(), "{value}");
     }
 
     #[test]
@@ -4803,14 +4791,21 @@ Limitations:
             json.contains("\n    { \"type\": \"error\", \"source\": \"os\""),
             "{json}"
         );
+        // Grouped by kind: the checks, then the errors, then the findings.
+        let at = |needle: &str| json.find(needle).expect(needle);
+        assert!(
+            at("\"type\": \"check\", \"check\": \"connectionAttempt\"") < at("\"type\": \"error\"")
+                && at("\"type\": \"error\"") < at("\"type\": \"finding\""),
+            "{json}"
+        );
         assert!(json.contains("\"exitCategory\": {\n    \"name\""), "{json}");
     }
 
-    /// Everything the run produced is in `output`, in the order it happened:
-    /// each check, then the errors it raised and the findings about it, and
-    /// the limitations of the run last.
+    /// Everything the run produced is in `output`, grouped by kind: the checks
+    /// in the order they ran, then the errors, the findings, the limitations
+    /// and the observations, each errors and findings entry naming its check.
     #[test]
-    fn the_output_lists_each_check_with_its_errors_and_findings_after_it() {
+    fn the_output_is_grouped_by_kind() {
         let value: serde_json::Value =
             serde_json::from_str(&json(&failing_report()).unwrap()).unwrap();
         let sequence: Vec<String> = value["output"]
@@ -4832,9 +4827,9 @@ Limitations:
                 "check:nameResolution",
                 "check:instanceResolution",
                 "check:tcpConnect",
+                "check:connectionAttempt",
                 "error:tcpConnect",
                 "finding:tcpConnect",
-                "check:connectionAttempt",
                 "limitation",
             ],
             "{value:#}"
@@ -4853,25 +4848,45 @@ Limitations:
         assert_eq!(kinds(&pseudo), kinds(&value));
     }
 
-    /// An error or finding that names a check that did not run is kept, after
-    /// the checks, rather than lost.
+    /// Errors keep the order they occurred in, whichever check each names, and
+    /// an error that names a check that did not run is kept like the others.
     #[test]
-    fn an_error_naming_no_check_that_ran_follows_the_checks() {
+    fn errors_keep_their_order_and_their_check() {
         let mut report = failing_report();
+        report.errors.insert(
+            0,
+            ErrorRecord::new(
+                "sqlcmd",
+                CheckId::SessionValidation,
+                "the session was not opened",
+            ),
+        );
         report.errors.push(ErrorRecord::new(
-            "sqlcmd",
-            CheckId::SessionValidation,
-            "the session was not opened",
+            "driver",
+            CheckId::ConnectionAttempt,
+            "the attempt failed",
         ));
         let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
-        let output = value["output"].as_array().unwrap();
-        let at = output
+        let errors = elements(&value, "error");
+        let listed: Vec<(&str, &str)> = errors
+            .as_array()
+            .unwrap()
             .iter()
-            .position(|element| element["message"] == "the session was not opened")
-            .unwrap();
-        assert_eq!(output[at]["type"], "error");
-        assert!(output[..at].iter().filter(|e| e["type"] == "check").count() == 5);
-        assert_eq!(output.last().unwrap()["type"], "limitation");
+            .map(|e| {
+                (
+                    e["check"].as_str().unwrap(),
+                    e["text"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("sessionValidation", "the session was not opened"),
+                ("tcpConnect", "10.0.0.1:1433: connection refused by db01"),
+                ("connectionAttempt", "the attempt failed"),
+            ]
+        );
     }
 
     /// An error has a stable class where one can be told: from its SQL Server
@@ -5060,7 +5075,7 @@ Limitations:
             serde_json::from_str(&json_in(&qps_failing_report(), "qps-ploc").unwrap()).unwrap();
         assert!(!elements(&failing, "finding").as_array().unwrap().is_empty());
         assert_eq!(
-            elements(&failing, "error")[0]["message"],
+            elements(&failing, "error")[0]["text"],
             "10.0.0.1:1433: connection refused by db01"
         );
     }

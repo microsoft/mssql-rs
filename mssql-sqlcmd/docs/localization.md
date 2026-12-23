@@ -170,7 +170,7 @@ Localized, in the effective locale:
   top-level `sharingWarning`, `exitCategory.meaning`, the `detail` of a `check`
   element, the `text` of a `finding` or `limitation` element,
   `reviewBeforeSharing`, `specialistDomain.note`, the wording of
-  `client.osVersion`, and sqlcmd's own `message` of an `error` element (including the
+  `client.osVersion`, and sqlcmd's own `text` of an `error` element (including the
   plain wording of diagnose's own TLS, client and security errors).
 
 Not localized:
@@ -179,10 +179,10 @@ Not localized:
   the `type` of an `output` element and `contractVersion`: tools match on
   these, in every locale.
 - Text from SQL Server or the operating system, which arrives in its own
-  language (as the `message` of an `error` element in JSON).
+  language (as the `text` of an `error` element in JSON).
 - The ODBC driver's wording the error lines reuse (`TCP Provider: ...`,
   `Named Pipes Provider: ...`, SNI's errors, the driver's summaries, in text and
-  in `errors[].text`): it stays the en-US driver's, verbatim, in every locale.
+  in `printedText`): it stays the en-US driver's, verbatim, in every locale.
 
 Existing formatter strings are being moved to the catalog incrementally; only
 catalog-backed messages are localized today.

@@ -10377,7 +10377,7 @@ pub(crate) mod tests {
         assert_eq!(errors[0]["source"], "sqlcmd");
         assert_eq!(errors[0]["code"], "invalidPort");
         assert!(
-            errors[0]["message"].as_str().unwrap().starts_with("[!!!"),
+            errors[0]["text"].as_str().unwrap().starts_with("[!!!"),
             "{json}"
         );
         let english = report::json(&report).unwrap();
@@ -19191,7 +19191,7 @@ pub(crate) mod tests {
             .unwrap()
             .iter()
             .filter(|e| e["code"] == "timedOut")
-            .map(|e| e["message"].as_str().unwrap())
+            .map(|e| e["text"].as_str().unwrap())
             .collect();
         assert!(
             !messages.is_empty() && messages.iter().all(|m| m.starts_with("[!!!")),
@@ -21680,7 +21680,7 @@ pub(crate) mod tests {
             .unwrap();
         let reason = "the server's certificate chain was issued by an authority that is not \
                       trusted (SEC_E_UNTRUSTED_ROOT)";
-        assert_eq!(record["message"], reason, "{record}");
+        assert_eq!(record["text"], reason, "{record}");
         assert_eq!(record["code"], "SEC_E_UNTRUSTED_ROOT", "{record}");
         assert!(text.contains(reason), "{text}");
         let findings = report::elements(&value, "finding");
@@ -21988,7 +21988,7 @@ pub(crate) mod tests {
             .iter()
             .find(|e| e["source"] == "client")
             .unwrap_or_else(|| panic!("{json}"));
-        assert_eq!(record["message"], sentence, "{record}");
+        assert_eq!(record["text"], sentence, "{record}");
         let finding = report
             .findings
             .iter()
@@ -22048,7 +22048,7 @@ pub(crate) mod tests {
                 .iter()
                 .find(|e| e["source"] == "os")
                 .unwrap_or_else(|| panic!("{json}"));
-            assert_eq!(record["message"], sentence, "{record}");
+            assert_eq!(record["text"], sentence, "{record}");
             assert_eq!(record["code"], code, "{record}");
         }
     }
@@ -22101,12 +22101,13 @@ pub(crate) mod tests {
             let errors = report::elements(&value, "error");
             let records = errors.as_array().unwrap();
             assert!(!records.is_empty(), "{label}: {json}");
-            for record in records {
+            // The records come in the report's order.
+            for (record, kept) in records.iter().zip(&report.errors) {
                 // The summaries the driver adds have a wording of their own.
                 let own = matches!(record["source"].as_str(), Some("tls" | "sspi" | "gssapi"))
-                    || (record["source"] == "client" && record["text"].is_null());
+                    || (record["source"] == "client" && kept.text.is_none());
                 if own && record["superseded"].as_bool() != Some(true) {
-                    assert_eq!(record["message"], words.as_str(), "{label}: {record}");
+                    assert_eq!(record["text"], words.as_str(), "{label}: {record}");
                 }
             }
             if let Some(status) = status {
@@ -23535,7 +23536,7 @@ pub(crate) mod tests {
             assert_eq!(record["source"], "driver", "{json}");
             assert!(record.get("superseded").is_none(), "{json}");
             assert_eq!(
-                record["message"],
+                record["text"],
                 error.message.render("en-US").as_str(),
                 "{json}"
             );

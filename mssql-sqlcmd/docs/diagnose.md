@@ -238,7 +238,7 @@ does not exist; check the instance name"), and the JSON record's `code` is the
 status's name (`LOCALDB_ERROR_UNKNOWN_INSTANCE`); other statuses keep the
 generic sentence, and `code` is `failed`. The JSON report keeps
 `tlsFailure` and its `phases` as they
-are, and its `message` of an `error` has the same plain wording for the records of
+are, and its `text` of an `error` has the same plain wording for the records of
 diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
 library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
 anywhere in the JSON carries the library's text. A period is never added after
@@ -690,7 +690,7 @@ apply). The report adds:
   same line, ending in one period; any other error is printed with its
   identifiers (SQL Server error, state and class, operating-system error,
   symbolic code). The JSON report keeps every error with its identifiers, the
-  driver's wording as `errors[].text`, and `fromMessageText` where a
+  driver's wording as `printedText` when it differs from `text`, and `fromMessageText` where a
   classification relied on message text. After a failed connection the chain
   ends with the driver's summaries, as `client` errors:
   `networkRelatedError` when the transport did not open,
@@ -722,7 +722,8 @@ The diagnostic coverage matrix the checks follow is
 
 `--format json` writes one document with the header the query output of
 `--format json` has (see [JSON output](json-output.md)), then what is specific
-to diagnose, and everything the run produced in one ordered `output` array. The
+to diagnose, and everything the run produced in one `output` array, grouped by
+kind. The
 `sqlcmd` and `connection` objects are the same definition in both documents,
 and `contractVersion` stays `1.0` (the feature is unreleased, so the shape
 could change without a migration):
@@ -755,7 +756,7 @@ could change without a migration):
     { "type": "check", "check": "connectionInput", "depth": "connectionInput", "status": "passed", ... },
     { "type": "check", "check": "connectionAttempt", "depth": "connectionAttempt", "status": "diagnosed", ... },
     { "type": "error", "source": "driver", "check": "connectionAttempt", "number": 18456, "nativeError": 18456,
-      "sqlState": "28000", "category": "authentication", "message": "Login failed for user 'user-2'.", ... },
+      "sqlState": "28000", "category": "authentication", "text": "Login failed for user 'user-2'.", ... },
     { "type": "finding", "certainty": "confirmed", "check": "connectionAttempt", "text": "..." },
     { "type": "limitation", "text": "..." }
   ]
@@ -786,19 +787,23 @@ could change without a migration):
   `serverCertificate`, `failoverPartner`, `ipAddressPreference` and
   `transparentNetworkIpResolution`). `server` holds what the server called
   itself (`name`) and its `targetType`.
-- **`output`** lists what the run produced in the order it happened, each
-  element typed (the type names are English in every locale): a `check` (its
-  `check`, `depth` and `status`, why it was skipped, its fields, `sources`,
-  `attempts` and `phases`); right after the check that raised it, each `error`
-  (`source`, `check`, `number`, `nativeError`, `state`, `class`, `osError`,
-  `code`, `sqlState`, a `category`, the plain `message` and the driver's `text`,
-  `superseded`); each `finding` about it (`certainty`, `check`, `text`) and
-  each out-of-scope `observation` (`id`, `status: outOfScope`, `check`, `text`,
-  `evidence`, `specialistDomain`, `handoff`: it never changes the outcome,
-  execution status or exit category); and last the run's `limitation`s
-  (`text`). An error or finding that names a check that did not run follows
-  the checks. The old top-level `checks`, `errors`, `findings`, `limitations`
-  and `outOfScopeObservations` lists, and `target` and `login`, are gone.
+- **`output`** lists what the run produced, grouped by kind, each element typed
+  (the type names are English in every locale): first every `check` in the
+  order it ran (one timeline of phases: its `check`, `depth` and `status`, why
+  it was skipped, its fields, `sources`, `attempts` and `phases`); then every
+  `error` in the order it occurred (`source`, `check`, `number`,
+  `nativeError`, `state`, `class`, `osError`, `code`, `sqlState`, a `category`,
+  the error's words as `text`, always present and named as in the query
+  output's `error` elements, and `printedText`, what a normal sqlcmd run prints
+  for the event, only when it exists and differs from `text`; `superseded`), each linked to its
+  check by its `check` field, not by position; then the `finding`s, which are
+  conclusions rather than events (`certainty`, `check`, `text`); then the
+  run's `limitation`s (`text`); and last each out-of-scope `observation` (`id`,
+  `status: outOfScope`, `check`, `text`, `evidence`, `specialistDomain`,
+  `handoff`: it never changes the outcome, execution status or exit category).
+  A failing run is, for example, six `check`s, three `error`s and a `finding`.
+  The old top-level `checks`, `errors`, `findings`, `limitations` and
+  `outOfScopeObservations` lists, and `target` and `login`, are gone.
 - **`category`** classifies an `error` as the query output does, where it can
   be told: `authentication` (SQL Server's 18456 and its kin, SQLSTATE `28xxx`,
   a failed Microsoft Entra token, or a refusal by a security library:
@@ -813,12 +818,12 @@ JSON only sqlcmd's own prose is translated: `sharingWarning`,
 `exitCategory.meaning`, a check's `detail`, a finding's `text`, a limitation's
 `text`, `reviewBeforeSharing`,
 `specialistDomain.note`, `client.osVersion`'s wording and sqlcmd's own
-`message` of an `error` (which includes the plain wording of diagnose's own TLS,
+`text` of an `error` (which includes the plain wording of diagnose's own TLS,
 client and security errors). Keys, ids, names, codes, statuses, exit codes,
 element `type`s and
 `contractVersion` are the same in every locale, as are texts sqlcmd does not
 own: SQL Server's and the operating system's messages as received, and the
-driver's wording in an error's `text`.
+driver's wording in an error's `printedText`.
 
 FR-097 observations are separate from required checks. After an observed
 session transport loss, an `observation` element identifies recurrence/source
