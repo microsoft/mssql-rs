@@ -12,6 +12,9 @@
 //! value throughout one run, so equal values stay visibly equal, but labels
 //! mean nothing across runs. Free text (error messages) gets the same labels
 //! wherever a known database or user name or path appears as a whole word;
+//! the known user names are the one `-U` gave, the login a SQL Server
+//! login-failure message names (`Login failed for user 'DOMAIN\user'`) and the
+//! account of the person running sqlcmd, when a message quotes it;
 //! anything else in it is flagged for review rather than trusted. With local
 //! detail requested, they are shown as they are too.
 //!
@@ -160,6 +163,94 @@ impl Redactor {
         }
         out
     }
+}
+
+/// Whether `text` names `value` as a whole word, ignoring case: whether
+/// [`Redactor::text`] would replace it.
+pub fn mentions(text: &str, value: &str) -> bool {
+    let mut previous: Option<char> = None;
+    for (at, c) in text.char_indices() {
+        if previous.is_none_or(|p| !is_word(p)) && word_at_start(&text[at..], value).is_some() {
+            return true;
+        }
+        previous = Some(c);
+    }
+    false
+}
+
+/// The names a SQL Server login failure quotes: `Login failed for user 'x'.`,
+/// `Logon failed for login 'x' due to trigger execution.`. Found by the
+/// English words around them; [`single_quoted`] reads a message of a
+/// localized server, when its error number says it is a login failure.
+pub fn logins_in(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for marker in ["for user", "for login"] {
+        let mut from = 0;
+        while let Some(found) = find_ignoring_case(text, marker, from) {
+            from = found + marker.len();
+            let rest = text[from..].trim_start();
+            if let Some((name, end)) = quoted_at_start(rest) {
+                from = text.len() - rest.len() + end;
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Every name in single quotes in `text`.
+pub fn single_quoted(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find('\'') {
+        let rest = &text[from + open..];
+        match quoted_at_start(rest) {
+            Some((name, end)) => {
+                names.push(name);
+                from += open + end;
+            }
+            None => from += open + 1,
+        }
+    }
+    names
+}
+
+/// The name quoted at the start of `text` and where the quote closes: the
+/// first closing quote that is not followed by a letter or digit, since a
+/// name can hold a quote of its own (`O'Brien`).
+fn quoted_at_start(text: &str) -> Option<(String, usize)> {
+    let mut chars = text.char_indices();
+    let (_, open) = chars.next()?;
+    let close = match open {
+        '\'' => '\'',
+        '"' => '"',
+        '\u{2018}' => '\u{2019}',
+        '\u{201C}' => '\u{201D}',
+        _ => return None,
+    };
+    let start = open.len_utf8();
+    for (at, c) in chars {
+        if c == close
+            && text[at + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_none_or(|n| !n.is_alphanumeric())
+        {
+            let name = &text[start..at];
+            return (!name.trim().is_empty()).then(|| (name.to_string(), at + c.len_utf8()));
+        }
+    }
+    None
+}
+
+fn find_ignoring_case(text: &str, marker: &str, from: usize) -> Option<usize> {
+    text.char_indices()
+        .map(|(at, _)| at)
+        .filter(|at| *at >= from)
+        .find(|&at| {
+            text.get(at..at + marker.len())
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker))
+        })
 }
 
 /// Whether free text can name `value`, so that [`Redactor::text`] replaces it;
@@ -341,6 +432,61 @@ mod tests {
         assert_eq!(r.name(Category::Database, "ΟΔΟΣ"), "database-1");
         assert_eq!(r.name(Category::Database, "οδος"), "database-1");
         assert_eq!(r.text("οδος and ΟΔΟΣ"), "database-1 and database-1");
+    }
+
+    #[test]
+    fn logins_are_read_from_login_failure_messages() {
+        assert_eq!(
+            logins_in("Login failed for user 'CONTOSO\\alice'."),
+            ["CONTOSO\\alice"]
+        );
+        assert_eq!(
+            logins_in("Logon failed for login 'sa' due to trigger execution."),
+            ["sa"]
+        );
+        assert_eq!(
+            logins_in("LOGIN FAILED FOR USER 'alice@contoso.com'. Reason: Password did not match."),
+            ["alice@contoso.com"]
+        );
+        // A quote inside a name does not end it.
+        assert_eq!(
+            logins_in("Login failed for user 'O'Brien'. Reason: unknown."),
+            ["O'Brien"]
+        );
+        assert!(logins_in("Login failed for user ''.").is_empty());
+        assert!(logins_in("Cannot open database \"x\" requested by the login.").is_empty());
+    }
+
+    #[test]
+    fn a_localized_message_gives_its_quoted_names() {
+        assert_eq!(
+            single_quoted("Fehler bei der Anmeldung für Benutzer 'CONTOSO\\alice'."),
+            ["CONTOSO\\alice"]
+        );
+        assert!(single_quoted("no quotes here").is_empty());
+    }
+
+    #[test]
+    fn mentions_finds_a_whole_word_in_any_case() {
+        assert!(mentions(
+            "Login failed for user 'CONTOSO\\Alice'.",
+            "contoso\\alice"
+        ));
+        assert!(mentions("alice@CONTOSO.COM refused", "alice@contoso.com"));
+        assert!(!mentions("a malicious user", "alice"));
+        assert!(!mentions("alicewonder", "alice"));
+    }
+
+    #[test]
+    fn a_login_named_by_a_message_is_labelled_in_text() {
+        let mut r = Redactor::new(false);
+        for name in logins_in("Login failed for user 'CONTOSO\\alice'.") {
+            r.name(Category::User, &name);
+        }
+        assert_eq!(
+            r.text("Sqlcmd: Error: Login failed for user 'CONTOSO\\alice'."),
+            "Sqlcmd: Error: Login failed for user 'user-1'."
+        );
     }
 
     #[test]

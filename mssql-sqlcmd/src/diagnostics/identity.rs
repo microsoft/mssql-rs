@@ -47,6 +47,91 @@ impl CallerIdentity {
     }
 }
 
+/// The names the operating system knows the current user by, which an error
+/// message can quote: `DOMAIN\user`, `user@DOMAIN` and the user principal name
+/// on Windows, the account name elsewhere. The user name alone is left out on
+/// Windows, where it is an ordinary word of a path or a message, and a
+/// message quotes the domain form.
+pub(super) fn account_names() -> Vec<String> {
+    let mut names = platform_account_names();
+    names.retain(|name| !name.trim().is_empty());
+    let mut seen: Vec<String> = Vec::new();
+    names.retain(|name| {
+        let folded = name.to_lowercase();
+        let new = !seen.contains(&folded);
+        seen.push(folded);
+        new
+    });
+    names
+}
+
+#[cfg(windows)]
+fn platform_account_names() -> Vec<String> {
+    use windows_sys::Win32::Security::Authentication::Identity::{
+        EXTENDED_NAME_FORMAT, GetUserNameExW, NameSamCompatible, NameUserPrincipal,
+    };
+
+    fn read(format: EXTENDED_NAME_FORMAT) -> Option<String> {
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        // SAFETY: `buffer` has `len` writable units; on success the function
+        // stores the name's length in units, without the terminator, in `len`.
+        let read = unsafe { GetUserNameExW(format, buffer.as_mut_ptr(), &mut len) };
+        if read == 0 {
+            return None;
+        }
+        String::from_utf16(buffer.get(..len as usize)?).ok()
+    }
+
+    let mut names = Vec::new();
+    let sam = read(NameSamCompatible).or_else(|| {
+        let user = std::env::var("USERNAME").ok()?;
+        let domain = std::env::var("USERDOMAIN").ok()?;
+        Some(format!("{domain}\\{user}"))
+    });
+    if let Some((domain, user)) = sam.as_deref().and_then(|sam| sam.split_once('\\')) {
+        names.push(format!("{user}@{domain}"));
+    }
+    names.extend(sam);
+    names.extend(read(NameUserPrincipal));
+    names
+}
+
+#[cfg(unix)]
+fn platform_account_names() -> Vec<String> {
+    let mut names = Vec::new();
+    // SAFETY: `passwd` is plain data, so zeroed is a valid empty value;
+    // `getpwuid_r` fills it from `buffer`, which outlives the borrow of
+    // `pw_name` below, and sets `found` to it or to null.
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut buffer = vec![0 as libc::c_char; 4096];
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let status = libc::getpwuid_r(
+            libc::getuid(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        );
+        if status == 0 && !found.is_null() && !entry.pw_name.is_null() {
+            names.push(
+                std::ffi::CStr::from_ptr(entry.pw_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    names.extend(std::env::var("USER").ok());
+    names.extend(std::env::var("LOGNAME").ok());
+    names
+}
+
+#[cfg(not(any(windows, unix)))]
+fn platform_account_names() -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(windows)]
 mod windows {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE};

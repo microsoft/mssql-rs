@@ -18,7 +18,8 @@
 //! Output is for review before sharing; it is never share-safe. Both reports
 //! begin with [`SHARING_WARNING`], in their locale. Server, instance
 //! and host names and addresses are shown as they are; database and user names
-//! are replaced with labels (see [`super::redact`]) unless local detail is
+//! (the login a message names and the user's own account too) are replaced with
+//! labels (see [`super::redact`]) unless local detail is
 //! requested. Free text that sqlcmd cannot classify is flagged for review.
 //!
 //! ```text
@@ -46,7 +47,7 @@ use std::fmt::Write;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
-use super::redact::{Category, Redactor};
+use super::redact::{self, Category, Redactor};
 use super::stages::{Stage, Step};
 use super::target::Protocol;
 use super::{
@@ -157,6 +158,47 @@ fn os_version(_locale: &str) -> Option<String> {
     None
 }
 
+/// The words of the report that come from outside sqlcmd or quote what does:
+/// the errors and findings.
+fn free_texts(report: &Report) -> Vec<String> {
+    let mut texts = Vec::new();
+    for error in &report.errors {
+        texts.push(error.message.render("en-US"));
+        texts.extend(error.text.as_ref().map(|text| text.render("en-US")));
+        texts.extend(error.printed.clone());
+    }
+    texts.extend(report.findings.iter().map(|f| f.text.render("en-US")));
+    texts
+}
+
+/// The logins that SQL Server's login failures name: the quoted name of an
+/// error that is one by its number or SQLSTATE, whatever the server's
+/// language, and any `for user '...'` or `for login '...'` in English.
+fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    for error in &report.errors {
+        let login_failure = error
+            .number
+            .into_iter()
+            .chain(error.native_error.and_then(|n| u32::try_from(n).ok()))
+            .any(|number| super::LOGIN_ERRORS.contains(&number))
+            || error.sql_state.as_deref() == Some("28000");
+        if login_failure {
+            names.extend(redact::single_quoted(&error.message.render("en-US")));
+            names.extend(
+                error
+                    .text
+                    .iter()
+                    .flat_map(|text| redact::single_quoted(&text.render("en-US"))),
+            );
+        }
+    }
+    for text in texts {
+        names.extend(redact::logins_in(text));
+    }
+    names
+}
+
 /// A redactor that has seen every identifier of the report, in a fixed order,
 /// so text and JSON give each value the same label.
 fn redactor(report: &Report) -> Redactor {
@@ -191,6 +233,17 @@ fn redactor(report: &Report) -> Redactor {
     }
     if let Some(user) = report.request.authentication.user() {
         r.name(Category::User, user);
+    }
+    // The login a message names, and the user's own account, which a message
+    // can quote without the request ever naming it (an integrated login).
+    let texts = free_texts(report);
+    for name in login_names(report, &texts) {
+        r.name(Category::User, &name);
+    }
+    for name in super::identity::account_names() {
+        if texts.iter().any(|text| redact::mentions(text, &name)) {
+            r.name(Category::User, &name);
+        }
     }
     for check in &report.checks {
         for field in &check.fields {
@@ -1855,7 +1908,7 @@ pub fn text_in(report: &Report, locale: &str) -> String {
     if !report.limitations.is_empty() {
         let _ = writeln!(out, "\n{}", tr(locale, "diagnose.limitations.header", &[]));
         for limitation in &report.limitations {
-            let _ = writeln!(out, "  - {}", limitation.render(locale));
+            let _ = writeln!(out, "  - {}", r.text(&limitation.render(locale)));
         }
     }
     out
@@ -3764,6 +3817,150 @@ Limitations:
         assert_eq!(
             value["errors"][0]["message"],
             "Login failed for user 'user-1'."
+        );
+    }
+
+    /// Every string anywhere in a JSON value.
+    fn strings(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+
+    /// An integrated login that SQL Server refused, as `finish` leaves it: the
+    /// message names the login, which is not the request's `-U`.
+    fn integrated_login_failed_report(login: &str) -> Report {
+        let mut report = failing_report();
+        report.request.authentication = crate::diagnostics::Authentication::Integrated;
+        let mut error = ErrorRecord::new(
+            "driver",
+            CheckId::ConnectionAttempt,
+            format!("Login failed for user '{login}'."),
+        );
+        error.number = Some(18456);
+        error.sql_state = Some("28000".to_string());
+        error.text = Some(error.message.clone());
+        error.printed = Some(format!(
+            "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login failed for user '{login}'."
+        ));
+        report.errors = vec![error];
+        report.findings = vec![Finding {
+            certainty: Certainty::Confirmed,
+            check: CheckId::ConnectionAttempt,
+            text: LocalizedText::literal(format!("The server refused {login}.")),
+            quotes_message: true,
+        }];
+        report
+    }
+
+    #[test]
+    fn the_login_a_failure_names_is_a_label_in_text_and_json() {
+        let login = "CONTOSO\\alice";
+        let report = integrated_login_failed_report(login);
+
+        let text = text(&report);
+        assert!(!text.contains(login), "{text}");
+        assert!(text.contains("Login failed for user 'user-1'."), "{text}");
+        assert!(text.contains("The server refused user-1."), "{text}");
+        assert!(
+            text.contains("Database and user names are shown as labels"),
+            "{text}"
+        );
+
+        let document: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        let mut all = Vec::new();
+        strings(&document, &mut all);
+        assert!(all.iter().all(|s| !s.contains(login)), "{all:#?}");
+        assert!(
+            all.iter().any(|s| s == "Login failed for user 'user-1'."),
+            "{all:#?}"
+        );
+        assert!(
+            all.iter().any(|s| s == "The server refused user-1."),
+            "{all:#?}"
+        );
+    }
+
+    #[test]
+    fn the_login_a_localized_failure_names_is_labelled_by_its_error_number() {
+        let mut report = integrated_login_failed_report("CONTOSO\\alice");
+        let message =
+            LocalizedText::literal("Fehler bei der Anmeldung für Benutzer 'CONTOSO\\alice'.");
+        report.errors[0].message = message.clone();
+        report.errors[0].text = Some(message);
+        report.errors[0].printed = None;
+        report.errors[0].source = "sqlServer";
+        let text = text(&report);
+        assert!(!text.contains("CONTOSO"), "{text}");
+        assert!(text.contains("für Benutzer 'user-1'."), "{text}");
+    }
+
+    #[test]
+    fn local_detail_shows_the_login_a_failure_names() {
+        let login = "CONTOSO\\alice";
+        let mut report = integrated_login_failed_report(login);
+        report.request.local_detail = true;
+
+        let text = text(&report);
+        assert!(
+            text.contains(&format!("Login failed for user '{login}'.")),
+            "{text}"
+        );
+        let document: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        let mut all = Vec::new();
+        strings(&document, &mut all);
+        assert!(
+            all.iter()
+                .any(|s| s == &format!("Login failed for user '{login}'.")),
+            "{all:#?}"
+        );
+    }
+
+    /// The account of the person running sqlcmd, in each form a message can
+    /// quote, whether or not the request names it.
+    #[test]
+    fn the_current_accounts_name_is_a_label_wherever_a_message_quotes_it() {
+        let accounts = crate::diagnostics::identity::account_names();
+        if accounts.is_empty() {
+            return;
+        }
+        let mut report = failing_report();
+        report.request.authentication = crate::diagnostics::Authentication::Integrated;
+        let quoted = accounts.join(" or ");
+        report.errors = vec![ErrorRecord::new(
+            "sspi",
+            CheckId::ConnectionAttempt,
+            format!("The security package refused {quoted} for this server."),
+        )];
+
+        let text = text(&report);
+        let document: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        let mut all = Vec::new();
+        strings(&document, &mut all);
+        for account in &accounts {
+            assert!(!text.contains(account.as_str()), "{account}: {text}");
+            assert!(
+                all.iter().all(|s| !s.contains(account.as_str())),
+                "{account}: {all:#?}"
+            );
+        }
+
+        report.request.local_detail = true;
+        let local = super::text(&report);
+        assert!(local.contains(&quoted), "{local}");
+    }
+
+    #[test]
+    fn an_account_no_message_quotes_gets_no_label() {
+        let mut report = failing_report();
+        report.request.authentication = crate::diagnostics::Authentication::Integrated;
+        let text = text(&report);
+        assert!(
+            !text.contains("Database and user names are shown as labels"),
+            "{text}"
         );
     }
 
