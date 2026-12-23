@@ -75,6 +75,7 @@ use mssql_tds::message::login_options::ApplicationIntent as LoginApplicationInte
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 
+use crate::formatter::contract::{DATABASE_ERRORS, LOGIN_ERRORS};
 use crate::i18n;
 use crate::server_info::RawServerInfo;
 use redact::Category;
@@ -6802,7 +6803,6 @@ impl Diagnosis {
                     let encryption = encryption_name(encryption).to_string();
                     check.fields.push(Field::plain("encryption", encryption));
                 }
-                let connect_ms = check.duration_ms;
                 self.checks.push(check);
                 self.authentication = Some(AuthOutcome::Succeeded);
                 self.server = Some(ServerInfo {
@@ -6811,7 +6811,10 @@ impl Diagnosis {
                     database: client.database().to_string(),
                     encrypted: Some(client.is_encrypted()),
                     engine_edition: None,
-                    connect_ms,
+                    // The attempt's own time: the check's duration also holds
+                    // the credentials read and the SPN lookup of an integrated
+                    // login.
+                    connect_ms: Some(attempt_ms),
                 });
             }
             // Stopped: below this depth, so not reached.
@@ -8106,11 +8109,6 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
         _ => worded("client", None),
     }
 }
-
-/// Login errors whose cause is the login itself rather than the network.
-const LOGIN_ERRORS: [u32; 6] = [18456, 18452, 18470, 18486, 18487, 18488];
-/// The login succeeded but the database could not be opened.
-const DATABASE_ERRORS: [u32; 2] = [4060, 4064];
 
 /// A connection-attempt failure, classified.
 struct Classified {
@@ -18279,7 +18277,10 @@ pub(crate) mod tests {
         } else {
             "security.authentication.kerberos"
         };
-        assert_eq!(LOGIN_ERRORS, [18456, 18452, 18470, 18486, 18487, 18488]);
+        assert_eq!(
+            LOGIN_ERRORS,
+            [18451, 18452, 18456, 18470, 18486, 18487, 18488]
+        );
         assert_eq!(DATABASE_ERRORS, [4060, 4064]);
         for number in LOGIN_ERRORS {
             for (authentication, area) in [

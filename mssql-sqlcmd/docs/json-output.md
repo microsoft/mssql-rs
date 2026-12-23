@@ -123,7 +123,11 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   any connection or batch, and every informational message. A host-supplied
   category (`unsupportedOperation`) overrides all of these. `diagnose`
   classifies its errors the same way, with the check or session an error arose
-  in as the context.
+  in as the context. When SQL Server accepts the login but cannot open the
+  database, the driver returns the login's 18456 with 4060 or 4064, in either
+  order: that 18456 is a `connection` error in both documents, as the
+  credentials were not refused. An unknown `category` passed by the host is an
+  invalid argument, not derived.
 - **Server lists** (proposal, under 1.0 like the rest while unreleased).
   `sqlcmd -L` and `-Lc` (which differ only in the text "Servers:" heading)
   list the servers the platform's discovery found, without logging in or

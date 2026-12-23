@@ -48,25 +48,20 @@ impl CallerIdentity {
 }
 
 /// The names the operating system knows the current user by, which an error
-/// message can quote: `DOMAIN\user`, `user@DOMAIN` and the user principal name
-/// on Windows, the account name elsewhere. The user name alone is left out on
-/// Windows, where it is an ordinary word of a path or a message, and a
+/// message can quote: `DOMAIN\user`, `user@DOMAIN` and, when `with_upn`, the
+/// user principal name on Windows, the account name elsewhere. The user
+/// principal name can need a domain controller, so it is asked for only when a
+/// text has an `@` that could be part of one. The user name alone is left out
+/// on Windows, where it is an ordinary word of a path or a message, and a
 /// message quotes the domain form.
-pub(super) fn account_names() -> Vec<String> {
-    let mut names = platform_account_names();
+pub(super) fn account_names(with_upn: bool) -> Vec<String> {
+    let mut names = platform_account_names(with_upn);
     names.retain(|name| !name.trim().is_empty());
-    let mut seen: Vec<String> = Vec::new();
-    names.retain(|name| {
-        let folded = name.to_lowercase();
-        let new = !seen.contains(&folded);
-        seen.push(folded);
-        new
-    });
     names
 }
 
 #[cfg(windows)]
-fn platform_account_names() -> Vec<String> {
+fn platform_account_names(with_upn: bool) -> Vec<String> {
     use windows_sys::Win32::Security::Authentication::Identity::{
         EXTENDED_NAME_FORMAT, GetUserNameExW, NameSamCompatible, NameUserPrincipal,
     };
@@ -93,12 +88,14 @@ fn platform_account_names() -> Vec<String> {
         names.push(format!("{user}@{domain}"));
     }
     names.extend(sam);
-    names.extend(read(NameUserPrincipal));
+    if with_upn {
+        names.extend(read(NameUserPrincipal));
+    }
     names
 }
 
 #[cfg(unix)]
-fn platform_account_names() -> Vec<String> {
+fn platform_account_names(_with_upn: bool) -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: `passwd` is plain data, so zeroed is a valid empty value;
     // `getpwuid_r` fills it from `buffer`, which outlives the borrow of
@@ -128,7 +125,7 @@ fn platform_account_names() -> Vec<String> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn platform_account_names() -> Vec<String> {
+fn platform_account_names(_with_upn: bool) -> Vec<String> {
     Vec::new()
 }
 

@@ -146,8 +146,8 @@ pub(crate) struct ConnectionView<'a, E> {
 ///    message of sqlcmd's own, an informational message (`PRINT`, severity 10
 ///    or less), or one that is unknown.
 ///
-/// The host that raised an error can also say its category
-/// ([`ErrorCategory::from_code`], e.g. `unsupportedOperation` for a command
+/// The host that raised an error can also say its category (the `category` of
+/// `mssql_sqlcmd_json_add_message`, e.g. `unsupportedOperation` for a command
 /// refused in JSON mode); that overrides all three stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCategory {
@@ -165,6 +165,37 @@ pub enum ErrorCategory {
     UnsupportedOperation,
 }
 
+/// The errors SQL Server raises when it refuses a login.
+pub const LOGIN_ERRORS: [u32; 7] = [18451, 18452, 18456, 18470, 18486, 18487, 18488];
+
+/// The errors whose text quotes the login: the refusals above, and the other
+/// login errors whose message names the user (a logon trigger that failed, a
+/// login that is disabled, locked out or has to change its password). For
+/// redaction only: they do not make the failure a refused login.
+pub const LOGIN_NAMING_ERRORS: [u32; 12] = [
+    17892, 18401, 18451, 18452, 18456, 18461, 18462, 18470, 18471, 18486, 18487, 18488,
+];
+
+/// The login succeeded but the database could not be opened.
+pub const DATABASE_ERRORS: [u32; 2] = [4060, 4064];
+
+/// `trustServerCertificate` as a document reports it: whether the server's
+/// certificate is trusted without validation. Strict encryption validates it
+/// whatever `-C` or a data source asked, so it is `false` there; `None` (no
+/// connection was asked for) stays unknown.
+pub fn trust_server_certificate(encrypt_mode: Option<&str>, trusted: Option<bool>) -> Option<bool> {
+    trusted.map(|trusted| trusted && encrypt_mode != Some("strict"))
+}
+
+/// Whether a message is informational, not an error whatever list it travels
+/// in: its SQLSTATE is a warning (`01…`) or its class is 10 or lower (the
+/// `Changed database context…` and `Changed language setting…` of a login,
+/// 5701 and 5703). An informational message has no category.
+pub fn is_informational(sql_state: Option<&str>, class: Option<i64>) -> bool {
+    sql_state.is_some_and(|state| state.starts_with("01"))
+        || class.is_some_and(|c| (1..=10).contains(&c))
+}
+
 impl ErrorCategory {
     pub fn name(self) -> &'static str {
         match self {
@@ -177,17 +208,14 @@ impl ErrorCategory {
         }
     }
 
-    /// The category for a `MSSQL_SQLCMD_CATEGORY_*` value; `None` for 0, which
-    /// leaves the library to derive it, and for an unknown value.
-    pub fn from_code(code: i32) -> Option<Self> {
-        match code {
-            1 => Some(ErrorCategory::Connection),
-            2 => Some(ErrorCategory::Authentication),
-            3 => Some(ErrorCategory::Query),
-            4 => Some(ErrorCategory::Cancellation),
-            5 => Some(ErrorCategory::Timeout),
-            6 => Some(ErrorCategory::UnsupportedOperation),
-            _ => None,
+    /// The class of a refusal the server reports together with a
+    /// [`DATABASE_ERRORS`] one in the same connection attempt: the login was
+    /// accepted and the database could not be opened, so the refusal is not
+    /// about the credentials. Both documents use it.
+    pub fn when_login_accepted(self) -> Self {
+        match self {
+            ErrorCategory::Authentication => ErrorCategory::Connection,
+            other => other,
         }
     }
 
@@ -199,12 +227,12 @@ impl ErrorCategory {
     /// (stage 3). The list is deliberately short: it holds the identifiers
     /// whose meaning does not depend on the context.
     pub fn from_identifiers(number: Option<i64>, sql_state: Option<&str>) -> Option<Self> {
-        // The errors SQL Server raises when it refuses a login.
-        const LOGIN_ERRORS: [i64; 7] = [18451, 18452, 18456, 18470, 18486, 18487, 18488];
         // The driver could not get a Microsoft Entra token for the login.
         const ENTRA_TOKEN_FAILED: &str = "FA004";
         let state = sql_state.unwrap_or_default();
-        if number.is_some_and(|n| LOGIN_ERRORS.contains(&n))
+        if number
+            .and_then(|n| u32::try_from(n).ok())
+            .is_some_and(|n| LOGIN_ERRORS.contains(&n))
             || state.starts_with("28")
             || state == ENTRA_TOKEN_FAILED
         {
@@ -254,19 +282,65 @@ mod tests {
     }
 
     #[test]
-    fn categories_have_stable_names_and_codes() {
-        let all = [
-            (1, "connection"),
-            (2, "authentication"),
-            (3, "query"),
-            (4, "cancellation"),
-            (5, "timeout"),
-            (6, "unsupportedOperation"),
-        ];
-        for (code, name) in all {
-            assert_eq!(ErrorCategory::from_code(code).unwrap().name(), name);
+    fn categories_have_stable_names() {
+        for (category, name) in [
+            (ErrorCategory::Connection, "connection"),
+            (ErrorCategory::Authentication, "authentication"),
+            (ErrorCategory::Query, "query"),
+            (ErrorCategory::Cancellation, "cancellation"),
+            (ErrorCategory::Timeout, "timeout"),
+            (ErrorCategory::UnsupportedOperation, "unsupportedOperation"),
+        ] {
+            assert_eq!(category.name(), name);
         }
-        assert_eq!(ErrorCategory::from_code(0), None);
-        assert_eq!(ErrorCategory::from_code(7), None);
+    }
+
+    #[test]
+    fn strict_encryption_never_trusts_the_certificate() {
+        for (mode, trusted, reported) in [
+            (Some("strict"), Some(true), Some(false)),
+            (Some("strict"), Some(false), Some(false)),
+            (Some("strict"), None, None),
+            (Some("mandatory"), Some(true), Some(true)),
+            (Some("optional"), Some(true), Some(true)),
+            (Some("mandatory"), Some(false), Some(false)),
+            (None, Some(true), Some(true)),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                trust_server_certificate(mode, trusted),
+                reported,
+                "{mode:?} {trusted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_comes_with_a_database_error_is_not_about_the_credentials() {
+        assert_eq!(
+            ErrorCategory::Authentication.when_login_accepted(),
+            ErrorCategory::Connection
+        );
+        assert_eq!(
+            ErrorCategory::Timeout.when_login_accepted(),
+            ErrorCategory::Timeout
+        );
+    }
+
+    #[test]
+    fn informational_messages_are_told_by_sqlstate_or_class() {
+        assert!(is_informational(Some("01000"), Some(10)));
+        assert!(is_informational(None, Some(10)));
+        assert!(is_informational(Some("01000"), None));
+        assert!(!is_informational(Some("28000"), Some(14)));
+        assert!(!is_informational(Some("HYT00"), Some(0)));
+        assert!(!is_informational(None, None));
+    }
+
+    #[test]
+    fn the_names_a_login_error_quotes_include_every_refusal() {
+        for number in LOGIN_ERRORS {
+            assert!(LOGIN_NAMING_ERRORS.contains(&number), "{number}");
+        }
     }
 }

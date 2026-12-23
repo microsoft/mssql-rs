@@ -54,7 +54,10 @@ use super::{
     CertificateValidity, Check, Coverage, Depth, Finding, LocalizedText, Report, SettingOrigin,
     SettingSources, Skip,
 };
-use crate::formatter::contract::{ConnectionView, ErrorCategory, SqlcmdView};
+use crate::formatter::contract::{
+    ConnectionView, DATABASE_ERRORS, ErrorCategory, LOGIN_NAMING_ERRORS, SqlcmdView,
+    is_informational, trust_server_certificate,
+};
 use crate::formatter::json::{to_json_string, utc_timestamp};
 use crate::i18n;
 
@@ -172,8 +175,9 @@ fn free_texts(report: &Report) -> Vec<String> {
 }
 
 /// The logins that SQL Server's login failures name: the quoted name of an
-/// error that is one by its number or SQLSTATE, whatever the server's
-/// language, and any `for user '...'` or `for login '...'` in English.
+/// error whose number or SQLSTATE says its text names the login, whatever the
+/// server's language, and any `for user '...'` or `for login '...'` in
+/// English. A name that identifies nobody is not one (see [`names_nobody`]).
 fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
     let mut names = Vec::new();
     for error in &report.errors {
@@ -181,7 +185,7 @@ fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
             .number
             .into_iter()
             .chain(error.native_error.and_then(|n| u32::try_from(n).ok()))
-            .any(|number| super::LOGIN_ERRORS.contains(&number))
+            .any(|number| LOGIN_NAMING_ERRORS.contains(&number))
             || error.sql_state.as_deref() == Some("28000");
         if login_failure {
             names.extend(redact::quoted_names(&error.message.render("en-US")));
@@ -191,12 +195,39 @@ fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
                     .iter()
                     .flat_map(|text| redact::quoted_names(&text.render("en-US"))),
             );
+        } else if error.sql_state.as_deref() == Some("FA004") {
+            // The driver's `Failed to authenticate the user '…'` quotes the
+            // user first and the authentication method second.
+            names.extend(
+                redact::quoted_names(&error.message.render("en-US"))
+                    .into_iter()
+                    .take(1),
+            );
+            names.extend(error.text.iter().flat_map(|text| {
+                redact::quoted_names(&text.render("en-US"))
+                    .into_iter()
+                    .take(1)
+            }));
         }
     }
     for text in texts {
         names.extend(redact::logins_in(text));
     }
+    names.retain(|name| !names_nobody(name));
     names
+}
+
+/// A name SQL Server reports for a login that is no one's account: the
+/// anonymous logon and other `NT AUTHORITY\…` principals, a null name and the
+/// placeholder for a principal a token identifies. They are often the clue to
+/// the failure, and say nothing about the user, so they are shown as they are.
+fn names_nobody(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("(null)")
+        || name.eq_ignore_ascii_case("<token-identified principal>")
+        || name
+            .get(..r"NT AUTHORITY\".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"NT AUTHORITY\"))
 }
 
 /// A redactor that has seen every identifier of the report, in a fixed order,
@@ -236,13 +267,25 @@ fn redactor(report: &Report) -> Redactor {
     }
     // The login a message names, and the user's own account, which a message
     // can quote without the request ever naming it (an integrated login).
+    // Nothing is looked up with local detail, which shows every name, or when
+    // there is no text to find one in.
     let texts = free_texts(report);
     for name in login_names(report, &texts) {
         r.name(Category::User, &name);
     }
-    for name in super::identity::account_names() {
-        if texts.iter().any(|text| redact::mentions(text, &name)) {
-            r.name(Category::User, &name);
+    if !report.request.local_detail && !texts.is_empty() {
+        let with_upn = texts.iter().any(|text| text.contains('@'));
+        for name in super::identity::account_names(with_upn) {
+            if name.contains(['\\', '@']) {
+                if texts.iter().any(|text| redact::mentions(text, &name)) {
+                    r.name(Category::User, &name);
+                }
+            } else if texts
+                .iter()
+                .any(|text| redact::mentions_as_name(text, &name))
+            {
+                r.account_name(&name);
+            }
         }
     }
     for check in &report.checks {
@@ -1961,8 +2004,9 @@ pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Erro
         encrypt_mode: Some(request.encrypt.name()),
         // Strict encryption validates the certificate whatever -C or the DSN
         // asked, so trust is reported only where it is in effect.
-        trust_server_certificate: Some(
-            request.trust_server_certificate && request.encrypt != super::Encrypt::Strict,
+        trust_server_certificate: trust_server_certificate(
+            Some(request.encrypt.name()),
+            Some(request.trust_server_certificate),
         ),
         server_version: session.and_then(|server| server.version.as_deref()),
         connect_ms: session.and_then(|server| server.connect_ms),
@@ -2063,85 +2107,10 @@ fn output_elements<'a>(
     // the chain's diagnosis (`authenticationOutcome` succeeded) decides over
     // what each record says alone.
     let login_accepted = report.authentication == Some(super::AuthOutcome::Succeeded)
-        && report.errors.iter().any(|error| {
-            error
-                .number
-                .is_some_and(|n| super::DATABASE_ERRORS.contains(&n))
-        });
-    let element_of_error = |error: &'a super::ErrorRecord, r: &mut Redactor| {
-        let printed = render(&error.message, locale, r);
-        // The words of the error, as the user would read them (`text`); and
-        // the line sqlcmd printed for it, when it printed one: a driver record
-        // of sqlcmd's own connection, or sqlcmd's complaint about the
-        // invocation, whose `Sqlcmd: Error:` label is not part of `text`.
-        let (text, printed_text) = if error.code.as_deref() == Some("invalidInvocation") {
-            let clean = invocation_message(&printed).to_string();
-            let line = printed.trim().to_string();
-            (clean, Some(line))
-        } else {
-            (
-                printed.trim().to_string(),
-                error
-                    .printed
-                    .as_deref()
-                    .map(|line| r.text(&printed_line(line))),
-            )
-        };
-        let category = error_category(error)
-            .map(|category| match category {
-                ErrorCategory::Authentication if login_accepted => ErrorCategory::Connection,
-                other => other,
-            })
-            .map(ErrorCategory::name);
-        OutputView::Error(ErrorView {
-            source: error.source,
-            // No check, when the run ended before it ran one.
-            check: report
-                .checks
-                .iter()
-                .any(|check| check.id == error.check)
-                .then(|| error.check.name()),
-            number: error.number,
-            native_error: error.native_error,
-            state: error.state,
-            class: error.class,
-            os_error: error.os_error,
-            code: error.code.as_deref(),
-            sql_state: error.sql_state.as_deref(),
-            category,
-            printed_text: printed_text.filter(|printed| *printed != text),
-            text,
-            superseded: error.superseded,
-            from_message_text: error.from_message_text,
-        })
-    };
-    let element_of_finding = |finding: &Finding, r: &mut Redactor| {
-        OutputView::Finding(FindingView {
-            certainty: finding.certainty.name(),
-            check: finding.check.name(),
-            text: render(&finding.text, locale, r),
-        })
-    };
-    let element_of_observation = |observation: &'a super::OutOfScopeObservation,
-                                  r: &mut Redactor| {
-        OutputView::Observation(ObservationView {
-            id: observation.id,
-            status: "outOfScope",
-            check: observation.check.name(),
-            text: render(&observation.summary, locale, r),
-            evidence: observation
-                .evidence
-                .iter()
-                .map(|field| (field.key, field.value.clone()))
-                .collect(),
-            specialist_domain: DomainView {
-                primary: observation.specialist_domain.primary,
-                candidates: &observation.specialist_domain.candidates,
-                note: Some(tr(locale, "diagnose.specialist.note", &[])),
-            },
-            handoff: render(&observation.handoff, locale, r),
-        })
-    };
+        && report
+            .errors
+            .iter()
+            .any(|error| error.number.is_some_and(|n| DATABASE_ERRORS.contains(&n)));
 
     for check in &report.checks {
         output.push(OutputView::Check(Box::new(CheckView::new(
@@ -2152,7 +2121,13 @@ fn output_elements<'a>(
         ))));
     }
     for error in &report.errors {
-        output.push(element_of_error(error, r));
+        output.push(OutputView::Error(ErrorView::new(
+            report,
+            error,
+            login_accepted,
+            r,
+            locale,
+        )));
     }
     // An invalid request's reason is the error's: it is not also a finding.
     let findings = if report.execution_status == super::ExecutionStatus::InvalidInvocation {
@@ -2161,7 +2136,7 @@ fn output_elements<'a>(
         &report.findings[..]
     };
     for finding in findings {
-        output.push(element_of_finding(finding, r));
+        output.push(OutputView::Finding(FindingView::new(finding, r, locale)));
     }
     for limitation in &report.limitations {
         output.push(OutputView::Limitation(LimitationView {
@@ -2169,7 +2144,11 @@ fn output_elements<'a>(
         }));
     }
     for observation in observations {
-        output.push(element_of_observation(observation, r));
+        output.push(OutputView::Observation(ObservationView::new(
+            observation,
+            r,
+            locale,
+        )));
     }
     output
 }
@@ -2202,7 +2181,15 @@ fn invocation_message(line: &str) -> &str {
 /// out, a transport that was lost, the security library that refused, the
 /// check it belongs to); and none for an error of sqlcmd's own about the
 /// input.
-fn error_category(error: &super::ErrorRecord) -> Option<ErrorCategory> {
+fn error_category(
+    error: &super::ErrorRecord,
+    authentication_failed: bool,
+) -> Option<ErrorCategory> {
+    // A message that only informs (the `Changed database context…` of a
+    // login) is not an error, so it has no class.
+    if is_informational(error.sql_state.as_deref(), error.class.map(i64::from)) {
+        return None;
+    }
     let number = error
         .number
         .map(i64::from)
@@ -2218,8 +2205,14 @@ fn error_category(error: &super::ErrorRecord) -> Option<ErrorCategory> {
             return Some(ErrorCategory::Connection);
         }
         match (error.source, error.check) {
-            ("sspi" | "gssapi" | "kerberos" | "lsa" | "ldap", _) => {
-                Some(ErrorCategory::Authentication)
+            // What diagnose reads for itself (the ticket cache, the directory
+            // search) is evidence, not the server refusing the login.
+            ("lsa" | "ldap", _) => None,
+            // The security library's own failure is the login's only when the
+            // login failed: an unreadable ticket cache can sit next to one
+            // that worked.
+            ("sspi" | "gssapi" | "kerberos", _) => {
+                authentication_failed.then_some(ErrorCategory::Authentication)
             }
             (_, super::CheckId::ConnectionInput) => None,
             (_, super::CheckId::SessionValidation) if error.source != "os" => {
@@ -2550,6 +2543,101 @@ struct ErrorView<'a> {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+impl<'a> ErrorView<'a> {
+    /// `login_accepted`: SQL Server accepted the login and could not open the
+    /// database, so a refusal that comes with that error is not about the
+    /// credentials.
+    fn new(
+        report: &'a Report,
+        error: &'a super::ErrorRecord,
+        login_accepted: bool,
+        r: &mut Redactor,
+        locale: &str,
+    ) -> Self {
+        let message = render(&error.message, locale, r);
+        // The words of the error, as the user would read them (`text`); and
+        // the line sqlcmd printed for it, when it printed one: a driver record
+        // of sqlcmd's own connection, or sqlcmd's complaint about the
+        // invocation, whose `Sqlcmd: Error:` label is not part of `text`.
+        let (text, printed_text) = if error.code.as_deref() == Some("invalidInvocation") {
+            let clean = invocation_message(&message).to_string();
+            let line = message.trim().to_string();
+            (clean, Some(line))
+        } else {
+            (
+                message.trim().to_string(),
+                error
+                    .printed
+                    .as_deref()
+                    .map(|line| r.text(&printed_line(line))),
+            )
+        };
+        let authentication_failed = report.authentication == Some(super::AuthOutcome::Failed);
+        let category = error_category(error, authentication_failed)
+            .map(|category| {
+                if login_accepted {
+                    category.when_login_accepted()
+                } else {
+                    category
+                }
+            })
+            .map(ErrorCategory::name);
+        Self {
+            source: error.source,
+            // No check, when the run ended before it ran one.
+            check: report
+                .checks
+                .iter()
+                .any(|check| check.id == error.check)
+                .then(|| error.check.name()),
+            number: error.number,
+            native_error: error.native_error,
+            state: error.state,
+            class: error.class,
+            os_error: error.os_error,
+            code: error.code.as_deref(),
+            sql_state: error.sql_state.as_deref(),
+            category,
+            printed_text: printed_text.filter(|printed| *printed != text),
+            text,
+            superseded: error.superseded,
+            from_message_text: error.from_message_text,
+        }
+    }
+}
+
+impl FindingView {
+    fn new(finding: &Finding, r: &mut Redactor, locale: &str) -> Self {
+        Self {
+            certainty: finding.certainty.name(),
+            check: finding.check.name(),
+            text: render(&finding.text, locale, r),
+        }
+    }
+}
+
+impl<'a> ObservationView<'a> {
+    fn new(observation: &'a super::OutOfScopeObservation, r: &mut Redactor, locale: &str) -> Self {
+        Self {
+            id: observation.id,
+            status: "outOfScope",
+            check: observation.check.name(),
+            text: render(&observation.summary, locale, r),
+            evidence: observation
+                .evidence
+                .iter()
+                .map(|field| (field.key, field.value.clone()))
+                .collect(),
+            specialist_domain: DomainView {
+                primary: observation.specialist_domain.primary,
+                candidates: &observation.specialist_domain.candidates,
+                note: Some(tr(locale, "diagnose.specialist.note", &[])),
+            },
+            handoff: render(&observation.handoff, locale, r),
+        }
+    }
 }
 
 /// One check. Its own fields (`protocol`, `host`, `port`, `addresses`, ...)
@@ -4152,17 +4240,115 @@ Limitations:
         );
     }
 
-    /// The account of the person running sqlcmd, in each form a message can
+    /// A localized server's other login errors name the login too (a logon
+    /// trigger that failed, 17892), and a login that the driver could not
+    /// authenticate (FA004) quotes the user first, then the method.
+    #[test]
+    fn every_error_that_names_a_login_labels_it_whatever_the_language() {
+        let login = "CONTOSO\\alice";
+        for number in [17892, 18401, 18451, 18461, 18462, 18471] {
+            let mut report = integrated_login_failed_report("CONTOSO\\bob");
+            let message = LocalizedText::literal(format!("Anmeldung für '{login}' abgelehnt."));
+            report.errors[0].number = Some(number);
+            report.errors[0].sql_state = Some("42000".to_string());
+            report.errors[0].message = message.clone();
+            report.errors[0].text = Some(message);
+            report.errors[0].printed = None;
+            report.errors[0].source = "sqlServer";
+            let text = text(&report);
+            assert!(!text.contains(login), "{number}: {text}");
+        }
+
+        let mut report = integrated_login_failed_report("CONTOSO\\bob");
+        let message = LocalizedText::literal(format!(
+            "Failed to authenticate the user '{login}' in Active Directory (Authentication='ActiveDirectoryPassword')."
+        ));
+        report.errors[0].number = None;
+        report.errors[0].sql_state = Some("FA004".to_string());
+        report.errors[0].message = message.clone();
+        report.errors[0].text = Some(message);
+        report.errors[0].printed = None;
+        report.errors[0].source = "sqlServer";
+        let text = text(&report);
+        assert!(!text.contains(login), "{text}");
+        assert!(text.contains("ActiveDirectoryPassword"), "{text}");
+    }
+
+    /// A login that names nobody (the anonymous logon, a null name, a token's
+    /// principal) is often the clue, and says nothing about the user: it stays.
+    #[test]
+    fn a_login_that_names_nobody_is_not_labelled() {
+        for name in [
+            "NT AUTHORITY\\ANONYMOUS LOGON",
+            "nt authority\\system",
+            "(null)",
+            "<token-identified principal>",
+        ] {
+            let mut report = integrated_login_failed_report("CONTOSO\\alice");
+            let message = LocalizedText::literal(format!("Login failed for user '{name}'."));
+            report.errors[0].message = message.clone();
+            report.errors[0].text = Some(message);
+            report.errors[0].printed = None;
+            report.errors[0].source = "sqlServer";
+            let text = text(&report);
+            assert!(
+                text.contains(&format!("Login failed for user '{name}'.")),
+                "{name}: {text}"
+            );
+        }
+    }
+
+    /// An account whose name is an ordinary word (`user`, `admin`) is labelled
+    /// where a message quotes it as a name, not in every sentence that has the
+    /// word.
+    #[test]
+    fn an_account_named_like_a_word_is_labelled_only_as_a_name() {
+        let mut r = Redactor::new(false);
+        r.name(Category::User, "sa");
+        r.account_name("user");
+        assert_eq!(
+            r.text("Login failed for user 'sa'."),
+            "Login failed for user 'user-1'."
+        );
+        assert_eq!(
+            r.text("Login failed for user 'user'."),
+            "Login failed for user 'user-2'."
+        );
+        assert_eq!(
+            r.text("The user user@DOMAIN could not sign in."),
+            "The user user-2@DOMAIN could not sign in."
+        );
+        assert_eq!(
+            r.text("With -A sqlcmd puts user: before the server"),
+            "With -A sqlcmd puts user: before the server"
+        );
+    }
+
+    /// A bare account name counts as mentioned only where it stands as a name.
+    #[test]
+    fn a_bare_name_is_mentioned_only_in_a_name_position() {
+        assert!(redact::mentions_as_name("for 'user'", "user"));
+        assert!(redact::mentions_as_name("DOMAIN\\user", "user"));
+        assert!(!redact::mentions_as_name("the user was here", "user"));
+        assert!(redact::mentions("the user was here", "user"));
+    }
+
+    /// The current accounts name is a label wherever a message quotes it, in
+    /// each form a message can
     /// quote, whether or not the request names it.
     #[test]
     fn the_current_accounts_name_is_a_label_wherever_a_message_quotes_it() {
-        let accounts = crate::diagnostics::identity::account_names();
+        let accounts = crate::diagnostics::identity::account_names(true);
         if accounts.is_empty() {
             return;
         }
         let mut report = failing_report();
         report.request.authentication = crate::diagnostics::Authentication::Integrated;
-        let quoted = accounts.join(" or ");
+        let quoted = accounts
+            .iter()
+            .map(|account| format!("'{account}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
         report.errors = vec![ErrorRecord::new(
             "sspi",
             CheckId::ConnectionAttempt,
@@ -5070,7 +5256,8 @@ Limitations:
     /// stage 3, none.
     #[test]
     fn a_diagnose_error_has_a_stable_category() {
-        let category_of = |error: &ErrorRecord| error_category(error).map(ErrorCategory::name);
+        let category_of =
+            |error: &ErrorRecord| error_category(error, true).map(ErrorCategory::name);
         // Stage 1: identifiers.
         let mut login = ErrorRecord::new("driver", CheckId::ConnectionAttempt, "Login failed.");
         login.number = Some(18456);
@@ -5104,6 +5291,22 @@ Limitations:
         assert_eq!(category_of(&browser), Some("connection"));
         let kerberos = ErrorRecord::new("kerberos", CheckId::ConnectionAttempt, "");
         assert_eq!(category_of(&kerberos), Some("authentication"));
+        // What diagnose reads for itself is evidence, never a refused login;
+        // the security library's failure is the login's only when it failed.
+        for source in ["lsa", "ldap"] {
+            let evidence = ErrorRecord::new(source, CheckId::ConnectionAttempt, "");
+            assert_eq!(category_of(&evidence), None, "{source}");
+        }
+        for source in ["sspi", "gssapi", "kerberos"] {
+            let record = ErrorRecord::new(source, CheckId::ConnectionAttempt, "");
+            assert_eq!(error_category(&record, false), None, "{source}");
+        }
+        // A message that only informs has no class, whatever its source.
+        let mut changed = ErrorRecord::new("driver", CheckId::ConnectionAttempt, "");
+        changed.number = Some(5701);
+        changed.class = Some(10);
+        changed.sql_state = Some("01000".to_string());
+        assert_eq!(category_of(&changed), None);
         let session = ErrorRecord::new("sqlServer", CheckId::SessionValidation, "");
         assert_eq!(category_of(&session), Some("query"));
         // Stage 3: none.

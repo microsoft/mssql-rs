@@ -88,7 +88,17 @@ pub struct Redactor {
     counts: HashMap<Category, usize>,
     /// Every value seen that free text can name, with its label, for
     /// redacting free text.
-    known: Vec<(String, String)>,
+    known: Vec<Known>,
+}
+
+/// A value free text can name, with its label.
+#[derive(Debug)]
+struct Known {
+    value: String,
+    label: String,
+    /// An ordinary word of a message (an account named `user` or `admin`),
+    /// labelled only where it stands as a name: see [`stands_as_name`].
+    in_context: bool,
 }
 
 impl Redactor {
@@ -114,6 +124,18 @@ impl Redactor {
     /// database or user name as its label, or as it is with local detail. An
     /// empty value is returned as is.
     pub fn name(&mut self, category: Category, value: &str) -> String {
+        self.label(category, value, false)
+    }
+
+    /// The label of the user's own account when its name is a bare word, which
+    /// is also an ordinary word of a message (`user`, `admin`): in free text
+    /// it is replaced only inside quotes or next to a `\` or an `@`. A name
+    /// the run already labelled keeps replacing everywhere.
+    pub fn account_name(&mut self, value: &str) -> String {
+        self.label(Category::User, value, true)
+    }
+
+    fn label(&mut self, category: Category, value: &str, in_context: bool) -> String {
         let Some(prefix) = category.label() else {
             return value.to_string();
         };
@@ -135,7 +157,11 @@ impl Redactor {
         let label = format!("{prefix}-{count}");
         self.labels.insert(key, label.clone());
         if named_in_text(category, value) {
-            self.known.push((value.to_string(), label.clone()));
+            self.known.push(Known {
+                value: value.to_string(),
+                label: label.clone(),
+                in_context,
+            });
         }
         label
     }
@@ -149,17 +175,19 @@ impl Redactor {
         if self.reveal {
             return text.to_string();
         }
-        let mut known: Vec<&(String, String)> = self.known.iter().collect();
-        known.sort_by_key(|(value, _)| std::cmp::Reverse(fold(value).chars().count()));
+        let mut known: Vec<&Known> = self.known.iter().collect();
+        known.sort_by_key(|k| std::cmp::Reverse(fold(&k.value).chars().count()));
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
         let mut previous: Option<char> = None;
         while let Some(next) = text[at..].chars().next() {
             let rest = &text[at..];
             if previous.is_none_or(|c| !is_word(c))
-                && let Some((len, label)) = known
-                    .iter()
-                    .find_map(|(value, label)| word_at_start(rest, value).map(|len| (len, label)))
+                && let Some((len, label)) = known.iter().find_map(|k| {
+                    word_at_start(rest, &k.value)
+                        .filter(|len| !k.in_context || stands_as_name(text, at, at + len))
+                        .map(|len| (len, &k.label))
+                })
             {
                 out.push_str(label);
                 previous = rest[..len].chars().next_back();
@@ -177,14 +205,39 @@ impl Redactor {
 /// Whether `text` names `value` as a whole word, ignoring case: whether
 /// [`Redactor::text`] would replace it.
 pub fn mentions(text: &str, value: &str) -> bool {
+    mention(text, value, false)
+}
+
+/// Whether `text` names `value` where it stands as a name: whether
+/// [`Redactor::text`] would replace a value given to
+/// [`Redactor::account_name`].
+pub fn mentions_as_name(text: &str, value: &str) -> bool {
+    mention(text, value, true)
+}
+
+fn mention(text: &str, value: &str, in_context: bool) -> bool {
     let mut previous: Option<char> = None;
     for (at, c) in text.char_indices() {
-        if previous.is_none_or(|p| !is_word(p)) && word_at_start(&text[at..], value).is_some() {
+        if previous.is_none_or(|p| !is_word(p))
+            && word_at_start(&text[at..], value)
+                .is_some_and(|len| !in_context || stands_as_name(text, at, at + len))
+        {
             return true;
         }
         previous = Some(c);
     }
     false
+}
+
+/// Whether the word at `text[start..end]` stands as a name of its own: inside
+/// quotes, or next to a `\` or an `@`, as an account is written
+/// (`'user'`, `DOMAIN\user`, `user@DOMAIN`).
+fn stands_as_name(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let quoted = before.is_some_and(|c| matches!(c, '\'' | '"' | '\u{2018}' | '\u{201C}'))
+        && after.is_some_and(|c| matches!(c, '\'' | '"' | '\u{2019}' | '\u{201D}'));
+    quoted || matches!(before, Some('\\' | '@')) || matches!(after, Some('\\' | '@'))
 }
 
 /// The names a SQL Server login failure quotes: `Login failed for user 'x'.`,

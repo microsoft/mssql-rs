@@ -135,7 +135,10 @@ use serde::Serialize;
 use serde_json::ser::{Formatter, PrettyFormatter};
 
 pub use super::contract::{CONTRACT_VERSION, PLATFORM};
-use super::contract::{ConnectionView, ErrorCategory, NoExtras, SqlcmdView};
+use super::contract::{
+    ConnectionView, DATABASE_ERRORS, ErrorCategory, LOGIN_ERRORS, NoExtras, SqlcmdView,
+    is_informational, trust_server_certificate,
+};
 
 /// Connection details for the document's `connection` object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -317,6 +320,12 @@ pub struct JsonDocument {
     connecting: Option<Instant>,
     /// A connection attempt is under way: its errors are the connection's.
     connecting_now: bool,
+    /// Index in `output` of the first entry of the current connection attempt.
+    attempt_start: usize,
+    /// SQL Server accepted the login in the current attempt and could not open
+    /// the database: its refusal, wherever it comes, is not about the
+    /// credentials.
+    login_accepted: bool,
     server_version: Option<String>,
     connect_ms: Option<u64>,
     output: Vec<Output>,
@@ -356,6 +365,8 @@ impl JsonDocument {
             start,
             connecting: None,
             connecting_now: false,
+            attempt_start: 0,
+            login_accepted: false,
             server_version: None,
             connect_ms: None,
             output: Vec::new(),
@@ -376,6 +387,8 @@ impl JsonDocument {
     fn connecting_at(&mut self, now: Instant) {
         self.connecting = Some(now);
         self.connecting_now = true;
+        self.attempt_start = self.output.len();
+        self.login_accepted = false;
     }
 
     /// Notes that sqlcmd connected, and the version the server reported.
@@ -523,7 +536,36 @@ impl JsonDocument {
         if message.is_error && message.category.is_none() {
             message.category = self.classify(&message);
         }
+        if message.is_error && self.connecting_now {
+            self.settle_accepted_login(&mut message);
+        }
         self.output.push(Output::Message(message));
+    }
+
+    /// SQL Server accepts the login but cannot open the database: the driver
+    /// returns the login's 18456 with the database's 4060 or 4064, in either
+    /// order. The refusal is then not about the credentials, so, as in the
+    /// diagnose report ([`ErrorCategory::when_login_accepted`]), it is a
+    /// connection error, whichever of the two came first in the attempt.
+    fn settle_accepted_login(&mut self, message: &mut Message) {
+        let number = u32::try_from(message.number).ok();
+        let is_refusal = |m: &Message| {
+            u32::try_from(m.number).is_ok_and(|n| LOGIN_ERRORS.contains(&n))
+                && m.category == Some(ErrorCategory::Authentication)
+        };
+        if number.is_some_and(|n| DATABASE_ERRORS.contains(&n)) {
+            self.login_accepted = true;
+            for earlier in self.output.iter_mut().skip(self.attempt_start) {
+                if let Output::Message(earlier) = earlier
+                    && earlier.is_error
+                    && is_refusal(earlier)
+                {
+                    earlier.category = earlier.category.map(ErrorCategory::when_login_accepted);
+                }
+            }
+        } else if self.login_accepted && is_refusal(message) {
+            message.category = message.category.map(ErrorCategory::when_login_accepted);
+        }
     }
 
     /// The class of an error, in the stages [`ErrorCategory`] describes: what
@@ -535,6 +577,12 @@ impl JsonDocument {
     /// `:CONNECT` does not make a later unreadable `:r` file a connection
     /// error).
     fn classify(&self, message: &Message) -> Option<ErrorCategory> {
+        if is_informational(
+            message.sql_state.as_deref(),
+            Some(i64::from(message.severity)),
+        ) {
+            return None;
+        }
         if let Some(category) = ErrorCategory::from_identifiers(
             Some(i64::from(message.number)),
             message.sql_state.as_deref(),
@@ -566,7 +614,7 @@ impl JsonDocument {
     /// Renders the whole document, ending with a newline.
     ///
     /// `end` says whether the run was canceled or rejected; otherwise the exit
-    /// code decides whether the operation succeeded.
+    /// code and the errors recorded decide whether the operation succeeded.
     pub fn render(
         &self,
         version: &str,
@@ -602,7 +650,10 @@ impl JsonDocument {
                 user: connection.user.as_deref(),
                 encrypt: connection.encrypt.filter(|_| session),
                 encrypt_mode: connection.encrypt_mode.as_deref(),
-                trust_server_certificate: connection.trust_server_certificate,
+                trust_server_certificate: trust_server_certificate(
+                    connection.encrypt_mode.as_deref(),
+                    connection.trust_server_certificate,
+                ),
                 server_version: self.server_version.as_deref(),
                 connect_ms: self.connect_ms,
                 target_type: None,
@@ -1404,6 +1455,121 @@ mod tests {
             .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
             .unwrap();
         output_value(&rendered)[0].get("category").cloned()
+    }
+
+    /// SQL Server accepts the login but cannot open the database: the driver
+    /// returns 18456 with 4060 or 4064, in either order. The refusal is not
+    /// about the credentials, as the diagnose report also has it, and a
+    /// refusal of a later attempt still is.
+    #[test]
+    fn a_refusal_with_a_database_error_is_the_connections_in_either_order() {
+        let login = || Message {
+            sql_state: Some("28000".to_string()),
+            number: 18456,
+            ..message(true, "Login failed for user 'sa'.")
+        };
+        let database = |number: i32| Message {
+            sql_state: Some("42000".to_string()),
+            number,
+            ..message(
+                true,
+                "Cannot open database \"nosuchdb\" requested by the login.",
+            )
+        };
+        let categories = |messages: Vec<Message>| {
+            let (mut document, start) = document();
+            for (attempt, batch) in messages.into_iter().enumerate() {
+                if attempt == 0 {
+                    document.connecting_at(start);
+                }
+                document.add_message(batch);
+            }
+            let rendered = document
+                .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+                .unwrap();
+            output_value(&rendered)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["category"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        for number in [4060, 4064] {
+            assert_eq!(
+                categories(vec![login(), database(number)]),
+                ["connection", "connection"],
+                "{number}"
+            );
+            assert_eq!(
+                categories(vec![database(number), login()]),
+                ["connection", "connection"],
+                "{number}"
+            );
+        }
+        // Without a database error the refusal is the credentials'.
+        assert_eq!(categories(vec![login()]), ["authentication"]);
+
+        // A new attempt starts over: the earlier one's database error does
+        // not change a later refusal.
+        let (mut document, start) = document();
+        document.connecting_at(start);
+        document.add_message(database(4060));
+        document.connecting_at(after(start, 1));
+        document.add_message(login());
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 2))
+            .unwrap();
+        assert_eq!(output_value(&rendered)[1]["category"], "authentication");
+    }
+
+    /// A message that only informs (a login's `Changed database context…`) is
+    /// not given a class, even if it is recorded as an error.
+    #[test]
+    fn an_informational_message_has_no_category() {
+        let (mut document, start) = document();
+        document.connecting_at(start);
+        document.add_message(Message {
+            number: 5701,
+            severity: 10,
+            sql_state: Some("01000".to_string()),
+            ..message(true, "Changed database context to 'master'.")
+        });
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        assert!(output_value(&rendered)[0].get("category").is_none());
+    }
+
+    /// Strict encryption validates the certificate whatever `-C` asked, so
+    /// the document never reports it as trusted, as the diagnose report does.
+    #[test]
+    fn strict_encryption_reports_the_certificate_as_validated() {
+        for (mode, trusted, reported) in [
+            ("strict", true, false),
+            ("strict", false, false),
+            ("mandatory", true, true),
+            ("optional", true, true),
+        ] {
+            let (document, start) = document();
+            let rendered = document
+                .render_at(
+                    "v",
+                    &Connection {
+                        encrypt_mode: Some(mode.to_string()),
+                        trust_server_certificate: Some(trusted),
+                        ..connection()
+                    },
+                    0,
+                    RunEnd::Finished,
+                    after(start, 1),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(
+                parsed["connection"]["trustServerCertificate"], reported,
+                "{mode} {trusted}"
+            );
+        }
     }
 
     /// An error of sqlcmd's own after a reconnect that failed, with no batch

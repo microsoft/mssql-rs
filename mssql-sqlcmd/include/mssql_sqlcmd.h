@@ -28,8 +28,9 @@ extern "C" {
 #define MSSQL_SQLCMD_TELEMETRY_TIMEOUT 6
 
 /* How the run ended: the end argument of mssql_sqlcmd_json_render. With the
-   exit code it decides executionStatus and operationOutcome. */
-#define MSSQL_SQLCMD_RUN_FINISHED 0           /* the exit code decides the outcome */
+   exit code and the errors recorded it decides executionStatus and
+   operationOutcome. */
+#define MSSQL_SQLCMD_RUN_FINISHED 0           /* the exit code and the errors recorded decide the outcome */
 #define MSSQL_SQLCMD_RUN_CANCELED 1           /* e.g. Ctrl+C */
 #define MSSQL_SQLCMD_RUN_INVALID_INVOCATION 2 /* the command line was rejected */
 
@@ -129,8 +130,8 @@ typedef struct MssqlSqlcmdColumn {
     int32_t nullable;            /* 0 no, 1 yes, anything else unknown */
 } MssqlSqlcmdColumn;
 
-/* The document's connection object. A NULL or empty text is unknown (null, or
-   left out for encrypt_mode). */
+/* The document's connection object. A NULL or empty server or authentication
+   is unknown (null); an unknown database, user or encrypt_mode is left out. */
 typedef struct MssqlSqlcmdConnection {
     MssqlSqlcmdText server;
     MssqlSqlcmdText database;
@@ -143,7 +144,8 @@ typedef struct MssqlSqlcmdConnection {
 
 /* MssqlSqlcmdMessage.category: the class of an error the caller knows. 0 leaves
    it to the library, which derives it from the number, the SQLSTATE and where
-   the run is. */
+   the run is. Any other value than these is MSSQL_SQLCMD_INVALID_ARGUMENT, and
+   nothing is recorded. */
 #define MSSQL_SQLCMD_CATEGORY_DERIVE 0
 #define MSSQL_SQLCMD_CATEGORY_CONNECTION 1
 #define MSSQL_SQLCMD_CATEGORY_AUTHENTICATION 2

@@ -735,9 +735,8 @@ could change without a migration):
   "command": "diagnose",
   "sqlcmd": { "version": "18.7.0002.1", "platform": "win-x64" },
   "connection": { "server": "tcp:db01,1433", "database": "database-1", "authentication": "SqlPassword",
-                  "user": "user-1", "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
-                  "serverVersion": "17.00.4085", "connectMs": 140, "targetType": "sqlServer",
-                  "serverName": "DB01", "authenticationOutcome": "succeeded" },
+                  "user": "user-1", "encryptMode": "mandatory", "trustServerCertificate": false,
+                  "authenticationOutcome": "failed" },
   "startTime": "2026-12-23T06:41:13.669Z",
   "durationMs": 170,
   "executionStatus": "completed",
@@ -756,7 +755,7 @@ could change without a migration):
     { "type": "check", "check": "connectionInput", "depth": "connectionInput", "status": "passed", ... },
     { "type": "check", "check": "connectionAttempt", "depth": "connectionAttempt", "status": "diagnosed", ... },
     { "type": "error", "source": "driver", "check": "connectionAttempt", "number": 18456, "nativeError": 18456,
-      "sqlState": "28000", "category": "authentication", "text": "Login failed for user 'user-2'.", ... },
+      "sqlState": "28000", "category": "authentication", "text": "Login failed for user 'user-1'.", ... },
     { "type": "finding", "certainty": "confirmed", "check": "connectionAttempt", "text": "..." },
     { "type": "limitation", "text": "..." }
   ]
@@ -832,10 +831,15 @@ could change without a migration):
   or `query` (session validation's query). It is derived as the
   [query output's](json-output.md#json-output) is: from the error's
   identifiers first, then from the check it arose in; an error of sqlcmd's own
-  about the input has none. The whole chain decides over a record seen alone:
+  about the input has none, nor has an informational record (SQLSTATE `01xxx`,
+  or class 10 or lower, such as a login's `Changed database context`), nor what
+  diagnose reads for itself (`lsa` and `ldap` records). A security library's
+  failure (`sspi`, `gssapi`, `kerberos`) is an `authentication` error only when
+  the login failed. The whole chain decides over a record seen alone:
   when SQL Server accepted the login but could not open the database (4060,
   4064), the 18456 that comes with it is a `connection` error, not an
-  `authentication` one, and keeps its number and SQLSTATE.
+  `authentication` one, and keeps its number and SQLSTATE; the query output
+  decides the same, whichever of the two errors comes first.
 
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,

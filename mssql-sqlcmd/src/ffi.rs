@@ -57,7 +57,7 @@ pub const MSSQL_SQLCMD_UNSUPPORTED: i32 = 5;
 pub const MSSQL_SQLCMD_TELEMETRY_TIMEOUT: i32 = 6;
 
 /// [`mssql_sqlcmd_json_render`]'s `end`: sqlcmd ran to its end, and the exit
-/// code says whether the work succeeded.
+/// code and the errors recorded say whether the work succeeded.
 pub const MSSQL_SQLCMD_RUN_FINISHED: i32 = 0;
 /// The run was canceled, e.g. with Ctrl+C.
 pub const MSSQL_SQLCMD_RUN_CANCELED: i32 = 1;
@@ -292,8 +292,9 @@ pub struct MssqlSqlcmdColumn {
     /// 0 not nullable, 1 nullable, anything else unknown.
     pub nullable: i32,
 }
-/// The `connection` object of the document. A null or empty text is unknown
-/// (JSON `null`, or left out for `encrypt_mode`).
+/// The `connection` object of the document. A null or empty `server` or
+/// `authentication` is unknown (JSON `null`); an unknown `database`, `user` or
+/// `encrypt_mode` is left out.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MssqlSqlcmdConnection {
@@ -339,7 +340,8 @@ pub struct MssqlSqlcmdMessage {
     pub text: MssqlSqlcmdText,
     /// A `MSSQL_SQLCMD_CATEGORY_*` value for an error whose class the caller
     /// knows; 0 leaves it to the library, which derives it from the number,
-    /// the SQLSTATE and where the run is.
+    /// the SQLSTATE and where the run is. Any other value is
+    /// [`MSSQL_SQLCMD_INVALID_ARGUMENT`], and nothing is recorded.
     pub category: i32,
 }
 
@@ -725,7 +727,7 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_message(
                 line: (message.line > 0).then_some(message.line),
                 source: read_optional_text(message.source),
                 sql_state: read_optional_text(message.sql_state),
-                category: ErrorCategory::from_code(message.category),
+                category: category_from(message.category).ok_or(MSSQL_SQLCMD_INVALID_ARGUMENT)?,
                 text: read_text(message.text).ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?,
             });
             Ok(())
@@ -776,6 +778,24 @@ fn flag_from(value: i32) -> Option<bool> {
     }
 }
 
+/// The category for a `MSSQL_SQLCMD_CATEGORY_*` value: `Some(None)` for
+/// `MSSQL_SQLCMD_CATEGORY_DERIVE`, which leaves the library to derive it, and
+/// `None` for a value that is none of them.
+fn category_from(value: i32) -> Option<Option<ErrorCategory>> {
+    match value {
+        MSSQL_SQLCMD_CATEGORY_DERIVE => Some(None),
+        MSSQL_SQLCMD_CATEGORY_CONNECTION => Some(Some(ErrorCategory::Connection)),
+        MSSQL_SQLCMD_CATEGORY_AUTHENTICATION => Some(Some(ErrorCategory::Authentication)),
+        MSSQL_SQLCMD_CATEGORY_QUERY => Some(Some(ErrorCategory::Query)),
+        MSSQL_SQLCMD_CATEGORY_CANCELLATION => Some(Some(ErrorCategory::Cancellation)),
+        MSSQL_SQLCMD_CATEGORY_TIMEOUT => Some(Some(ErrorCategory::Timeout)),
+        MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION => {
+            Some(Some(ErrorCategory::UnsupportedOperation))
+        }
+        _ => None,
+    }
+}
+
 /// The run end for a `MSSQL_SQLCMD_RUN_*` value; `None` for an unknown value.
 fn run_end_from(value: i32) -> Option<RunEnd> {
     match value {
@@ -797,7 +817,8 @@ fn run_end_from(value: i32) -> Option<RunEnd> {
 /// leaving them stale, a null handle or the other output being null included.
 ///
 /// `end` is a `MSSQL_SQLCMD_RUN_*` value: whether the run was canceled or its
-/// command line rejected; otherwise the exit code decides the outcome.
+/// command line rejected; otherwise the exit code and the errors recorded
+/// decide the outcome.
 ///
 /// # Safety
 /// `document` as for [`mssql_sqlcmd_json_free`]; `version` must have non-null
@@ -2531,6 +2552,37 @@ mod tests {
         );
         assert_eq!(parsed["operationOutcome"], "failed");
         assert_eq!(parsed["output"][1]["sqlState"], "HYT00");
+    }
+
+    /// A category that is none of `MSSQL_SQLCMD_CATEGORY_*` is the caller's
+    /// mistake, reported and not recorded, as an unknown run end is.
+    #[test]
+    fn an_unknown_category_is_an_invalid_argument() {
+        let document = mssql_sqlcmd_json_new();
+        let body = utf16("boom");
+        for category in [-1, 7] {
+            // SAFETY: test pointers are valid for each call.
+            let status = unsafe {
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        category,
+                        ..message(1, &body)
+                    },
+                )
+            };
+            assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT, "{category}");
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert!(
+            parsed["output"].as_array().unwrap().is_empty(),
+            "{rendered}"
+        );
+        assert_eq!(category_from(0), Some(None));
+        assert_eq!(category_from(3), Some(Some(ErrorCategory::Query)));
     }
 
     #[test]
