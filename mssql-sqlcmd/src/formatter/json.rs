@@ -132,7 +132,7 @@
 use std::io;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::ser::{Formatter, PrettyFormatter};
 
 pub use super::contract::{CONTRACT_VERSION, PLATFORM};
@@ -309,12 +309,64 @@ enum Output {
     },
     ResultSet {
         columns: Vec<Column>,
-        rows: Vec<Vec<Option<String>>>,
+        rows: Rows,
         rows_affected: Option<i64>,
     },
     RowsAffected(i64),
     Message(Message),
     ServerList(Vec<String>),
+}
+
+/// A result set's rows, kept only as the JSON text they are written as, one row
+/// per line: a line break inside a value is escaped, so none can be mistaken
+/// for the end of a row. The text is held in segments that are never
+/// reallocated, so adding a row doesn't copy the ones before it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Rows {
+    segments: Vec<String>,
+}
+
+/// The most text a segment of [`Rows`] holds, unless a single row is longer.
+const SEGMENT_BYTES: usize = 1 << 20;
+
+impl Rows {
+    /// Adds a row's line, `\n` included, to the last segment or, when it
+    /// doesn't fit there, to a new one. The first segment is as long as the
+    /// first row and each one after it twice the last, up to the limit, so
+    /// that thousands of small result sets stay small.
+    fn push(&mut self, line: &str) {
+        let doubled = match self.segments.last_mut() {
+            Some(last) if line.len() <= last.capacity() - last.len() => {
+                last.push_str(line);
+                return;
+            }
+            Some(last) => last.capacity() * 2,
+            None => 0,
+        };
+        let mut segment = String::with_capacity(doubled.min(SEGMENT_BYTES).max(line.len()));
+        segment.push_str(line);
+        self.segments.push(segment);
+    }
+}
+
+impl Serialize for Rows {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let lines = self
+            .segments
+            .iter()
+            .flat_map(|segment| segment.split_terminator('\n'));
+        serializer.collect_seq(lines.map(JsonText))
+    }
+}
+
+/// Text that is JSON already. It is serialized as bytes, which [`Layout`]
+/// writes as they are.
+struct JsonText<'a>(&'a str);
+
+impl Serialize for JsonText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0.as_bytes())
+    }
 }
 
 /// The values native sqlcmd prints for `-p`, using its existing timing rules.
@@ -359,6 +411,8 @@ pub struct JsonDocument {
     /// Most recently started batch, retained after it ends for `-p`.
     last_batch: Option<usize>,
     batches: u32,
+    /// The line of the row being added, kept to reuse its allocation.
+    line: Vec<u8>,
 }
 
 impl Default for JsonDocument {
@@ -395,6 +449,7 @@ impl JsonDocument {
             current_batch: None,
             last_batch: None,
             batches: 0,
+            line: Vec::new(),
         }
     }
 
@@ -504,7 +559,7 @@ impl JsonDocument {
         self.current_result_set = Some(self.output.len());
         self.output.push(Output::ResultSet {
             columns,
-            rows: Vec::new(),
+            rows: Rows::default(),
             rows_affected: None,
         });
         Ok(())
@@ -524,7 +579,11 @@ impl JsonDocument {
                 actual: values.len(),
             });
         }
-        rows.push(values);
+        // A row on its own is the outermost value, so its line starts at depth 1.
+        write_json(&values, 1, &mut self.line).expect("a row always serializes");
+        rows.push(str::from_utf8(&self.line).expect("serde_json writes only UTF-8"));
+        self.line.clear();
+        self.line.shrink_to(SEGMENT_BYTES);
         Ok(())
     }
 
@@ -710,12 +769,21 @@ pub(crate) fn to_json_string<T: Serialize + ?Sized>(
     one_line_depth: usize,
 ) -> Result<String, serde_json::Error> {
     let mut out = Vec::new();
+    write_json(value, one_line_depth, &mut out).map_err(serde::ser::Error::custom)?;
+    // serde_json writes only UTF-8.
+    String::from_utf8(out).map_err(serde::ser::Error::custom)
+}
+
+/// [`to_json_string`] into `out`.
+fn write_json<T: Serialize + ?Sized>(
+    value: &T,
+    one_line_depth: usize,
+    mut out: impl io::Write,
+) -> io::Result<()> {
     let mut serializer =
         serde_json::Serializer::with_formatter(&mut out, Layout::new(one_line_depth));
     value.serialize(&mut serializer)?;
-    out.push(b'\n');
-    // serde_json writes only UTF-8.
-    String::from_utf8(out).map_err(serde::ser::Error::custom)
+    out.write_all(b"\n")
 }
 
 /// serde_json's indented layout, except that anything nested `one_line_depth`
@@ -832,6 +900,15 @@ impl Formatter for Layout {
             self.pretty.end_object_value(writer)
         }
     }
+
+    /// The only bytes serialized with this layout are [`JsonText`].
+    fn write_byte_array<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: &[u8],
+    ) -> io::Result<()> {
+        writer.write_all(value)
+    }
 }
 
 // The document as serde writes it. The views borrow from `JsonDocument`, so
@@ -871,7 +948,7 @@ enum OutputView<'a> {
     },
     ResultSet {
         columns: Vec<ColumnView<'a>>,
-        rows: &'a [Vec<Option<String>>],
+        rows: &'a Rows,
         #[serde(skip_serializing_if = "Option::is_none")]
         rows_affected: Option<i64>,
     },
@@ -1100,6 +1177,14 @@ mod tests {
 
     fn after(start: Instant, millis: u64) -> Instant {
         start + Duration::from_millis(millis)
+    }
+
+    /// The segments holding a result set's rows.
+    fn segments(output: &Output) -> &[String] {
+        let Output::ResultSet { rows, .. } = output else {
+            panic!("not a result set: {output:?}");
+        };
+        &rows.segments
     }
 
     /// The `output` array of a rendered document, from its opening bracket.
@@ -2416,6 +2501,99 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(output[1]["text"], "warning", "{rendered}");
+    }
+
+    /// Enough rows for several full segments, one row longer than a segment and
+    /// a message among them, and another result set after them.
+    #[test]
+    fn rows_keep_their_order_across_segments() {
+        let (mut document, start) = document();
+        document
+            .begin_result_set(vec![column("n"), column("text")])
+            .unwrap();
+        let mut lines = Vec::new();
+        for n in 0..4_000 {
+            let text = if n == 1_500 {
+                "y".repeat(SEGMENT_BYTES)
+            } else {
+                "x".repeat(1_000)
+            };
+            lines.push(format!("        [\"{n}\", \"{text}\"]"));
+            document
+                .add_row(vec![Some(n.to_string()), Some(text)])
+                .unwrap();
+            if n == 2_000 {
+                document.add_message(message(false, "warning"));
+            }
+        }
+        document.end_result_set(Some(4_000)).unwrap();
+        document.begin_result_set(vec![column("v")]).unwrap();
+        document.add_row(vec![Some("last".to_string())]).unwrap();
+
+        let segments = segments(&document.output[0]).iter();
+        let sizes: Vec<_> = segments.map(String::capacity).collect();
+        let full = sizes.iter().filter(|size| **size == SEGMENT_BYTES).count();
+        let longer = sizes.iter().filter(|size| **size > SEGMENT_BYTES).count();
+        assert!(full >= 3 && longer == 1, "{sizes:?}");
+        assert!(document.line.capacity() <= SEGMENT_BYTES);
+
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        let expected = format!(
+            r#"[
+    {{
+      "type": "resultSet",
+      "columns": [
+        {{ "ordinal": 0, "name": "n", "driverType": "int" }},
+        {{ "ordinal": 1, "name": "text", "driverType": "int" }}
+      ],
+      "rows": [
+{}
+      ],
+      "rowsAffected": 4000
+    }},
+    {{
+      "type": "message",
+      "text": "warning"
+    }},
+    {{
+      "type": "resultSet",
+      "columns": [
+        {{ "ordinal": 0, "name": "v", "driverType": "int" }}
+      ],
+      "rows": [
+        ["last"]
+      ]
+    }}
+  ]
+}}
+"#,
+            lines.join(",\n")
+        );
+        // Not assert_eq, which would print megabytes.
+        assert!(
+            output(&rendered) == expected,
+            "{} bytes, expected {}",
+            output(&rendered).len(),
+            expected.len()
+        );
+    }
+
+    /// A script can have thousands of small result sets, so none may reserve
+    /// much more than its text takes.
+    #[test]
+    fn small_result_sets_reserve_little_memory() {
+        let (mut document, _) = document();
+        document.begin_result_set(vec![column("v")]).unwrap();
+        for count in 1..=100 {
+            document.add_row(vec![Some("1".to_string())]).unwrap();
+            let segments = segments(&document.output[0]);
+            let used: usize = segments.iter().map(String::len).sum();
+            let reserved: usize = segments.iter().map(String::capacity).sum();
+            assert_eq!(used, count * "[\"1\"]\n".len());
+            assert!(reserved < 2 * used, "{count} rows: {reserved} for {used}");
+        }
     }
 
     /// `FOR JSON` output is ordinary rows: one string per row the server sent,
