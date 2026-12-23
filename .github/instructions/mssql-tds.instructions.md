@@ -288,9 +288,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the prior reply as the new response. When a post-drain reclassification marks a cleanly
   peer-closed session non-reusable on error, preserve its no-skip close classification separately
   from a failure or response-skipping close (`skips_response() == false` only when zero response
-  data was skipped, while `Attention` / `Discard` / illegal-tail / trailing-byte closes still
-  report skipped). For every refused settlement answer, also assert whether the shared connection
-  was retired: whenever the request may still run, or
+  data was skipped, while `Attention` / `Discard` / illegal-tail / trailing-byte closes and
+  explicit caller `mark_known_dead` overrides still report skipped — falsifying any sibling
+  state-clearing line added alongside the primary guard too). For every refused settlement answer,
+  also assert whether the shared connection was retired: whenever the request may still run, or
   when an unparsed withdrawal rejects an answer that may carry unreconciled connection-wide state
   tokens (such as `ENVCHANGE` rollback, `SESSIONSTATE`, `ERROR`, or an oversized answer crossing
   its bound before or on the EOM packet — even if peer `FIN` accompanied the reply, or ended/dropped

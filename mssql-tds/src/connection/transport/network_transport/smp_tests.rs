@@ -4964,6 +4964,12 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
             !mux.is_dead(),
             "clean peer FIN after Tail must not retire the physical connection"
         );
+        // An explicit caller-level `mark_known_dead` overrides the clean-`Ended`
+        // disposition to `Close` (`skips_response() == true`) without retiring.
+        TdsTransport::mark_known_dead(&mut transport);
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(transport.smp_settlement().skips_response());
+        assert!(!mux.is_dead());
     }
 
     // 2. `Withdrawal` + peer `FIN` bundled right behind `DONE_ERROR`.
