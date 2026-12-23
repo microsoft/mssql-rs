@@ -97,14 +97,16 @@ async fn destruction_began(started: tokio::sync::oneshot::Receiver<()>) {
         .expect("gated client was dropped without signalling destruction");
 }
 
+/// Polls against wall-clock time: a yielding task keeps a paused runtime busy,
+/// so a Tokio-clock timeout would never auto-advance and could hang instead.
 async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
-    let wait = async {
-        while !ready() {
-            tokio::task::yield_now().await;
-        }
-    };
-    if tokio::time::timeout(RENDEZVOUS, wait).await.is_err() {
-        panic!("timed out waiting for {what}");
+    let deadline = std::time::Instant::now() + RENDEZVOUS;
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::task::yield_now().await;
     }
 }
 
