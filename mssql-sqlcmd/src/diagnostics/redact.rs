@@ -198,26 +198,36 @@ pub fn logins_in(text: &str) -> Vec<String> {
     names
 }
 
-/// Every name in single quotes in `text`.
+/// Every name in single quotes in `text`. An opening quote has no letter or
+/// digit before it: the apostrophe of `l'utilisateur` opens nothing.
 pub fn single_quoted(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut from = 0;
     while let Some(open) = text[from..].find('\'') {
-        let rest = &text[from + open..];
-        match quoted_at_start(rest) {
+        let at = from + open;
+        let rest = &text[at..];
+        let in_word = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        match quoted_at_start(rest).filter(|_| !in_word) {
             Some((name, end)) => {
                 names.push(name);
-                from += open + end;
+                from = at + end;
             }
-            None => from += open + 1,
+            None => from = at + 1,
         }
     }
     names
 }
 
-/// The name quoted at the start of `text` and where the quote closes: the
-/// first closing quote that is not followed by a letter or digit, since a
-/// name can hold a quote of its own (`O'Brien`).
+/// The name quoted at the start of `text` and where the quote closes. A name
+/// can hold quotes of its own (`O'Brien`, `O'-Brien`), so a closing quote is
+/// read from what follows it, in the way a message ends a quoted name: the end
+/// of the text; sentence punctuation that ends there or is followed by a space
+/// (`'.`, `',`, `')`); or a space and then a word that does not start with a
+/// capital (`'sa' due to ...`), where a capital would be the rest of a name
+/// (`O' Brien`).
 fn quoted_at_start(text: &str) -> Option<(String, usize)> {
     let mut chars = text.char_indices();
     let (_, open) = chars.next()?;
@@ -230,17 +240,29 @@ fn quoted_at_start(text: &str) -> Option<(String, usize)> {
     };
     let start = open.len_utf8();
     for (at, c) in chars {
-        if c == close
-            && text[at + c.len_utf8()..]
-                .chars()
-                .next()
-                .is_none_or(|n| !n.is_alphanumeric())
-        {
+        if c == close && ends_a_quoted_name(&text[at + c.len_utf8()..]) {
             let name = &text[start..at];
             return (!name.trim().is_empty()).then(|| (name.to_string(), at + c.len_utf8()));
         }
     }
     None
+}
+
+/// Whether `after`, what follows a quote, shows that the quote closed a name.
+fn ends_a_quoted_name(after: &str) -> bool {
+    let mut chars = after.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_whitespace() => !after
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase),
+        Some('.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') => {
+            chars.next().is_none_or(|n| !n.is_alphanumeric())
+        }
+        Some(_) => false,
+    }
 }
 
 fn find_ignoring_case(text: &str, marker: &str, from: usize) -> Option<usize> {
@@ -464,6 +486,65 @@ mod tests {
             ["CONTOSO\\alice"]
         );
         assert!(single_quoted("no quotes here").is_empty());
+    }
+
+    /// An apostrophe inside a word opens no quote, whatever the language.
+    #[test]
+    fn an_apostrophe_in_a_word_is_not_an_opening_quote() {
+        assert_eq!(
+            single_quoted("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'."),
+            ["CONTOSO\\alice"]
+        );
+        assert_eq!(
+            single_quoted("Impossible d'ouvrir la base de données 'ventes' demandée."),
+            ["ventes"]
+        );
+        let mut r = Redactor::new(false);
+        for name in
+            single_quoted("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'.")
+        {
+            r.name(Category::User, &name);
+        }
+        assert_eq!(
+            r.text("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'."),
+            "Échec de l'ouverture de session de l'utilisateur 'user-1'."
+        );
+    }
+
+    /// The closing quote is the one a message ends the name with, so a quote
+    /// in a name followed by punctuation does not end it, and the name is
+    /// read whole from either path.
+    #[test]
+    fn a_quote_inside_a_name_does_not_end_it() {
+        for (message, name) in [
+            (
+                "Login failed for user 'CONTOSO\\O'-Brien'.",
+                "CONTOSO\\O'-Brien",
+            ),
+            ("Login failed for user 'O'_x'. Reason: unknown.", "O'_x"),
+            ("Login failed for user 'O'.x'. Reason: unknown.", "O'.x"),
+            (
+                "Login failed for user 'O' Brien'. Reason: unknown.",
+                "O' Brien",
+            ),
+            ("Login failed for user 'O'Brien'.", "O'Brien"),
+            ("Login failed for user 'al-ice' (Reason: x).", "al-ice"),
+            (
+                "Logon failed for login 'sa' due to trigger execution.",
+                "sa",
+            ),
+        ] {
+            assert_eq!(logins_in(message), [name], "{message}");
+            assert_eq!(single_quoted(message), [name], "{message}");
+        }
+        let mut r = Redactor::new(false);
+        for name in single_quoted("Login failed for user 'CONTOSO\\O'-Brien'.") {
+            r.name(Category::User, &name);
+        }
+        assert_eq!(
+            r.text("Login failed for user 'CONTOSO\\O'-Brien'."),
+            "Login failed for user 'user-1'."
+        );
     }
 
     #[test]
