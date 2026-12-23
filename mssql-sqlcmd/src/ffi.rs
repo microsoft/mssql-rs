@@ -963,12 +963,24 @@ impl Pieces {
 
 impl io::Write for Pieces {
     fn write(&mut self, text: &[u8]) -> io::Result<usize> {
-        for character in str::from_utf8(text).map_err(io::Error::other)?.chars() {
-            if self.piece.len() + character.len_utf16() > PIECE_UNITS {
+        let mut rest = str::from_utf8(text).map_err(io::Error::other)?;
+        while let Some(next) = rest.chars().next() {
+            let room = PIECE_UNITS - self.piece.len();
+            if next.len_utf16() > room {
                 self.flush()?;
+                continue;
             }
-            self.piece
-                .extend_from_slice(character.encode_utf16(&mut [0; 2]));
+            // UTF-16 takes at most one unit per byte of UTF-8, so as many bytes
+            // as there are free units always fit. At the end of a piece that
+            // can be less than `next`, whose units still fit.
+            let end = rest.floor_char_boundary(room).max(next.len_utf8());
+            let (fits, after) = rest.split_at(end);
+            if fits.is_ascii() {
+                self.piece.extend(fits.bytes().map(u16::from));
+            } else {
+                self.piece.extend(fits.encode_utf16());
+            }
+            rest = after;
         }
         Ok(text.len())
     }
@@ -2725,11 +2737,13 @@ mod tests {
         }
     }
 
-    /// A surrogate pair that does not fit in a piece starts the next one, and an
-    /// exactly full piece is not followed by an empty one.
+    /// A surrogate pair that does not fit in a piece starts the next one. Any
+    /// other piece but the last is full, also when its text takes more bytes in
+    /// UTF-8 than it has units, and no empty piece follows a full one.
     #[test]
-    fn pieces_never_split_a_surrogate_pair() {
+    fn pieces_are_full_but_never_split_a_surrogate_pair() {
         let a = |count| "a".repeat(count);
+        let euros = |count| "€".repeat(count);
         for (written, expected) in [
             (
                 a(PIECE_UNITS - 1) + "😀b",
@@ -2737,7 +2751,11 @@ mod tests {
             ),
             (a(PIECE_UNITS - 2) + "😀", vec![a(PIECE_UNITS - 2) + "😀"]),
             (a(PIECE_UNITS), vec![a(PIECE_UNITS)]),
-            (a(PIECE_UNITS + 1), vec![a(PIECE_UNITS), a(1)]),
+            (
+                a(2 * PIECE_UNITS + 1),
+                vec![a(PIECE_UNITS), a(PIECE_UNITS), a(1)],
+            ),
+            (euros(PIECE_UNITS + 1), vec![euros(PIECE_UNITS), euros(1)]),
         ] {
             let mut collected = Collected::default();
             let mut pieces = Pieces::new(collect, std::ptr::from_mut(&mut collected).cast());
