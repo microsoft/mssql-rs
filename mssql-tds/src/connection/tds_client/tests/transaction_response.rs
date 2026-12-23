@@ -155,9 +155,14 @@ async fn transaction_client_over_live_peer(
 
 #[tokio::test]
 async fn transaction_response_dropped_after_done_more_retires_connection() {
-    // A transaction call settles in `begin_command`; cursor RPCs skip it and
-    // reach the boundary through `check_and_reconnect`.
-    for via_cursor_boundary in [false, true] {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Commit,
+        Save,
+        DtcAddress,
+        CursorBoundary,
+    }
+    for next_request in [Next::Commit, Next::Save, Next::DtcAddress, Next::CursorBoundary] {
         let (mut client, _peer) =
             transaction_client_over_live_peer(&done_bytes(DoneStatus::MORE.bits())).await;
 
@@ -169,14 +174,19 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
         assert!(pending.is_err(), "the read after DONE_MORE must still be pending");
 
         assert!(client.is_connection_dead());
-        let next = if via_cursor_boundary {
-            client.check_and_reconnect(None, None).await.map(|_| ())
-        } else {
-            client.commit_transaction(None, None).await
-        };
-        assert!(matches!(next, Err(Error::ConnectionClosed(_))), "{next:?}");
-        assert!(client.transport.connection_known_dead());
-        assert!(!client.is_session_recovery_enabled());
+        let next = tokio::time::timeout(Duration::from_secs(5), async {
+            match next_request {
+                Next::Commit => client.commit_transaction(None, None).await,
+                Next::Save => client.save_transaction("again".into()).await,
+                Next::DtcAddress => client.get_dtc_address().await,
+                Next::CursorBoundary => client.check_and_reconnect(None, None).await.map(|_| ()),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{next_request:?} read the abandoned response"));
+        assert!(next.is_err(), "{next_request:?}: {next:?}");
+        assert!(client.transport.connection_known_dead(), "{next_request:?}");
+        assert!(!client.is_session_recovery_enabled(), "{next_request:?}");
     }
 }
 

@@ -342,7 +342,10 @@ impl TdsClient {
             return;
         }
         warn!("A transaction-manager response was abandoned mid-read; retiring the connection");
-        self.transport.mark_known_dead();
+        // Drop the stream, not just mark it dead: `save_transaction` and
+        // `get_dtc_address` send without consulting the dead flag, and the
+        // abandoned response's tokens are still in the socket.
+        self.transport.abort_transport();
         self.recovery_context.session_recovery_negotiated = false;
     }
 
