@@ -1596,4 +1596,65 @@ mod mock_server_tests {
 
         Ok(())
     }
+
+    /// A drain under a replacing handle stops on that handle: its cancellation
+    /// ends the unread batch with ATTENTION long before the batch's own timeout,
+    /// and the acknowledged stream serves the next request.
+    #[tokio::test]
+    async fn close_query_with_cancel_settles_on_the_replacing_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::core::CancelHandle;
+        use std::time::{Duration, Instant};
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        server
+            .query_registry()
+            .lock()
+            .await
+            .stall_before_final_done("SELECT 1", Duration::from_secs(60));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut context = ClientContext::default();
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &datasource, None)
+            .await?;
+        let sent_with = CancelHandle::new();
+        let first = client
+            .execute(
+                "SELECT 1".to_string(),
+                ExecuteOptions::new().timeout_secs(30).cancel(&sent_with),
+            )
+            .await?;
+        assert_eq!(first, StatementResult::Rows);
+
+        let replacing = CancelHandle::new();
+        replacing.cancel();
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.close_query_with_cancel(&replacing),
+        )
+        .await
+        .expect("the drain waited out the batch's own timeout")
+        .expect_err("a cancelled drain reports the cancellation");
+        assert!(
+            matches!(error, mssql_tds::error::Error::OperationCancelledError(_)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!client.is_connection_dead());
+        assert!(!client.has_open_batch());
+        client.execute("SELECT 2".to_string(), ()).await?;
+        client.close_query().await?;
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
 }

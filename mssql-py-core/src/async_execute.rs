@@ -491,8 +491,9 @@ async fn execute_steps(
     } = request;
 
     if drain_previous {
+        // The replaced statement's own handle never sees this operation's deadline.
         client
-            .close_query()
+            .close_query_with_cancel(&claim.cancel_handle)
             .await
             .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
     }
@@ -2017,6 +2018,122 @@ def rows(snapshot):
                 "{close:?}: the transport outlived the timeout"
             );
             assert!(started.elapsed() < Duration::from_secs(2), "{close:?}");
+        }
+    }
+
+    /// Replacing an unread result drains it under the new operation's
+    /// deadline: ATTENTION settles the old batch at that deadline instead of
+    /// the drain waiting out the old statement's own, much longer, timeout.
+    #[tokio::test]
+    async fn deadline_settles_a_replaced_result_before_its_own_timeout() {
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            server
+                .query_registry()
+                .lock()
+                .await
+                .stall_before_final_done("SELECT 1", Duration::from_secs(60));
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let state = AsyncConnectionState::new();
+            let replaced = state.claim_execute(1).unwrap();
+            let first = client
+                .execute(
+                    "SELECT 1".to_string(),
+                    ExecuteOptions::new()
+                        .timeout_secs(30)
+                        .cancel(&replaced.cancel_handle),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first, StatementResult::Rows);
+            assert!(state.finish_execute(replaced.operation_id, true));
+            let claim = state.claim_execute(1).unwrap();
+            assert!(claim.drain_previous);
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+
+            let started = std::time::Instant::now();
+            let work = async {
+                if many {
+                    execute_many_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteManyRequest {
+                            operation: "SELECT 2".into(),
+                            parameter_sets: vec![(Vec::new(), Vec::new())],
+                            use_prepare: false,
+                            timeout: 1,
+                            autocommit: true,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|failure| failure.failure)
+                } else {
+                    execute_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteRequest {
+                            operation: std::borrow::Cow::Borrowed("SELECT 2"),
+                            rpc_parameters: Vec::new(),
+                            parameter_signature: Vec::new(),
+                            use_prepare: false,
+                            reset_cursor: true,
+                            timeout: 1,
+                            autocommit: true,
+                            drain_previous: claim.drain_previous,
+                            streaming: None,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            let failure = tokio::time::timeout(Duration::from_secs(10), work)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the drain outlived the deadline"))
+                .expect_err("an unsettled previous result must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "many={many}: {}",
+                failure.error
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "many={many}");
+            // DONE_ATTN ended the replaced batch and left the stream synchronized.
+            assert!(!client.is_connection_dead(), "many={many}");
+            assert!(!client.has_open_batch(), "many={many}");
+            assert!(!failure.breaks_session(false), "many={many}");
+            client.execute("SELECT 3".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
         }
     }
 
