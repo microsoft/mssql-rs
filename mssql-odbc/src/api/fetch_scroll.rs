@@ -7158,8 +7158,10 @@ mod tests {
 
     #[test]
     fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
-        for (row_count, poison_ipd) in [(0, false), (1, false), (1, true), (2, false)] {
-            assert_unbound_fetch_output_failure(row_count, poison_ipd);
+        for row_count in 0..=2 {
+            for poison_ipd in [false, true] {
+                assert_unbound_fetch_output_failure(row_count, poison_ipd);
+            }
         }
     }
 
@@ -7243,6 +7245,8 @@ mod tests {
             assert_eq!((value, indicator), (-1, -1));
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.rows_returned, 2);
+            assert!(state.result_set_exhausted);
+            assert!(state.pending_output_params.is_some());
             assert!(state.diag_records.is_empty());
         }
         let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(stmt.ipd) };
@@ -7265,7 +7269,8 @@ mod tests {
                 SQL_SUCCESS_WITH_INFO
             } else {
                 SQL_ERROR
-            }
+            },
+            "row_count={row_count}, poison_ipd={poison_ipd}"
         );
         assert_eq!((value, indicator), (-1, if poison_ipd { -1 } else { 0 }));
         let state = stmt.inner.lock().unwrap();
