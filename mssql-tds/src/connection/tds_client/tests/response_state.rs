@@ -1061,6 +1061,21 @@ async fn reconnect_aborts_old_transport_without_waiting_for_graceful_shutdown() 
     assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+#[test]
+fn abort_connection_releases_an_open_batch_without_graceful_shutdown() {
+    let mut transport = TestTransport::new();
+    transport.close_should_hang = true;
+    let closes = transport.close_calls.clone();
+    let mut client = create_test_client_with_transport(transport);
+    client.recovery_context.session_recovery_negotiated = true;
+    client.execution_context.set_has_open_batch(true);
+    client.abort_connection();
+    assert!(client.is_connection_dead());
+    assert!(!client.has_open_batch());
+    assert!(!client.is_session_recovery_enabled());
+    assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn cancelled_reconnect_preserves_cancellation_instead_of_retrying() {
     let mut client = create_test_client();

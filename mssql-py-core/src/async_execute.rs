@@ -430,8 +430,9 @@ async fn with_client_deadline<T>(
 
 /// Work that completes in the poll crossing its deadline may have read only
 /// the start of a response, so no further I/O stops the batch still running
-/// on the server. ATTENTION ends it; if that cannot settle, closing the
-/// transport does. Either way the connection is discarded.
+/// on the server. ATTENTION ends it; if that cannot settle, dropping the
+/// transport does, without a graceful shutdown that could outlast the
+/// timeout. Either way the connection is discarded.
 async fn settle_expired_batch(
     client: &mut TdsClient,
     cancel: &mssql_tds::core::CancelHandle,
@@ -448,9 +449,7 @@ async fn settle_expired_batch(
             Err(error) => tracing::warn!(%error, "Cancelling a timed-out batch failed"),
         }
     }
-    if let Err(error) = client.close_connection().await {
-        tracing::warn!(%error, "Closing a timed-out batch's transport failed");
-    }
+    client.abort_connection();
 }
 
 async fn execute_on_client(
@@ -1960,6 +1959,64 @@ def rows(snapshot):
             drop(client);
             shutdown.send(()).unwrap();
             server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// When ATTENTION cannot settle an expired batch, its transport is dropped
+    /// without a graceful shutdown: a close that stays pending or fails must
+    /// neither delay the timeout nor keep the stream.
+    #[tokio::test]
+    async fn unsettled_expired_batch_releases_its_transport_without_graceful_close() {
+        use mssql_tds::connection::tds_client::{StatementResult, TdsClient};
+        use mssql_tds::core::CancelHandle;
+        use mssql_tds::test_client_support::{
+            ScriptedClose, col_metadata, done_select_no_more, int_columns,
+            tds_client_pausing_before_with_close,
+        };
+        use std::time::Duration;
+
+        for close in [ScriptedClose::Pending, ScriptedClose::Fails] {
+            // The final DONE never arrives, so settlement cannot complete.
+            let (mut client, released) = tds_client_pausing_before_with_close(
+                vec![col_metadata(int_columns(1)), done_select_no_more()],
+                vec![vec![vec![1]]],
+                1,
+                close,
+            );
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(1);
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let failure = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::with_client_deadline(
+                    &mut client,
+                    Some(deadline),
+                    &cancel,
+                    async |client: &mut TdsClient| {
+                        let first = client.execute("SELECT 1".to_string(), ()).await;
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(tokio::time::Instant::now())
+                                + Duration::from_millis(20),
+                        );
+                        assert_eq!(first.map_err(ExecuteFailure::from)?, StatementResult::Rows);
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{close:?}: the timeout waited on a graceful close"))
+            .expect_err("work completed after its deadline must not be published");
+
+            assert!(matches!(failure.error, Error::TimeoutError(_)), "{close:?}");
+            assert!(failure.breaks_session(false), "{close:?}");
+            assert!(!client.has_open_batch(), "{close:?}");
+            assert!(client.is_connection_dead(), "{close:?}");
+            assert!(
+                released.load(Ordering::SeqCst),
+                "{close:?}: the transport outlived the timeout"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2), "{close:?}");
         }
     }
 

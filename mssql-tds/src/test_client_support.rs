@@ -337,6 +337,17 @@ pub(crate) struct TokenReplayTransport {
     /// timeout: a read there times out, while a short wait for more of it finds
     /// nothing, after which the rest has arrived.
     pause_at: Option<usize>,
+    close: Option<ScriptedClose>,
+    released: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// How a scripted transport's graceful close ends.
+#[derive(Clone, Copy, Debug)]
+pub enum ScriptedClose {
+    /// Never completes, like a shutdown an unresponsive peer holds pending.
+    Pending,
+    /// Fails and, like a network transport, keeps the stream open.
+    Fails,
 }
 
 impl TokenReplayTransport {
@@ -354,6 +365,14 @@ impl TokenReplayTransport {
             read_gate: None,
             dropped: None,
             pause_at: None,
+            close: None,
+            released: None,
+        }
+    }
+
+    fn release(&self) {
+        if let Some(released) = &self.released {
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -624,10 +643,20 @@ impl TdsTransport for TokenReplayTransport {
         4096
     }
     async fn close_transport(&mut self) -> TdsResult<()> {
-        Ok(())
+        match self.close {
+            Some(ScriptedClose::Pending) => std::future::pending().await,
+            Some(ScriptedClose::Fails) => {
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
+            }
+            None => {
+                self.release();
+                Ok(())
+            }
+        }
     }
     fn abort_transport(&mut self) {
         self.known_dead = true;
+        self.release();
     }
     async fn wanted_token_within(
         &mut self,
@@ -696,6 +725,24 @@ pub fn tds_client_from_tokens_capturing_gated(
     transport.sent = Some(std::sync::Arc::clone(&sent));
     transport.read_gate = Some(gate);
     (client_over(transport), sent)
+}
+
+/// [`tds_client_pausing_before`] whose graceful close ends as `close`. The
+/// returned flag is set once the transport is released, which only an abort
+/// does: a pending or failed close keeps a network stream open.
+pub fn tds_client_pausing_before_with_close(
+    tokens: Vec<ScriptedToken>,
+    rowsets: Vec<Vec<Vec<i32>>>,
+    pause_before: usize,
+    close: ScriptedClose,
+) -> (TdsClient, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let released = std::sync::Arc::default();
+    let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
+    transport.pause_at = transport.pending_tokens.len().checked_sub(pause_before);
+    transport.pending_rowsets = rowsets.into();
+    transport.close = Some(close);
+    transport.released = Some(std::sync::Arc::clone(&released));
+    (client_over(transport), released)
 }
 
 /// Consumes one permit per token read and counts synchronous transport destruction.

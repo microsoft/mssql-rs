@@ -226,6 +226,16 @@ impl TdsClient {
         Ok(())
     }
 
+    /// Ends the TDS session like [`close_connection`](Self::close_connection),
+    /// but drops the transport without I/O. Use it to discard a connection
+    /// that must be released promptly: a graceful shutdown can stay pending on
+    /// an unresponsive peer, and a failed one keeps the stream open. Any open
+    /// batch is abandoned with the transport.
+    pub fn abort_connection(&mut self) {
+        self.recovery_context.session_recovery_negotiated = false;
+        self.retire_without_writing();
+    }
+
     /// Sends ATTENTION and attempts to drain the active response through DONE_ATTN.
     ///
     /// This method:
