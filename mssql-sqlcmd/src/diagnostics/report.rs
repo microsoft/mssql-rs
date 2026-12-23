@@ -5165,11 +5165,7 @@ Limitations:
         for element in value["output"].as_array_mut().unwrap() {
             let kind = element["type"].as_str().map(str::to_string);
             match kind.as_deref() {
-                Some("check") => {
-                    if element.get("detail").is_some() {
-                        blank(&mut element["detail"]);
-                    }
-                }
+                Some("check") if element.get("detail").is_some() => blank(&mut element["detail"]),
                 Some("finding" | "limitation") => blank(&mut element["text"]),
                 Some("observation") => {
                     blank(&mut element["text"]);
