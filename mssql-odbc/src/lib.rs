@@ -36,8 +36,8 @@ macro_rules! ffi_entry {
             };
             // SAFETY: forwarded from the enclosing ODBC API's handle contract.
             unsafe {
-                $crate::traced_entry($name, $handle, body, |result| {
-                    $crate::ffi_entry!(@finish $name, result)
+                $crate::traced_entry($name, $handle, body, |ret, panicked| {
+                    $crate::ffi_entry!(@report $name, ret, panicked)
                 })
             }
         } else {
@@ -46,23 +46,26 @@ macro_rules! ffi_entry {
                 $entry;
                 $body
             });
-            $crate::ffi_entry!(@finish $name, result)
+            let (ret, panicked) = $crate::settle(result);
+            // The first call's `init_tracing` can install the sink inside the body.
+            if ::mssql_tds::trace_context::enabled() {
+                $crate::report_guarded(|| $crate::ffi_entry!(@report $name, ret, panicked));
+            } else {
+                $crate::ffi_entry!(@report $name, ret, panicked);
+            }
+            ret
         }
     }};
-    (@finish $name:literal, $result:expr) => {{
-        let ret = match $result {
-            ::std::result::Result::Ok(rc) => rc,
-            ::std::result::Result::Err(_) => {
-                ::tracing::error!(concat!($name, ": panic caught at FFI boundary"));
-                $crate::api::odbc_types::SQL_ERROR
-            }
-        };
+    (@report $name:literal, $ret:expr, $panicked:expr) => {{
+        let ret = $ret;
+        if $panicked {
+            ::tracing::error!(concat!($name, ": panic caught at FFI boundary"));
+        }
         if $crate::tracing_init::starts_execution($name) {
             ::tracing::debug!(?ret, concat!($name, " returning"));
         } else {
             ::tracing::trace!(?ret, concat!($name, " returning"));
         }
-        ret
     }};
 }
 pub(crate) use ffi_entry;
@@ -80,7 +83,7 @@ unsafe fn traced_entry(
     name: &'static str,
     handle: api::odbc_types::SqlHandle,
     body: impl FnOnce() -> api::odbc_types::SqlReturn,
-    finish: impl FnOnce(std::thread::Result<api::odbc_types::SqlReturn>) -> api::odbc_types::SqlReturn,
+    report: impl FnOnce(api::odbc_types::SqlReturn, bool),
 ) -> api::odbc_types::SqlReturn {
     let mut scope = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -90,7 +93,33 @@ unsafe fn traced_entry(
         }
         body()
     }));
-    let ret = finish(result);
-    drop(scope);
+    let (ret, panicked) = settle(result);
+    // The same guard as `report_guarded`, inlined because every traced call
+    // runs it: the cold call cost about 8 ns per call (Windows release
+    // SQLGetEnvAttr at the default trace level: 99.2 ns, 91.4 ns inlined).
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        report(ret, panicked);
+        drop(scope);
+    }));
     ret
+}
+
+/// An entry point's return code, and whether its body panicked.
+fn settle(
+    result: std::thread::Result<api::odbc_types::SqlReturn>,
+) -> (api::odbc_types::SqlReturn, bool) {
+    match result {
+        Ok(rc) => (rc, false),
+        Err(_) => (api::odbc_types::SQL_ERROR, true),
+    }
+}
+
+/// Runs trace work that must not unwind: a call's reporting once its result is
+/// settled, where a panic inside the trace pipeline must neither unwind into C
+/// nor turn a completed call, such as a free that already released its handle,
+/// into a failure (AB#50473), and trace work in a thread-local destructor,
+/// where a panic aborts the process.
+#[cold]
+fn report_guarded(report: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(report));
 }

@@ -59,6 +59,8 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    field independently.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
+   If an operation also assigns a name, can a successful follow-up ignore it? Use an operation
+   that resolves the exact name, and substitute a different name to falsify the oracle.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
    times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
    is double-gated behind both a random draw and a periodic step condition so one arm never runs.

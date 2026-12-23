@@ -124,23 +124,36 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   charged by every consumer and never reset per call or per inner state-machine arm — including
   teardown fan-out and partial-I/O (`Ok(small)` / `Interrupted`) loops inside a budgeted poll
   driver (hoist operation counters outside the outer loop so consecutive frames/batches in one
-  poll share the cap). Test with a delay injected at each wait before the response, waits inside
+  poll share the cap). When a shared `&mut budget` is charged on either a direct-queued path or an
+  inline-dispatched path (using a flag to avoid double charging), assert the exact post-call
+  remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
+  hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
+  self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
+  independently. Test with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
-  the last one. Assert the error and admission count. Non-blocking or inline fast paths that
-  accept an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
-  already-expired deadline (`Instant::now() >= deadline`) before reserving credit, advancing
-  sequence accounting, or writing to an immediately-ready stream. *Audit question:* does every
-  fast path accepting a deadline check expiration before mutating state or emitting wire bytes
-  when the stream completes synchronously? *Required test shape:* call the fast path on an
-  immediately-ready stream with an already-expired deadline, assert zero bytes written and
-  unchanged accounting (verified by a subsequent valid call emitting the unskipped sequence), and
-  falsify by deleting the deadline guard.
-- Bound poll-driver teardown, partial I/O, half-close reads, and command-channel observation.
-  Inside a full-duplex poll driver, keep per-poll frame/operation caps enforced across graceful
-  teardown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted outside the
-  outer loop), and repeated `Interrupted` retries — and arm/fire the write-stall watchdog only
+  the last one. Assert the error and admission count. Non-blocking or inline fast paths that accept
+  an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
+  already-expired deadline (`Instant::now() >= deadline`), cancellation (`CancelHandle`), and
+  transport death/abort (`is_dead()`) both at entry and again after acquiring any blocking
+  session/state lock — before reserving credit, advancing sequence accounting, or writing to an
+  immediately-ready stream. *Audit question:* does every fast path accepting a deadline or cancel
+  handle check expiration, cancellation, and transport liveness before and after any blocking lock
+  acquisition before mutating state or emitting wire bytes when the stream completes synchronously?
+  *Required test shape:* call the fast path on an immediately-ready stream with an already-expired
+  deadline or cancelled handle and under deterministic pre-lock contention that crosses the
+  deadline or triggers cancel/abort/retire/death before the lock is acquired, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify each under-lock guard independently.
+- Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
+  reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
+  fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
+  caps enforced across graceful teardown fan-out, partial `poll_read`/`poll_write` loops (with
+  counters hoisted outside the outer loop and incomplete inline reads charged against the caller's
+  shared budget without advancing catch-up state), and repeated `Interrupted` retries (yielding,
+  self-waking, or handing remaining partial writes off to the driver once the cap is reached) —
+  and arm/fire the write-stall watchdog only
   when write/flush I/O actually returns `Poll::Pending`, never when a per-poll fairness yield
   (`BudgetReached`) pauses immediately-ready partial writes; keep any staged-queue predicate
   queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain
@@ -152,14 +165,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   stream; and keep polling the command channel during graceful teardown so an explicit ungraceful
   shutdown preempts a wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters
   and rejecting trailing non-abort commands while ignoring sender drop so graceful teardown
-  finishes). *Audit question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue
-  scan exceed the per-poll work cap; can a backpressured or half-closing peer deadlock or abort an
-  active, staged, or past-budget graceful shutdown; or can dropping the last sender during a wedged
-  write/flush or escalating to an ungraceful shutdown during wedged graceful teardown hang without
-  aborting? *Required test shape:* drive > 2× budget multi-poll teardown across delimited and
-  coalesced streams (including mid-shutdown abort preemption), single- and multi-frame partial
-  reads/writes (plus `Interrupted`, exact-boundary idle yield, and expired-deadline partial-write
-  vs. genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
+  finishes). *Audit question:* can teardown fan-out, a driver or inline partial-I/O/`Interrupted`
+  loop, or a linear staged-queue scan exceed the per-poll work cap while holding the stream lock;
+  can a backpressured or half-closing peer deadlock or abort an active, staged, or past-budget
+  graceful shutdown; or can dropping the last sender during a wedged write/flush or escalating to
+  an ungraceful shutdown during wedged graceful teardown hang without aborting? *Required test
+  shape:* drive > 2× budget multi-poll teardown across delimited and coalesced streams (including
+  mid-shutdown abort preemption), driver and inline single- and multi-frame partial reads/writes
+  (plus repeated `Interrupted` retries verifying self-wake/handoff, cancellation fairness, and
+  unmodified catch-up state, exact-boundary idle yield, and expired-deadline partial-write vs.
+  genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
   `tokio::time::advance` rather than real-clock `Instant::now() - 1ms` synchronous `Sleep` polls),
   small-duplex backpressured shutdown plus peer half-close EOF during active, staged
   (`Writing`/`Flushing`), and past-budget shutdown (with intervening inline read, non-shutdown EOF,
@@ -188,10 +203,33 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   validity check and the admission; never reuse a handle or session captured before it. Install
   hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
   call, recovery by a sibling between check and admit, and a failure before the hook would exist.
+- Advance epoch barriers per wait, drain synchronously before certifying reuse, and never
+  acknowledge catch-up while a partial frame is buffered. When an async catch-up barrier compares
+  an acknowledged epoch against the current epoch without minting a fresh generation on entry, a
+  synchronous reuse predicate short-circuits on a cached `acknowledged == current` / idle flag
+  without checking liveness and draining inline, or a read pass marks caught-up / `WouldBlock` on
+  `Poll::Pending` while partial inbound frame bytes remain in the read buffer, an unread or
+  mid-flight peer close notification (or dead/busy transport) can be certified safe for session
+  reuse. *Audit question:* can an async catch-up barrier or synchronous reuse predicate return
+  `true` when `acknowledged == current`, when the transport is dead/busy, or when an incomplete
+  frame sits buffered in `rx` on `Poll::Pending`? *Required test shape:* invoke both async barriers
+  and synchronous reuse checks with an unread peer termination at initial epoch 0 (streaming and
+  idle), after a completed catch-up, under a dead transport, unread EOF, held stream (with an
+  earlier stale-epoch acknowledgment for async waits), and split across two reads (partial header
+  buffered on `Poll::Pending`), plus a real loopback `TcpStream` `current_thread` runtime test
+  where peer close/EOF arrives outside `block_on` (verifying async catch-up yields via
+  `tokio::task::yield_now` *before* minting the catch-up epoch so an already-runnable driver cannot
+  acknowledge it with stale readiness before `park_yield` refreshes OS socket readiness, including
+  an already-runnable driver leg, and synchronous reuse checks probe OS-level EOF via
+  `is_connection_dead`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
+- Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading
+  to no context on `AccessError`. Hosts call drivers from exit handlers after the thread's
+  thread-locals are destroyed, where `LocalKey::with` panics. Test by calling the path from a
+  thread-local destructor.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
 - Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
   method of a pooled or reused struct — and recursively on every nested helper it delegates to —
@@ -202,6 +240,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- If a zero-length field means an omitted argument, can explicit empty input silently select a
+  different operation? Test both inputs: assert the omitted form's wire bytes and reject the
+  explicit empty form before changing command state or writing bytes. When an active resource
+  could be discarded, seed its identity, assert it survives rejection, then release it normally.
 - For a stream wrapper used during TLS setup, which handshake entry points install it, and
   which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
