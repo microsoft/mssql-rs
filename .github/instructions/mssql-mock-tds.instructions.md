@@ -331,15 +331,21 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   telemetry must wait (with a timeout) until every expected connection reports
   `is_transport_closed` (`transport_closed` in bindings) before reading `protocol_violations` or
   final packet/header logs, so late `FIN`/EOF violations cannot escape unread.
-- **Keep incremental telemetry stores coherent after a mid-connection `clear()`.** An incremental
-  delta publisher appending into a multi-map store while a connection is active can recreate only
-  one map after `clear()` and leave joined views empty or out of sync until disconnect overwrites
-  them. If the store is cleared while a live connection is active, does the next published event
-  re-seed a coherent snapshot across every joined map without copying history on normal frames?
-  Publish on a live connection, call `clear()`, send another request before disconnecting, assert
-  every store and binding getter observes the active connection (`transport_closed == false`) with
-  coherent history and updated request counts, then send one more request and assert normal frames
-  resume `O(1)` incremental updates without duplicating history.
+- **Keep incremental telemetry stores coherent after a mid-connection `clear()` without eager
+  pre-lock copies.** An incremental delta publisher appending into a multi-map store while a
+  connection is active can recreate only one map after `clear()` and leave joined views empty or
+  out of sync until disconnect overwrites them; conversely, pre-building an owned fallback snapshot
+  before awaiting the store lock restores quadratic copying whenever a reader contends on the lock
+  without clearing. If the store is cleared while a live connection is active, does the next
+  published event borrow the accumulated histories across the lock `.await` and build a full
+  snapshot across every joined map only after acquiring the lock and seeing the entry missing?
+  Publish on a live connection, test contended publication *without* `clear()` (verifying the
+  publish future holds no owned snapshot across the lock `.await`, preserves pre-reserved store
+  vector backing pointers on the delta path, and leaves the cursor untouched if cancelled while
+  parked), then call `clear()` (both uncontended and under lock contention), send another request
+  before disconnecting, assert every store and binding getter observes the active connection
+  (`transport_closed == false`) with coherent history and updated request counts, and assert the
+  next request resumes `O(1)` incremental updates without duplicating history.
 - Known gap: the non-MARS path records no violations yet (#989).
 
 ## Combinations, not single knobs

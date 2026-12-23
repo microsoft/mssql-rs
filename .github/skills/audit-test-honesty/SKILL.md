@@ -202,7 +202,7 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     or only its mock peer? Bound the operation above its budget but below a deliberately
     oversized retry delay. Bypassing the delay guard must trip the watchdog even if the
     operation eventually returns the expected error.
-    Two related timing-test traps appear when shrinking budgets to speed up tests:
+    Three related timing-test traps appear when shrinking budgets to speed up tests:
     - **Live-clock assertions across shared-deadline loops:** a `1s` budget on an
       integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts
       when a second boundary falls between reading the clock and computing remaining time; and

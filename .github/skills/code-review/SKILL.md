@@ -657,8 +657,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   outcome by analogy? Ask for a server measurement of each sibling request type and argument
   form, or for the unmeasured ones to be listed as not modelled.
   If an incremental delta publisher updates a multi-map store while a connection is active, what
-  happens after `clear()` before disconnect? Require a post-clear live-request test checking every
-  joined view and confirming normal frames stay `O(1)`.
+  happens after `clear()` before disconnect — and does a contended fallback eagerly clone
+  accumulated history before acquiring the lock even when `clear()` wasn't called? Require
+  borrowing histories across the lock `.await`, a contended-without-`clear()` regression proving no
+  eager snapshot crosses the lock wait, and a post-clear live-request test checking every joined
+  view while keeping normal frames `O(1)`.
   When a test checks a withheld trailing packet or frame, does it time the whole response from
   request submission? Require reading the non-terminal prefix first, proving the trailing packet is
   withheld, and measuring the hold after prefix delivery.

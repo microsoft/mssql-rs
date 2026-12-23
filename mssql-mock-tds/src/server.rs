@@ -21,7 +21,10 @@ use crate::protocol::{
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
 };
-use crate::smp::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord, run_smp_connection};
+use crate::smp::{
+    SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord, SmpTelemetryPublisher,
+    run_smp_connection_with_publisher,
+};
 use bytes::BytesMut;
 use native_tls::Identity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1120,74 +1123,52 @@ impl ConnectionInfo {
     }
 }
 
-/// Login-phase metadata captured once at SMP handoff so
-/// [`ConnectionStore::publish_smp_update`] can re-seed a coherent snapshot if
-/// [`ConnectionStore::clear`] removed a live MARS connection mid-session.
-pub(crate) struct ConnectionSnapshotSeed {
+/// Borrowed login-phase metadata shared by [`ConnectionStore::store`] and
+/// [`ConnectionStore::publish_smp_update`] so re-seeding after
+/// [`ConnectionStore::clear`] clones login fields only when needed.
+pub(crate) struct ConnectionSnapshotSeed<'a> {
     addr: SocketAddr,
-    received_token: Option<Vec<u8>>,
+    received_token: Option<&'a [u8]>,
     authenticated: bool,
-    user_agent: Option<String>,
-    received_server_name: Option<String>,
-    received_database: Option<String>,
-    requested_feature_ids: Vec<u8>,
+    user_agent: Option<&'a str>,
+    received_server_name: Option<&'a str>,
+    received_database: Option<&'a str>,
+    requested_feature_ids: &'a [u8],
     fedauth_workflow: Option<u8>,
-    login_details: LoginDetails,
+    login_details: &'a LoginDetails,
 }
 
-impl ConnectionSnapshotSeed {
-    fn from_processor(processor: &ConnectionProcessor) -> Self {
+impl<'a> ConnectionSnapshotSeed<'a> {
+    fn from_processor(processor: &'a ConnectionProcessor) -> Self {
         Self {
             addr: processor.addr,
-            received_token: processor.received_token.clone(),
+            received_token: processor.received_token.as_deref(),
             authenticated: processor.is_authenticated,
-            user_agent: processor.user_agent.clone(),
-            received_server_name: processor.received_server_name.clone(),
-            received_database: processor.received_database.clone(),
-            requested_feature_ids: processor.requested_feature_ids.clone(),
+            user_agent: processor.user_agent.as_deref(),
+            received_server_name: processor.received_server_name.as_deref(),
+            received_database: processor.received_database.as_deref(),
+            requested_feature_ids: &processor.requested_feature_ids,
             fedauth_workflow: processor.fedauth_workflow,
-            login_details: processor.login_details.clone(),
+            login_details: &processor.login_details,
         }
-    }
-
-    fn into_parts(
-        self,
-        tx_headers: Vec<(u64, u32)>,
-        tm_requests: Vec<(u16, Option<u8>)>,
-    ) -> (ConnectionInfo, LoginDetails) {
-        (
-            ConnectionInfo {
-                addr: self.addr,
-                received_token: self.received_token,
-                authenticated: self.authenticated,
-                user_agent: self.user_agent,
-                received_server_name: self.received_server_name,
-                received_database: self.received_database,
-                requested_feature_ids: self.requested_feature_ids,
-                fedauth_workflow: self.fedauth_workflow,
-                transaction_descriptor_headers: tx_headers,
-                transaction_manager_requests: tm_requests,
-            },
-            self.login_details,
-        )
     }
 
     fn to_connection_info(
         &self,
-        tx_headers: Vec<(u64, u32)>,
-        tm_requests: Vec<(u16, Option<u8>)>,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
     ) -> ConnectionInfo {
         ConnectionInfo {
             addr: self.addr,
-            received_token: self.received_token.clone(),
+            received_token: self.received_token.map(|t| t.to_vec()),
             authenticated: self.authenticated,
-            user_agent: self.user_agent.clone(),
-            received_server_name: self.received_server_name.clone(),
-            received_database: self.received_database.clone(),
-            requested_feature_ids: self.requested_feature_ids.clone(),
+            user_agent: self.user_agent.map(str::to_string),
+            received_server_name: self.received_server_name.map(str::to_string),
+            received_database: self.received_database.map(str::to_string),
+            requested_feature_ids: self.requested_feature_ids.to_vec(),
             fedauth_workflow: self.fedauth_workflow,
-            transaction_descriptor_headers: tx_headers,
-            transaction_manager_requests: tm_requests,
+            transaction_descriptor_headers: tx_headers.to_vec(),
+            transaction_manager_requests: tm_requests.to_vec(),
         }
     }
 }
@@ -1206,15 +1187,14 @@ impl ConnectionStore {
     /// Upsert connection info keyed by the connection's unique id.
     /// Called during login, request processing, and connection teardown.
     pub fn store(&mut self, processor: &ConnectionProcessor) {
-        let conn_id = processor.conn_id();
-        let (info, login_details) = ConnectionSnapshotSeed::from_processor(processor).into_parts(
-            processor.transaction_descriptor_headers().to_vec(),
-            processor.transaction_manager_requests().to_vec(),
+        let seed = ConnectionSnapshotSeed::from_processor(processor);
+        self.seed_smp_connection(
+            processor.conn_id(),
+            &seed,
+            &processor.smp_details,
+            processor.transaction_descriptor_headers(),
+            processor.transaction_manager_requests(),
         );
-        self.connections.insert(conn_id, info);
-        self.login_details.insert(conn_id, login_details);
-        self.smp_details
-            .insert(conn_id, processor.smp_details.clone());
     }
 
     fn has_connection(&self, conn_id: u64) -> bool {
@@ -1226,16 +1206,16 @@ impl ConnectionStore {
     fn seed_smp_connection(
         &mut self,
         conn_id: u64,
-        seed: &ConnectionSnapshotSeed,
-        details: SmpConnectionDetails,
-        tx_headers: Vec<(u64, u32)>,
-        tm_requests: Vec<(u16, Option<u8>)>,
+        seed: &ConnectionSnapshotSeed<'_>,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
     ) {
         self.connections
             .insert(conn_id, seed.to_connection_info(tx_headers, tm_requests));
         self.login_details
             .insert(conn_id, seed.login_details.clone());
-        self.smp_details.insert(conn_id, details);
+        self.smp_details.insert(conn_id, details.clone());
     }
 
     /// Publishes an SMP frame update in `O(1)` when `conn_id` is still present
@@ -1244,7 +1224,7 @@ impl ConnectionStore {
     pub(crate) fn publish_smp_update(
         &mut self,
         conn_id: u64,
-        seed: &ConnectionSnapshotSeed,
+        seed: &ConnectionSnapshotSeed<'_>,
         cursor: &mut SmpPublishedCursor,
         details: &SmpConnectionDetails,
         tx_headers: &[(u64, u32)],
@@ -1256,13 +1236,7 @@ impl ConnectionStore {
             SmpPublishKind::Delta
         } else {
             cursor.reset_to(details, tx_headers, tm_requests);
-            self.seed_smp_connection(
-                conn_id,
-                seed,
-                details.clone(),
-                tx_headers.to_vec(),
-                tm_requests.to_vec(),
-            );
+            self.seed_smp_connection(conn_id, seed, details, tx_headers, tm_requests);
             SmpPublishKind::Reseed
         }
     }
@@ -1323,7 +1297,8 @@ impl ConnectionStore {
         self.connections.len()
     }
 
-    /// Clear all stored connections
+    /// Clear all stored connections. Any still-live connection re-seeds its
+    /// cumulative snapshot on its next published request or SMP frame.
     pub fn clear(&mut self) {
         self.connections.clear();
         self.login_details.clear();
@@ -1970,6 +1945,33 @@ impl SmpPublishedCursor {
     }
 }
 
+struct StoreSmpPublisher<'a> {
+    conn_id: u64,
+    store: Arc<Mutex<ConnectionStore>>,
+    seed: ConnectionSnapshotSeed<'a>,
+    cursor: SmpPublishedCursor,
+    last_publish: Option<SmpPublishKind>,
+}
+
+impl SmpTelemetryPublisher for StoreSmpPublisher<'_> {
+    async fn publish(
+        &mut self,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) {
+        let mut store = self.store.lock().await;
+        self.last_publish = Some(store.publish_smp_update(
+            self.conn_id,
+            &self.seed,
+            &mut self.cursor,
+            details,
+            tx_headers,
+            tm_requests,
+        ));
+    }
+}
+
 /// Switches a post-login connection into the server-side `[MC-SMP]` multiplexing loop.
 async fn run_post_login_smp<S>(
     socket: S,
@@ -1987,46 +1989,35 @@ where
         prefix: buffered,
         inner: socket,
     };
-    let seed = Arc::new(ConnectionSnapshotSeed::from_processor(&processor));
-    let mut cursor = SmpPublishedCursor::from_initial(
-        &processor.smp_details,
-        &processor.transaction_descriptor_headers,
-        &processor.transaction_manager_requests,
-    );
-    let store_for_cb = Arc::clone(&connection_store);
-    let res = run_smp_connection(
+    let publisher = StoreSmpPublisher {
+        conn_id,
+        store: Arc::clone(&connection_store),
+        seed: ConnectionSnapshotSeed {
+            addr: processor.addr,
+            received_token: processor.received_token.as_deref(),
+            authenticated: processor.is_authenticated,
+            user_agent: processor.user_agent.as_deref(),
+            received_server_name: processor.received_server_name.as_deref(),
+            received_database: processor.received_database.as_deref(),
+            requested_feature_ids: &processor.requested_feature_ids,
+            fedauth_workflow: processor.fedauth_workflow,
+            login_details: &processor.login_details,
+        },
+        cursor: SmpPublishedCursor::from_initial(
+            &processor.smp_details,
+            &processor.transaction_descriptor_headers,
+            &processor.transaction_manager_requests,
+        ),
+        last_publish: None,
+    };
+    let res = run_smp_connection_with_publisher(
         stream,
         query_registry,
         config,
         &mut processor.smp_details,
         &mut processor.transaction_descriptor_headers,
         &mut processor.transaction_manager_requests,
-        |details, tx_headers, tm_requests| {
-            if let Ok(mut store) = store_for_cb.try_lock() {
-                store.publish_smp_update(
-                    conn_id,
-                    &seed,
-                    &mut cursor,
-                    details,
-                    tx_headers,
-                    tm_requests,
-                );
-                return futures::future::Either::Left(std::future::ready(()));
-            }
-            let store = Arc::clone(&store_for_cb);
-            let seed = Arc::clone(&seed);
-            let delta = cursor.take_delta(details, tx_headers, tm_requests);
-            let fallback = (details.clone(), tx_headers.to_vec(), tm_requests.to_vec());
-            futures::future::Either::Right(async move {
-                let mut store = store.lock().await;
-                if store.has_connection(conn_id) {
-                    store.apply_smp_delta(conn_id, delta);
-                } else {
-                    let (details, tx_headers, tm_requests) = fallback;
-                    store.seed_smp_connection(conn_id, &seed, details, tx_headers, tm_requests);
-                }
-            })
-        },
+        publisher,
     )
     .await;
     connection_store.lock().await.store(&processor);
@@ -5408,9 +5399,9 @@ mod tests {
             processor.transaction_descriptor_headers
         );
 
-        let seed = ConnectionSnapshotSeed::from_processor(&processor);
         // Normal frame while resident takes the O(1) delta path.
         processor.smp_details.client_acks.push((0, 2_001, 2_005));
+        let seed = ConnectionSnapshotSeed::from_processor(&processor);
         assert_eq!(
             store.publish_smp_update(
                 7,
@@ -5429,6 +5420,7 @@ mod tests {
         assert_eq!(store.count(), 0);
         processor.smp_details.opened_sids.push(1);
         processor.transaction_descriptor_headers.push((0, 1));
+        let seed = ConnectionSnapshotSeed::from_processor(&processor);
         assert_eq!(
             store.publish_smp_update(
                 7,
@@ -5456,6 +5448,7 @@ mod tests {
         // The next frame returns to O(1) delta appends without duplicating history.
         processor.smp_details.client_acks.push((0, 2_002, 2_006));
         processor.transaction_descriptor_headers.push((0, 1));
+        let seed = ConnectionSnapshotSeed::from_processor(&processor);
         assert_eq!(
             store.publish_smp_update(
                 7,
@@ -5472,6 +5465,169 @@ mod tests {
             store.get(7).unwrap().transaction_descriptor_headers,
             processor.transaction_descriptor_headers
         );
+    }
+
+    /// Contended publication when a reader holds `ConnectionStore` without
+    /// calling `clear()` must borrow accumulated histories across the lock
+    /// `.await`, never eagerly copy them, preserve pre-reserved store vectors
+    /// on the `Delta` path, and leave the cursor untouched if cancelled while
+    /// waiting on the lock.
+    #[tokio::test]
+    async fn contended_smp_publish_without_clear_avoids_eager_history_copy() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        let mut processor = ConnectionProcessor::new_with_config(
+            11,
+            "127.0.0.1:1".parse().unwrap(),
+            registry,
+            None,
+            None,
+            SmpMockConfig::default(),
+            true,
+        );
+        processor.is_authenticated = true;
+        processor.user_agent = Some("contended-agent".to_string());
+        for i in 1..=2_000u32 {
+            processor.smp_details.client_acks.push((0, i, i + 4));
+            if i % 10 == 0 {
+                processor.transaction_descriptor_headers.push((0, 1));
+            }
+        }
+        let store = Arc::new(Mutex::new(ConnectionStore::new()));
+        {
+            let mut guard = store.lock().await;
+            guard.store(&processor);
+            // Pre-reserve capacity so an in-place delta append keeps the exact
+            // backing allocation while a re-seed replacement would move it.
+            guard
+                .smp_details
+                .get_mut(&11)
+                .unwrap()
+                .client_acks
+                .reserve(16);
+            guard
+                .connections
+                .get_mut(&11)
+                .unwrap()
+                .transaction_descriptor_headers
+                .reserve(16);
+        }
+
+        let mut publisher = StoreSmpPublisher {
+            conn_id: 11,
+            store: Arc::clone(&store),
+            seed: ConnectionSnapshotSeed {
+                addr: processor.addr,
+                received_token: processor.received_token.as_deref(),
+                authenticated: processor.is_authenticated,
+                user_agent: processor.user_agent.as_deref(),
+                received_server_name: processor.received_server_name.as_deref(),
+                received_database: processor.received_database.as_deref(),
+                requested_feature_ids: &processor.requested_feature_ids,
+                fedauth_workflow: processor.fedauth_workflow,
+                login_details: &processor.login_details,
+            },
+            cursor: SmpPublishedCursor::from_initial(
+                &processor.smp_details,
+                &processor.transaction_descriptor_headers,
+                &processor.transaction_manager_requests,
+            ),
+            last_publish: None,
+        };
+
+        // Frame 2,001 arrives while a telemetry reader holds `store` (no `clear()`).
+        processor.smp_details.client_acks.push((0, 2_001, 2_005));
+        processor.transaction_descriptor_headers.push((0, 1));
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let (acks_ptr_before, tx_ptr_before) = {
+            let guard = store.lock().await;
+            let acks_ptr = guard.smp_details(11).unwrap().client_acks.as_ptr();
+            let tx_ptr = guard
+                .get(11)
+                .unwrap()
+                .transaction_descriptor_headers
+                .as_ptr();
+
+            // Polling `publish` while contended must park on `store.lock()`
+            // without holding an owned `SmpConnectionDetails` or advancing `cursor`.
+            {
+                let mut fut = std::pin::pin!(publisher.publish(
+                    &processor.smp_details,
+                    &processor.transaction_descriptor_headers,
+                    &processor.transaction_manager_requests,
+                ));
+                assert!(
+                    std::mem::size_of_val(&*fut) < std::mem::size_of::<SmpConnectionDetails>(),
+                    "publish future ({} B) must borrow histories rather than hold an owned \
+                     SmpConnectionDetails ({} B) across store.lock().await",
+                    std::mem::size_of_val(&*fut),
+                    std::mem::size_of::<SmpConnectionDetails>(),
+                );
+                assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            // Dropping a parked contended future must leave the cursor intact.
+            assert_eq!(publisher.cursor.client_acks, 2_000);
+            assert_eq!(publisher.cursor.tx_headers, 200);
+            assert_eq!(publisher.last_publish, None);
+            (acks_ptr, tx_ptr)
+        };
+
+        // Now run a contended publish that completes once the reader releases
+        // the lock WITHOUT calling `clear()`.
+        {
+            let reader_guard = store.lock().await;
+            let mut fut = std::pin::pin!(publisher.publish(
+                &processor.smp_details,
+                &processor.transaction_descriptor_headers,
+                &processor.transaction_manager_requests,
+            ));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            drop(reader_guard);
+            fut.await;
+        }
+
+        assert_eq!(publisher.last_publish, Some(SmpPublishKind::Delta));
+        {
+            let guard = store.lock().await;
+            let smp = guard.smp_details(11).unwrap();
+            let info = guard.get(11).unwrap();
+            assert_eq!(smp.client_acks.len(), 2_001);
+            assert_eq!(info.transaction_descriptor_headers.len(), 201);
+            assert_eq!(smp.client_acks.as_ptr(), acks_ptr_before);
+            assert_eq!(info.transaction_descriptor_headers.as_ptr(), tx_ptr_before);
+        }
+
+        // Contrast: contended publish when the lock holder DOES call `clear()`
+        // builds the full snapshot only after acquiring the lock.
+        processor.smp_details.client_acks.push((0, 2_002, 2_006));
+        processor.transaction_descriptor_headers.push((0, 1));
+        {
+            let mut clear_guard = store.lock().await;
+            let mut fut = std::pin::pin!(publisher.publish(
+                &processor.smp_details,
+                &processor.transaction_descriptor_headers,
+                &processor.transaction_manager_requests,
+            ));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            clear_guard.clear();
+            drop(clear_guard);
+            fut.await;
+        }
+
+        assert_eq!(publisher.last_publish, Some(SmpPublishKind::Reseed));
+        let guard = store.lock().await;
+        assert_eq!(guard.count(), 1);
+        assert_eq!(guard.smp_details(11), Some(&processor.smp_details));
+        assert_eq!(
+            guard.get(11).unwrap().transaction_descriptor_headers,
+            processor.transaction_descriptor_headers
+        );
+        assert_eq!(guard.login_details(11), Some(&processor.login_details));
     }
 
     /// Clearing `ConnectionStore` while a MARS connection is open must not hide
@@ -5588,12 +5744,59 @@ mod tests {
             assert!(!guard.is_transport_closed(conn_id));
         }
 
-        // Request 4 exercises the contended fallback: hold the store lock while
-        // the server tries to publish, clear under the lock, then release.
+        // Request 4 exercises contended publication WITHOUT `clear()` (a
+        // telemetry reader holding the store lock): once released, the server
+        // appends the delta in place without re-seeding or replacing vectors.
         let req4 = encode_frame(SmpHeader::data(0, select_1.len(), 4, 8), &select_1);
+        let (tx_ptr_before_req4, pkts_ptr_before_req4) = {
+            let mut guard = store.lock().await;
+            let info = guard.connections.get_mut(&conn_id).unwrap();
+            info.transaction_descriptor_headers.reserve(8);
+            let tx_ptr = info.transaction_descriptor_headers.as_ptr();
+            let smp = guard.smp_details.get_mut(&conn_id).unwrap();
+            smp.tds_packets.reserve(8);
+            let pkts_ptr = smp.tds_packets.as_ptr();
+            client.write_all(&req4).await.unwrap();
+            let mut peek = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), client.peek(&mut peek))
+                    .await
+                    .is_err(),
+                "reply must wait while ConnectionStore reader lock is held"
+            );
+            (tx_ptr, pkts_ptr)
+        };
+        {
+            let mut hdr = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut hdr))
+                .await
+                .expect("expected SMP DATA reply after releasing reader lock")
+                .unwrap();
+            let decoded = SmpHeader::decode(&hdr).unwrap();
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 4));
+            let mut payload = vec![0u8; decoded.payload_len()];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
+        }
+        {
+            let guard = store.lock().await;
+            let info = guard.get(conn_id).unwrap();
+            let smp = guard.smp_details(conn_id).unwrap();
+            assert_eq!(info.transaction_descriptor_headers.len(), 4);
+            assert_eq!(smp.tds_packets.len(), 4);
+            assert_eq!(
+                info.transaction_descriptor_headers.as_ptr(),
+                tx_ptr_before_req4
+            );
+            assert_eq!(smp.tds_packets.as_ptr(), pkts_ptr_before_req4);
+            assert!(!guard.is_transport_closed(conn_id));
+        }
+
+        // Request 5 exercises contended publication WITH `clear()` under the lock.
+        let req5 = encode_frame(SmpHeader::data(0, select_1.len(), 5, 8), &select_1);
         {
             let mut guard = store.lock().await;
-            client.write_all(&req4).await.unwrap();
+            client.write_all(&req5).await.unwrap();
             let mut peek = [0u8; 1];
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), client.peek(&mut peek))
@@ -5610,7 +5813,7 @@ mod tests {
                 .expect("expected SMP DATA reply after releasing contended lock")
                 .unwrap();
             let decoded = SmpHeader::decode(&hdr).unwrap();
-            assert_eq!((decoded.sid, decoded.seqnum), (0, 4));
+            assert_eq!((decoded.sid, decoded.seqnum), (0, 5));
             let mut payload = vec![0u8; decoded.payload_len()];
             client.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload[PACKET_HEADER_SIZE], 0x81);
@@ -5620,12 +5823,12 @@ mod tests {
             assert_eq!(guard.count(), 1);
             let info = guard.get(conn_id).unwrap();
             assert!(info.authenticated);
-            assert_eq!(info.transaction_descriptor_headers.len(), 4);
+            assert_eq!(info.transaction_descriptor_headers.len(), 5);
             assert!(guard.login_details(conn_id).is_some());
             let smp = guard.smp_details(conn_id).unwrap();
             assert!(smp.mars_negotiated);
             assert_eq!(smp.opened_sids, [0]);
-            assert_eq!(smp.tds_packets.len(), 4);
+            assert_eq!(smp.tds_packets.len(), 5);
             assert!(!guard.is_transport_closed(conn_id));
         }
 
@@ -5645,9 +5848,9 @@ mod tests {
                 .unwrap()
                 .transaction_descriptor_headers
                 .len(),
-            4
+            5
         );
-        assert_eq!(guard.smp_details(conn_id).unwrap().tds_packets.len(), 4);
+        assert_eq!(guard.smp_details(conn_id).unwrap().tds_packets.len(), 5);
         drop(guard);
 
         let _ = shutdown_tx.send(());

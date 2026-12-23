@@ -14,3 +14,4 @@ pub use codec::{
     SmpMockConfig, SmpTdsPacketRecord,
 };
 pub use engine::run_smp_connection;
+pub(crate) use engine::{SmpTelemetryPublisher, run_smp_connection_with_publisher};
