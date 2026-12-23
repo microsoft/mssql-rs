@@ -7152,15 +7152,28 @@ mod tests {
     }
 
     #[test]
-    fn zero_row_fetch_fails_when_pending_output_conversion_fails() {
+    fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
+        for rows in [vec![], vec![vec![1], vec![2]]] {
+            assert_unbound_fetch_output_failure(rows);
+        }
+    }
+
+    fn assert_unbound_fetch_output_failure(rows: Vec<Vec<i32>>) {
         use crate::api::bind_param::sql_bind_parameter;
         use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
         use mssql_tds::datatypes::column_values::ColumnValues;
         use mssql_tds::query::result::ReturnValue;
-        use mssql_tds::test_client_support::{done_in_proc_more, done_proc_no_more, return_value};
+        use mssql_tds::test_client_support::{
+            done_in_proc_more, done_proc_no_more, return_value,
+            tds_client_from_int_rows_with_trailing_tokens,
+        };
         use mssql_tds::token::tokenitems::ReturnValueStatus;
 
         let h = TestHandles::with_env_dbc_stmt();
+        let has_rows = !rows.is_empty();
+        if has_rows {
+            set_row_array_size(&h, 2);
+        }
         let mut value = -1_i32;
         let mut indicator = -1;
         assert_eq!(
@@ -7188,8 +7201,7 @@ mod tests {
         }
         h.mark_dbc_connected();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let mut client = tds_client_from_tokens(vec![
-            col_metadata_empty(),
+        let tail = vec![
             done_in_proc_more(),
             return_value(ReturnValue {
                 param_ordinal: 0,
@@ -7202,7 +7214,12 @@ mod tests {
                 status: ReturnValueStatus::OutputParam,
             }),
             done_proc_no_more(),
-        ]);
+        ];
+        let mut client = if has_rows {
+            tds_client_from_int_rows_with_trailing_tokens(rows, tail)
+        } else {
+            tds_client_from_tokens(std::iter::once(col_metadata_empty()).chain(tail).collect())
+        };
         dbc.runtime
             .block_on(client.execute("SELECT 1 WHERE 1=0;".to_string(), ()))
             .unwrap();
@@ -7212,12 +7229,22 @@ mod tests {
             state.wire.set_owner_for_test(Some(h.stmt));
         }
 
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        if has_rows {
+            assert_eq!(
+                unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.rows_returned, 2);
+            assert!(state.diag_records.is_empty());
+        }
         assert_eq!(
             unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
             SQL_ERROR
         );
         assert_eq!(indicator, 0);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.diag_records[0].sql_state, *b"22018");
         assert!(state.pending_output_params.is_none());

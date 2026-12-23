@@ -106,7 +106,9 @@ on the `master` branch.
   row-set-first one). When a measured rule is reverted, invert its assertions
   instead of deleting them, so a reintroduction fails. Pin each driver's reporting call in e2e. A test
   that accepts the diagnostic from whichever call happens to post it cannot
-  fail when delivery moves.
+  fail when delivery moves. At an exact fetch budget, can read-ahead publish
+  an unbound rowset's outputs too soon? Fill the budget, assert the outputs
+  are untouched, then assert delivery on the next fetch.
 - Take any application setting an execute depends on (rowset size, bindings,
   attributes) while staging that execute under its `EXEC_STARTED` claim, and
   store it with the execute. Ask: can another thread change the setting

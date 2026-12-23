@@ -395,10 +395,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             };
             end_batch(&mut stmt_state);
             post_tds_info_messages(&mut stmt_state, &info_messages);
-            // ODBC makes output parameters and the return status readable only
-            // once every result set the procedure produced has been consumed,
-            // which is exactly here. Writing back earlier would let an
-            // application read a value the spec says is not available yet.
+            // Deliver outputs read while advancing to the end of the batch.
             let output_rc = unsafe {
                 write_back_output_params(
                     &mut stmt_state,

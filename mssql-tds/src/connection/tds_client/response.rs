@@ -1621,8 +1621,7 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
-        // Mirrors `settle_rpc_terminator` reading these tokens one at a time
-        // through `next_response_token`.
+        // The pre-scan leaves tails containing DONEINPROC to the async reader.
         while let Some((token, length)) = self.transport.peek_buffered_tail_token(0)
             && Self::is_sync_rpc_tail_token(&token)
         {
@@ -1680,8 +1679,9 @@ impl TdsClient {
         false
     }
 
-    /// A procedure-tail token the synchronous reader handles as
-    /// `settle_rpc_terminator` does. An encrypted RETURNVALUE is excluded
+    /// A procedure-tail token the synchronous reader can consume.
+    /// DONEINPROC read-through belongs to `settle_rpc_terminator`.
+    /// An encrypted RETURNVALUE is excluded
     /// because decrypting it can fail; `buffered_return_value_token` never
     /// yields one, and this keeps both loops of the reader from relying on that.
     fn is_sync_rpc_tail_token(token: &Tokens) -> bool {
