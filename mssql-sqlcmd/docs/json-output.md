@@ -108,9 +108,20 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   `connection` (SQLSTATE `08xxx`, a driver that did not load, or any other
   error that arose while connecting), `query` (SQL Server rejected a statement,
   or the driver failed while one ran) or `unsupportedOperation` (a command or
-  option `--format json` does not support). It is derived from the number, the
-  SQLSTATE and where the run was; an error of sqlcmd's own that fits none, such
-  as an unreadable input file, has no `category` rather than a guessed one.
+  option `--format json` does not support). It is derived in stages, the first
+  that knows deciding: (1) from the error's SQL Server number and SQLSTATE
+  alone, which is only a first pass and covers just the errors whose meaning
+  does not depend on the context (the logins, time limits, cancellations and
+  connection failures above); (2) otherwise from where the run was, for an
+  error of SQL Server or the driver: the connection's while connecting, a
+  statement's when SQL Server sent it or a batch has run; (3) otherwise none.
+  Some errors therefore have no `category`, rather than a guessed one: an error
+  of sqlcmd's own, such as an unreadable input file, whatever the run was doing
+  (a failed `:CONNECT` does not make it a connection error), an error before
+  any connection or batch, and every informational message. A host-supplied
+  category (`unsupportedOperation`) overrides all of these. `diagnose`
+  classifies its errors the same way, with the check or session an error arose
+  in as the context.
 - **Server lists** (proposal, under 1.0 like the rest while unreleased).
   `sqlcmd -L` and `-Lc` (which differ only in the text "Servers:" heading)
   list the servers the platform's discovery found, without logging in or

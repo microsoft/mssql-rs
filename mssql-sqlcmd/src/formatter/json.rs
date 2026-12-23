@@ -526,25 +526,32 @@ impl JsonDocument {
         self.output.push(Output::Message(message));
     }
 
-    /// The class of an error: what its number and SQLSTATE say of it
-    /// ([`ErrorCategory::from_identifiers`]); otherwise the connection's when
-    /// it arose while connecting, a statement's when SQL Server sent it, and
-    /// none for sqlcmd's own errors, which could be anything.
+    /// The class of an error, in the stages [`ErrorCategory`] describes: what
+    /// its number and SQLSTATE say of it ([`ErrorCategory::from_identifiers`]);
+    /// otherwise, for an error of the driver or the server, where it arose: the
+    /// connection's while connecting, a statement's when SQL Server sent it or
+    /// a batch has run; and none for sqlcmd's own errors, which are about the
+    /// command line or a file, whatever the phase the run is in (a failed
+    /// `:CONNECT` does not make a later unreadable `:r` file a connection
+    /// error).
     fn classify(&self, message: &Message) -> Option<ErrorCategory> {
-        ErrorCategory::from_identifiers(
+        if let Some(category) = ErrorCategory::from_identifiers(
             Some(i64::from(message.number)),
             message.sql_state.as_deref(),
-        )
-        .or(if self.connecting_now {
+        ) {
+            return Some(category);
+        }
+        let own = message.source.as_deref() == Some(SQLCMD_SOURCE);
+        if own {
+            None
+        } else if self.connecting_now {
             Some(ErrorCategory::Connection)
-        } else if message.source.is_none() {
-            Some(ErrorCategory::Query)
-        } else if self.batches > 0 && message.source.as_deref() != Some(SQLCMD_SOURCE) {
-            // The driver's own error while a statement ran.
+        } else if message.source.is_none() || self.batches > 0 {
+            // SQL Server's error, or the driver's while a statement ran.
             Some(ErrorCategory::Query)
         } else {
             None
-        })
+        }
     }
 
     /// Records the server names `sqlcmd -L` (or `-Lc`) discovered, in the order
@@ -1277,7 +1284,9 @@ mod tests {
         );
     }
 
-    /// The category an error is given, from what is known of it.
+    /// The category an error is given, from what is known of it, by the stage
+    /// that decides it (see [`ErrorCategory`]): identifiers, then context,
+    /// otherwise none.
     #[test]
     fn an_error_has_a_stable_category() {
         let category_of = |connecting: bool, error: Message| {
@@ -1309,17 +1318,23 @@ mod tests {
         };
         let named = |name: &str| Some(serde_json::json!(name));
 
-        // A SQL error from a batch.
-        assert_eq!(
-            category_of(false, message(true, "Invalid column")),
-            named("query")
-        );
-        // A query timeout.
+        // Stage 1, identifiers (the phase does not matter): a query timeout.
         assert_eq!(
             category_of(false, driver("HYT00", 0, "Query timeout expired")),
             named("timeout")
         );
+        assert_eq!(
+            category_of(true, driver("HYT00", 0, "Query timeout expired")),
+            named("timeout")
+        );
+        // Stage 2, context, when the identifiers are silent: a SQL error from
+        // a batch is a query's.
+        assert_eq!(
+            category_of(false, message(true, "Invalid column")),
+            named("query")
+        );
         // Login failures, by number, by SQLSTATE and for a driver's token failure.
+        // Stage 1.
         let login = Message {
             sql_state: Some("28000".to_string()),
             number: 18456,
@@ -1331,6 +1346,7 @@ mod tests {
             named("authentication")
         );
         // Connection failures, and a login timeout (a time limit all the same).
+        // Stage 1.
         assert_eq!(
             category_of(true, driver("08001", -1, "Server not found")),
             named("connection")
@@ -1343,26 +1359,29 @@ mod tests {
             category_of(true, driver("HYT00", 0, "Login timeout expired")),
             named("timeout")
         );
-        // Another error while connecting is the connection's.
+        // Stage 2: another error while connecting is the connection's.
         assert_eq!(
             category_of(true, message(true, "Cannot open database \"x\".")),
             named("connection")
         );
-        // The driver failing while a statement runs.
+        // Stage 2: the driver failing while a statement runs.
         assert_eq!(
             category_of(false, driver("HY000", 0, "Unexpected")),
             named("query")
         );
+        // Stage 1: a cancellation.
         assert_eq!(
             category_of(false, driver("HY008", 0, "Operation canceled")),
             named("cancellation")
         );
-        // sqlcmd's own errors say nothing, unless the caller knows better.
+        // Stage 3, none: sqlcmd's own errors say nothing, in any phase, unless
+        // the caller knows better.
         let own = Message {
             source: Some("Sqlcmd".to_string()),
             ..message(true, "Cannot open file")
         };
         assert_eq!(category_of(false, own.clone()), None);
+        assert_eq!(category_of(true, own.clone()), None);
         let unsupported = Message {
             category: Some(ErrorCategory::UnsupportedOperation),
             ..own
@@ -1371,8 +1390,47 @@ mod tests {
             category_of(false, unsupported),
             named("unsupportedOperation")
         );
-        // A message is not an error: no class.
+        // Stage 3, none: a message is not an error.
         assert_eq!(category_of(false, message(false, "PRINT")), None);
+        // Stage 3, none: the driver's own error before any batch or connect.
+        assert_eq!(category_of_idle(driver("HY000", 0, "Unexpected")), None);
+    }
+
+    /// An error with no phase known (no connect, no batch).
+    fn category_of_idle(error: Message) -> Option<serde_json::Value> {
+        let (mut document, start) = document();
+        document.add_message(error);
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        output_value(&rendered)[0].get("category").cloned()
+    }
+
+    /// An error of sqlcmd's own after a reconnect that failed, with no batch
+    /// in between (an unreadable `:r` file), is not a connection error; the
+    /// driver's own error for the next attempt still is.
+    #[test]
+    fn a_sqlcmd_error_after_a_failed_reconnect_is_not_the_connections() {
+        let (mut document, start) = document();
+        document.connected_at(None, after(start, 1));
+        document.connecting_at(after(start, 2));
+        document.add_message(Message {
+            source: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            ..message(true, "Cannot open database \"x\".")
+        });
+        document.add_message(Message {
+            source: Some("Sqlcmd".to_string()),
+            ..message(
+                true,
+                "Sqlcmd: Error: Error occurred while opening or operating on file x.sql",
+            )
+        });
+        let rendered = document
+            .render_at("v", &connection(), 1, RunEnd::Finished, after(start, 4))
+            .unwrap();
+        let output = output_value(&rendered);
+        assert_eq!(output[0]["category"], "connection", "{rendered}");
+        assert!(output[1].get("category").is_none(), "{rendered}");
     }
 
     /// A batch runs on the live connection: an error after a reconnect that

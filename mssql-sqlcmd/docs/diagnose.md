@@ -815,10 +815,15 @@ could change without a migration):
   be told: `authentication` (SQL Server's 18456 and its kin, SQLSTATE `28xxx`,
   a failed Microsoft Entra token, or a refusal by a security library:
   SSPI, GSSAPI, Kerberos), `timeout` (SQLSTATE `HYT00`, or a time limit the
-  client's check ran out of), `cancellation`, `connection` (name resolution,
-  the Browser, TCP, TLS, the pre-login and login of the connection attempt)
-  or `query` (session validation's query). An error of sqlcmd's own about the
-  input has none.
+  client's check ran out of, including addresses not tried because the time
+  limit was spent on earlier ones, but not those left after a local failure),
+  `cancellation`, `connection` (name resolution,
+  the Browser, TCP, TLS, the pre-login and login of the connection attempt, and
+  a connection the server closed, in any check)
+  or `query` (session validation's query). It is derived as the
+  [query output's](json-output.md#json-output) is: from the error's
+  identifiers first, then from the check it arose in; an error of sqlcmd's own
+  about the input has none.
 
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,

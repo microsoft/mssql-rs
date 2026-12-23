@@ -2183,18 +2183,26 @@ fn invocation_message(line: &str) -> &str {
     message.strip_prefix("diagnose : ").unwrap_or(message)
 }
 
-/// The class of an error record, for a consumer that cannot read its text:
-/// what its SQL Server number and SQLSTATE say of it, otherwise the time limit
-/// that ran out, the security library that refused, or the step it arose in.
-/// An error of sqlcmd's own about the input has none.
+/// The class of an error record, for a consumer that cannot read its text, in
+/// the order [`ErrorCategory`] describes: stage 1, what its SQL Server number
+/// and SQLSTATE say of it; stage 2, where it arose (the time limit that ran
+/// out, a transport that was lost, the security library that refused, the
+/// check it belongs to); and none for an error of sqlcmd's own about the
+/// input.
 fn error_category(error: &super::ErrorRecord) -> Option<ErrorCategory> {
     let number = error
         .number
         .map(i64::from)
         .or(error.native_error.map(i64::from));
     ErrorCategory::from_identifiers(number, error.sql_state.as_deref()).or_else(|| {
-        if matches!(error.code.as_deref(), Some("timedOut" | "notAttempted")) {
+        // An address not tried is a timeout only when the time limit was
+        // spent on the earlier ones; a local failure can end the attempt too.
+        if error.time_limit_spent || error.code.as_deref() == Some("timedOut") {
             return Some(ErrorCategory::Timeout);
+        }
+        // A link that was lost, whichever check was using it.
+        if error.source == "client" && error.code.as_deref() == Some("connectionClosed") {
+            return Some(ErrorCategory::Connection);
         }
         match (error.source, error.check) {
             ("sspi" | "gssapi" | "kerberos" | "lsa" | "ldap", _) => {
@@ -4976,12 +4984,15 @@ Limitations:
         );
     }
 
-    /// An error has a stable class where one can be told: from its SQL Server
-    /// number or SQLSTATE, the time limit that ran out, the security library
-    /// that refused, and otherwise the step it arose in.
+    /// An error has a stable class where one can be told, by the stage that
+    /// decides it (see [`ErrorCategory`]): stage 1, its SQL Server number or
+    /// SQLSTATE; stage 2, where it arose (the time limit that ran out, the
+    /// link that was lost, the security library that refused, the check); and
+    /// stage 3, none.
     #[test]
     fn a_diagnose_error_has_a_stable_category() {
         let category_of = |error: &ErrorRecord| error_category(error).map(ErrorCategory::name);
+        // Stage 1: identifiers.
         let mut login = ErrorRecord::new("driver", CheckId::ConnectionAttempt, "Login failed.");
         login.number = Some(18456);
         login.sql_state = Some("28000".to_string());
@@ -4989,9 +5000,25 @@ Limitations:
         let mut timeout = ErrorRecord::new("driver", CheckId::ConnectionAttempt, "");
         timeout.sql_state = Some("HYT00".to_string());
         assert_eq!(category_of(&timeout), Some("timeout"));
+        // Stage 2: context.
         let mut tcp = ErrorRecord::new("os", CheckId::TcpConnect, "");
         tcp.code = Some("timedOut".to_string());
         assert_eq!(category_of(&tcp), Some("timeout"));
+        // An address not tried is a timeout when the time limit was spent on
+        // the earlier ones, and no timeout after a local failure.
+        let mut spent = ErrorRecord::new("os", CheckId::TcpConnect, "");
+        spent.code = Some("notAttempted".to_string());
+        spent.time_limit_spent = true;
+        assert_eq!(category_of(&spent), Some("timeout"));
+        let mut local = ErrorRecord::new("os", CheckId::TcpConnect, "");
+        local.code = Some("notAttempted".to_string());
+        assert_eq!(category_of(&local), Some("connection"));
+        // A lost link is the connection's, in whichever check it was lost.
+        for check in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+            let mut lost = ErrorRecord::new("client", check, "");
+            lost.code = Some("connectionClosed".to_string());
+            assert_eq!(category_of(&lost), Some("connection"), "{check:?}");
+        }
         let refused = ErrorRecord::new("os", CheckId::TcpConnect, "");
         assert_eq!(category_of(&refused), Some("connection"));
         let browser = ErrorRecord::new("sqlBrowser", CheckId::InstanceResolution, "");
@@ -5000,6 +5027,7 @@ Limitations:
         assert_eq!(category_of(&kerberos), Some("authentication"));
         let session = ErrorRecord::new("sqlServer", CheckId::SessionValidation, "");
         assert_eq!(category_of(&session), Some("query"));
+        // Stage 3: none.
         let input = ErrorRecord::new("sqlcmd", CheckId::ConnectionInput, "");
         assert_eq!(category_of(&input), None);
     }

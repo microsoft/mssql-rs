@@ -126,7 +126,28 @@ pub(crate) struct ConnectionView<'a, E> {
     pub extras: E,
 }
 
-/// The stable, machine-readable class of an error element.
+/// The stable, machine-readable class of an error element. An error gets its
+/// category in up to three stages, and some get none:
+///
+/// 1. **Identifiers** ([`ErrorCategory::from_identifiers`]): what its SQL
+///    Server error number and ODBC SQLSTATE say of it alone (a refused login,
+///    a time limit, a cancellation, a connection that failed). This is only a
+///    first pass: a SQL error from a batch, `Invalid column name` for one, says
+///    nothing about where it arose.
+/// 2. **Context**, when the identifiers are silent. Each writer settles it
+///    from where the error arose: the query writer from whether it was
+///    connecting or running a batch (`json::classify`), the diagnose report
+///    from the check or session it belongs to (`report::error_category`).
+///    Only an error of the driver or the server can be given a class this way;
+///    sqlcmd's own messages (an unreadable `:r` file, a rejected option) are
+///    not about the connection, whatever phase the run is in.
+/// 3. **None**: the field is left out for an error that stays unclassified: a
+///    message of sqlcmd's own, an informational message (`PRINT`, severity 10
+///    or less), or one that is unknown.
+///
+/// The host that raised an error can also say its category
+/// ([`ErrorCategory::from_code`], e.g. `unsupportedOperation` for a command
+/// refused in JSON mode); that overrides all three stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCategory {
     /// The server could not be reached, or the connection was lost.
@@ -169,10 +190,13 @@ impl ErrorCategory {
         }
     }
 
-    /// What an error's SQL Server number and ODBC SQLSTATE say of it alone:
-    /// a refused login, a time limit that ran out, a canceled operation, a
-    /// connection that failed. `None` when they say nothing, which the writer
-    /// then settles from where the error arose.
+    /// Stage 1 of the classification, the first pass only: what an error's SQL
+    /// Server number and ODBC SQLSTATE say of it alone: a refused login, a
+    /// time limit that ran out, a canceled operation, a connection that
+    /// failed. `None` when they say nothing, which is no verdict: the writer
+    /// then settles it from where the error arose (stage 2), and may find none
+    /// (stage 3). The list is deliberately short: it holds the identifiers
+    /// whose meaning does not depend on the context.
     pub fn from_identifiers(number: Option<i64>, sql_state: Option<&str>) -> Option<Self> {
         // The errors SQL Server raises when it refuses a login.
         const LOGIN_ERRORS: [i64; 7] = [18451, 18452, 18456, 18470, 18486, 18487, 18488];

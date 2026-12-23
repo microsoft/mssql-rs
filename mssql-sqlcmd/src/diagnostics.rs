@@ -1431,6 +1431,10 @@ pub struct ErrorRecord {
     pub superseded: bool,
     /// The classification relied on the message text: lower confidence.
     pub from_message_text: bool,
+    /// The error is that a time limit ran out before the step it names, when
+    /// its `code` does not say so (`notAttempted` has other causes, such as a
+    /// computer that would not create a socket).
+    pub time_limit_spent: bool,
 }
 
 impl ErrorRecord {
@@ -1451,6 +1455,7 @@ impl ErrorRecord {
             printed: None,
             superseded: false,
             from_message_text: false,
+            time_limit_spent: false,
         }
     }
 }
@@ -3732,6 +3737,7 @@ impl Diagnosis {
                 let mut record = ErrorRecord::new("os", id, "");
                 record.message = address_message(&address, port, &why);
                 record.code = Some(TcpResult::NotAttempted.name().to_string());
+                record.time_limit_spent = limit_spent;
                 record.superseded = superseded;
                 records.push(record);
             }
@@ -15094,6 +15100,17 @@ pub(crate) mod tests {
                 "{failed:?}: {:#?}",
                 report.errors
             );
+            // The link was lost: the connection's, not a query's.
+            let json: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            let lost = report::elements(&json, "error")
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["code"] == "connectionClosed")
+                .cloned()
+                .unwrap();
+            assert_eq!(lost["category"], "connection", "{failed:?}: {lost}");
         }
     }
 
@@ -20117,6 +20134,16 @@ pub(crate) mod tests {
             message,
             "10.0.0.2:1433: not tried: the connection attempt ended before it"
         );
+        // No time limit ran out: the record does not say so.
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.code.as_deref() == Some("notAttempted"))
+                .all(|e| !e.time_limit_spent),
+            "{:#?}",
+            report.errors
+        );
         let pseudo = report
             .errors
             .iter()
@@ -20132,6 +20159,14 @@ pub(crate) mod tests {
         );
         assert!(
             untried(&report).contains("time limit was spent on earlier addresses"),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("notAttempted") && e.time_limit_spent),
             "{:#?}",
             report.errors
         );
