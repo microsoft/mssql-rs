@@ -77,6 +77,34 @@ async fn transaction_response_retires_on_unexpected_token() {
 }
 
 #[tokio::test]
+async fn transaction_response_drain_error_aborts_stream_before_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+
+    let mut followups = Vec::new();
+    for next_request in [Next::Save, Next::DtcAddress] {
+        let tokens = [&[0x79, 7, 0, 0, 0][..], &done_bytes(DONE_FINAL)].concat();
+        let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+        let error = client.save_transaction("point".into()).await.unwrap_err();
+        assert!(matches!(error, Error::ProtocolError(_)), "{error:?}");
+        assert!(client.is_connection_dead());
+
+        let next = match next_request {
+            Next::Save => client.save_transaction("again".into()).await,
+            Next::DtcAddress => client.get_dtc_address().await,
+        };
+        followups.push((next_request, matches!(next, Err(Error::ConnectionClosed(_)))));
+    }
+    assert!(
+        followups.iter().all(|(_, closed)| *closed),
+        "a follow-up request reused the trailing DONE after the drain failed: {followups:?}"
+    );
+}
+
+#[tokio::test]
 async fn transaction_response_retires_on_decode_failure() {
     assert_transaction_response_retires(
         vec![0xE3, 1, 0, 8],

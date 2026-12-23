@@ -314,6 +314,12 @@ impl TdsClient {
         self.transaction_response_pending = false;
         if let Err(error) = drained {
             self.retire_after_failed_drain(&error);
+            if self.transport.connection_known_dead() {
+                // Transaction APIs that send directly may not consult the dead
+                // flag before writing. Drop the stream so they cannot consume
+                // this failed response's trailing tokens as their own.
+                self.transport.abort_transport();
+            }
             if errors.is_empty() {
                 return Err(error);
             }

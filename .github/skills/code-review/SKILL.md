@@ -331,6 +331,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **A retired connection can still have a writable transport.** After a response-read failure
+  marks a connection dead, do any direct-send request paths skip the dead-state check and consume
+  trailing tokens from the failed response? Require a real-transport fixture with a queued final
+  DONE and a follow-up through each such sender; verify retirement drops the transport.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
