@@ -1104,8 +1104,10 @@ pub(crate) struct DaeProgress {
     pub(crate) carry: Vec<u8>,
     /// Bytes of a *pad unit* split across two calls -- the first byte of a
     /// `SQL_C_WCHAR` code unit whose second byte is still to come. Held by the
-    /// length bound rather than the transcoder, because measuring or dropping it
-    /// would shift every later chunk off the application's code-unit grid.
+    /// length bound, or by an unbounded untranscoded wide stream, rather than
+    /// the transcoder, because measuring or sending it would shift every later
+    /// chunk off the application's code-unit grid. Dropped if the value ends
+    /// before the unit is completed, as msodbcsql sends only whole code units.
     pub(crate) unit_carry: Vec<u8>,
 }
 
