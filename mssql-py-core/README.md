@@ -189,7 +189,9 @@ For SDK authors integrating the native runtime:
   and Always Encrypted remain unsupported. Borrowed connections recover
   transparently under `connect_retry_count` and `connect_retry_interval` (the
   direct defaults when omitted; zero disables recovery), and failed or
-  interrupted recovery retires the connection. See the
+  interrupted recovery retires the connection. With recovery on, including by
+  default, a service principal's secret is kept for the borrow;
+  `connect_retry_count=0` keeps it only for the connect call. See the
   [pool contract](https://github.com/microsoft/mssql-rs/blob/main/mssql-py-core/src/pool/README.md#authentication-rollout-boundary)
   for the current authentication boundary and lifecycle.
 - [Connection settings](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)

@@ -121,8 +121,10 @@ applies requested isolation and creates fresh logical settings. Recovery values
 remain in the fingerprint, so pooled sessions are reused only with the same
 effective count and interval. The native AQE adapter validates them like the key
 preparation (count 0-255, interval 1-60 seconds) and keeps the direct defaults
-(count 1, interval 10) when they are omitted; zero disables recovery. See
-[pooled session recovery](#pooled-session-recovery). Managed identity uses the same physical-option classification with the identity
+(count 1, interval 10) when they are omitted; zero disables recovery. Because
+omission enables recovery, a client-secret service principal's secret is kept
+for the borrow by default; `connect_retry_count=0` restores connect-only
+retention. See [pooled session recovery](#pooled-session-recovery). Managed identity uses the same physical-option classification with the identity
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
 and other authentication modes remain separate work.

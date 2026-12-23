@@ -224,6 +224,12 @@ impl PyAsyncConnection {
     /// identity. System-assigned identity also requires its trusted current ARM
     /// `principalId` in `managed_identity_principal_id`. These values are part of
     /// the pool key; FEDAUTHINFO authorities must match the configured tenant.
+    /// With `pool`, the context's `connect_retry_count` and
+    /// `connect_retry_interval` govern transparent session recovery of the
+    /// borrowed connection. Omitting the count enables recovery (count 1,
+    /// interval 10 seconds), so a client-secret service principal's secret is
+    /// kept for the borrow; `connect_retry_count=0` disables recovery and keeps
+    /// the secret only for the connect call.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]
