@@ -372,8 +372,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   reporting call per driver, not one that accepts the diagnostic from any call. When a
   describe call's answer changes, do the other describe calls and the IRD agree?
 - **A per-item warning policy can hide an internal error.** Does a block
-  soften a failed descriptor read as if it were a conversion failure? Test a
-  partial block for both failure kinds and pin the return, diagnostic and buffer.
+  soften a failed descriptor read as if it were a conversion failure? Cross
+  both failure kinds with single-item, partial, empty and already-exhausted
+  fetches, and pin the return code, diagnostic and buffer.
 - **Normalization can conflate supplied and retained lengths.** When truncation,
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total

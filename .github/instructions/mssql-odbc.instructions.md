@@ -208,8 +208,8 @@ on the `master` branch.
 
 - When a block operation softens per-item conversion errors, can it also soften
   an internal failure? Keep those outcomes separate. Cross a failed descriptor
-  read and a conversion error with partial, empty and already-exhausted blocks;
-  pin the return codes, diagnostics and output-buffer effects.
+  read and a conversion error with single-item, partial, empty and
+  already-exhausted fetches; pin the return codes, diagnostics and buffer effects.
 - For best-effort cleanup before another command, did the connection check admit
   the cleanup? Propagate pre-admission failures by phase, not by an error list.
   Reject a recovery login and assert one attempt, the original diagnostic, a

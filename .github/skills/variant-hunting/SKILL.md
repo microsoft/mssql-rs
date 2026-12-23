@@ -92,7 +92,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      returning `Pending`, cross external poll-then-drop before and after commit across every send
      variant (non-final, final, header-only, abort/ignore) and direct owner drop without detach.
      For callers that soften per-item errors, cross conversion and internal
-     failure with single-item, partial-block and exhausted paths.
+     failure with single-item, partial, empty and already-exhausted paths.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
