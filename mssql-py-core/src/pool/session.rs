@@ -427,7 +427,10 @@ impl AsyncPoolManager {
         control: AcquireControl,
     ) -> PoolResult<Option<PoolLease>> {
         spec.validate_pool()?;
-        let Some(mut slot) = self.reserve(key, control).await? else {
+        let Some(mut slot) = self
+            .reserve_checked(key, control, |margin| spec.verify_open_auth(margin))
+            .await?
+        else {
             return Ok(None);
         };
         let mut remaining = slot.candidate_limit()?;

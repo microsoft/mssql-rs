@@ -466,6 +466,111 @@ async fn known_expiry_exact_token_crossing_margin_during_reset_is_replaced() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn expired_exact_token_admission_keeps_the_family_generation() {
+    let manager = manager(1);
+    let (valid_key, valid_spec) = exact_known_prepared(11, chrono::Duration::hours(1));
+    let (expired_key, expired_spec) = exact_known_prepared(12, chrono::Duration::seconds(301));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        Arc::new(Semaphore::new(10)),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &valid_spec)]);
+    manager
+        .acquire(
+            valid_key.clone(),
+            &valid_spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let expired_factory = Factory::new(vec![]);
+    assert!(matches!(
+        manager
+            .acquire(
+                expired_key,
+                &expired_spec,
+                &expired_factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await,
+        Err(PoolError::TokenExpired)
+    ));
+    assert_eq!(expired_factory.calls.load(Ordering::SeqCst), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+    let hit_factory = Factory::new(vec![]);
+    manager
+        .acquire(
+            valid_key,
+            &valid_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_exact_token_admission_does_not_queue_on_a_saturated_key() {
+    let budget = Duration::from_secs(10);
+    let config = PoolConfig::new(budget, budget, budget)
+        .unwrap()
+        .with_max_size(1)
+        .unwrap()
+        .with_max_waiting(Some(1))
+        .unwrap();
+    let manager = AsyncPoolManager::new(config.clone()).unwrap();
+    manager.enable(config).unwrap();
+    let (key, spec) = exact_known_prepared(13, chrono::Duration::seconds(301));
+    let held = manager
+        .reserve(key.clone(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut queued = Box::pin(manager.reserve(key.clone(), control(CancellationToken::new())));
+    assert!(poll(queued.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let factory = Factory::new(vec![]);
+    let mut acquire = Box::pin(manager.acquire(
+        key,
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(matches!(
+        poll(acquire.as_mut()),
+        Poll::Ready(Err(PoolError::TokenExpired))
+    ));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+    drop(queued);
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
 async fn request_crossing_margin_during_reset_fails_before_factory_open() {
     let manager = manager(1);
     let (key, valid_spec) = exact_known_prepared(10, chrono::Duration::hours(1));
