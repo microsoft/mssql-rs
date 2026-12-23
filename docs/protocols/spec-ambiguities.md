@@ -27,6 +27,7 @@ and pin them with a unit test rather than adding ledger noise.
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
 | `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a clean withdrawn SQL batch with `DONE_ERROR` and a withdrawn bulk load with `INFO` 3621 + `DONE_ERROR`, but can emit `ERROR` 4002 on multi-packet RPC withdrawals and `ENVCHANGE` 10 (rollback) + `SESSIONSTATE` when withdrawing inside a transaction; unparsed withdrawal settles only on `[INFO*] DONE_ERROR` (<= 8 KiB) and any other answer fails settlement and retires the shared connection |
+| `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -133,6 +134,43 @@ split across packets and synthetic token-sequence models of the observed rollbac
 replies plus synthetic peer-`FIN` retirement cases — including non-EOM rollback prefix + `FIN`,
 dropped guard after `FIN`, and truncated first packet + `FIN` —
 `an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
+
+## MS-TDS 2.2.6.9 — Transaction manager names
+
+**What the spec says / leaves open.** The transaction and savepoint name fields
+are `B_VARBYTE` (one-byte length in bytes), but the section does not specify the
+encoding or identifier limit.
+
+**What really happens.** Using `System.Data.SqlClient`, SQL Server 2019 LocalDB
+(15.0.4382.1) accepted 32 UTF-16 code units for named begin and save requests,
+including 16 supplementary characters. At 33 units, named begin, save, and
+rollback returned error 103, including for 17 Unicode scalar values (16
+supplementary characters followed by one BMP character). Separately, the
+`Microsoft.Data.SqlClient` request writer encodes the UTF-16LE byte count with
+an unchecked byte cast, which can wrap at 128 code units or more. Its commit
+request sends no name.
+
+The driver integration tests also verified supplementary-character restart
+names for both commit-and-begin and rollback-and-begin on LocalDB.
+
+**Resolution (what we do).** Encode names with their UTF-16 byte count.
+Reject names over 32 units before starting a command or writing a request
+instead of relying on server rejection. The same limit for a named commit or
+the new name in commit/rollback-and-begin is driver policy; the probes did not
+establish the upper bound for those server paths. Reject an explicit empty rollback name rather
+than encoding it as an unnamed full rollback.
+
+**Authoritative source.** Live LocalDB using `System.Data.SqlClient` named
+`BeginTransaction`, `Save`, and `Rollback` APIs;
+[`Microsoft.Data.SqlClient` `TdsParser.TdsExecuteTransactionManagerRequest`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
+for request framing and [`SqlInternalTransaction.Rollback(string)`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/SqlInternalTransaction.cs)
+for empty-name rejection.
+
+**Pinned by.** `transaction_names_use_utf16_byte_lengths`,
+`transaction_name_utf16_limit`, `rollback_distinguishes_empty_from_absent_name`,
+`rejected_transaction_names_leave_connection_usable`, `test_req_savepoint`,
+`test_req_commit_new_transaction_named`, and `test_req_rollback_new_transaction_named`
+in `mssql-tds`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

@@ -243,6 +243,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
+- Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading
+  to no context on `AccessError`. Hosts call drivers from exit handlers after the thread's
+  thread-locals are destroyed, where `LocalKey::with` panics. Test by calling the path from a
+  thread-local destructor.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
 - Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
   method of a pooled or reused struct — and recursively on every nested helper it delegates to —
@@ -366,6 +370,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- If a zero-length field means an omitted argument, can explicit empty input silently select a
+  different operation? Test both inputs: assert the omitted form's wire bytes and reject the
+  explicit empty form before changing command state or writing bytes. When an active resource
+  could be discarded, seed its identity, assert it survives rejection, then release it normally.
 - For a stream wrapper used during TLS setup, which handshake entry points install it, and
   which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
