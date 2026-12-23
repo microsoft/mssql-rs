@@ -731,11 +731,12 @@ could change without a migration):
 ```json
 {
   "contractVersion": "1.0",
+  "command": "diagnose",
   "sqlcmd": { "version": "18.7.0002.1", "platform": "win-x64" },
   "connection": { "server": "tcp:db01,1433", "database": "database-1", "authentication": "SqlPassword",
-                  "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
-                  "serverVersion": "17.0.4085", "connectMs": 150,
-                  "user": "user-1", "authenticationOutcome": "succeeded" },
+                  "user": "user-1", "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
+                  "serverVersion": "17.00.4085", "connectMs": 150, "targetType": "sqlServer",
+                  "authenticationOutcome": "succeeded" },
   "startTime": "2026-12-23T06:41:13.669Z",
   "durationMs": 170,
   "executionStatus": "completed",
@@ -743,7 +744,6 @@ could change without a migration):
   "exitCode": 1,
   "exitCategory": { "name": "issueDetected", "meaning": "the diagnosis identified an issue" },
   "specialistDomain": { "primary": "target.sqlServer", "candidates": [] },
-  "command": "diagnose",
   "sharingWarning": "Diagnostic output may contain unobfuscated server names, ...",
   "reviewBeforeSharing": [ "Review error messages before sharing: ..." ],
   "requestedDepth": "sessionValidation",
@@ -751,7 +751,6 @@ could change without a migration):
   "client": { "os": "windows", "osVersion": "Windows 10.0.26300" },
   "localDetail": false,
   "deepestPhaseEvaluated": "connectionAttempt",
-  "server": { "name": "DB01", "targetType": "sqlServer" },
   "output": [
     { "type": "check", "check": "connectionInput", "depth": "connectionInput", "status": "passed", ... },
     { "type": "check", "check": "connectionAttempt", "depth": "connectionAttempt", "status": "diagnosed", ... },
@@ -763,47 +762,55 @@ could change without a migration):
 }
 ```
 
-- **Header.** `contractVersion`, `sqlcmd`, `connection`, `startTime`,
-  `durationMs`, `executionStatus`, `diagnosticOutcome` and `exitCode` are the
-  query output's fields, in its order (it has `operationOutcome` where diagnose
-  has `diagnosticOutcome`). After them come diagnose's own: `exitCategory` and
+- **Header.** `contractVersion`, then `command` (`diagnose`, the document's
+  identifier), then `sqlcmd`, `connection`, `startTime`, `durationMs`,
+  `executionStatus`, `diagnosticOutcome` and `exitCode`, which are the query
+  output's fields, in its order (it has `operationOutcome` where diagnose has
+  `diagnosticOutcome`). After them come diagnose's own: `exitCategory` and
   `specialistDomain` (the run's classification, `primary`, `candidates` and
-  `note`, beside the outcome), `command`, `sharingWarning` and
-  `reviewBeforeSharing` (top level, never in `output`), `requestedDepth`,
-  `requestedDepthIsDefault`, `client`, `localDetail`, `deepestPhaseEvaluated`,
-  `server` and `tracingGuide`, then `output`.
+  `note`, beside the outcome), `sharingWarning` and `reviewBeforeSharing` (top
+  level, never in `output`), `requestedDepth`, `requestedDepthIsDefault`,
+  `client`, `localDetail`, `deepestPhaseEvaluated` and `tracingGuide`, then
+  `output`.
 - **`connection`** is the query output's object: `server`, `database` and
-  `authentication` (`null` when unknown; `database` is the one in use once
-  connected, otherwise the one asked for, as a label unless `--local-detail`),
-  `encrypt` (whether the session was encrypted; left out when no session was
-  established or the driver did not say), `encryptMode` (what was asked for),
-  `trustServerCertificate`, and once connected `serverVersion` and `connectMs`
-  (the connection attempt's time). Diagnose adds `user` (a label unless
-  `--local-detail`), `authenticationOutcome` (`succeeded`, `failed` or
+  `authentication` (`server` and `authentication` are `null` when unknown;
+  `database`, the one in use once connected, otherwise the one asked for, as a
+  label unless `--local-detail`, is left out when there is none), `user` (the
+  login name of a SQL login, a label unless `--local-detail`; the query output
+  has the name itself), `encrypt` (whether the session was encrypted; left out
+  when no session was established or the driver did not say), `encryptMode`
+  (what was asked for), `trustServerCertificate`, and once connected
+  `serverVersion` (as the session validation's connection reports it),
+  `connectMs` (the connection attempt's time) and `targetType`, when known.
+  Diagnose adds `authenticationOutcome` (`succeeded`, `failed` or
   `notEvaluated`: what became of the login) and the connection options of the
   request, each left out at its default (`hostNameInCertificate`,
   `applicationIntent`, `multiSubnetFailover`, `packetSize`,
   `dedicatedAdminConnection`, `workstationName`, `serverSpn`, `attachDbFile`,
   `serverCertificate`, `failoverPartner`, `ipAddressPreference` and
-  `transparentNetworkIpResolution`). `server` holds what the server called
-  itself (`name`) and its `targetType`.
+  `transparentNetworkIpResolution`). There is no separate `server` object.
 - **`output`** lists what the run produced, grouped by kind, each element typed
   (the type names are English in every locale): first every `check` in the
   order it ran (one timeline of phases: its `check`, `depth` and `status`, why
   it was skipped, its fields, `sources`, `attempts` and `phases`); then every
   `error` in the order it occurred (`source`, `check`, `number`,
   `nativeError`, `state`, `class`, `osError`, `code`, `sqlState`, a `category`,
-  the error's words as `text`, always present and named as in the query
-  output's `error` elements, and `printedText`, what a normal sqlcmd run prints
-  for the event, only when it exists and differs from `text`; `superseded`), each linked to its
-  check by its `check` field, not by position; then the `finding`s, which are
+  the error's words as `text`, always present, trimmed and named as in the
+  query output's `error` elements, and `printedText`, what a normal sqlcmd run
+  prints for the event, only when it exists and differs from `text`;
+  `superseded`), each linked to its check by its `check` field, not by
+  position (an error before any check ran, such as one about the command line,
+  has no `check`); then the `finding`s, which are
   conclusions rather than events (`certainty`, `check`, `text`); then the
   run's `limitation`s (`text`); and last each out-of-scope `observation` (`id`,
   `status: outOfScope`, `check`, `text`, `evidence`, `specialistDomain`,
   `handoff`: it never changes the outcome, execution status or exit category).
   A failing run is, for example, six `check`s, three `error`s and a `finding`.
+  An invalid request (exit code 6) is one `error` with `code`
+  `invalidInvocation`: its `text` is the message, and `printedText` the line
+  sqlcmd printed (`Sqlcmd: Error: diagnose : ...`).
   The old top-level `checks`, `errors`, `findings`, `limitations` and
-  `outOfScopeObservations` lists, and `target` and `login`, are gone.
+  `outOfScopeObservations` lists, and `target`, `login` and `server`, are gone.
 - **`category`** classifies an `error` as the query output does, where it can
   be told: `authentication` (SQL Server's 18456 and its kin, SQLSTATE `28xxx`,
   a failed Microsoft Entra token, or a refusal by a security library:

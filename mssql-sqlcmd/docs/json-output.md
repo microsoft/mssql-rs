@@ -15,7 +15,7 @@ compactly:
   "contractVersion": "1.0",
   "sqlcmd": { "version": "18.7.0001.1", "platform": "win-x64" },
   "connection": { "server": "tcp:localhost,1433", "database": "master", "authentication": "SqlPassword",
-                  "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
+                  "user": "app", "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
                   "serverVersion": "17.00.4085", "connectMs": 167 },
   "startTime": "2026-10-03T04:17:02.118Z",
   "durationMs": 178,
@@ -47,8 +47,10 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   the initial version. `platform` is the runtime (`win-x64`,
   `linux-musl-arm64`, ...). `startTime` (UTC) and `durationMs` cover the whole
   run.
-- **Connection.** `server`, `database` and `authentication` are `null` when
-  unknown; `database` is the one in use once connected. `encrypt` is whether the
+- **Connection.** `server` and `authentication` are `null` when unknown;
+  `database` (the one in use once connected, otherwise the one named) is left
+  out when there is none. `user` is the login name of a SQL login (`-U`), and
+  is left out for any other login. `encrypt` is whether the
   connection was encrypted, and is left out when no session was established
   (a connection that failed, `-L`) or when sqlcmd cannot tell: with
   `-N` `optional` the driver does not say whether the server asked for
@@ -97,7 +99,8 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   header as `number`, `severity`, `state`, `server`, `procedure` and `line`, then
   its `text`. An error the driver or sqlcmd raised, printed by the console as
   `Sqlcmd: Error: <source> : <text>`, has `source` (e.g. `Microsoft ODBC Driver
-  18 for SQL Server`, or `Sqlcmd`) and `text`. An error also has the ODBC
+  18 for SQL Server`, or `Sqlcmd`) and `text`. An error's `text` has no
+  leading or trailing whitespace. An error also has the ODBC
   `sqlState` when the driver gave one, and a stable `category` for a consumer
   that cannot read the text: `authentication` (the server refused the login:
   error 18456 and its kin, SQLSTATE `28xxx`), `timeout` (SQLSTATE `HYT00` or

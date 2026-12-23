@@ -22,6 +22,7 @@
 //!     "server": "tcp:localhost,1433",
 //!     "database": "master",
 //!     "authentication": "SqlPassword",
+//!     "user": "app",
 //!     "encrypt": true,
 //!     "encryptMode": "mandatory",
 //!     "trustServerCertificate": false,
@@ -68,8 +69,9 @@
 //!   exited with a non-zero code, so a run whose error `-b` did not turn into
 //!   an exit code is `failed` with `exitCode` 0. sqlcmd's exit code is
 //!   unchanged by `--format json`.
-//! - `connection` is described in [`super::contract`]: the server, database and
-//!   authentication, whether the connection was `encrypt`ed (left out when no
+//! - `connection` is described in [`super::contract`]: the server, database
+//!   (left out when none is known), authentication and, for a SQL login, the
+//!   `user`; whether the connection was `encrypt`ed (left out when no
 //!   session was established, or the client cannot tell: with `optional`
 //!   encryption the driver does not say whether the server asked for it), the
 //!   `encryptMode` and `trustServerCertificate` that were asked for, and once
@@ -141,10 +143,12 @@ pub struct Connection {
     /// The server named on the command line; `null` when unknown.
     pub server: Option<String>,
     /// The database in use once connected, or the one named on the command
-    /// line; `null` when unknown.
+    /// line; left out when unknown.
     pub database: Option<String>,
     /// How sqlcmd authenticated, e.g. `Integrated` or `SqlPassword`.
     pub authentication: Option<String>,
+    /// The login name of a SQL login (`-U`); left out for any other.
+    pub user: Option<String>,
     /// Whether the connection was encrypted; `None` when no session was
     /// established, or when it cannot be told, and then left out.
     pub encrypt: Option<bool>,
@@ -588,11 +592,13 @@ impl JsonDocument {
                 server: connection.server.as_deref(),
                 database: connection.database.as_deref(),
                 authentication: connection.authentication.as_deref(),
+                user: connection.user.as_deref(),
                 encrypt: connection.encrypt.filter(|_| session),
                 encrypt_mode: connection.encrypt_mode.as_deref(),
                 trust_server_certificate: connection.trust_server_certificate,
                 server_version: self.server_version.as_deref(),
                 connect_ms: self.connect_ms,
+                target_type: None,
                 extras: NoExtras {},
             },
             start_time: utc_timestamp(self.start_unix_ms),
@@ -921,7 +927,11 @@ impl<'a> MessageView<'a> {
                 .category
                 .filter(|_| message.is_error)
                 .map(ErrorCategory::name),
-            text: &message.text,
+            text: if message.is_error {
+                message.text.trim()
+            } else {
+                &message.text
+            },
         }
     }
 }
@@ -980,6 +990,7 @@ mod tests {
             encrypt: Some(true),
             encrypt_mode: Some("mandatory".to_string()),
             trust_server_certificate: Some(false),
+            user: None,
         }
     }
 
@@ -1754,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_connection_fields_are_null() {
+    fn unknown_connection_fields_are_null_or_left_out() {
         let (document, start) = document();
         let rendered = document
             .render_at(
@@ -1766,8 +1777,32 @@ mod tests {
             )
             .unwrap();
         assert!(rendered.contains("\"server\": null"));
-        assert!(rendered.contains("\"database\": null"));
+        assert!(!rendered.contains("\"database\""), "{rendered}");
+        assert!(!rendered.contains("\"user\""), "{rendered}");
         assert!(rendered.contains("\"authentication\": null\n  },"));
+    }
+
+    /// The user of a SQL login follows the authentication; an error's text has
+    /// no stray whitespace around it.
+    #[test]
+    fn a_sql_login_names_its_user_and_error_text_is_trimmed() {
+        let (mut document, start) = document();
+        document.add_message(message(true, " Driver's SQLSetConnectAttr failed\r\n"));
+        document.add_message(message(false, " kept as it is "));
+        let with_user = Connection {
+            user: Some("app".to_string()),
+            ..connection()
+        };
+        let rendered = document
+            .render_at("v", &with_user, 1, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        assert!(
+            rendered.contains("\"authentication\": \"SqlPassword\",\n    \"user\": \"app\","),
+            "{rendered}"
+        );
+        let output = output_value(&rendered);
+        assert_eq!(output[0]["text"], "Driver's SQLSetConnectAttr failed");
+        assert_eq!(output[1]["text"], " kept as it is ");
     }
 
     /// Quotes, backslashes and control characters are escaped (RFC 8259);
@@ -1912,7 +1947,7 @@ mod tests {
             format!(
                 "{{\n  \"contractVersion\": \"1.0\",\n  \"sqlcmd\": {{\n    \"version\": \"18.7\",\n    \
                  \"platform\": \"{PLATFORM}\"\n  }},\n  \"connection\": {{\n    \
-                 \"server\": null,\n    \"database\": null,\n    \
+                 \"server\": null,\n    \
                  \"authentication\": null\n  }},\n  \
                  \"startTime\": \"2026-10-03T02:40:11.483Z\",\n  \"durationMs\": 3,\n  \
                  \"executionStatus\": \"completed\",\n  \"operationOutcome\": \"succeeded\",\n  \

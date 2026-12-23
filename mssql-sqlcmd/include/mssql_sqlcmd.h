@@ -138,6 +138,7 @@ typedef struct MssqlSqlcmdConnection {
     int32_t encrypt; /* 1 encrypted, 0 not, anything else (-1) unknown: left out */
     MssqlSqlcmdText encrypt_mode; /* what was asked for: mandatory, optional or strict */
     int32_t trust_server_certificate; /* 1 trusted unvalidated, 0 validated, anything else: left out */
+    MssqlSqlcmdText user; /* the login name of a SQL login; NULL or empty: left out */
 } MssqlSqlcmdConnection;
 
 /* MssqlSqlcmdMessage.category: the class of an error the caller knows. 0 leaves

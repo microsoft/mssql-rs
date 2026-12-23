@@ -309,6 +309,8 @@ pub struct MssqlSqlcmdConnection {
     /// it is validated, and any other value when that does not apply (no
     /// connection was asked for): it is then left out.
     pub trust_server_certificate: i32,
+    /// The login name of a SQL login; null or empty for any other login.
+    pub user: MssqlSqlcmdText,
 }
 
 /// A message or error, with what the console shows for it. Every text but
@@ -838,6 +840,7 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_render(
                 encrypt: flag_from(connection.encrypt),
                 encrypt_mode: read_optional_text(connection.encrypt_mode),
                 trust_server_certificate: flag_from(connection.trust_server_certificate),
+                user: read_optional_text(connection.user),
             };
             let rendered: Box<[u16]> = document
                 .render(&version, &connection, exit_code, end)
@@ -1895,6 +1898,7 @@ mod tests {
         encrypt: 0,
         encrypt_mode: NULL_TEXT,
         trust_server_certificate: -1,
+        user: NULL_TEXT,
     };
 
     fn column(name: &[u16], driver_type: &[u16], size: i64) -> MssqlSqlcmdColumn {
@@ -1999,6 +2003,7 @@ mod tests {
                 encrypt: -1,
                 encrypt_mode: NULL_TEXT,
                 trust_server_certificate: -1,
+                user: NULL_TEXT,
             },
         );
         assert!(rendered.contains("\"statistics\":"));
@@ -2036,6 +2041,7 @@ mod tests {
         let (server, server_version) = (utf16("localhost"), utf16("17.00.1000"));
         let (database, authentication) = (utf16("master"), utf16("SqlPassword"));
         let encrypt_mode = utf16("mandatory");
+        let user = utf16("app");
         // SAFETY: test pointers are valid for each call.
         unsafe {
             assert_eq!(mssql_sqlcmd_json_connecting(document), MSSQL_SQLCMD_OK);
@@ -2098,6 +2104,7 @@ mod tests {
                 encrypt: 1,
                 encrypt_mode: text(&encrypt_mode),
                 trust_server_certificate: 0,
+                user: text(&user),
             },
             1,
             MSSQL_SQLCMD_RUN_FINISHED,
@@ -2109,8 +2116,7 @@ mod tests {
             "\"contractVersion\": \"1.0\"",
             "\"server\": \"localhost\"",
             "\"database\": \"master\"",
-            "\"authentication\": \"SqlPassword\"",
-            "\"encrypt\": true,\n    \"encryptMode\": \"mandatory\",\n    \"trustServerCertificate\": false",
+            "\"authentication\": \"SqlPassword\",\n    \"user\": \"app\",\n    \"encrypt\": true,\n    \"encryptMode\": \"mandatory\",\n    \"trustServerCertificate\": false",
             "\"serverVersion\": \"17.00.1000\"",
             "\"connectMs\": ",
             "\"startTime\": \"",
@@ -2248,20 +2254,20 @@ mod tests {
                 encrypt: 0,
                 encrypt_mode: text(&empty),
                 trust_server_certificate: -1,
+                user: text(&empty),
             },
         );
         // SAFETY: freed once.
         unsafe { mssql_sqlcmd_json_free(document) };
-        for expected in [
-            "\"server\": null",
-            "\"database\": null",
-            "\"authentication\": null",
-        ] {
+        for expected in ["\"server\": null", "\"authentication\": null"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in {rendered}"
             );
         }
+        // An unknown database and user are left out, not null.
+        assert!(!rendered.contains("\"database\""), "{rendered}");
+        assert!(!rendered.contains("\"user\""), "{rendered}");
         let document: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(
             document["output"][0]["columns"],

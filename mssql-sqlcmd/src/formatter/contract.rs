@@ -4,7 +4,8 @@
 //! What the two JSON documents share: the query output of [`super::json`] and
 //! the report of `sqlcmd diagnose` (`diagnostics::report`).
 //!
-//! Both start with the same header, in this order: `contractVersion`, `sqlcmd`,
+//! Both start with the same header: `contractVersion`, (`command`, in the
+//! diagnose report only), `sqlcmd`,
 //! `connection`, `startTime`, `durationMs`, `executionStatus`, the outcome
 //! (`operationOutcome` for a query, `diagnosticOutcome` for diagnose) and
 //! `exitCode`; everything produced during the run follows in one `output`
@@ -87,23 +88,28 @@ pub(crate) struct NoExtras {}
 
 /// The `connection` object, the same in both documents:
 ///
-/// - `server`, `database` and `authentication`: what the run connected, or
-///   tried to connect, to and how; `null` when unknown. `database` is the one
-///   in use once connected, otherwise the one asked for.
+/// - `server`, `database`, `authentication` and `user`: what the run
+///   connected, or tried to connect, to and how. `server` and `authentication`
+///   are `null` when unknown; `database` (the one in use once connected,
+///   otherwise the one asked for) and `user` (the login name of a SQL login)
+///   are left out when there is none.
 /// - `encrypt`: whether the connection was encrypted, as far as it is known;
 ///   left out when no session was established, or the client cannot tell.
 /// - `encryptMode`: the mode asked for (`mandatory`, `optional`, `strict`).
 /// - `trustServerCertificate`: whether the server's certificate was trusted
 ///   without validation, as asked for.
-/// - `serverVersion` and `connectMs`: once connected.
+/// - `serverVersion`, `connectMs` and `targetType`: once connected, when known.
 ///
 /// A document's own fields follow, flattened in.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConnectionView<'a, E> {
     pub server: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<&'a str>,
     pub authentication: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,6 +120,8 @@ pub(crate) struct ConnectionView<'a, E> {
     pub server_version: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_type: Option<&'static str>,
     #[serde(flatten)]
     pub extras: E,
 }
