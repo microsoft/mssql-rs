@@ -91,6 +91,15 @@ impl IsolationLevel {
 /// Direct operations through [`inner_mut`](Self::inner_mut) bypass the driver's
 /// guards; see that method's safety contract.
 ///
+/// # Transaction drain errors
+///
+/// The transaction methods drain unread results before sending a request. If
+/// the drain returns an error, the request is not sent. An unread SQL error is
+/// from the previous statement, not from begin, commit, or rollback. After a
+/// commit or rollback call fails this way, the transaction is still open if
+/// the earlier statement did not end it and the session remains usable.
+/// See the [Tiberius compatibility guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#transactions).
+///
 /// # Transaction deadlines
 ///
 /// The transaction methods have no built-in deadline or per-call timeout option.
@@ -358,7 +367,8 @@ impl Client {
     ///
     /// Drains unread results before sending the request. Finish the transaction
     /// explicitly with [`Self::commit_transaction`] or [`Self::rollback_transaction`].
-    /// See [Transaction deadlines](Self#transaction-deadlines).
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn begin_transaction(&mut self) -> Result<()> {
         self.begin_transaction_with_isolation(IsolationLevel::Unspecified)
             .await
@@ -367,7 +377,8 @@ impl Client {
     /// Begin a transaction with the requested isolation level.
     ///
     /// Like [`Self::begin_transaction`], this drains any unread results first.
-    /// See [Transaction deadlines](Self#transaction-deadlines).
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn begin_transaction_with_isolation(&mut self, level: IsolationLevel) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
@@ -381,7 +392,8 @@ impl Client {
     /// Commit the current transaction after draining any unread results.
     ///
     /// The request is never retried on another session.
-    /// See [Transaction deadlines](Self#transaction-deadlines).
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn commit_transaction(&mut self) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
@@ -395,7 +407,8 @@ impl Client {
     /// Roll back the current transaction after draining any unread results.
     ///
     /// The request is never retried on another session.
-    /// See [Transaction deadlines](Self#transaction-deadlines).
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn rollback_transaction(&mut self) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {

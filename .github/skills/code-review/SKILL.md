@@ -329,7 +329,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
 - **Success after draining doesn't prove drain errors stop the next request.** Does each entry
   point return the unread diagnostic without changing server state? Leave a real error unread
-  and assert both outcomes for each operation.
+  and assert both outcomes for each operation. In parity docs, distinguish peers that discard
+  unread payloads from those that interpret diagnostics; compare an unread SQL error, not
+  just the successful drain order.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
   draining retire the connection without dispatching? Hold the previous response open and check
   the peer for unexpected requests as well as checking client health.

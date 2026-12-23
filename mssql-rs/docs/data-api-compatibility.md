@@ -60,7 +60,13 @@ separate from the data API scenarios above. The four matching methods take
 
 All four methods drain unread results before sending the transaction request,
 matching [Tiberius's `flush_stream` call](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L859-L868).
-If draining fails, the method returns that error and does not send the request.
+The error behavior differs: [Tiberius discards unread packet payloads](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client/connection.rs#L471-L512)
+without interpreting their SQL diagnostics. `mssql-rs` returns an unread SQL
+error from the previous statement without sending the transaction request.
+That error is not a rejection of the new request: after a commit or rollback
+call fails this way, the transaction is still open if the earlier statement
+did not end it and the session remains usable.
+
 A level set by `begin_transaction_with_isolation` remains in effect on the
 SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
 Server and native errors keep their existing liveness classification. There is
