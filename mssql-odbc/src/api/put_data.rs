@@ -24,7 +24,7 @@ use crate::api::odbc_types::{
     SQL_C_CHAR, SQL_C_WCHAR, SQL_DEFAULT_PARAM, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS,
     SQL_NULL_DATA, SQL_SS_JSON, SQL_SUCCESS, SqlHandle, SqlLen, SqlPointer, SqlReturn,
 };
-use crate::conversion::param_convert::reserve_dae_buffer;
+use crate::conversion::param_convert::{reserve_dae_buffer, whole_wide_units};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::stmt::{DaeTarget, TvpBatchStageError};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
@@ -519,12 +519,25 @@ unsafe fn sql_put_data_operation(
             .is_some();
         let length_limit = dae.current_param().and_then(|param| param.length_limit);
         let carries_partial_units = length_limit.is_some_and(|limit| limit.carries_partial_units());
+        // An unbounded untranscoded wide stream goes to the wire as it arrives,
+        // so it holds back a code unit the chunk ends part-way through itself.
+        // A bounded one has `fit_chunk` do it; a transcoded one, the transcoder.
+        let holds_wide_tail = !will_buffer
+            && !has_transcode
+            && length_limit.is_none()
+            && dae
+                .current_param()
+                .is_some_and(|param| param.binding.c_type == SQL_C_WCHAR);
         let retains_across_calls = will_buffer || has_transcode || carries_partial_units;
         if byte_count > 0 {
+            // Probed and released, since the held byte is all `unit_carry` keeps.
+            let mut probe = Vec::new();
             let target = if will_buffer {
                 &mut dae.progress.buffer
             } else if has_transcode {
                 &mut dae.progress.carry
+            } else if holds_wide_tail {
+                &mut probe
             } else {
                 // Grown by `fit_chunk` when a unit straddles chunks; otherwise
                 // borrowed capacity, released just below.
@@ -547,7 +560,7 @@ unsafe fn sql_put_data_operation(
                 );
                 return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_MEMORY_ALLOCATION);
             }
-            if !retains_across_calls {
+            if !retains_across_calls && !holds_wide_tail {
                 // Borrowed capacity only: release it so a passthrough stream
                 // does not retain a buffer as large as its largest chunk.
                 dae.progress.unit_carry = Vec::new();
@@ -664,6 +677,17 @@ unsafe fn sql_put_data_operation(
                 Err(e) => {
                     drop(stmt_state);
                     error!("SQLPutData: data-at-execution chunk fitting failed");
+                    return abort_dae_with_diag(dbc, stmt, statement_handle, e.diag());
+                }
+            },
+            None if holds_wide_tail => match whole_wide_units(&mut unit_carry, chunk) {
+                Ok(whole) => {
+                    consumed = whole.len();
+                    fitted = whole;
+                }
+                Err(e) => {
+                    drop(stmt_state);
+                    error!("SQLPutData: holding back a partial wide code unit failed");
                     return abort_dae_with_diag(dbc, stmt, statement_handle, e.diag());
                 }
             },

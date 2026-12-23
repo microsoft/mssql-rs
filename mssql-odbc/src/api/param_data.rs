@@ -567,22 +567,21 @@ fn sql_param_data_operation(
             }
         };
         // A value that ended part-way through a character leaves bytes in the
-        // carry that no further chunk will complete. Flush them before the
-        // terminator so they reach the wire lossily rather than vanishing.
+        // carry that no further chunk will complete. A transcoder's carry is
+        // flushed before the terminator, so it reaches the wire lossily rather
+        // than vanishing.
         //
-        // The length bound's own carry is released first: a value whose last
-        // chunk ended mid-code-unit has that half unit held there, and it has to
-        // rejoin the value before the transcoder sees it, or the tail character
-        // is silently lost.
+        // `unit_carry` can only hold the first byte of a `SQL_C_WCHAR` code
+        // unit. A transcoded value hands it to the transcoder's close, or the
+        // tail character is silently lost. An untranscoded one is already in
+        // the wire's unit, so the byte is dropped: msodbcsql sends only whole
+        // code units (measured on 18.7.1.1), and SQL Server rejects an
+        // odd-length `nvarchar` stream with 8028.
         let mut trailing = stmt_state
             .dae
             .as_mut()
             .map(|dae| {
-                let mut pending = dae
-                    .current_param()
-                    .and_then(|p| p.length_limit)
-                    .map(|_| std::mem::take(&mut dae.progress.unit_carry))
-                    .unwrap_or_default();
+                let pending = std::mem::take(&mut dae.progress.unit_carry);
                 match dae.current_param().and_then(|p| p.transcode) {
                     Some(transcode) => {
                         let mut carry = std::mem::take(&mut dae.progress.carry);
@@ -590,7 +589,13 @@ fn sql_param_data_operation(
                         let out = transcode.finish(&carry);
                         (out.bytes, out.had_loss)
                     }
-                    None => (std::mem::take(&mut pending), false),
+                    None => {
+                        debug_assert!(pending.len() < 2, "only a partial code unit is carried");
+                        if !pending.is_empty() {
+                            debug!("SQLParamData: dropping the incomplete last wide code unit");
+                        }
+                        (Vec::new(), false)
+                    }
                 }
             })
             .unwrap_or_default();
@@ -2445,5 +2450,115 @@ mod tests {
             ERR_DAE_LENGTH_MISMATCH.state
         );
         assert!(!state.needs_data());
+    }
+
+    /// The payload of the last streamed PLP value in `sent`, the parameter's
+    /// (`sp_executesql` streams its statement text first), after asserting each
+    /// chunk is a whole number of UTF-16 code units.
+    fn streamed_wide_payload(sent: &[u8]) -> Vec<u8> {
+        const UNKNOWN_PLP_LENGTH: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let start = sent
+            .windows(UNKNOWN_PLP_LENGTH.len())
+            .rposition(|window| window == UNKNOWN_PLP_LENGTH)
+            .expect("a streamed PLP value")
+            + UNKNOWN_PLP_LENGTH.len();
+        let mut rest = &sent[start..];
+        let mut payload = Vec::new();
+        loop {
+            let (length, tail) = rest.split_at(4);
+            let length = u32::from_le_bytes(length.try_into().unwrap()) as usize;
+            if length == 0 {
+                return payload;
+            }
+            assert_eq!(
+                length % 2,
+                0,
+                "PLP chunk of {length} bytes splits a code unit"
+            );
+            payload.extend_from_slice(&tail[..length]);
+            rest = &tail[length..];
+        }
+    }
+
+    /// AB#52277: msodbcsql sends only the whole code units of a `SQL_C_WCHAR`
+    /// value, judged by its total length, and returns `SQL_SUCCESS` (measured on
+    /// 18.7.1.1). Sending the odd byte made SQL Server reject the stream with
+    /// 8028. A value split part-way through a code unit is still reassembled.
+    #[test]
+    fn a_streamed_wide_value_sends_only_whole_code_units() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SUCCESS, SQL_WVARCHAR,
+        };
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+
+        let abc: Vec<u8> = "abc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let ab = &abc[..4];
+        let cases: [(&[usize], &[u8]); 4] = [
+            (&[5], ab),
+            (&[3, 2], ab),
+            (&[1, 1, 1, 1, 1], ab),
+            (&[3, 3], &abc),
+        ];
+        for column_size in [0, 10] {
+            for (pieces, expected) in cases {
+                let h = TestHandles::with_env_dbc_stmt();
+                h.mark_dbc_connected();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let (client, sent) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+                stmt.parent_dbc()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(client);
+                let mut parameter_token = 0u8;
+                let mut indicator = SQL_DATA_AT_EXEC;
+                assert_eq!(
+                    unsafe {
+                        SQLBindParameter(
+                            h.stmt,
+                            1,
+                            SQL_PARAM_INPUT,
+                            SQL_C_WCHAR,
+                            SQL_WVARCHAR,
+                            column_size,
+                            0,
+                            (&raw mut parameter_token).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                let sql: Vec<u16> = "SELECT ?".encode_utf16().chain([0]).collect();
+                assert_eq!(
+                    unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+                    SQL_NEED_DATA
+                );
+                let mut token = std::ptr::null_mut();
+                assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+                let mut offset = 0;
+                for &piece in pieces {
+                    let mut bytes = abc[offset..offset + piece].to_vec();
+                    offset += piece;
+                    assert_eq!(
+                        unsafe { SQLPutData(h.stmt, bytes.as_mut_ptr().cast(), piece as SqlLen) },
+                        SQL_SUCCESS
+                    );
+                }
+                assert_eq!(
+                    unsafe { SQLParamData(h.stmt, &mut token) },
+                    SQL_SUCCESS,
+                    "column size {column_size}, pieces {pieces:?}: {:?}",
+                    stmt.inner.lock().unwrap().diag_records
+                );
+                assert_eq!(
+                    streamed_wide_payload(&sent.lock().unwrap()),
+                    expected,
+                    "column size {column_size}, pieces {pieces:?}"
+                );
+            }
+        }
     }
 }

@@ -1061,6 +1061,25 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFlo
     ExpectOddStreamedWideValueIsFloored(10, {5});
 }
 
+// AB#52277: the same odd total split part-way through a unit, so the half unit
+// carried between pieces must rejoin the value and only the final one is
+// dropped. Retail msodbcsql 18.7.1.1 loses a byte of every odd piece instead
+// (msodbcsql bug 50590, fixed on its feature/DriverBugFixes branch) and stores
+// `a\u6300`, so the comparison leg skips.
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInSplitPiecesIsFloored,
+                  odbc_concurrency::kSingle) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+    for (SQLULEN column_size : {static_cast<SQLULEN>(0), static_cast<SQLULEN>(10)}) {
+        for (const std::vector<SQLLEN>& pieces :
+             {std::vector<SQLLEN>{3, 2}, std::vector<SQLLEN>{1, 1, 1, 1, 1}}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "column size " << column_size << ", " << pieces.size() << " pieces");
+            ExpectOddStreamedWideValueIsFloored(column_size, pieces);
+            ExecDirect("DROP TABLE #odd_put_data_session");
+        }
+    }
+}
+
 // Truncation cuts on a UTF-16 unit boundary, which could split a surrogate pair
 // in half. It cannot: the trailing units must all be blanks for the trim to
 // happen at all, and a low surrogate is not a blank, so the pair raises 22001
