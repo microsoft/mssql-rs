@@ -301,6 +301,7 @@ struct Krb5CacheApi {
     free_principal: unsafe extern "C" fn(*mut c_void, *mut c_void),
     unparse_name: unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_char) -> i32,
     free_unparsed_name: unsafe extern "C" fn(*mut c_void, *mut c_char),
+    free_string: unsafe extern "C" fn(*mut c_void, *mut c_char),
 }
 
 impl Krb5CacheApi {
@@ -321,6 +322,7 @@ impl Krb5CacheApi {
             free_unparsed_name: unsafe {
                 std::mem::transmute(required("krb5_free_unparsed_name")?)
             },
+            free_string: unsafe { std::mem::transmute(required("krb5_free_string")?) },
         })
     }
 }
@@ -1330,15 +1332,21 @@ pub(crate) fn default_credential_cache() -> Result<(String, String), crate::secu
         context: *mut c_void,
         cache: *mut c_void,
         principal: *mut c_void,
-        strings: [*mut c_char; 2],
+        /// From `krb5_unparse_name`, freed with `krb5_free_unparsed_name`.
+        principal_name: *mut c_char,
+        /// From `krb5_cc_get_full_name`, freed with `krb5_free_string`.
+        cache_name: *mut c_char,
     }
     impl Drop for Owned<'_> {
         fn drop(&mut self) {
             // SAFETY: each non-null pointer came from the matching call with
             // this context, and is freed once, before the context.
             unsafe {
-                for string in self.strings.into_iter().filter(|string| !string.is_null()) {
-                    (self.api.free_unparsed_name)(self.context, string);
+                if !self.cache_name.is_null() {
+                    (self.api.free_string)(self.context, self.cache_name);
+                }
+                if !self.principal_name.is_null() {
+                    (self.api.free_unparsed_name)(self.context, self.principal_name);
                 }
                 if !self.principal.is_null() {
                     (self.api.free_principal)(self.context, self.principal);
@@ -1358,7 +1366,8 @@ pub(crate) fn default_credential_cache() -> Result<(String, String), crate::secu
         context: ptr::null_mut(),
         cache: ptr::null_mut(),
         principal: ptr::null_mut(),
-        strings: [ptr::null_mut(); 2],
+        principal_name: ptr::null_mut(),
+        cache_name: ptr::null_mut(),
     };
     // SAFETY: each call gets the context and cache the previous ones returned,
     // and writes an owned pointer that `owned` frees.
@@ -1373,15 +1382,15 @@ pub(crate) fn default_credential_cache() -> Result<(String, String), crate::secu
         check((api.unparse_name)(
             owned.context,
             owned.principal,
-            &mut owned.strings[0],
+            &mut owned.principal_name,
         ))?;
         check((api.cc_get_full_name)(
             owned.context,
             owned.cache,
-            &mut owned.strings[1],
+            &mut owned.cache_name,
         ))?;
     }
-    let [principal, cache] = owned.strings.map(|string| {
+    let [principal, cache] = [owned.principal_name, owned.cache_name].map(|string| {
         // SAFETY: both calls succeeded, so each is a NUL-terminated string.
         unsafe { CStr::from_ptr(string) }
             .to_str()
