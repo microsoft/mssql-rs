@@ -103,7 +103,7 @@ impl TdsClient {
                 .and_then(|timeout| now.checked_add(timeout))
                 .map_or(deadline, |request_deadline| deadline.min(request_deadline))
         });
-        Self::bulk_copy_time_remaining(operation_deadline)?;
+        Self::operation_time_remaining(operation_deadline)?;
 
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());

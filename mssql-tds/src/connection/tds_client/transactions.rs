@@ -213,19 +213,24 @@ impl TdsClient {
             ));
         }
         transaction_params.name_byte_lengths()?;
-        Self::bulk_copy_time_remaining(operation_deadline)?;
+        Self::operation_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
             cancel,
             on_error,
+            deadline,
             ..
         } = options;
         Self::note_on_error_ignored(on_error);
+        let send_deadline = match (operation_deadline, deadline) {
+            (Some(operation), Some(send)) => Some(operation.min(send)),
+            (operation, send) => operation.or(send),
+        };
 
         self.begin_command();
         let reconnect_elapsed = if matches!(transaction_params, TransactionManagementType::Begin(_))
         {
-            self.check_connection(timeout, cancel, true, operation_deadline)
+            self.check_connection(timeout, cancel, true, send_deadline)
                 .await?
         } else {
             if self.is_connection_dead() {
@@ -237,7 +242,7 @@ impl TdsClient {
         };
         let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
         self.remaining_request_timeout =
-            Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
+            Self::operation_time_remaining(operation_deadline)?.or(resolved.duration());
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
         let prior_conversion_loss = matches!(
             transaction_params,
@@ -254,7 +259,7 @@ impl TdsClient {
                 resolved.seconds(),
                 cancel,
             );
-            packet_writer.set_operation_deadline(operation_deadline);
+            packet_writer.set_operation_deadline(send_deadline);
             let sent = transaction.serialize(&mut packet_writer).await;
             let message = packet_writer.suspend();
             drop(transaction);

@@ -393,3 +393,136 @@ async fn recovery_finishing_after_cancellation_sends_no_request() {
     shutdown.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+/// Sleeps when `message` is logged, standing in for work that outlasts a
+/// deadline inside the poll that logs it.
+struct SleepOnEvent {
+    message: &'static str,
+    sleep: Duration,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SleepOnEvent {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Message<'a>(&'a str, bool);
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" && format!("{value:?}") == self.0 {
+                    self.1 = true;
+                }
+            }
+        }
+        let mut message = Message(self.message, false);
+        event.record(&mut message);
+        if message.1 {
+            std::thread::sleep(self.sleep);
+        }
+    }
+}
+
+#[tokio::test]
+async fn deadline_crossed_while_adopting_recovery_admits_and_writes_nothing() {
+    use mssql_tds::connection::tds_client::PreparedStatement;
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+    use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    // The recovery's login completes, then adopting it crosses the deadline in
+    // the same poll, before the request is admitted.
+    let _crossing =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(SleepOnEvent {
+            message: "Reconnection successful",
+            sleep: Duration::from_millis(400),
+        }));
+    for request in ["batch", "sp_executesql", "prepared", "begin_transaction"] {
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let connections = server.connection_store();
+        server
+            .query_registry()
+            .lock()
+            .await
+            .set_session_recovery(true);
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+        let mut context = ClientContext::default();
+        context.user_name = "mock-user".into();
+        context.password = "mock-password".into();
+        context.connect_retry_count = 1;
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &format!("tcp:{},{}", addr.ip(), addr.port()), None)
+            .await
+            .unwrap();
+        client.mark_connection_dead();
+        let admitted = client.requests_admitted();
+        let options = ExecuteOptions::new()
+            .timeout_secs(30)
+            .deadline(std::time::Instant::now() + Duration::from_millis(300));
+        let error = match request {
+            "batch" => client.execute("SELECT 1".into(), options).await.map(drop),
+            "sp_executesql" => client
+                .execute_sp_executesql(
+                    "SELECT @p".into(),
+                    vec![RpcParameter::new(
+                        Some("@p".into()),
+                        StatusFlags::NONE,
+                        SqlType::Int(Some(1)),
+                    )],
+                    options,
+                )
+                .await
+                .map(drop),
+            "prepared" => client
+                .execute_prepared(
+                    &mut PreparedStatement::new("SELECT 1"),
+                    Vec::new(),
+                    &mut None,
+                    options,
+                )
+                .await
+                .map(drop),
+            _ => {
+                client
+                    .begin_transaction_with_options(
+                        TransactionIsolationLevel::NoChange,
+                        None,
+                        options,
+                    )
+                    .await
+            }
+        }
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::TimeoutError(_)),
+            "{request}: {error:?}"
+        );
+        assert_eq!(client.requests_admitted(), admitted, "{request}");
+        assert_eq!(client.connection_recovery_count(), 1, "{request}");
+        assert!(!client.is_connection_dead(), "{request}");
+        {
+            let store = connections.lock().await;
+            let (_, recovered) = store
+                .all()
+                .iter()
+                .find(|(id, _)| {
+                    store
+                        .login_details(**id)
+                        .is_some_and(|login| login.recovery_login)
+                })
+                .unwrap();
+            assert!(
+                recovered.transaction_descriptor_headers.is_empty()
+                    && recovered.transaction_manager_requests.is_empty(),
+                "{request}: the request reached the server after its deadline"
+            );
+        }
+        // The recovered session still serves the next request.
+        client.execute("SELECT 1".into(), ()).await.unwrap();
+        while client.next_row().await.unwrap().is_some() {}
+        client.close_query().await.unwrap();
+        client.close_connection().await.unwrap();
+        shutdown.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+}

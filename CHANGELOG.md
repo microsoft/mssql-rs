@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `ExecuteOptions::deadline`, an absolute cutoff for sending a
+  request. Past it the request is neither admitted, including when session
+  recovery completes, nor written (AB#50757).
+
+- `mssql-tds`: `TdsClient::close_query_with_cancel` drains an unread result
+  under a replacing request's cancel handle, and `TdsClient::abort_connection`
+  ends the session without a graceful transport shutdown (AB#50757).
+
 - `mssql-tds`: `TdsClient::try_close_query`, the no-I/O form of `close_query`
   (AB#52153).
 

@@ -497,9 +497,12 @@ async fn execute_steps(
             .await
             .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
     }
+    // The outer timer checks the deadline only before each poll; TDS also
+    // checks it when recovery completes and before writing the request.
     let step_options = |timeout| ExecuteOptions {
         timeout,
         cancel: Some(&claim.cancel_handle),
+        deadline: deadline.map(tokio::time::Instant::into_std),
         ..Default::default()
     };
     if !autocommit && !client.has_active_transaction() {
@@ -2394,6 +2397,162 @@ def rows(snapshot):
             );
             assert_eq!(connections.lock().await.count(), logins + 1, "many={many}");
             manager.shutdown().await.unwrap();
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// Sleeps when `message` is logged, standing in for work that outlasts a
+    /// deadline inside the poll that logs it.
+    struct SleepOnEvent {
+        message: &'static str,
+        sleep: std::time::Duration,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SleepOnEvent {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message<'a>(&'a str, bool);
+            impl tracing::field::Visit for Message<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" && format!("{value:?}") == self.0 {
+                        self.1 = true;
+                    }
+                }
+            }
+            let mut message = Message(self.message, false);
+            event.record(&mut message);
+            if message.1 {
+                std::thread::sleep(self.sleep);
+            }
+        }
+    }
+
+    /// The deadline passes while recovery is adopted, inside a poll that began
+    /// before it: no statement, prepared RPC or executemany row is admitted or
+    /// written, and the recovered session stays usable.
+    #[tokio::test]
+    async fn deadline_crossed_while_adopting_recovery_sends_no_statement() {
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        let _crossing =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(SleepOnEvent {
+                message: "Reconnection successful",
+                sleep: Duration::from_millis(1_100),
+            }));
+        for (many, use_prepare) in [(false, false), (false, true), (true, false)] {
+            let case = format!("many={many}, use_prepare={use_prepare}");
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            server
+                .query_registry()
+                .lock()
+                .await
+                .set_session_recovery(true);
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.user_name = "test-user".into();
+            context.password = "test-password".into();
+            context.connect_retry_count = 1;
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            client.mark_connection_dead();
+            let admitted = client.requests_admitted();
+            let state = AsyncConnectionState::new();
+            let claim = state.claim_execute(1).unwrap();
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+            let failure = if many {
+                execute_many_on_client(
+                    &mut client,
+                    &prepared,
+                    &claim,
+                    ExecuteManyRequest {
+                        operation: "SELECT 1".into(),
+                        parameter_sets: vec![(Vec::new(), Vec::new())],
+                        use_prepare,
+                        timeout: 1,
+                        autocommit: true,
+                        shared_deadline: true,
+                    },
+                )
+                .await
+                .map(drop)
+                .map_err(|failure| failure.failure)
+            } else {
+                execute_on_client(
+                    &mut client,
+                    &prepared,
+                    &claim,
+                    ExecuteRequest {
+                        operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                        rpc_parameters: Vec::new(),
+                        parameter_signature: Vec::new(),
+                        use_prepare,
+                        reset_cursor: true,
+                        timeout: 1,
+                        autocommit: true,
+                        drain_previous: false,
+                        streaming: None,
+                        shared_deadline: true,
+                    },
+                )
+                .await
+                .map(drop)
+            }
+            .expect_err("a deadline crossed before sending must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "{case}: {}",
+                failure.error
+            );
+            {
+                let store = connections.lock().await;
+                let (_, recovered) = store
+                    .all()
+                    .iter()
+                    .find(|(id, _)| {
+                        store
+                            .login_details(**id)
+                            .is_some_and(|login| login.recovery_login)
+                    })
+                    .unwrap();
+                assert!(
+                    recovered.transaction_descriptor_headers.is_empty(),
+                    "{case}: the statement reached the server after its deadline"
+                );
+            }
+            assert_eq!(client.requests_admitted(), admitted, "{case}");
+            assert_eq!(client.connection_recovery_count(), 1, "{case}");
+            assert!(!client.is_connection_dead(), "{case}");
+            assert!(!client.has_open_batch(), "{case}");
+            client.execute("SELECT 1".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            drop(client);
             shutdown.send(()).unwrap();
             server_task.await.unwrap().unwrap();
         }
