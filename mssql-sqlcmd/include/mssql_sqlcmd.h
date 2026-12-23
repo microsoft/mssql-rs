@@ -129,13 +129,27 @@ typedef struct MssqlSqlcmdColumn {
     int32_t nullable;            /* 0 no, 1 yes, anything else unknown */
 } MssqlSqlcmdColumn;
 
-/* The document's connection object. A NULL or empty text is unknown (null). */
+/* The document's connection object. A NULL or empty text is unknown (null, or
+   left out for encrypt_mode). */
 typedef struct MssqlSqlcmdConnection {
     MssqlSqlcmdText server;
     MssqlSqlcmdText database;
     MssqlSqlcmdText authentication;
-    int32_t encrypt; /* non-zero when encrypted */
+    int32_t encrypt; /* 1 encrypted, 0 not, anything else (-1) unknown: left out */
+    MssqlSqlcmdText encrypt_mode; /* what was asked for: mandatory, optional or strict */
+    int32_t trust_server_certificate; /* 1 trusted unvalidated, 0 validated, anything else: left out */
 } MssqlSqlcmdConnection;
+
+/* MssqlSqlcmdMessage.category: the class of an error the caller knows. 0 leaves
+   it to the library, which derives it from the number, the SQLSTATE and where
+   the run is. */
+#define MSSQL_SQLCMD_CATEGORY_DERIVE 0
+#define MSSQL_SQLCMD_CATEGORY_CONNECTION 1
+#define MSSQL_SQLCMD_CATEGORY_AUTHENTICATION 2
+#define MSSQL_SQLCMD_CATEGORY_QUERY 3
+#define MSSQL_SQLCMD_CATEGORY_CANCELLATION 4
+#define MSSQL_SQLCMD_CATEGORY_TIMEOUT 5
+#define MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION 6
 
 /* A message or error, with what the console shows for it. Every text but text
    is optional (NULL or empty when absent). */
@@ -148,8 +162,9 @@ typedef struct MssqlSqlcmdMessage {
     MssqlSqlcmdText server;    /* the server that sent it */
     MssqlSqlcmdText procedure; /* the stored procedure it came from */
     MssqlSqlcmdText source;    /* who reported it when not the server: the driver, or "Sqlcmd" */
-    MssqlSqlcmdText sql_state; /* reserved for query output; ignored */
+    MssqlSqlcmdText sql_state; /* the ODBC SQLSTATE */
     MssqlSqlcmdText text;      /* required */
+    int32_t category;          /* MSSQL_SQLCMD_CATEGORY_*, for an error */
 } MssqlSqlcmdMessage;
 
 /* Opaque document handle. Not thread-safe: calls on one handle, including

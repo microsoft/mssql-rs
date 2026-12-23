@@ -33,6 +33,7 @@ use crate::diagnostics::{
     self, ApplicationIntent, Authentication, Depth, Dsn, DsnStatus, Encrypt, IpAddressPreference,
     Request, SettingSources,
 };
+use crate::formatter::contract::ErrorCategory;
 use crate::formatter::json::{Column, Connection, JsonDocument, Message, RunEnd};
 use crate::i18n;
 use crate::server_info::RawServerInfo;
@@ -62,6 +63,21 @@ pub const MSSQL_SQLCMD_RUN_FINISHED: i32 = 0;
 pub const MSSQL_SQLCMD_RUN_CANCELED: i32 = 1;
 /// The command line was rejected; nothing ran.
 pub const MSSQL_SQLCMD_RUN_INVALID_INVOCATION: i32 = 2;
+
+/// [`MssqlSqlcmdMessage::category`]: the library derives it from the rest.
+pub const MSSQL_SQLCMD_CATEGORY_DERIVE: i32 = 0;
+/// The server could not be reached, or the connection was lost.
+pub const MSSQL_SQLCMD_CATEGORY_CONNECTION: i32 = 1;
+/// The server refused the login.
+pub const MSSQL_SQLCMD_CATEGORY_AUTHENTICATION: i32 = 2;
+/// A statement failed.
+pub const MSSQL_SQLCMD_CATEGORY_QUERY: i32 = 3;
+/// The operation was canceled.
+pub const MSSQL_SQLCMD_CATEGORY_CANCELLATION: i32 = 4;
+/// A time limit ran out.
+pub const MSSQL_SQLCMD_CATEGORY_TIMEOUT: i32 = 5;
+/// The command or option is not supported with `--format json`.
+pub const MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION: i32 = 6;
 
 /// [`mssql_sqlcmd_telemetry_record_usage`]'s `command`: not a command measured by name.
 pub const MSSQL_SQLCMD_COMMAND_NONE: i32 = 0;
@@ -277,15 +293,22 @@ pub struct MssqlSqlcmdColumn {
     pub nullable: i32,
 }
 /// The `connection` object of the document. A null or empty text is unknown
-/// (JSON `null`).
+/// (JSON `null`, or left out for `encrypt_mode`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MssqlSqlcmdConnection {
     pub server: MssqlSqlcmdText,
     pub database: MssqlSqlcmdText,
     pub authentication: MssqlSqlcmdText,
-    /// Non-zero when the connection is encrypted.
+    /// 1 when the connection is encrypted, 0 when it is not, and any other
+    /// value (e.g. -1) when that is not known: it is then left out.
     pub encrypt: i32,
+    /// The encryption mode asked for: `mandatory`, `optional` or `strict`.
+    pub encrypt_mode: MssqlSqlcmdText,
+    /// 1 when the server's certificate is trusted without validation, 0 when
+    /// it is validated, and any other value when that does not apply (no
+    /// connection was asked for): it is then left out.
+    pub trust_server_certificate: i32,
 }
 
 /// A message or error, with what the console shows for it. Every text but
@@ -312,6 +335,10 @@ pub struct MssqlSqlcmdMessage {
     pub sql_state: MssqlSqlcmdText,
     /// The message text; must have non-null data.
     pub text: MssqlSqlcmdText,
+    /// A `MSSQL_SQLCMD_CATEGORY_*` value for an error whose class the caller
+    /// knows; 0 leaves it to the library, which derives it from the number,
+    /// the SQLSTATE and where the run is.
+    pub category: i32,
 }
 
 /// Opaque JSON document handle.
@@ -695,6 +722,8 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_message(
                 procedure: read_optional_text(message.procedure),
                 line: (message.line > 0).then_some(message.line),
                 source: read_optional_text(message.source),
+                sql_state: read_optional_text(message.sql_state),
+                category: ErrorCategory::from_code(message.category),
                 text: read_text(message.text).ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?,
             });
             Ok(())
@@ -732,6 +761,16 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_server_list(
             document.add_server_list(servers);
             Ok(())
         })
+    }
+}
+
+/// A tri-state flag from the C side: 1 is true, 0 is false, anything else
+/// (e.g. -1) is unknown.
+fn flag_from(value: i32) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
     }
 }
 
@@ -796,7 +835,9 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_render(
                 server: read_optional_text(connection.server),
                 database: read_optional_text(connection.database),
                 authentication: read_optional_text(connection.authentication),
-                encrypt: connection.encrypt != 0,
+                encrypt: flag_from(connection.encrypt),
+                encrypt_mode: read_optional_text(connection.encrypt_mode),
+                trust_server_certificate: flag_from(connection.trust_server_certificate),
             };
             let rendered: Box<[u16]> = document
                 .render(&version, &connection, exit_code, end)
@@ -1852,6 +1893,8 @@ mod tests {
         database: NULL_TEXT,
         authentication: NULL_TEXT,
         encrypt: 0,
+        encrypt_mode: NULL_TEXT,
+        trust_server_certificate: -1,
     };
 
     fn column(name: &[u16], driver_type: &[u16], size: i64) -> MssqlSqlcmdColumn {
@@ -1908,6 +1951,7 @@ mod tests {
             source: NULL_TEXT,
             sql_state: NULL_TEXT,
             text: text(text_units),
+            category: MSSQL_SQLCMD_CATEGORY_DERIVE,
         }
     }
 
@@ -1953,6 +1997,8 @@ mod tests {
                 database: NULL_TEXT,
                 authentication: NULL_TEXT,
                 encrypt: -1,
+                encrypt_mode: NULL_TEXT,
+                trust_server_certificate: -1,
             },
         );
         assert!(rendered.contains("\"statistics\":"));
@@ -1989,6 +2035,7 @@ mod tests {
             (utf16("boom"), utf16("p"), utf16("db01"), utf16("42000"));
         let (server, server_version) = (utf16("localhost"), utf16("17.00.1000"));
         let (database, authentication) = (utf16("master"), utf16("SqlPassword"));
+        let encrypt_mode = utf16("mandatory");
         // SAFETY: test pointers are valid for each call.
         unsafe {
             assert_eq!(mssql_sqlcmd_json_connecting(document), MSSQL_SQLCMD_OK);
@@ -2049,6 +2096,8 @@ mod tests {
                 database: text(&database),
                 authentication: text(&authentication),
                 encrypt: 1,
+                encrypt_mode: text(&encrypt_mode),
+                trust_server_certificate: 0,
             },
             1,
             MSSQL_SQLCMD_RUN_FINISHED,
@@ -2061,7 +2110,7 @@ mod tests {
             "\"server\": \"localhost\"",
             "\"database\": \"master\"",
             "\"authentication\": \"SqlPassword\"",
-            "\"encrypt\": true",
+            "\"encrypt\": true,\n    \"encryptMode\": \"mandatory\",\n    \"trustServerCertificate\": false",
             "\"serverVersion\": \"17.00.1000\"",
             "\"connectMs\": ",
             "\"startTime\": \"",
@@ -2071,7 +2120,7 @@ mod tests {
             "\"text\": \"SELECT 1\"",
             "\"rowsAffected\": 2",
             "\"count\": 3",
-            "\"number\": 50000,\n      \"severity\": 16,\n      \"state\": 1,\n      \"server\": \"db01\",\n      \"procedure\": \"p\",\n      \"line\": 2,\n      \"text\": \"boom\"",
+            "\"number\": 50000,\n      \"severity\": 16,\n      \"state\": 1,\n      \"server\": \"db01\",\n      \"procedure\": \"p\",\n      \"line\": 2,\n      \"sqlState\": \"42000\",\n      \"category\": \"query\",\n      \"text\": \"boom\"",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -2197,6 +2246,8 @@ mod tests {
                 database: text(&empty),
                 authentication: text(&empty),
                 encrypt: 0,
+                encrypt_mode: text(&empty),
+                trust_server_certificate: -1,
             },
         );
         // SAFETY: freed once.
@@ -2418,6 +2469,62 @@ mod tests {
             ),
             "{failed_json}"
         );
+    }
+
+    /// A caller that knows an error's class passes it; one it leaves at 0 is
+    /// derived from the SQLSTATE and the connection phase.
+    #[test]
+    fn an_errors_category_is_given_or_derived() {
+        let document = mssql_sqlcmd_json_new();
+        let (refused, timeout, own) = (utf16("refused"), utf16("timed out"), utf16("no"));
+        let (source, hyt00, sqlcmd) = (utf16("driver"), utf16("HYT00"), utf16("Sqlcmd"));
+        // SAFETY: test pointers are valid for each call.
+        unsafe {
+            assert_eq!(mssql_sqlcmd_json_connecting(document), MSSQL_SQLCMD_OK);
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        source: text(&sqlcmd),
+                        category: MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+                        ..message(1, &refused)
+                    }
+                ),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        source: text(&source),
+                        sql_state: text(&hyt00),
+                        ..message(1, &timeout)
+                    }
+                ),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(document, &message(1, &own)),
+                MSSQL_SQLCMD_OK
+            );
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        let categories: Vec<_> = parsed["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["category"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            categories,
+            ["unsupportedOperation", "timeout", "connection"],
+            "{rendered}"
+        );
+        assert_eq!(parsed["operationOutcome"], "failed");
+        assert_eq!(parsed["output"][1]["sqlState"], "HYT00");
     }
 
     #[test]
@@ -3759,6 +3866,28 @@ mod tests {
                 MSSQL_SQLCMD_FORMAT_UNRECOGNIZED,
             ),
             ("MSSQL_SQLCMD_FORMAT_MISSING", MSSQL_SQLCMD_FORMAT_MISSING),
+            ("MSSQL_SQLCMD_CATEGORY_DERIVE", MSSQL_SQLCMD_CATEGORY_DERIVE),
+            (
+                "MSSQL_SQLCMD_CATEGORY_CONNECTION",
+                MSSQL_SQLCMD_CATEGORY_CONNECTION,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_AUTHENTICATION",
+                MSSQL_SQLCMD_CATEGORY_AUTHENTICATION,
+            ),
+            ("MSSQL_SQLCMD_CATEGORY_QUERY", MSSQL_SQLCMD_CATEGORY_QUERY),
+            (
+                "MSSQL_SQLCMD_CATEGORY_CANCELLATION",
+                MSSQL_SQLCMD_CATEGORY_CANCELLATION,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_TIMEOUT",
+                MSSQL_SQLCMD_CATEGORY_TIMEOUT,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION",
+                MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+            ),
             (
                 "MSSQL_SQLCMD_AUTH_SQL_PASSWORD",
                 MSSQL_SQLCMD_AUTH_SQL_PASSWORD,

@@ -23,6 +23,8 @@
 //!     "database": "master",
 //!     "authentication": "SqlPassword",
 //!     "encrypt": true,
+//!     "encryptMode": "mandatory",
+//!     "trustServerCertificate": false,
 //!     "serverVersion": "17.00.1000",
 //!     "connectMs": 12
 //!   },
@@ -61,14 +63,40 @@
 //!   `canceled`, `invalidInvocation`; `partial` and `failed` are defined by
 //!   the contract but not produced by native sqlcmd), and `operationOutcome`
 //!   what the run's operation came to (`succeeded`, `failed`, `canceled`,
-//!   `notExecuted`). sqlcmd's exit code is unchanged by `--format json`.
+//!   `notExecuted`). The operation `failed` when the run produced an error
+//!   element (a SQL error, a timeout, a connection or login failure) or
+//!   exited with a non-zero code, so a run whose error `-b` did not turn into
+//!   an exit code is `failed` with `exitCode` 0. sqlcmd's exit code is
+//!   unchanged by `--format json`.
+//! - `connection` is described in [`super::contract`]: the server, database and
+//!   authentication, whether the connection was `encrypt`ed (left out when no
+//!   session was established, or the client cannot tell: with `optional`
+//!   encryption the driver does not say whether the server asked for it), the
+//!   `encryptMode` and `trustServerCertificate` that were asked for, and once
+//!   connected the `serverVersion` and `connectMs`.
 //! - Messages and errors carry what the console shows for them, and nothing
 //!   else. An informational message (`PRINT`, severity 10 or less) is its
 //!   `text`. An error SQL Server sent has the console's header, `number` (Msg),
 //!   `severity` (Level), `state`, `server`, `procedure` and `line`, then its
 //!   `text`; one the driver or sqlcmd raised has its `source` (the console's
-//!   `Sqlcmd: Error: <source> :`) and its `text`. No failure category is
-//!   derived from them.
+//!   `Sqlcmd: Error: <source> :`) and its `text`. An error also has the ODBC
+//!   `sqlState` when the driver gave one, and a stable `category`, derived
+//!   from what is known about it, for a consumer that cannot read the text:
+//!   - `authentication`: the server refused the login (error 18456 and its
+//!     kin, SQLSTATE `28xxx`, a failed Microsoft Entra token);
+//!   - `timeout`: a time limit ran out (SQLSTATE `HYT00`, `HYT01`: `Timeout
+//!     expired`, `Login timeout expired`);
+//!   - `cancellation`: the operation was canceled (SQLSTATE `HY008`);
+//!   - `connection`: the server could not be reached or the link was lost
+//!     (SQLSTATE `08xxx`, a driver that did not load), and any other error
+//!     that arose while connecting;
+//!   - `query`: SQL Server rejected a statement, or the driver failed while
+//!     one ran;
+//!   - `unsupportedOperation`: a command or option that `--format json` does
+//!     not support.
+//!
+//!   An error of sqlcmd's own that fits none (an unreadable input file, say)
+//!   has no `category`: it is left out rather than guessed.
 //! - Columns are described as the driver describes them: `ordinal` and `name`
 //!   always (`null` for an unnamed column), and `driverType`, `size`,
 //!   `precision`, `scale` and `nullable` when the driver exposes them. Type
@@ -104,53 +132,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::ser::{Formatter, PrettyFormatter};
 
-/// Version of the document's contract, `major.minor`. After release, the major
-/// version changes for an incompatible change; a minor version may add optional
-/// fields, output entry types or enum values. Unreleased changes keep 1.0.
-pub const CONTRACT_VERSION: &str = "1.0";
-
-/// The runtime this library was built for, as a NuGet runtime identifier. A
-/// target outside the supported matrix gets the portable identifier of its
-/// operating system (`win`, `osx` or `linux`), or `unknown` for any other
-/// operating system: a placeholder, not a supported runtime.
-pub const PLATFORM: &str = platform();
-
-const fn platform() -> &'static str {
-    if cfg!(target_os = "windows") {
-        if cfg!(target_arch = "x86_64") {
-            "win-x64"
-        } else if cfg!(target_arch = "x86") {
-            "win-x86"
-        } else if cfg!(target_arch = "aarch64") {
-            "win-arm64"
-        } else {
-            "win"
-        }
-    } else if cfg!(target_os = "macos") {
-        if cfg!(target_arch = "aarch64") {
-            "osx-arm64"
-        } else if cfg!(target_arch = "x86_64") {
-            "osx-x64"
-        } else {
-            "osx"
-        }
-    } else if cfg!(target_os = "linux") {
-        let musl = cfg!(target_env = "musl");
-        if cfg!(target_arch = "aarch64") {
-            if musl {
-                "linux-musl-arm64"
-            } else {
-                "linux-arm64"
-            }
-        } else if cfg!(target_arch = "x86_64") {
-            if musl { "linux-musl-x64" } else { "linux-x64" }
-        } else {
-            "linux"
-        }
-    } else {
-        "unknown"
-    }
-}
+pub use super::contract::{CONTRACT_VERSION, PLATFORM};
+use super::contract::{ConnectionView, ErrorCategory, NoExtras, SqlcmdView};
 
 /// Connection details for the document's `connection` object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -162,17 +145,24 @@ pub struct Connection {
     pub database: Option<String>,
     /// How sqlcmd authenticated, e.g. `Integrated` or `SqlPassword`.
     pub authentication: Option<String>,
-    /// Whether the connection was encrypted.
-    pub encrypt: bool,
+    /// Whether the connection was encrypted; `None` when no session was
+    /// established, or when it cannot be told, and then left out.
+    pub encrypt: Option<bool>,
+    /// The encryption mode asked for: `mandatory`, `optional` or `strict`.
+    pub encrypt_mode: Option<String>,
+    /// Whether the server's certificate was to be trusted without validation.
+    pub trust_server_certificate: Option<bool>,
 }
 
-/// How the run ended, besides its exit code. With the exit code it decides
-/// `executionStatus` and `operationOutcome`. No failure category is derived:
-/// each error carries what the console shows for it (a server error's number
-/// and state), and new error numbers need no update here.
+/// How the run ended, besides its exit code. With the exit code and the errors
+/// it produced it decides `executionStatus` and `operationOutcome`. Each error
+/// carries what the console shows for it (a server error's number and state)
+/// and a `category`, derived from what is known about it, so new error numbers
+/// need no update here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunEnd {
-    /// sqlcmd ran to its end; the exit code says whether the work succeeded.
+    /// sqlcmd ran to its end; the exit code and the errors say whether the
+    /// work succeeded.
     #[default]
     Finished,
     /// The run was canceled, e.g. with Ctrl+C.
@@ -182,15 +172,25 @@ pub enum RunEnd {
 }
 
 /// `executionStatus` and `operationOutcome` for a run that ended as `end` with
-/// `exit_code`.
-fn status_and_outcome(end: RunEnd, exit_code: i32) -> (&'static str, &'static str) {
+/// `exit_code`, having produced an error or not. An error fails the operation
+/// whatever the exit code: `--format json` changes only how the run is
+/// represented, so `-b` and `-V` still decide the exit code, which an error
+/// can leave at 0.
+fn status_and_outcome(
+    end: RunEnd,
+    exit_code: i32,
+    produced_error: bool,
+) -> (&'static str, &'static str) {
     match end {
-        RunEnd::Finished if exit_code == 0 => ("completed", "succeeded"),
+        RunEnd::Finished if exit_code == 0 && !produced_error => ("completed", "succeeded"),
         RunEnd::Finished => ("completed", "failed"),
         RunEnd::Canceled => ("canceled", "canceled"),
         RunEnd::InvalidInvocation => ("invalidInvocation", "notExecuted"),
     }
 }
+
+/// The `source` of an error sqlcmd raised itself, as the console prints it.
+const SQLCMD_SOURCE: &str = "Sqlcmd";
 
 /// A result-set column, as the driver describes it. Only `name` is always
 /// known; everything else is rendered only when the driver exposed it.
@@ -228,6 +228,12 @@ pub struct Message {
     /// Who reported it, when it did not come from the server: the driver (e.g.
     /// `Microsoft ODBC Driver 18 for SQL Server`) or `Sqlcmd` itself.
     pub source: Option<String>,
+    /// The ODBC SQLSTATE, when the driver gave one.
+    pub sql_state: Option<String>,
+    /// What the caller knows of the error's class, when it knows better than
+    /// the library can derive it (see [`ErrorCategory`]); `None` leaves it to
+    /// the library.
+    pub category: Option<ErrorCategory>,
     pub text: String,
 }
 
@@ -305,6 +311,8 @@ pub struct JsonDocument {
     start_unix_ms: u64,
     start: Instant,
     connecting: Option<Instant>,
+    /// A connection attempt is under way: its errors are the connection's.
+    connecting_now: bool,
     server_version: Option<String>,
     connect_ms: Option<u64>,
     output: Vec<Output>,
@@ -343,6 +351,7 @@ impl JsonDocument {
             start_unix_ms,
             start,
             connecting: None,
+            connecting_now: false,
             server_version: None,
             connect_ms: None,
             output: Vec::new(),
@@ -362,6 +371,7 @@ impl JsonDocument {
 
     fn connecting_at(&mut self, now: Instant) {
         self.connecting = Some(now);
+        self.connecting_now = true;
     }
 
     /// Notes that sqlcmd connected, and the version the server reported.
@@ -374,6 +384,7 @@ impl JsonDocument {
 
     fn connected_at(&mut self, server_version: Option<String>, now: Instant) {
         let from = self.connecting.take().unwrap_or(self.start);
+        self.connecting_now = false;
         self.connect_ms = Some(millis_between(from, now));
         self.server_version = server_version;
     }
@@ -388,6 +399,9 @@ impl JsonDocument {
 
     fn begin_batch_at(&mut self, text: Option<String>, now: Instant) {
         self.end_batch_at(now);
+        // A batch runs on the connection that is live, whatever became of a
+        // reconnect that failed before it.
+        self.connecting_now = false;
         self.current_result_set = None;
         self.batches += 1;
         self.current_batch = Some(self.output.len());
@@ -499,9 +513,34 @@ impl JsonDocument {
         self.output.push(Output::RowsAffected(count));
     }
 
-    /// Records a server message or error.
-    pub fn add_message(&mut self, message: Message) {
+    /// Records a server message or error. An error that has no category yet
+    /// gets the one that can be derived from it and from where the run is.
+    pub fn add_message(&mut self, mut message: Message) {
+        if message.is_error && message.category.is_none() {
+            message.category = self.classify(&message);
+        }
         self.output.push(Output::Message(message));
+    }
+
+    /// The class of an error: what its number and SQLSTATE say of it
+    /// ([`ErrorCategory::from_identifiers`]); otherwise the connection's when
+    /// it arose while connecting, a statement's when SQL Server sent it, and
+    /// none for sqlcmd's own errors, which could be anything.
+    fn classify(&self, message: &Message) -> Option<ErrorCategory> {
+        ErrorCategory::from_identifiers(
+            Some(i64::from(message.number)),
+            message.sql_state.as_deref(),
+        )
+        .or(if self.connecting_now {
+            Some(ErrorCategory::Connection)
+        } else if message.source.is_none() {
+            Some(ErrorCategory::Query)
+        } else if self.batches > 0 && message.source.as_deref() != Some(SQLCMD_SOURCE) {
+            // The driver's own error while a statement ran.
+            Some(ErrorCategory::Query)
+        } else {
+            None
+        })
     }
 
     /// Records the server names `sqlcmd -L` (or `-Lc`) discovered, in the order
@@ -535,20 +574,26 @@ impl JsonDocument {
         end: RunEnd,
         now: Instant,
     ) -> Result<String, serde_json::Error> {
-        let (execution_status, operation_outcome) = status_and_outcome(end, exit_code);
+        let produced_error = self
+            .output
+            .iter()
+            .any(|item| matches!(item, Output::Message(message) if message.is_error));
+        let (execution_status, operation_outcome) =
+            status_and_outcome(end, exit_code, produced_error);
+        let session = self.connect_ms.is_some();
         let document = DocumentView {
             contract_version: CONTRACT_VERSION,
-            sqlcmd: SqlcmdView {
-                version,
-                platform: PLATFORM,
-            },
+            sqlcmd: SqlcmdView::new(version),
             connection: ConnectionView {
                 server: connection.server.as_deref(),
                 database: connection.database.as_deref(),
                 authentication: connection.authentication.as_deref(),
-                encrypt: connection.encrypt,
+                encrypt: connection.encrypt.filter(|_| session),
+                encrypt_mode: connection.encrypt_mode.as_deref(),
+                trust_server_certificate: connection.trust_server_certificate,
                 server_version: self.server_version.as_deref(),
                 connect_ms: self.connect_ms,
+                extras: NoExtras {},
             },
             start_time: utc_timestamp(self.start_unix_ms),
             duration_ms: millis_between(self.start, now),
@@ -713,32 +758,13 @@ impl Formatter for Layout {
 struct DocumentView<'a> {
     contract_version: &'static str,
     sqlcmd: SqlcmdView<'a>,
-    connection: ConnectionView<'a>,
+    connection: ConnectionView<'a, NoExtras>,
     start_time: String,
     duration_ms: u64,
     execution_status: &'static str,
     operation_outcome: &'static str,
     exit_code: i32,
     output: Vec<OutputView<'a>>,
-}
-
-#[derive(Serialize)]
-struct SqlcmdView<'a> {
-    version: &'a str,
-    platform: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ConnectionView<'a> {
-    server: Option<&'a str>,
-    database: Option<&'a str>,
-    authentication: Option<&'a str>,
-    encrypt: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    server_version: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    connect_ms: Option<u64>,
 }
 
 /// One `output` entry, tagged with its `type`.
@@ -849,7 +875,8 @@ impl<'a> ColumnView<'a> {
 /// A message or error, as the console shows it: a message is its text; an
 /// error SQL Server sent has the console's header (Msg, Level, State, Server,
 /// Procedure, Line) and its text; one the driver or sqlcmd raised has its
-/// source (`Sqlcmd: Error: <source> :`) and its text.
+/// source (`Sqlcmd: Error: <source> :`) and its text. An error also has the
+/// ODBC `sqlState` when the driver gave one, and its `category`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MessageView<'a> {
@@ -867,6 +894,10 @@ struct MessageView<'a> {
     line: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sql_state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<&'static str>,
     text: &'a str,
 }
 
@@ -875,14 +906,21 @@ impl<'a> MessageView<'a> {
         // The header the console prints for an error SQL Server sent; an error
         // the driver or sqlcmd raised is printed with its source instead.
         let server_error = message.is_error && message.source.is_none();
+        // The driver's own error number, when it gave one (0 is none).
+        let driver_number = message.is_error && message.number != 0;
         Self {
-            number: server_error.then_some(message.number),
+            number: (server_error || driver_number).then_some(message.number),
             severity: server_error.then_some(message.severity),
             state: server_error.then_some(message.state),
             server: message.server.as_deref().filter(|_| server_error),
             procedure: message.procedure.as_deref().filter(|_| server_error),
             line: message.line.filter(|_| server_error),
             source: message.source.as_deref().filter(|_| message.is_error),
+            sql_state: message.sql_state.as_deref().filter(|_| message.is_error),
+            category: message
+                .category
+                .filter(|_| message.is_error)
+                .map(ErrorCategory::name),
             text: &message.text,
         }
     }
@@ -939,7 +977,9 @@ mod tests {
             server: Some("localhost".to_string()),
             database: Some("master".to_string()),
             authentication: Some("SqlPassword".to_string()),
-            encrypt: true,
+            encrypt: Some(true),
+            encrypt_mode: Some("mandatory".to_string()),
+            trust_server_certificate: Some(false),
         }
     }
 
@@ -1001,7 +1041,8 @@ mod tests {
                 "{{\n  \"contractVersion\": \"1.0\",\n  \"sqlcmd\": {{\n    \"version\": \"18.5.1.1\",\n    \
                  \"platform\": \"{PLATFORM}\"\n  }},\n  \"connection\": {{\n    \
                  \"server\": \"localhost\",\n    \"database\": \"master\",\n    \
-                 \"authentication\": \"SqlPassword\",\n    \"encrypt\": true\n  }},\n  \
+                 \"authentication\": \"SqlPassword\",\n    \"encryptMode\": \"mandatory\",\n    \
+                 \"trustServerCertificate\": false\n  }},\n  \
                  \"startTime\": \"2026-10-03T02:40:11.483Z\",\n  \"durationMs\": 42,\n  \
                  \"executionStatus\": \"completed\",\n  \"operationOutcome\": \"succeeded\",\n  \
                  \"exitCode\": 0,\n  \"output\": []\n}}\n"
@@ -1019,10 +1060,51 @@ mod tests {
             .unwrap();
         assert!(
             rendered.contains(
-                "\"encrypt\": true,\n    \"serverVersion\": \"17.00.1000\",\n    \"connectMs\": 12\n  },"
+                "\"encrypt\": true,\n    \"encryptMode\": \"mandatory\",\n    \
+                 \"trustServerCertificate\": false,\n    \"serverVersion\": \"17.00.1000\",\n    \
+                 \"connectMs\": 12\n  },"
             ),
             "{rendered}"
         );
+    }
+
+    /// Whether the connection was encrypted is a fact about a session: without
+    /// one (a connection that failed, `-L`), or when the caller cannot tell,
+    /// it is left out. What was asked for stays.
+    #[test]
+    fn encrypt_is_left_out_without_a_session_or_an_answer() {
+        let (mut document, start) = document();
+        let rendered = document
+            .render_at("v", &connection(), 1, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        let header = rendered.split("\"startTime\"").next().unwrap();
+        assert!(!header.contains("\"encrypt\":"), "{rendered}");
+        assert!(
+            header.contains("\"encryptMode\": \"mandatory\""),
+            "{rendered}"
+        );
+        assert!(
+            header.contains("\"trustServerCertificate\": false"),
+            "{rendered}"
+        );
+
+        document.connected_at(None, after(start, 2));
+        let unknown = Connection {
+            encrypt: None,
+            ..connection()
+        };
+        let rendered = document
+            .render_at("v", &unknown, 0, RunEnd::Finished, after(start, 3))
+            .unwrap();
+        assert!(!rendered.contains("\"encrypt\":"), "{rendered}");
+        let unencrypted = Connection {
+            encrypt: Some(false),
+            ..connection()
+        };
+        let rendered = document
+            .render_at("v", &unencrypted, 0, RunEnd::Finished, after(start, 3))
+            .unwrap();
+        assert!(rendered.contains("\"encrypt\": false"), "{rendered}");
     }
 
     /// Without a `connecting` call, the connection time runs from the start.
@@ -1120,25 +1202,181 @@ mod tests {
     #[test]
     fn every_run_end_has_its_status_and_outcome() {
         let cases = [
-            (RunEnd::Finished, 0, "completed", "succeeded"),
-            (RunEnd::Finished, 1, "completed", "failed"),
-            (RunEnd::Finished, -100, "completed", "failed"),
-            (RunEnd::Canceled, 0, "canceled", "canceled"),
-            (RunEnd::Canceled, 1, "canceled", "canceled"),
+            (RunEnd::Finished, 0, false, "completed", "succeeded"),
+            (RunEnd::Finished, 1, false, "completed", "failed"),
+            (RunEnd::Finished, -100, false, "completed", "failed"),
+            // An error fails the operation, whatever the exit code.
+            (RunEnd::Finished, 0, true, "completed", "failed"),
+            (RunEnd::Finished, 1, true, "completed", "failed"),
+            (RunEnd::Canceled, 0, false, "canceled", "canceled"),
+            (RunEnd::Canceled, 1, true, "canceled", "canceled"),
             (
                 RunEnd::InvalidInvocation,
                 1,
+                true,
                 "invalidInvocation",
                 "notExecuted",
             ),
         ];
-        for (end, exit_code, status, outcome) in cases {
+        for (end, exit_code, error, status, outcome) in cases {
             assert_eq!(
-                status_and_outcome(end, exit_code),
+                status_and_outcome(end, exit_code, error),
                 (status, outcome),
-                "{end:?} {exit_code}"
+                "{end:?} {exit_code} {error}"
             );
         }
+    }
+
+    /// An error element fails the operation even when the exit code is 0, as
+    /// for a SQL error without `-b`; a warning does not.
+    #[test]
+    fn an_error_fails_the_operation_whatever_the_exit_code() {
+        let outcome_of = |messages: Vec<Message>, exit_code: i32| {
+            let (mut document, start) = document();
+            for message in messages {
+                document.add_message(message);
+            }
+            let rendered = document
+                .render_at(
+                    "v",
+                    &connection(),
+                    exit_code,
+                    RunEnd::Finished,
+                    after(start, 1),
+                )
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            (value["operationOutcome"].clone(), value["exitCode"].clone())
+        };
+        assert_eq!(
+            outcome_of(vec![message(true, "boom")], 0),
+            (serde_json::json!("failed"), serde_json::json!(0))
+        );
+        assert_eq!(
+            outcome_of(vec![message(false, "(1 row affected)")], 0),
+            (serde_json::json!("succeeded"), serde_json::json!(0))
+        );
+        assert_eq!(
+            outcome_of(vec![], 0),
+            (serde_json::json!("succeeded"), serde_json::json!(0))
+        );
+        assert_eq!(
+            outcome_of(vec![message(true, "boom")], 1),
+            (serde_json::json!("failed"), serde_json::json!(1))
+        );
+    }
+
+    /// The category an error is given, from what is known of it.
+    #[test]
+    fn an_error_has_a_stable_category() {
+        let category_of = |connecting: bool, error: Message| {
+            let (mut document, start) = document();
+            if connecting {
+                document.connecting_at(start);
+            } else {
+                document.begin_batch_at(None, start);
+            }
+            document.add_message(error);
+            let rendered = document
+                .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+                .unwrap();
+            let output = output_value(&rendered);
+            let error = output
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["type"] == "error" || entry["type"] == "message")
+                .unwrap()
+                .clone();
+            error.get("category").cloned()
+        };
+        let driver = |state: &str, number: i32, text: &str| Message {
+            source: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            sql_state: Some(state.to_string()),
+            number,
+            ..message(true, text)
+        };
+        let named = |name: &str| Some(serde_json::json!(name));
+
+        // A SQL error from a batch.
+        assert_eq!(
+            category_of(false, message(true, "Invalid column")),
+            named("query")
+        );
+        // A query timeout.
+        assert_eq!(
+            category_of(false, driver("HYT00", 0, "Query timeout expired")),
+            named("timeout")
+        );
+        // Login failures, by number, by SQLSTATE and for a driver's token failure.
+        let login = Message {
+            sql_state: Some("28000".to_string()),
+            number: 18456,
+            ..message(true, "Login failed for user 'sa'.")
+        };
+        assert_eq!(category_of(true, login), named("authentication"));
+        assert_eq!(
+            category_of(true, driver("FA004", 0, "no token")),
+            named("authentication")
+        );
+        // Connection failures, and a login timeout (a time limit all the same).
+        assert_eq!(
+            category_of(true, driver("08001", -1, "Server not found")),
+            named("connection")
+        );
+        assert_eq!(
+            category_of(false, driver("08S01", 0, "Communication link failure")),
+            named("connection")
+        );
+        assert_eq!(
+            category_of(true, driver("HYT00", 0, "Login timeout expired")),
+            named("timeout")
+        );
+        // Another error while connecting is the connection's.
+        assert_eq!(
+            category_of(true, message(true, "Cannot open database \"x\".")),
+            named("connection")
+        );
+        // The driver failing while a statement runs.
+        assert_eq!(
+            category_of(false, driver("HY000", 0, "Unexpected")),
+            named("query")
+        );
+        assert_eq!(
+            category_of(false, driver("HY008", 0, "Operation canceled")),
+            named("cancellation")
+        );
+        // sqlcmd's own errors say nothing, unless the caller knows better.
+        let own = Message {
+            source: Some("Sqlcmd".to_string()),
+            ..message(true, "Cannot open file")
+        };
+        assert_eq!(category_of(false, own.clone()), None);
+        let unsupported = Message {
+            category: Some(ErrorCategory::UnsupportedOperation),
+            ..own
+        };
+        assert_eq!(
+            category_of(false, unsupported),
+            named("unsupportedOperation")
+        );
+        // A message is not an error: no class.
+        assert_eq!(category_of(false, message(false, "PRINT")), None);
+    }
+
+    /// A batch runs on the live connection: an error after a reconnect that
+    /// failed is the batch's, not the connection's.
+    #[test]
+    fn a_batch_after_a_failed_reconnect_has_query_errors() {
+        let (mut document, start) = document();
+        document.connected_at(None, after(start, 1));
+        document.connecting_at(after(start, 2));
+        document.begin_batch_at(None, after(start, 3));
+        document.add_message(message(true, "boom"));
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 4))
+            .unwrap();
+        assert!(rendered.contains("\"category\": \"query\""), "{rendered}");
     }
     #[test]
     fn renders_batches_result_sets_counts_and_messages_in_order() {
@@ -1182,7 +1420,7 @@ mod tests {
                 { "type": "rowsAffected", "count": 3 },
                 {
                     "type": "error", "number": 50000, "severity": 16, "state": 1,
-                    "procedure": "p", "line": 2, "text": "boom"
+                    "procedure": "p", "line": 2, "category": "query", "text": "boom"
                 }
             ])
         );
@@ -1191,7 +1429,7 @@ mod tests {
             output(&rendered).contains(
                 "\"type\": \"error\",\n      \"number\": 50000,\n      \"severity\": 16,\n      \
                  \"state\": 1,\n      \"procedure\": \"p\",\n      \"line\": 2,\n      \
-                 \"text\": \"boom\"\n    }"
+                 \"category\": \"query\",\n      \"text\": \"boom\"\n    }"
             ),
             "{rendered}"
         );
@@ -1261,6 +1499,7 @@ mod tests {
             output(&rendered),
             "[\n    {\n      \"type\": \"error\",\n      \"number\": 18456,\n      \"severity\": 14,\n      \
              \"state\": 1,\n      \"server\": \"db01\",\n      \"line\": 1,\n      \
+             \"category\": \"authentication\",\n      \
              \"text\": \"Login failed for user 'sa'.\"\n    },\n    \
              {\n      \"type\": \"error\",\n      \
              \"source\": \"Microsoft ODBC Driver 18 for SQL Server\",\n      \
@@ -1528,8 +1767,7 @@ mod tests {
             .unwrap();
         assert!(rendered.contains("\"server\": null"));
         assert!(rendered.contains("\"database\": null"));
-        assert!(rendered.contains("\"authentication\": null"));
-        assert!(rendered.contains("\"encrypt\": false\n  },"));
+        assert!(rendered.contains("\"authentication\": null\n  },"));
     }
 
     /// Quotes, backslashes and control characters are escaped (RFC 8259);
@@ -1675,7 +1913,7 @@ mod tests {
                 "{{\n  \"contractVersion\": \"1.0\",\n  \"sqlcmd\": {{\n    \"version\": \"18.7\",\n    \
                  \"platform\": \"{PLATFORM}\"\n  }},\n  \"connection\": {{\n    \
                  \"server\": null,\n    \"database\": null,\n    \
-                 \"authentication\": null,\n    \"encrypt\": false\n  }},\n  \
+                 \"authentication\": null\n  }},\n  \
                  \"startTime\": \"2026-10-03T02:40:11.483Z\",\n  \"durationMs\": 3,\n  \
                  \"executionStatus\": \"completed\",\n  \"operationOutcome\": \"succeeded\",\n  \
                  \"exitCode\": 0,\n  \"output\": [\n    {{\n      \"type\": \"serverList\",\n      \

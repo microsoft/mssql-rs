@@ -15,7 +15,8 @@ compactly:
   "contractVersion": "1.0",
   "sqlcmd": { "version": "18.7.0001.1", "platform": "win-x64" },
   "connection": { "server": "tcp:localhost,1433", "database": "master", "authentication": "SqlPassword",
-                  "encrypt": true, "serverVersion": "17.00.4085", "connectMs": 167 },
+                  "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
+                  "serverVersion": "17.00.4085", "connectMs": 167 },
   "startTime": "2026-10-03T04:17:02.118Z",
   "durationMs": 178,
   "executionStatus": "completed",
@@ -33,24 +34,38 @@ compactly:
 }
 ```
 
-Messages omit `sqlState` and emit `number`, `severity` and `state` only for
-server errors. Consumers must not assume these numeric fields are present on
-every message. Query output and diagnostic reports both retain version 1.0
-while the feature is unreleased; there is no released-contract migration.
+Messages emit `number`, `severity` and `state` only for server errors (a driver
+error has its `number` when it gave one), and `sqlState` and `category` only on
+errors. Consumers must not assume these fields are present on every message.
+Query output and diagnostic reports both retain version 1.0 while the feature is
+unreleased; there is no released-contract migration. The `sqlcmd` and
+`connection` objects, and the error `category`, are the same in both documents
+(see the [diagnose report](diagnose.md#json-output)).
 
 - **Header.** `contractVersion` is `major.minor`: the major version changes only
   for an incompatible change to a released contract. Unreleased changes keep
   the initial version. `platform` is the runtime (`win-x64`,
-  `linux-musl-arm64`, ...). `connectMs` appears after connection succeeds;
-  `serverVersion` appears when supplied by the caller. `startTime` (UTC) and
-  `durationMs` cover the whole run.
+  `linux-musl-arm64`, ...). `startTime` (UTC) and `durationMs` cover the whole
+  run.
+- **Connection.** `server`, `database` and `authentication` are `null` when
+  unknown; `database` is the one in use once connected. `encrypt` is whether the
+  connection was encrypted, and is left out when no session was established
+  (a connection that failed, `-L`) or when sqlcmd cannot tell: with
+  `-N` `optional` the driver does not say whether the server asked for
+  encryption. `encryptMode` (`mandatory`, `optional` or `strict`) and
+  `trustServerCertificate` are what was asked for (`-N`, `-C`). `connectMs` and
+  `serverVersion` appear once connected, `serverVersion` when the driver
+  supplies it.
 - **Status.** `executionStatus` says whether sqlcmd carried out the run:
   `completed`, `canceled` (Ctrl+C) or `invalidInvocation` (the command line was
   rejected). `operationOutcome` is `succeeded`, `failed`, `canceled` or
-  `notExecuted`: with the exit code, which is unchanged by `--format json`, it
-  says whether the work succeeded. No failure category is derived; the errors
-  themselves say what went wrong. A statement error that does not stop the run
-  is an `error` entry in a `succeeded` document, as its exit code is 0.
+  `notExecuted`. The operation is `failed` when the run produced an `error`
+  entry (a SQL error, a timeout, a connection or login failure) or exited with
+  a non-zero code, whichever the exit code is: `exitCode` is the process exit
+  code, unchanged by `--format json`, so an error that `-b` does not turn into
+  an exit code is a `failed` document with `"exitCode": 0`. Without any error
+  and with exit code 0 it is `succeeded`; `canceled` and `notExecuted` are as
+  before.
 - **Batches.** One `batch` entry per batch sent (`GO` separates batches), with
   its duration. Its `text` is included only with `-e`, as text mode echoes it
   only with `-e`, so a password in, say, `CREATE LOGIN` is not written out by
@@ -82,8 +97,17 @@ while the feature is unreleased; there is no released-contract migration.
   header as `number`, `severity`, `state`, `server`, `procedure` and `line`, then
   its `text`. An error the driver or sqlcmd raised, printed by the console as
   `Sqlcmd: Error: <source> : <text>`, has `source` (e.g. `Microsoft ODBC Driver
-  18 for SQL Server`, or `Sqlcmd`) and `text`. The ODBC SQLSTATE is not
-  written, as the console does not show it.
+  18 for SQL Server`, or `Sqlcmd`) and `text`. An error also has the ODBC
+  `sqlState` when the driver gave one, and a stable `category` for a consumer
+  that cannot read the text: `authentication` (the server refused the login:
+  error 18456 and its kin, SQLSTATE `28xxx`), `timeout` (SQLSTATE `HYT00` or
+  `HYT01`, for a query or login time limit), `cancellation` (`HY008`),
+  `connection` (SQLSTATE `08xxx`, a driver that did not load, or any other
+  error that arose while connecting), `query` (SQL Server rejected a statement,
+  or the driver failed while one ran) or `unsupportedOperation` (a command or
+  option `--format json` does not support). It is derived from the number, the
+  SQLSTATE and where the run was; an error of sqlcmd's own that fits none, such
+  as an unreadable input file, has no `category` rather than a guessed one.
 - **Server lists** (proposal, under 1.0 like the rest while unreleased).
   `sqlcmd -L` and `-Lc` (which differ only in the text "Servers:" heading)
   list the servers the platform's discovery found, without logging in or
