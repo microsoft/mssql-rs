@@ -110,11 +110,12 @@ unvalidated withdrawal is still owed — retires the shared connection the same 
 cannot reconcile connection-wide transaction or session-state changes, and leaving the multiplexer
 alive would let sibling sessions reuse an invalidated transaction descriptor (SQL Server Msg 3971).
 After any failed or dropped settlement (including peer `FIN` while a withdrawal packet still waits
-for send credit), callers must re-read `smp_settlement()` (`Close` reports `skips_response() ==
-true`, and `Unsettleable` retires the shared connection). Unparsed `ATTENTION` settlement
-(`SmpSettlement::Attention`) already reports `skips_response() == true`, so higher MARS connection
-layers must reconcile or retire rather than reusing shared transaction state across an unparsed
-settlement.
+for send credit), callers must re-read `smp_settlement()` (`Ended` reports `skips_response() ==
+false` for a clean peer close, `Close` reports `skips_response() == true`, and `Unsettleable`
+retires the shared connection on the next settle, close, abort, or drop). Unparsed `ATTENTION`
+settlement (`SmpSettlement::Attention`) already reports `skips_response() == true`, so higher MARS
+connection layers must reconcile or retire rather than reusing shared transaction state across an
+unparsed settlement.
 
 **Authoritative source.** Live SQL Server 2025:
 - `mcr.microsoft.com/mssql/server:2025-latest` (TLS off and on): driver wire traces of a 16 MiB SQL
@@ -128,11 +129,13 @@ settlement.
   `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
 
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
-`drain_unparsed`) + `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+`drain_unparsed`, `retire_if_request_may_be_active`, `smp_settlement`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
 split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002
 replies plus synthetic peer-`FIN` retirement cases — including non-EOM rollback prefix + `FIN`,
-dropped guard after `FIN`, and truncated first packet + `FIN` —
+dropped guard after `FIN`, truncated first packet + `FIN`, `drop_before_fin` across retry / drop /
+close / abort, `ignore_answer_fin_before_*`, and `fin_while_withdrawal_waits_for_credit` —
 `an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
 
 ## MS-TDS 2.2.6.9 — Transaction manager names

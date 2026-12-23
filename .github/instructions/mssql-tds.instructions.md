@@ -282,8 +282,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   trailing payload frames (plus peer-termination and zero-byte-frame controls), assert rejection
   and known-dead marking with zero subsequent request bytes written and without retiring a healthy
   shared connection, and falsify every exit-path guard, every individual disjunct of a multi-clause
-  guard, and each inbound buffer-tier check independently. For every refused settlement answer,
-  also assert whether the shared connection was retired: whenever the request may still run, or
+  guard, and each inbound buffer-tier check independently — including pre-send guards checking
+  already-framed unread bytes and retained settlement tokens (with unframed post-EOM bytes taking
+  precedence over local unread bytes) so starting a new message over a buffered reply cannot return
+  the prior reply as the new response. When a post-drain reclassification marks a cleanly
+  peer-closed session non-reusable on error, preserve its no-skip close classification separately
+  from a failure or response-skipping close (`skips_response() == false` only when zero response
+  data was skipped, while `Attention` / `Discard` / illegal-tail / trailing-byte closes still
+  report skipped). For every refused settlement answer, also assert whether the shared connection
+  was retired: whenever the request may still run, or
   when an unparsed withdrawal rejects an answer that may carry unreconciled connection-wide state
   tokens (such as `ENVCHANGE` rollback, `SESSIONSTATE`, `ERROR`, or an oversized answer crossing
   its bound before or on the EOM packet — even if peer `FIN` accompanied the reply, or ended/dropped

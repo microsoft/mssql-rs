@@ -1661,6 +1661,10 @@ struct SmpRequestFacts {
     /// a `BulkLoad` packet nor a confirmed rejection / `ATTENTION` has ended
     /// the obligation: the server may be waiting for bulk data (MS-TDS 2.2.6.1).
     awaiting_bulk_load: bool,
+    /// `settle_smp_session` observed a clean peer `FIN` (`SmpSettlement::Ended`)
+    /// without skipping response data, so `smp_settlement()` preserves `Ended`
+    /// (`skips_response() == false`) across `set_known_dead()`.
+    ended_cleanly: bool,
     /// Packet type of the message `smp_mid_message` says is partly sent.
     partial_type: u8,
     /// PacketID for that message's next packet (MS-TDS 2.2.3.1.5).
@@ -2358,7 +2362,9 @@ impl NetworkTransport {
     /// request may still be running to a `FIN` or to a later release, logging
     /// `cause`. This is the backstop for every path that drops, closes or fails
     /// such a session without settling it; the connection would fail on its next
-    /// request otherwise.
+    /// request otherwise. It also retires the connection, whatever the session's
+    /// state, while a withdrawal's answer is owed: its plain `DONE_ERROR` was
+    /// never validated, so connection-wide state is unknown.
     ///
     /// A connection that already failed is marked retired too: its failure hook
     /// may not have decided yet whether it recovers, and the request releases its
@@ -2431,6 +2437,17 @@ impl NetworkTransport {
                 SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
                 SmpSettlement::Tail => SmpSettlement::Tail,
                 _ if self.smp_request.withdrawal_owed => SmpSettlement::Unsettleable,
+                SmpSettlement::Close
+                    if self.smp_request.ended_cleanly
+                        && session.ended_by_peer()
+                        && !self.smp_request_may_be_active()
+                        && !self.smp_response_owed
+                        && !self.has_unframed_smp_bytes()
+                        && self.tds_read_buffer.get_remaining_byte_count() == 0
+                        && self.attention_settlement.is_none() =>
+                {
+                    SmpSettlement::Ended
+                }
                 _ => SmpSettlement::Close,
             },
             SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
@@ -2734,14 +2751,17 @@ impl NetworkTransport {
     /// a peer `FIN` or trailing unframed bytes observed during the drain leave
     /// the session non-reusable). After a failed or dropped settlement
     /// (including peer `FIN` while a withdrawal packet still waits for send
-    /// credit), callers must re-read [`Self::smp_settlement`]: `Close` reports
+    /// credit), callers must re-read [`Self::smp_settlement`]: `Ended` means
+    /// the peer closed cleanly with no response data skipped, `Close` reports
     /// [`SmpSettlement::skips_response`] so shared state is invalidated, and
-    /// `Unsettleable` retires the shared connection.
+    /// `Unsettleable` retires the shared connection (on the next settle, close,
+    /// abort, or drop).
     #[allow(dead_code)]
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
+        let initial = self.smp_settlement();
         // Kept for a client that is gone; settling discards them unread.
-        self.attention_settlement = None;
-        let result = match self.smp_settlement() {
+        let discarded_attention_settlement = self.attention_settlement.take().is_some();
+        let result = match initial {
             SmpSettlement::Clean => Ok(()),
             SmpSettlement::Discard => {
                 self.discard_unread();
@@ -2762,13 +2782,25 @@ impl NetworkTransport {
         // Reclassify after draining: a peer FIN queued behind the final packet
         // (or unsolicited trailing bytes) can leave the session `Ended` or
         // `Close` instead of `Clean`.
-        let result = result.and_then(|()| match self.smp_settlement() {
-            SmpSettlement::Clean => Ok(()),
-            _ => Err(crate::error::Error::ConnectionClosed(
+        let post = result.as_ref().ok().map(|()| self.smp_settlement());
+        let result = match post {
+            Some(SmpSettlement::Clean) => Ok(()),
+            Some(_) => Err(crate::error::Error::ConnectionClosed(
                 "The MARS session cannot be settled".to_string(),
             )),
-        });
+            None => result,
+        };
         if result.is_err() {
+            // Preserve `Ended` (`skips_response() == false`) across
+            // `set_known_dead()` when the peer closed cleanly and settlement
+            // skipped no response tokens (pre-drain `Ended`, or `Clean` /
+            // `Tail` / `Withdrawal` draining cleanly to `Ended`).
+            if !discarded_attention_settlement
+                && !initial.skips_response()
+                && (initial == SmpSettlement::Ended || post == Some(SmpSettlement::Ended))
+            {
+                self.smp_request.ended_cleanly = true;
+            }
             self.set_known_dead();
         }
         result
@@ -2793,13 +2825,15 @@ impl NetworkTransport {
     /// still framing the previous response, whose final DONE was read: the end
     /// of message they carry would otherwise be taken for the new message's
     /// response. Also rejects stale unframed bytes left behind the previous
-    /// response's EOM so the next request cannot consume them; the send checks
-    /// the session's receive queue again as it reserves credit, and again with
-    /// the bytes read but not yet dispatched as its packet is stamped. Bytes still
-    /// in the socket then, or a frame whose header has not yet named it, cannot be
-    /// told from the next response, like bytes in
-    /// flight. A send dropped once queued does not hear a refusal at the stamp and
-    /// is settled as a request that went out.
+    /// response's EOM (marking the transport dead) and unread framed response
+    /// bytes or unapplied attention settlement tokens still buffered in the
+    /// transport (without killing it, until consumed or discarded); the send
+    /// checks the session's receive queue again as it reserves credit, and again
+    /// with the bytes read but not yet dispatched as its packet is stamped.
+    /// Bytes still in the socket then, or a frame whose header has not yet
+    /// named it, cannot be told from the next response, like bytes in flight. A
+    /// send dropped once queued does not hear a refusal at the stamp and is
+    /// settled as a request that went out.
     /// An ATTENTION, which may cut into a response, is exempt.
     async fn frame_previous_response(&mut self, data: &[u8]) -> TdsResult<()> {
         if self.smp_mid_message || data.first() == Some(&(PacketType::Attention as u8)) {
@@ -2818,6 +2852,13 @@ impl NetworkTransport {
             self.set_known_dead();
             return Err(crate::error::Error::ProtocolError(
                 "Response data followed the previous response's end of message".to_string(),
+            ));
+        }
+        if self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+        {
+            return Err(crate::error::Error::ImplementationError(
+                "A request was sent on a MARS session with unread response data".to_string(),
             ));
         }
         Ok(())
@@ -5478,6 +5519,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     fn mark_known_dead(&mut self) {
+        self.smp_request.ended_cleanly = false;
         self.set_known_dead();
     }
 

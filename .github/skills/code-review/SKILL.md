@@ -804,10 +804,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   queue — can survive `reset_reader()` and contaminate the next request; require regressions
   through every exit path (`settle_*`, `send()`, tail reads, and typed cancellation) with
   same-frame and separate-queued trailing frames plus clean-close and zero-byte controls, falsified
-  by removing each exit-path guard and each buffer-tier check independently. Also check whether
-  dropping any multi-packet async drain future after consuming a complete non-final packet discards
-  future-local validation state while transport flags still permit a retry to accept the remaining
-  valid tail; require an RAII drop guard armed on first complete packet consumption plus a
+  by removing each exit-path guard and each buffer-tier check independently (including
+  already-framed unread response bytes and retained settlement tokens at pre-send admission, with
+  unframed post-EOM bytes taking precedence over local unread bytes). When a post-drain error path
+  marks a cleanly peer-closed handle non-reusable, check that it preserves its no-skip disposition
+  separately from failure/skip closes rather than overwriting `Ended` into `Close`. Also check
+  whether dropping any multi-packet async drain future after consuming a complete non-final packet
+  discards future-local validation state while transport flags still permit a retry to accept the
+  remaining valid tail; require an RAII drop guard armed on first complete packet consumption plus a
   consume-packet/drop/re-enter test with disallowed prefixes and a partial-first-packet control.
   Whenever an unparsed settlement path rejects or aborts an unvalidated withdrawal reply that can
   carry unreconciled connection-wide state changes (such as transaction rollback `ENVCHANGE` or
