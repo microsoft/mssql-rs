@@ -1984,6 +1984,45 @@ mod tests {
         render_with(document, connection, 0, MSSQL_SQLCMD_RUN_FINISHED)
     }
 
+    /// The `output` array of a rendered document, from its opening bracket.
+    fn output(rendered: &str) -> &str {
+        rendered.split_once("\"output\": ").unwrap().1
+    }
+
+    /// Starts a result set whose columns have only a name.
+    fn begin_result_set(document: *mut MssqlSqlcmdJsonDocument, names: &[&str]) {
+        let names: Vec<_> = names.iter().map(|name| utf16(name)).collect();
+        let columns: Vec<_> = names.iter().map(|name| column(name, &[], -1)).collect();
+        // SAFETY: the columns and their names outlive the call.
+        let status = unsafe {
+            mssql_sqlcmd_json_begin_result_set(document, columns.as_ptr(), columns.len())
+        };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+    }
+
+    fn add_row(document: *mut MssqlSqlcmdJsonDocument, values: &[Option<&str>]) {
+        let values: Vec<_> = values.iter().map(|value| value.map(utf16)).collect();
+        let texts: Vec<_> = values
+            .iter()
+            .map(|value| value.as_deref().map_or(NULL_TEXT, text))
+            .collect();
+        // SAFETY: the texts outlive the call.
+        let status = unsafe { mssql_sqlcmd_json_add_row(document, texts.as_ptr(), texts.len()) };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+    }
+
+    fn end_result_set(document: *mut MssqlSqlcmdJsonDocument, count: Option<i64>) {
+        // SAFETY: a live handle, used by this call only.
+        let status = unsafe {
+            mssql_sqlcmd_json_end_result_set(
+                document,
+                i32::from(count.is_some()),
+                count.unwrap_or(0),
+            )
+        };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+    }
+
     #[test]
     fn native_batch_statistics_validate_state_and_render_after_end_batch() {
         let document = mssql_sqlcmd_json_new();
@@ -2168,6 +2207,114 @@ mod tests {
             result_set["rows"],
             serde_json::json!([["1", null], ["1", "é"], ["", null]]),
             "{rendered}"
+        );
+    }
+
+    /// Every kind of value a row can hold, beside the JSON text it becomes.
+    #[test]
+    fn row_values_are_written_as_json_strings() {
+        let cases = [
+            (None, "null"),
+            (Some(""), r#""""#),
+            (Some("NULL"), r#""NULL""#),
+            (Some(r#"say "hi""#), r#""say \"hi\"""#),
+            (Some(r"C:\temp\"), r#""C:\\temp\\""#),
+            (Some("\u{8}\t\n\u{b}\u{c}\r"), r#""\b\t\n\u000b\f\r""#),
+            (Some("\0\u{1}\u{1f}"), r#""\u0000\u0001\u001f""#),
+            (
+                Some("a/b\u{7f}\u{85}\u{2028}"),
+                "\"a/b\u{7f}\u{85}\u{2028}\"",
+            ),
+            (Some("é漢字😀"), "\"é漢字😀\""),
+        ];
+        let document = mssql_sqlcmd_json_new();
+        begin_result_set(document, &["v"]);
+        for (value, _) in cases {
+            add_row(document, &[value]);
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let rows = cases
+            .map(|(_, json)| format!("        [{json}]"))
+            .join(",\n");
+        assert!(
+            rendered.ends_with(&format!("\"rows\": [\n{rows}\n      ]\n    }}\n  ]\n}}\n")),
+            "{rendered}"
+        );
+    }
+
+    /// Result sets with rows, without rows and without columns, one of them
+    /// interrupted by a message and one still open when rendered.
+    #[test]
+    fn each_result_set_keeps_its_own_rows() {
+        let document = mssql_sqlcmd_json_new();
+        let warning = utf16("between two rows");
+        begin_result_set(document, &["a", "b"]);
+        add_row(document, &[Some("1"), None]);
+        // SAFETY: the message and its text outlive the call.
+        let status = unsafe { mssql_sqlcmd_json_add_message(document, &message(0, &warning)) };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        add_row(document, &[Some("2"), Some("x")]);
+        end_result_set(document, Some(2));
+        begin_result_set(document, &["none"]);
+        end_result_set(document, Some(0));
+        begin_result_set(document, &[]);
+        add_row(document, &[]);
+        add_row(document, &[]);
+        end_result_set(document, None);
+        begin_result_set(document, &["c"]);
+        add_row(document, &[Some("3")]);
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        assert_eq!(
+            output(&rendered),
+            r#"[
+    {
+      "type": "resultSet",
+      "columns": [
+        { "ordinal": 0, "name": "a" },
+        { "ordinal": 1, "name": "b" }
+      ],
+      "rows": [
+        ["1", null],
+        ["2", "x"]
+      ],
+      "rowsAffected": 2
+    },
+    {
+      "type": "message",
+      "text": "between two rows"
+    },
+    {
+      "type": "resultSet",
+      "columns": [
+        { "ordinal": 0, "name": "none" }
+      ],
+      "rows": [],
+      "rowsAffected": 0
+    },
+    {
+      "type": "resultSet",
+      "columns": [],
+      "rows": [
+        [],
+        []
+      ]
+    },
+    {
+      "type": "resultSet",
+      "columns": [
+        { "ordinal": 0, "name": "c" }
+      ],
+      "rows": [
+        ["3"]
+      ]
+    }
+  ]
+}
+"#
         );
     }
 
