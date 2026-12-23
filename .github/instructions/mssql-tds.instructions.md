@@ -266,7 +266,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
   (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
   recovery disarmed, and the error variant the site's precedence requires); falsify by removing
-  the retire call and by flipping the precedence.
+  the retire call and by flipping the precedence. Every read after a non-final DONE is a new
+  `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
+  both `begin_command` and `check_connection`, as for reset verification) and pin it with the
+  external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through
+  each boundary fails with `ConnectionClosed`).
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

@@ -138,6 +138,90 @@ async fn transaction_response_surfaces_error_chain_cut_by_eof() {
     assert!(client.is_session_recovery_enabled());
 }
 
+async fn transaction_client_over_live_peer(
+    first_response: &[u8],
+) -> (TdsClient, tokio::io::DuplexStream) {
+    use tokio::io::AsyncWriteExt;
+    let (client_side, mut server_side) = tokio::io::duplex(8192);
+    let packet = TestPacketBuilder::new(PacketType::TabularResult)
+        .append_bytes(first_response)
+        .build();
+    server_side.write_all(&packet).await.unwrap();
+    let transport = crate::test_packet_support::build_duplex_transport(client_side);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.recovery_context.session_recovery_negotiated = true;
+    (client, server_side)
+}
+
+#[tokio::test]
+async fn transaction_response_dropped_after_done_more_retires_connection() {
+    // A transaction call settles in `begin_command`; cursor RPCs skip it and
+    // reach the boundary through `check_and_reconnect`.
+    for via_cursor_boundary in [false, true] {
+        let (mut client, _peer) =
+            transaction_client_over_live_peer(&done_bytes(DoneStatus::MORE.bits())).await;
+
+        let pending = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.save_transaction("point".into()),
+        )
+        .await;
+        assert!(pending.is_err(), "the read after DONE_MORE must still be pending");
+
+        assert!(client.is_connection_dead());
+        let next = if via_cursor_boundary {
+            client.check_and_reconnect(None, None).await.map(|_| ())
+        } else {
+            client.commit_transaction(None, None).await
+        };
+        assert!(matches!(next, Err(Error::ConnectionClosed(_))), "{next:?}");
+        assert!(client.transport.connection_known_dead());
+        assert!(!client.is_session_recovery_enabled());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut first = error_token_bytes(3902, 16, "no matching BEGIN");
+    first.extend(done_bytes(DONE_MORE_ERROR));
+    let (mut client, mut peer) = transaction_client_over_live_peer(&first).await;
+    let cancel = CancelHandle::new();
+    let token = cancel.cancel_token.clone();
+    let attention_ack = TestPacketBuilder::new(PacketType::TabularResult)
+        .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
+        .build();
+    tokio::spawn(async move {
+        // Paused time only advances once the client is blocked on the read
+        // after DONE_MORE, so the ERROR has been collected by then.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        token.cancel();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 512];
+        while !received.ends_with(&crate::test_packet_support::ATTENTION_PACKET) {
+            let read = peer.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0);
+            received.extend_from_slice(&buffer[..read]);
+        }
+        peer.write_all(&attention_ack).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.commit_transaction_with_options(None, None, ExecuteOptions::new().cancel(&cancel)),
+    )
+    .await
+    .expect("a settled cancellation must not hang")
+    .unwrap_err();
+
+    let diagnostics = expect_sql_error(error);
+    assert_eq!(diagnostics.errors.len(), 1);
+    assert_eq!(diagnostics.errors[0].number, 3902);
+    assert!(!client.is_connection_dead());
+    assert!(client.is_session_recovery_enabled());
+}
+
 async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
     let mut client = client_over_bytes(tokens);
     client.recovery_context.session_recovery_negotiated = true;

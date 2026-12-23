@@ -305,15 +305,23 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
+        // A drop guard cannot hold `&mut self` across the drain, so the flag is
+        // the guard: every return below clears it, and a dropped future leaves
+        // it for the next request boundary to retire.
+        self.transaction_response_pending = true;
         let mut errors = Vec::new();
-        if let Err(error) = self.drain_transaction_response(&mut errors).await {
+        let drained = self.drain_transaction_response(&mut errors).await;
+        self.transaction_response_pending = false;
+        if let Err(error) = drained {
             self.retire_after_failed_drain(&error);
             if errors.is_empty() {
                 return Err(error);
             }
             // Same precedence as the drain after a statement error: the server's
             // COMMIT/ROLLBACK failure reason outranks the drain failure, which has
-            // already decided how the connection is retired.
+            // already decided how the connection is retired. That includes a
+            // timeout or cancellation whose ATTENTION settled: the stream is in
+            // sync and the request failed on the server before it was cut short.
             warn!(error = ?error, "Transaction response drain failed after server errors; retiring the connection");
         }
         if errors.is_empty() {
@@ -321,6 +329,21 @@ impl TdsClient {
         } else {
             Err(crate::error::Error::from_sql_errors(errors))
         }
+    }
+
+    /// Retires the connection when a transaction-manager response was abandoned
+    /// mid-read because its future was dropped. Its remaining tokens are still
+    /// unread, so the next request would read them as its own response.
+    ///
+    /// Called from both request-boundary sites, like
+    /// `settle_abandoned_reset_verification`, and idempotent.
+    pub(super) fn settle_abandoned_transaction_response(&mut self) {
+        if !std::mem::take(&mut self.transaction_response_pending) {
+            return;
+        }
+        warn!("A transaction-manager response was abandoned mid-read; retiring the connection");
+        self.transport.mark_known_dead();
+        self.recovery_context.session_recovery_negotiated = false;
     }
 
     async fn drain_transaction_response(

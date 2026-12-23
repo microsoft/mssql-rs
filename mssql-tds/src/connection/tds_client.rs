@@ -846,6 +846,11 @@ pub struct TdsClient {
     /// applied its drained control tokens while the transport remained live.
     interrupted_read_settled: bool,
 
+    /// Set while a transaction-manager response is being read. Still set at
+    /// the next request boundary means that read's future was dropped partway
+    /// through the response; see `settle_abandoned_transaction_response`.
+    transaction_response_pending: bool,
+
     /// Set while [`abandon_query`](Self::abandon_query) discards a response:
     /// discarded output parameters are not decrypted, as on the ATTENTION path.
     discarding_response: bool,
@@ -1090,6 +1095,7 @@ impl TdsClient {
             remaining_request_timeout: None,
             cancel_handle: None,
             interrupted_read_settled: false,
+            transaction_response_pending: false,
             discarding_response: false,
             empty_metadata: Vec::new(),
             active_row_read_state: ActiveRowReadState::Idle,
@@ -1614,7 +1620,8 @@ impl TdsClient {
     /// whenever the connection is explicitly closed or an I/O operation observes
     /// it broken. It is a cached read: it never touches the socket, so it is
     /// always safe to call regardless of connection state and never consumes
-    /// in-flight protocol data.
+    /// in-flight protocol data. It also reports `true` when a transaction
+    /// request's future was dropped before its response was fully read.
     ///
     /// A `true` result means the connection is definitively dead. A `false`
     /// result means it has not been observed dead — it may still have failed
@@ -1624,7 +1631,7 @@ impl TdsClient {
     /// that want a cheap, always-safe liveness check before handing out a
     /// connection.
     pub fn is_connection_dead(&self) -> bool {
-        self.transport.connection_known_dead()
+        self.transport.connection_known_dead() || self.transaction_response_pending
     }
 
     /// Marks the connection known-dead so [`is_connection_dead`] reports it
@@ -1831,6 +1838,7 @@ impl TdsClient {
         // recovery), so the settle lives in both; it is idempotent, so a path
         // that reaches it twice costs nothing.
         self.settle_abandoned_reset_verification();
+        self.settle_abandoned_transaction_response();
         // Same reasoning: a cursor RPC after a `Continue` batch must not inherit
         // that batch's error mode.
         self.reset_statement_walk_state();
