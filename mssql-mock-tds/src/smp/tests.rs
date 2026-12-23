@@ -1085,6 +1085,50 @@ async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fai
     }
 }
 
+/// Over MARS, an injected 3902 (`TM_COMMIT_ERROR_KEY`) on a COMMIT with
+/// `fBeginXact` must not install the restart transaction name.
+#[tokio::test]
+async fn mars_commit_error_with_begin_xact_does_not_install_restart_name() {
+    let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+    registry.lock().await.register(
+        crate::query_response::TM_COMMIT_ERROR_KEY,
+        QueryResponse::new(Vec::new(), Vec::new()),
+    );
+    let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+    write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+    write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+    let mut seq = 0;
+
+    let commit_next = [tm_name(""), vec![1, 0], tm_name("nt")].concat();
+    let (names, payload, _) = tm_ask(
+        &mut client_io,
+        &mut seq,
+        tm_request(TM_COMMIT_XACT, 0x55, &commit_next),
+    )
+    .await;
+    assert_eq!(names, ["ERROR 3902", "DONE"]);
+    assert!(payload.ends_with(&TM_DONE_ERROR));
+
+    let rollback_nt = [tm_name("nt"), vec![0]].concat();
+    let (names, payload, _) = tm_ask(
+        &mut client_io,
+        &mut seq,
+        tm_request(TM_ROLLBACK_XACT, 0x55, &rollback_nt),
+    )
+    .await;
+    assert_eq!(
+        names,
+        ["ERROR 6401", "DONE"],
+        "refused MARS COMMIT +nt must not install restart name nt"
+    );
+    assert!(payload.ends_with(&TM_DONE_ERROR));
+
+    drop(client_io);
+    let (result, details) = server_task.await.unwrap();
+    result.unwrap();
+    assert!(details.protocol_violations.is_empty(), "{details:?}");
+}
+
 /// A transaction response that outgrows one packet, here through a long
 /// `TM_INFO_KEY` message, is framed into packets that fit the 4096 bytes
 /// the login granted, also when `TM_BEGIN_COMPLETION_DELAY_KEY` sends it in
@@ -4723,6 +4767,14 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "TVPTYPE (0xF3) RPC parameter",
             "0xf3",
             vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+        ),
+        (
+            "TVPTYPE (0xF3) with usReserved column bit 11 (0x0800) and 0xFC00 ignored (MS-TDS 2.2.5.5.5.1)",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0xFF, 0xFD, 0x26, 4, 0, 0x00, 0x01,
+                4, 7, 0, 0, 0, 0x00,
+            ],
         ),
         (
             "TVPTYPE (0xF3) with CLR UDT (0xF0) column and PLP row",

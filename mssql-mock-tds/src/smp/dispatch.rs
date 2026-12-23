@@ -351,14 +351,16 @@ pub(super) async fn process_session_tds_packets(
                 if requests_pending_elsewhere {
                     details.tm_requests_beside_pending.push(request_type);
                 }
-                let how =
-                    transaction_names.decide(request_type, packet_body, requests_pending_elsewhere);
-                let answer = answer_transaction_manager_request(
-                    &*query_registry.lock().await,
-                    request_type,
-                    flags,
-                    &how,
-                );
+                let answer = {
+                    let registry = query_registry.lock().await;
+                    let how = transaction_names.decide(
+                        &registry,
+                        request_type,
+                        packet_body,
+                        requests_pending_elsewhere,
+                    );
+                    answer_transaction_manager_request(&registry, request_type, flags, &how)
+                };
                 match answer.completion_delay {
                     Some(completion_delay) => dispatch_begun_then_done(
                         session,

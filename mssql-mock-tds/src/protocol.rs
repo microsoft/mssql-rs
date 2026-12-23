@@ -1507,14 +1507,13 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
     build_leading_error_tokens_with_done(error, TokenType::Done)
 }
 
+const COMMIT_WITHOUT_TRANSACTION_MESSAGE: &str =
+    "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.";
+
 /// Tokens SQL Server answers a COMMIT with when no transaction is active.
 pub fn build_commit_without_transaction_tokens() -> BytesMut {
     build_transaction_manager_error_tokens(
-        &crate::query_response::TerminalError::new(
-            3902,
-            16,
-            "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
-        ),
+        &crate::query_response::TerminalError::new(3902, 16, COMMIT_WITHOUT_TRANSACTION_MESSAGE),
         1,
         Rollback::None,
     )
@@ -1608,10 +1607,13 @@ pub(crate) struct TransactionNames {
 
 impl TransactionNames {
     /// How to answer `packet_body`, a request of `request_type`, given whether
-    /// another MARS session has a `pending` request or unsent output; tracks the
-    /// names the answer leaves.
+    /// another MARS session has a `pending` request or unsent output and any
+    /// injected error registered in `registry` (`TM_COMMIT_ERROR_KEY`); tracks
+    /// the names the answer leaves without mutating state on refused requests
+    /// that emit no rollback `ENVCHANGE`.
     pub(crate) fn decide(
         &mut self,
+        registry: &QueryRegistry,
         request_type: u16,
         packet_body: &[u8],
         pending: bool,
@@ -1685,6 +1687,10 @@ impl TransactionNames {
                 "Beginning a new transaction after rollback to save point is not allowed.",
                 Rollback::AfterError,
             )
+        } else if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() {
+            // Injected error 3902: no commit ran and no fBeginXact transaction
+            // began, so leave tracked transaction/savepoint names untouched.
+            return TmAnswer::fail(3902, 1, COMMIT_WITHOUT_TRANSACTION_MESSAGE, Rollback::None);
         } else {
             match request_type {
                 TM_SAVE_XACT => self.savepoints.push(key),
@@ -1730,11 +1736,6 @@ pub(crate) fn answer_transaction_manager_request(
             rollback,
         } => build_transaction_manager_error_tokens(error, *state, *rollback),
         TmAnswer::ToSavepoint => build_transaction_manager_done(0),
-        TmAnswer::Run
-            if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() =>
-        {
-            build_commit_without_transaction_tokens()
-        }
         TmAnswer::Run => build_transaction_manager_response_for(
             request_type,
             flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
@@ -4059,42 +4060,18 @@ mod tests {
             TM_BEGIN_COMPLETION_DELAY_KEY,
             QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
         );
-        for (case, request_type, refused, names, completion_delay) in [
-            (
-                "COMMIT",
-                TM_COMMIT_XACT,
-                false,
-                ["ERROR 3902", "DONE"],
-                None,
-            ),
-            (
-                "ROLLBACK",
-                TM_ROLLBACK_XACT,
-                false,
-                ["ENVCHANGE 10", "DONE"],
-                None,
-            ),
-            (
-                "BEGIN",
-                TM_BEGIN_XACT,
-                false,
-                ["ENVCHANGE 8", "DONE"],
-                Some(delay),
-            ),
-            (
-                "refused BEGIN",
-                TM_BEGIN_XACT,
-                true,
-                ["ERROR 3988", "DONE"],
-                None,
-            ),
+        for (case, step, names, completion_delay) in [
+            ("COMMIT", "COMMIT", ["ERROR 3902", "DONE"], None),
+            ("COMMIT +nt", "COMMIT +nt", ["ERROR 3902", "DONE"], None),
+            ("ROLLBACK", "ROLLBACK", ["ENVCHANGE 10", "DONE"], None),
+            ("BEGIN", "BEGIN", ["ENVCHANGE 8", "DONE"], Some(delay)),
+            ("refused BEGIN", "!BEGIN", ["ERROR 3988", "DONE"], None),
         ] {
-            let how = if refused {
-                TmAnswer::fail(3988, 1, "refused", Rollback::None)
-            } else {
-                TmAnswer::Run
-            };
-            let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
+            let mut tx_names = TransactionNames::default();
+            let (pending, request_type, body) = tm_step(step);
+            let how = tx_names.decide(&registry, request_type, &body, pending);
+            let flags = parse_transaction_manager_flags(&body);
+            let answer = answer_transaction_manager_request(&registry, request_type, flags, &how);
             assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
             assert_eq!(answer.completion_delay, completion_delay, "{case}");
             let status = if names[0].starts_with("ERROR") { 2 } else { 0 };
@@ -4104,6 +4081,57 @@ mod tests {
                     .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
                 "{case}"
             );
+            if request_type == TM_COMMIT_XACT {
+                assert_eq!(
+                    answer.tokens,
+                    build_commit_without_transaction_tokens(),
+                    "{case}: 3902 wire bytes must match build_commit_without_transaction_tokens"
+                );
+            }
+        }
+
+        // An injected 3902 on COMMIT with fBeginXact must not install the
+        // restart name or wipe prior tracked names.
+        for with_prior_tx in [false, true] {
+            let mut tx_names = TransactionNames::default();
+            if with_prior_tx {
+                for setup in ["BEGIN t", "SAVE sp"] {
+                    let (pending, request_type, body) = tm_step(setup);
+                    tx_names.decide(&registry, request_type, &body, pending);
+                }
+            }
+            let (pending, request_type, body) = tm_step("COMMIT +nt");
+            let how = tx_names.decide(&registry, request_type, &body, pending);
+            let flags = parse_transaction_manager_flags(&body);
+            let answer = answer_transaction_manager_request(&registry, request_type, flags, &how);
+            assert_eq!(
+                test_oracle::token_names(&answer.tokens),
+                ["ERROR 3902", "DONE"],
+                "with_prior_tx={with_prior_tx}"
+            );
+            let (_, rb_type, rb_nt) = tm_step("ROLLBACK nt");
+            let rb_how = tx_names.decide(&registry, rb_type, &rb_nt, false);
+            let rb_answer =
+                answer_transaction_manager_request(&registry, rb_type, Some(0), &rb_how);
+            assert_eq!(
+                test_oracle::token_names(&rb_answer.tokens),
+                ["ERROR 6401", "DONE"],
+                "refused COMMIT +nt must not install restart name nt (with_prior_tx={with_prior_tx})"
+            );
+            if with_prior_tx {
+                let (_, rb_type, rb_sp) = tm_step("ROLLBACK sp");
+                let sp_how = tx_names.decide(&registry, rb_type, &rb_sp, false);
+                assert!(
+                    matches!(sp_how, TmAnswer::ToSavepoint),
+                    "refused COMMIT +nt must preserve prior savepoint sp"
+                );
+                let (_, rb_type, rb_t) = tm_step("ROLLBACK t");
+                let t_how = tx_names.decide(&registry, rb_type, &rb_t, false);
+                assert!(
+                    matches!(t_how, TmAnswer::Run),
+                    "refused COMMIT +nt must preserve prior transaction name t"
+                );
+            }
         }
     }
 
@@ -4367,7 +4395,7 @@ mod tests {
             let mut names = TransactionNames::default();
             for (step, expected) in steps {
                 let (pending, request_type, body) = tm_step(step);
-                let how = names.decide(request_type, &body, pending);
+                let how = names.decide(&registry, request_type, &body, pending);
                 let flags = parse_transaction_manager_flags(&body);
                 let answer =
                     answer_transaction_manager_request(&registry, request_type, flags, &how);
@@ -4394,12 +4422,12 @@ mod tests {
             let mut names = TransactionNames::default();
             for step in ["BEGIN", "SAVE sp", ending] {
                 let (pending, request_type, body) = tm_step(step);
-                names.decide(request_type, &body, pending);
+                names.decide(&registry, request_type, &body, pending);
             }
             let (_, request_type, body) = tm_step("ROLLBACK sp");
             assert!(
                 matches!(
-                    names.decide(request_type, &body, false),
+                    names.decide(&registry, request_type, &body, false),
                     TmAnswer::Fail { .. }
                 ),
                 "after {ending}"
@@ -4418,17 +4446,17 @@ mod tests {
             let mut names = TransactionNames::default();
             for setup in ["BEGIN", "SAVE sp"] {
                 let (pending, request_type, body) = tm_step(setup);
-                names.decide(request_type, &body, pending);
+                names.decide(&registry, request_type, &body, pending);
             }
             let (pending, request_type, body) = tm_step(step);
-            let how = names.decide(request_type, &body, pending);
+            let how = names.decide(&registry, request_type, &body, pending);
             assert!(
                 matches!(how, TmAnswer::Fail { ref error, state, .. }
                     if error.number == 3981 && state == expected),
                 "{step}"
             );
             let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
-            // MS-TDS 2.2.7.4: TokenType, Length, Number, then State.
+            // MS-TDS 2.2.7.10: TokenType, Length, Number, then State.
             assert_eq!(answer.tokens[7], expected, "{step}");
         }
     }

@@ -36,9 +36,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   procedure error; it must not allocate a handle or count as malformed framing.
   When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
   types, unimplemented system procedures, or multi-command request batching), verify every token ID,
-  parameter/column flag bit (including TVP `StatusFlags` requiring clear `fByRefValue` and
-  `fDefaultValue` per `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`, and
-  unnegotiated `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.5.3`
+  parameter/column flag bit against that exact structure's own bit chart rather than a sibling
+  token's (including TVP `StatusFlags` requiring clear `fByRefValue` and `fDefaultValue` per
+  `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`; `TVP_COLMETADATA` ignoring
+  `usReserved` bits 10–15 including `0x0800` per `MS-TDS 2.2.5.5.5.1`; and BulkLoad `COLMETADATA`
+  / RPC `StatusFlags` rejecting unnegotiated `fEncrypted` per `MS-TDS 2.2.7.4` / `2.2.6.6`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.5.3`
   forbidding legacy fixed/non-nullable types in TVP columns), header format/version, required-zero
   field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
   `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
@@ -284,14 +286,20 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   byte lengths and 2-byte alignment without
   UTF-16 `String` decoding (SQL Server preserves unpaired UTF-16 surrogates in user data), and
   model in/out lifecycle side effects (such as releasing a piggybacked input handle before
-  preparing its replacement) only after validation and `NoExecFlag` checks. Ask whether malformed
+  preparing its replacement, or mutating tracked transaction/savepoint names) only after checking
+  every pre-execution gate — wire validation, `NoExecFlag`, required arity, parameter direction
+  (`OUTPUT`), and injected fault/error keys (such as `TM_COMMIT_ERROR_KEY`) — resolving injected
+  errors inside the state transition rather than overriding the response after mutating state. Ask whether malformed
   `ALL_HEADERS`, an invalid ID, overlong identifier, invalid declared width, `fByRefValue` (`0` vs
   `1`), `fDefaultValue` (on direct or fallback paths), unpaired surrogate in an unused Unicode
-  parameter, malformed trailing parameter, or trailing `NoExecFlag` can bypass validation or
-  corrupt handle state, and test valid boundaries alongside malformed `ALL_HEADERS`, out-of-range
+  parameter, malformed trailing parameter, trailing `NoExecFlag`, incomplete arity (`< 3`
+  arguments), or an injected error key can bypass validation or corrupt handle/transaction state,
+  and test valid boundaries alongside malformed `ALL_HEADERS`, out-of-range
   metadata (with both NULL and short valid payloads), malformed tails after valid leading
   parameters, `fByRefValue` (`0` vs `1`), `fDefaultValue` on both direct and fallback lookup arms,
-  unpaired surrogates in unused Unicode parameters, in/out handle replacement, and
+  unpaired surrogates in unused Unicode parameters, in/out handle replacement (including
+  incomplete-arity calls preserving live handles and injected commit errors leaving restart names
+  uninstalled), and
   `BatchFlag`/`NoExecFlag` terminators.
 - **Thread the completion-token family and failure status through every statement, procedure
   branch, and dispatcher arm.** When a response builder is parameterized by completion token
@@ -335,8 +343,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   pre-lock copies.** An incremental delta publisher appending into a multi-map store while a
   connection is active can recreate only one map after `clear()` and leave joined views empty or
   out of sync until disconnect overwrites them; conversely, pre-building an owned fallback snapshot
-  before awaiting the store lock restores quadratic copying whenever a reader contends on the lock
-  without clearing. If the store is cleared while a live connection is active, does the next
+  before awaiting the store lock restores quadratic copying whenever another connection or
+  telemetry reader contends on the lock without clearing. If the store is cleared while a live
+  connection is active, does the next
   published event borrow the accumulated histories across the lock `.await` and build a full
   snapshot across every joined map only after acquiring the lock and seeing the entry missing?
   Publish on a live connection, test contended publication *without* `clear()` (verifying the

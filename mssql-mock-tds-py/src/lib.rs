@@ -379,7 +379,8 @@ impl PyMockTdsServer {
         }))
     }
 
-    /// Clear all stored connection info
+    /// Clear all stored connection info. Any still-live connection re-seeds its
+    /// cumulative snapshot on its next published request or SMP frame.
     pub fn clear_connections(&self) -> PyResult<()> {
         let runtime = &self.runtime;
         let store = self.connection_store.clone();

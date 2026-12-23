@@ -665,6 +665,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   When a test checks a withheld trailing packet or frame, does it time the whole response from
   request submission? Require reading the non-terminal prefix first, proving the trailing packet is
   withheld, and measuring the hold after prefix delivery.
+  Does a flag validator borrow a bit mask from a sibling token (such as `COLMETADATA` `fEncrypted`
+  applied to `TVP_COLMETADATA`'s ignored `usReserved`), or mutate handle/transaction state before
+  checking required arity, parameter direction, and injected error keys? Verify each bit against
+  its own section's flag table, resolve injected errors inside the state transition, and test that
+  incomplete-arity and injected-error calls leave live handles and transaction names intact.
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.

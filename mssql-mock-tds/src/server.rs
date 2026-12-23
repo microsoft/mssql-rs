@@ -912,15 +912,16 @@ impl ConnectionProcessor {
                         .push((request_type, flags));
                     self.record_to_store().await;
 
-                    let how = self
-                        .transaction_names
-                        .decide(request_type, packet_body, false);
-                    let answer = answer_transaction_manager_request(
-                        &*self.query_registry.lock().await,
-                        request_type,
-                        flags,
-                        &how,
-                    );
+                    let answer = {
+                        let registry = self.query_registry.lock().await;
+                        let how = self.transaction_names.decide(
+                            &registry,
+                            request_type,
+                            packet_body,
+                            false,
+                        );
+                        answer_transaction_manager_request(&registry, request_type, flags, &how)
+                    };
                     match self
                         .wait_out_delay_or_attention(socket, answer.delay, 1, false)
                         .await?
@@ -3223,10 +3224,11 @@ mod tests {
         // 4b. Delayed update-count that elapses normally also emits ENVCHANGE + DONE_COUNT + close.
         registry_update_delay_check(&mut processor).await;
 
-        // 5. TM_COMMIT_ERROR_KEY + TM_INFO_KEY + RESETCONNECTION combination.
+        // 5. TM_COMMIT_ERROR_KEY + TM_INFO_KEY + RESETCONNECTION combination,
+        //    with fBeginXact and a restart name that must not be installed.
         let mut commit_body = Vec::from(4u32.to_le_bytes());
         commit_body.extend_from_slice(&TM_COMMIT_XACT.to_le_bytes());
-        commit_body.extend_from_slice(&[0, 0]); // empty XACT_NAME, no fBeginXact
+        commit_body.extend_from_slice(&[0, 1, 0, 4, b'n', 0, b't', 0]);
         processor.buffer_mut().extend_from_slice(&packet(
             PacketType::TransactionManager,
             0x01 | 0x08,
@@ -3240,6 +3242,25 @@ mod tests {
         assert_eq!(
             token_names(&message_payload(&reply)),
             ["ENVCHANGE 18", "INFO 50010", "ERROR 3902", "DONE"]
+        );
+
+        let mut rollback_nt = Vec::from(4u32.to_le_bytes());
+        rollback_nt.extend_from_slice(&crate::protocol::TM_ROLLBACK_XACT.to_le_bytes());
+        rollback_nt.extend_from_slice(&[4, b'n', 0, b't', 0, 0]);
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::TransactionManager,
+            0x01,
+            &rollback_nt,
+        ));
+        let reply = processor
+            .process_packet(&mut tokio::io::empty())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            token_names(&message_payload(&reply)),
+            ["INFO 50010", "ERROR 6401", "DONE"],
+            "refused COMMIT with fBeginXact must not install restart name nt"
         );
     }
 
@@ -5556,17 +5577,20 @@ mod tests {
             // Polling `publish` while contended must park on `store.lock()`
             // without holding an owned `SmpConnectionDetails` or advancing `cursor`.
             {
+                let lock_size = std::mem::size_of_val(&store.lock());
                 let mut fut = std::pin::pin!(publisher.publish(
                     &processor.smp_details,
                     &processor.transaction_descriptor_headers,
                     &processor.transaction_manager_requests,
                 ));
                 assert!(
-                    std::mem::size_of_val(&*fut) < std::mem::size_of::<SmpConnectionDetails>(),
+                    std::mem::size_of_val(&*fut)
+                        < lock_size + std::mem::size_of::<SmpConnectionDetails>(),
                     "publish future ({} B) must borrow histories rather than hold an owned \
-                     SmpConnectionDetails ({} B) across store.lock().await",
+                     SmpConnectionDetails ({} B) across store.lock().await ({} B)",
                     std::mem::size_of_val(&*fut),
                     std::mem::size_of::<SmpConnectionDetails>(),
+                    lock_size,
                 );
                 assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
             }

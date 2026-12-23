@@ -938,12 +938,10 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
         let head = rest
             .get(..7)
             .ok_or_else(|| rpc_error("Truncated TVP column descriptor"))?;
+        // MS-TDS 2.2.5.5.5.1: only fDefault (bit 9, 0x0200) alters TVP_ROW
+        // framing; usReserved (bits 10..=15, including 0x0800) and the other
+        // non-data flags are ignored on input TVPs.
         let flags = u16::from_le_bytes([head[4], head[5]]);
-        if flags & 0x0800 != 0 {
-            return Err(rpc_error(
-                "Encrypted TVP columns require negotiated column encryption (MS-TDS 2.2.7.4)",
-            ));
-        }
         let col_type = head[6];
         let (spec, after_type) = match col_type {
             UDT => {
@@ -1812,10 +1810,13 @@ impl PreparedPlans {
             .and_then(|call| call.first_int)
             .filter(|handle| self.queries.contains_key(handle));
         if proc_id == Some(SP_PREPEXEC)
+            && parsed.count >= 3
+            && parsed.first_output_name.is_some()
             && let Some(old_handle) = held
         {
             // sp_prepexec's @handle is in/out: passing a prior live handle
-            // releases that plan before preparing its replacement.
+            // with the required arguments and OUTPUT direction releases that
+            // plan before preparing its replacement.
             self.queries.remove(&old_handle);
         }
         let query = match target {
@@ -1935,6 +1936,8 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
         let head = rest
             .get(..7)
             .ok_or_else(|| rpc_error("Truncated BulkLoad column descriptor"))?;
+        // MS-TDS 2.2.7.4 / 2.2.6.1: in BulkLoad COLMETADATA, bit 11 (0x0800)
+        // is fEncrypted (unlike TVP_COLMETADATA's ignored usReserved).
         if u16::from_le_bytes([head[4], head[5]]) & 0x0800 != 0 {
             return Err(rpc_error(
                 "Encrypted BulkLoad columns require negotiated encryption",
@@ -3677,13 +3680,6 @@ mod tests {
                 ],
             ),
             (
-                "TVP encrypted column flag (fEncrypted = 0x0800)",
-                vec![
-                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x08, INTN, 4, 0, 0x00,
-                    0x00,
-                ],
-            ),
-            (
                 "TVP undefined optional metadata token 0x12",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, INTN, 4, 0, 0x12,
@@ -3819,6 +3815,31 @@ mod tests {
                 "TVPTYPE (0xF3) FRESERVEDBIT StatusFlags 0xF4 ignored on receipt (MS-TDS 2.2.5.1)",
                 "0xf3",
                 vec![0, 0xF4, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVPTYPE (0xF3) usReserved column bit 11 (0x0800) ignored on input TVP (MS-TDS 2.2.5.5.5.1)",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x08, INTN, 4, 0,    // Flags = 0x0801 (usReserved bit 11)
+                    0x00, // end optional metadata
+                    0x01, 4, 7, 0, 0, 0,    // TVP_ROW: INTN(4) = 7
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) all usReserved bits (0xFC00) and ignored column flags ignored (MS-TDS 2.2.5.5.5.1)",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0xFF, 0xFD, INTN, 4,
+                    0,    // Flags = 0xFDFF (all except fDefault 0x0200)
+                    0x00, // end optional metadata
+                    0x01, 4, 9, 0, 0, 0,    // TVP_ROW: INTN(4) = 9
+                    0x00, // end rows
+                ],
             ),
             (
                 "TVP_ORDER_UNIQUE ascending with clear Reserved1",
@@ -5526,6 +5547,68 @@ mod tests {
                 .unwrap()
                 .response,
             build_procedure_results(one, &[], &[], &[], None)
+        );
+
+        // Incomplete sp_prepexec calls (< 3 arguments, whether by-value or OUTPUT,
+        // by ProcID 13 or by name) return lookup-miss DONE and must NOT release
+        // live handle 3.
+        for (case, status, with_params_arg) in [
+            ("1 arg by value", 0x00u8, false),
+            ("1 arg OUTPUT", BY_REF_VALUE_FLAG, false),
+            ("2 args by value", 0x00u8, true),
+            ("2 args OUTPUT", BY_REF_VALUE_FLAG, true),
+        ] {
+            let mut incomplete = int_param(3);
+            incomplete[1] = status;
+            if with_params_arg {
+                incomplete.extend_from_slice(&nvarchar_max_param("", Some("")));
+            }
+            for (encoding, body) in [
+                ("ProcID 13", rpc_body(SP_PREPEXEC, &incomplete)),
+                (
+                    "named sp_prepexec",
+                    named_rpc_body("sp_prepexec", &incomplete),
+                ),
+            ] {
+                assert_eq!(
+                    plans.answer(&body, &registry).unwrap().response,
+                    build_done_response(),
+                    "{case} ({encoding}) must return lookup-miss DONE"
+                );
+                assert_eq!(
+                    plans
+                        .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
+                        .unwrap()
+                        .response,
+                    build_procedure_results(one, &[], &[], &[], None),
+                    "handle 3 must remain executable after incomplete sp_prepexec: {case} ({encoding})"
+                );
+            }
+        }
+
+        // Control: a complete 3-arg OUTPUT sp_prepexec still releases handle 3
+        // and replaces it with handle 4.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &piggyback_no_exec), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], Some(4))
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "complete 3-arg OUTPUT sp_prepexec must still release old handle 3"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(4)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], None)
         );
     }
 
