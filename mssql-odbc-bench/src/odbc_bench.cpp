@@ -4205,6 +4205,15 @@ public:
         create_objects();
         verify_everything_ = true;
         run(1);
+        if (spec_.kind == PyCursorWorkload::escape_fn_int) {
+            // All timed inputs are nonnegative, so only a negative one makes the
+            // sum depend on {fn ABS(...)} being translated.
+            assign_py_int(params_[1], -1);
+            cursor_.execute(sql_, params_);
+            expect_int(expected_);
+            cursor_.close();
+            assign_py_int(params_[1], 1);
+        }
         if (is_lob()) {
             verify_lob_content();
         }

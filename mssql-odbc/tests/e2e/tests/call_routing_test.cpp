@@ -441,6 +441,39 @@ ODBC_TEST_F(CallRoutingTest, PreparedMultiCallStatementsReexecuteAndReprepare) {
     read_ints({12, 10, 7});
 }
 
+// A prepared {call} whose first execute fails at the server (the procedure
+// does not exist yet) executes once it exists, without another SQLPrepare.
+//
+// Benefits-from-mock-tds: assert which request the recovering execute sends.
+ODBC_TEST_F(CallRoutingTest, PreparedCallRecoversAfterServerError) {
+    ASSERT_SQL_OK(Prepare("{call #route_late(?)}"), SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER input = 21;
+    SQLLEN input_length = 0;
+    BindInt(1, SQL_PARAM_INPUT, input, input_length);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+    SQLHSTMT other = AllocStmt();
+    auto create = ODBCTestUtils::ToSqlTStr("CREATE PROCEDURE #route_late @a int AS SELECT @a*2");
+    ASSERT_SQL_OK(SQLExecDirect(other, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, other);
+    FreeStmt(other);
+
+    for (SQLINTEGER value : {21, 4}) {
+        SCOPED_TRACE(value);
+        input = value;
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER result = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &result, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(value * 2, result);
+        Exhaust();
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
 // SQL_ATTR_NOSCAN changed between SQLPrepare and SQLExecute applies from the
 // next prepare: msodbcsql substitutes escapes only in SQLPrepare
 // (sqlccmd.cpp:600-617). Measured on 18.7.1.1.

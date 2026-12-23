@@ -2616,6 +2616,24 @@ mod tests {
         assert_eq!(escape_translations() - before, 4);
     }
 
+    /// The key belongs to the plan's text: a new prepare must translate again
+    /// even when every key input is unchanged.
+    #[test]
+    fn reprepare_does_not_reuse_the_previous_translation() {
+        use crate::api::odbc_types::SQL_PARAM_INPUT_OUTPUT;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let mut value = 7;
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT_OUTPUT, &mut value);
+        stage_and_restore_plan(h.stmt);
+        prepare_text(h.stmt, "{call q(?)}");
+        stage_and_restore_plan(h.stmt);
+        let sql = plan_sql(h.stmt);
+        assert!(sql.contains("EXEC q @P1 OUTPUT"), "{sql}");
+    }
+
     /// A cache-key test, not a parity contract: msodbcsql ignores a NOSCAN
     /// change made after SQLPrepare (AB#52256).
     #[test]
