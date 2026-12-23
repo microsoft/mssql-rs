@@ -449,6 +449,11 @@ impl<C: Send + 'static> Retirement<C> {
         Ok(())
     }
 
+    /// Whether finishing this retirement destroys clients or returns slots.
+    pub(super) fn destroys(&self) -> bool {
+        self.armed
+    }
+
     pub(super) fn finish(self) -> PoolResult<()> {
         let failed = self.failed;
         drop(self);
@@ -830,19 +835,31 @@ impl<C: Send + 'static> SlotGuard<C> {
         self.return_before(deadline)
     }
 
-    pub(super) fn return_before(mut self, deadline: Instant) -> PoolResult<()> {
+    pub(super) fn return_before(self, deadline: Instant) -> PoolResult<()> {
+        self.shelve(Some(deadline))
+    }
+
+    /// Shelves an unused candidate without refreshing its idle age.
+    pub(super) fn restore(self) -> PoolResult<()> {
+        self.shelve(None)
+    }
+
+    fn shelve(mut self, deadline: Option<Instant>) -> PoolResult<()> {
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         self.pool.check_runtime()?;
         let mut state = lock(&self.pool.state)?;
-        if Instant::now() >= deadline {
+        if expired() {
             return Err(PoolError::CleanupTimeout);
         }
         if state.accepting && state.generation == self.generation {
             let mut shelf = lock(&self.slot.as_ref().expect("owned slot").cached)?;
-            if Instant::now() >= deadline {
+            if expired() {
                 return Err(PoolError::CleanupTimeout);
             }
             if let Some(mut cached) = self.cached.take() {
-                cached.returned = Instant::now();
+                if deadline.is_some() {
+                    cached.returned = Instant::now();
+                }
                 *shelf = Some(cached);
             }
             drop(shelf);

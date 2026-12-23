@@ -26,8 +26,11 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
+| `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
+| `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
 ## Entry template
 
@@ -47,6 +50,43 @@ and pin them with a unit test rather than adding ledger noise.
 
 Keep entries sorted by document (`MS-TDS`, then `MC-SMP`) and then numerically by section number.
 Mirror each entry's one-line resolution into the index table above.
+
+## MS-TDS 2.2.6.9 — Transaction manager names
+
+**What the spec says / leaves open.** The transaction and savepoint name fields
+are `B_VARBYTE` (one-byte length in bytes), but the section does not specify the
+encoding or identifier limit.
+
+**What really happens.** Using `System.Data.SqlClient`, SQL Server 2019 LocalDB
+(15.0.4382.1) accepted 32 UTF-16 code units for named begin and save requests,
+including 16 supplementary characters. At 33 units, named begin, save, and
+rollback returned error 103, including for 17 Unicode scalar values (16
+supplementary characters followed by one BMP character). Separately, the
+`Microsoft.Data.SqlClient` request writer encodes the UTF-16LE byte count with
+an unchecked byte cast, which can wrap at 128 code units or more. Its commit
+request sends no name.
+
+The driver integration tests also verified supplementary-character restart
+names for both commit-and-begin and rollback-and-begin on LocalDB.
+
+**Resolution (what we do).** Encode names with their UTF-16 byte count.
+Reject names over 32 units before starting a command or writing a request
+instead of relying on server rejection. The same limit for a named commit or
+the new name in commit/rollback-and-begin is driver policy; the probes did not
+establish the upper bound for those server paths. Reject an explicit empty rollback name rather
+than encoding it as an unnamed full rollback.
+
+**Authoritative source.** Live LocalDB using `System.Data.SqlClient` named
+`BeginTransaction`, `Save`, and `Rollback` APIs;
+[`Microsoft.Data.SqlClient` `TdsParser.TdsExecuteTransactionManagerRequest`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
+for request framing and [`SqlInternalTransaction.Rollback(string)`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/SqlInternalTransaction.cs)
+for empty-name rejection.
+
+**Pinned by.** `transaction_names_use_utf16_byte_lengths`,
+`transaction_name_utf16_limit`, `rollback_distinguishes_empty_from_absent_name`,
+`rejected_transaction_names_leave_connection_usable`, `test_req_savepoint`,
+`test_req_commit_new_transaction_named`, and `test_req_rollback_new_transaction_named`
+in `mssql-tds`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
@@ -96,6 +136,56 @@ other outer or inner lengths with `Error::ProtocolError`. In
 `test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
 `mssql-tds/src/connection/execution_context.rs` +
 `test_transaction_ended_env_change_clears_descriptor`.
+
+## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
+
+**What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
+mechanisms", TCP and named pipes among them (SQL Server supports both, footnote <1>), and defines it
+as transport-independent, so a peer should parse frames out of a byte stream. With `[MS-TDS]`
+encryption the stream under SMP is TLS, and neither spec says how SMP frames may fall across TLS
+records or named-pipe messages.
+
+**What really happens.** SQL Server parses each TLS record on its own. A record must hold whole SMP
+frames, at most the negotiated packet size plus the 16-byte SMP header in total. Otherwise SQL Server
+resets the connection (`WSAECONNRESET`):
+- A frame split across records fails, even when it is written alone.
+- A record holding more than one packet of whole frames fails. At packet size 8,000, records of whole
+  frames up to 8,016 bytes work and 8,032 bytes fail; at 4,096, 4,112 work and 4,128 fail.
+
+Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
+or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
+works. A frame longer than 16,384 bytes cannot fit in one TLS record. Resets once blamed on any
+record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
+
+SQL Server's named pipes are message-type: each client write is one message, which it reads on its
+own under the same limit, without TLS too. At packet size 8,000, messages of whole frames up to
+8,016 bytes work and 8,032 bytes fail: SQL Server closes the pipe, and the client's next read fails
+with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames work, for example a
+`SYN` and a `DATA` frame with a 136-byte payload (168 bytes total: `16 + 16 + 136`), or two `FIN`s
+(32 bytes).
+
+**Resolution (what we do).** `SmpDriver` coalesces queued frames into one write only when
+`Stream::delimits_writes()` is false (`SmpReadCell::coalesce_writes()`), as for a TCP stream. Over
+TLS and over named pipes every frame, including graceful-shutdown `FIN`s, is written alone. That
+holds for a pipe that login-only TLS leaves in the TDS 7.4 handshake wrapper too: the method has no
+default, and every wrapper reports the stream it holds.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
+Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
+a byte limit or records capped below a frame, at packet sizes 4,096 and 8,000; tcpdump captures of
+the client's record sizes. Named pipes: SQL Server 2025 LocalDB (17.0.4025.3) over its
+`\\.\pipe\LOCALDB#…\tsql\query` pipe, unencrypted throughout since LocalDB does not support encryption:
+live MARS requests with coalesced writes capped at 8,016, 8,032 and 8,040 bytes and uncapped.
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/driver.rs` +
+`tls_streams_never_share_a_write_between_frames`, `tls_shutdown_writes_each_fin_alone`,
+`queued_frames_share_one_write_and_one_flush`, `named_pipes_never_share_a_message_between_frames`
+(a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
+it); `mssql-tds/src/connection/transport/smp/io.rs` +
+`read_cell_reports_delimits_writes_and_coalesce_writes_from_stream`;
+`mssql-tds/src/connection/transport/network_transport.rs` +
+`every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`).
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 
@@ -167,3 +257,41 @@ elided when an intervening `DATA` already piggybacked it).
 `growth_is_advertised_at_once_even_off_the_ack_schedule`,
 `growth_pool_is_conserved_across_sessions`,
 `state_machine_invariants_hold_under_interleaved_traffic_and_wraparound`.
+
+## MC-SMP 3.3.2.2 — SID of a new session
+
+**What the spec says / leaves open.** `[MC-SMP] 3.3.2.2` tells the client to "choose a unique
+session identifier (SID)" for each new session, and `2.2.1` only requires the SID to be unique
+among the sessions of the connection. `3.1.4.4` lets a SID be reused once both sides have sent
+`FIN`. Nothing constrains which unused SID a client picks, or the order of `SYN`s.
+
+**What really happens.** SQL Server accepts a `SYN` only for the SID one above the highest SID opened
+so far on the connection (SID 0 first) or for a closed SID below it. It closes the connection on a
+`SYN` that skips ahead, without logging anything (a TCP reset when client data is still unread). A
+first `SYN` for SID 1, 5, 100 or 65,530, a `SYN` for SID 2 after only SID 0, and `SYN`s for SIDs 13,
+14 and 15 sent before 12 all close the connection. Reusing closed lower SIDs works, and so does
+wrapping from SID 65,535 back to 0.
+`Microsoft.Data.SqlClient` increments `_nextSessionId` and sends the `SYN` under one lock, so its
+`SYN`s never skip ahead.
+
+**Resolution (what we do).** `SessionTable::allocate_sid` hands out SIDs in sequence from 0 and, after
+they wrap, the next free SID. `SmpShared::open_session_entry` allocates the SID and runs the caller's
+`SYN`-enqueue closure under the same session-table lock, so `SmpDriver` stamps and writes `SYN`s to
+the wire in SID order. Queuing the `SYN` after releasing that lock let concurrent opens overtake each
+other (for example `SYN` 1 ahead of `SYN` 0), and SQL Server closed up to one connection in three
+that opened four sessions at once, with or without TLS.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest`, plaintext and
+TLS: tcpdump captures of the resets; SID allocation forced to start at 5, 65,530 or 100 counting
+down, to step by 2, and to reuse the lowest free SID; 99,000 sessions on one connection across the
+wrap. Reference driver: `dotnet/SqlClient`
+`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/ManagedSni/SniMarsConnection.netcore.cs`
+(`CreateMarsSession`) and `SniMarsHandle.netcore.cs` (its constructor sends `SMUX_SYN`).
+
+**Pinned by.** `mssql-tds/src/connection/transport/smp/shared.rs` +
+`session_table_allocates_monotonically_wraps_skips_occupied_and_detects_exhaustion`,
+`open_session_entry_registers_and_rolls_back_atomically_on_failure`;
+`mssql-tds/src/connection/transport/smp/driver.rs` +
+`contended_opens_send_their_syns_in_sid_order`; `mssql-mock-tds/src/smp/tests.rs` +
+`syn_skipping_ahead_of_the_next_new_sid_is_rejected`. The mock enforces the rule for every MARS
+test.

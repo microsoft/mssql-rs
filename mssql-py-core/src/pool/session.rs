@@ -432,7 +432,15 @@ impl AsyncPoolManager {
         };
         let mut remaining = slot.candidate_limit()?;
         let margin = slot.token_refresh_margin();
-        while let Some(connection) = slot.take_value() {
+        loop {
+            // Equal token bytes share a key, so this request may expire before a cached client.
+            if let Err(error) = spec.verify_open_auth(margin) {
+                slot.restore()?;
+                return Err(error);
+            }
+            let Some(connection) = slot.take_value() else {
+                break;
+            };
             let result = slot
                 .run(
                     AcquireStage::Reset,
@@ -458,6 +466,7 @@ impl AsyncPoolManager {
                     tracing::debug!(%error, "discarding invalid pool candidate");
                     // An expired candidate may still be installed after the final check.
                     drop(slot.take_value());
+                    spec.verify_open_auth(margin)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -467,7 +476,6 @@ impl AsyncPoolManager {
             }
             slot = slot.retry().await?;
         }
-        spec.verify_open_auth(margin)?;
         let connection = slot
             .run(AcquireStage::Open, async {
                 let cancel = OperationCancel::new();

@@ -124,6 +124,17 @@ async fn acquire_exact(
         .unwrap()
 }
 
+async fn destroyed_eventually(destroyed: &AtomicUsize, expected: usize) {
+    let wait = async {
+        while destroyed.load(Ordering::SeqCst) != expected {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("background retirement did not destroy the rotated-out client");
+}
+
 #[test]
 fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
     Python::attach(|py| {
@@ -241,6 +252,29 @@ async def run():
         pass
     await asyncio.wait_for(cancelled.wait(), 1)
 
+    stalled_entered = asyncio.Event()
+    stalled_cancelled = asyncio.Event()
+    class StalledProvider:
+        async def get_token(self, scope):
+            stalled_entered.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                stalled_cancelled.set()
+                raise
+
+    started = time.monotonic()
+    future, _ = start(StalledProvider(), 1, False)
+    await asyncio.wait_for(stalled_entered.wait(), 1)
+    try:
+        await asyncio.wait_for(future, 10)
+        assert False
+    except OperationalError as error:
+        assert error.pool_reason == "AcquireTimeout"
+        assert "ResolveToken" in str(error)
+    assert time.monotonic() - started < 10
+    await asyncio.wait_for(stalled_cancelled.wait(), 1)
+
 asyncio.run(run())
 "#
             ),
@@ -303,7 +337,7 @@ async fn prepared_exact_token_rotation_composes_family_from_physical_settings() 
         .await
         .return_quiescent()
         .unwrap();
-    assert_eq!(first_destroyed.load(Ordering::SeqCst), 1);
+    destroyed_eventually(&first_destroyed, 1).await;
 
     let expiry_factory = exact_factory(
         &expiry_spec,
@@ -314,7 +348,7 @@ async fn prepared_exact_token_rotation_composes_family_from_physical_settings() 
         .await
         .return_quiescent()
         .unwrap();
-    assert_eq!(rotated_destroyed.load(Ordering::SeqCst), 1);
+    destroyed_eventually(&rotated_destroyed, 1).await;
 
     let isolated_hit = Factory {
         clients: Mutex::new(VecDeque::new()),
