@@ -362,11 +362,12 @@ mod tests {
         ) -> Result<LogWait, ContainerError> {
             Ok(LogWait::Found)
         }
-        fn exec_with_env(
+        fn exec_with_env_within(
             &self,
             _: &ContainerId,
             _: &[EnvVar],
             _: &[&str],
+            _: std::time::Duration,
         ) -> Result<ExecOutput, ContainerError> {
             Ok(ExecOutput::default())
         }
