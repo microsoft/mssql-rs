@@ -135,9 +135,10 @@ the miss specification. It never parses token contents. Provider expiry is kept
 as known metadata; absent expiry remains explicitly unknown. Known and unknown
 forms use separate keys. Equal token bytes with different known expiry share a
 key, so checkout verifies the request's own expiry before taking each cached
-client; an expired request fails without consuming idle clients. Rotation admits at most one settled generation per
-effective connection family; busy generations remain tracked until they settle
-and are pruned on a later family admission or normal idle maintenance. Unsupported
+client; an expired request fails without consuming idle clients. Rotation admits
+at most one settled generation per effective connection family; busy generations
+remain tracked until they settle and are pruned on a later family admission or
+normal idle maintenance. Unsupported
 nondefault login features fail preparation unless their effective values are
 part of the canonical descriptor. Admission hands a retired generation's
 physical destruction to a task on the owning runtime, so the rotating
