@@ -183,6 +183,8 @@ mod tests {
     #[test]
     fn non_strict_legacy_decode_recovers_reported_invalid_sequences() {
         let encoding = ClientEncoding::for_code_page(932).unwrap();
+        // An invalid DBCS lead byte takes the byte after it along, unless that
+        // byte is NUL or there is none (MultiByteToWideChar, `SkipDoubleCh`).
         for (bytes, expected) in [
             (&b"a\x82 b"[..], "a\u{30fb}b"),
             (&b"\x82\0"[..], "\u{30fb}\0"),
@@ -194,11 +196,72 @@ mod tests {
             encoding.decode_lossy(&b"\x82 ".repeat(32)).unwrap(),
             "\u{30fb}".repeat(32)
         );
-        let encoding = ClientEncoding::for_code_page(1253).unwrap();
-        assert_eq!(
-            encoding.decode_lossy(b"{\"k\":\"\xd2x\"}").unwrap(),
-            "{\"k\":\"?\"}"
-        );
+    }
+
+    /// AB#52278: every byte glibc 2.35 rejects without consuming it, which is
+    /// not a DBCS lead byte, is replaced on its own, so the character after it
+    /// survives. msodbcsql's `Globalization.h` skipped the next byte too until
+    /// its PR 9227.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_invalid_single_byte_keeps_the_character_after_it() {
+        for (code_page, invalid, replacement) in [
+            (932, 0x80, '\u{30fb}'),
+            (932, 0xa0, '\u{30fb}'),
+            (932, 0xfd, '\u{30fb}'),
+            (936, 0xff, '?'),
+            (949, 0x80, '?'),
+            (949, 0xff, '?'),
+            (950, 0xff, '?'),
+            (874, 0xdb, '?'),
+            (1250, 0x81, '?'),
+            (1251, 0x98, '?'),
+            (1252, 0x81, '?'),
+            (1253, 0xd2, '?'),
+        ] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            let mut input = b"{\"k\":\"".to_vec();
+            input.extend([invalid, b'x', b'"', b'}']);
+            assert_eq!(
+                encoding.decode_lossy(&input).unwrap(),
+                format!("{{\"k\":\"{replacement}x\"}}"),
+                "code page {code_page}, byte {invalid:#04x}"
+            );
+            assert_eq!(
+                encoding.decode_lossy(&[invalid, b' ']).unwrap(),
+                format!("{replacement} "),
+                "code page {code_page}, byte {invalid:#04x} before a space"
+            );
+        }
+    }
+
+    /// GB18030 keeps the pair skip, as msodbcsql does for its bcp buffer cut.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn gb18030_still_skips_the_byte_after_an_invalid_one() {
+        let encoding = ClientEncoding::for_code_page(54936).unwrap();
+        assert_eq!(encoding.decode_lossy(b"a\xffxb").unwrap(), "a?b");
+    }
+
+    /// glibc bug 35016: CP949 consumes the undefined pair `A2 E8` before it
+    /// reports `EILSEQ`. Nothing more is skipped, in the middle of a value or at
+    /// its end.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_cp949_pair_iconv_already_consumed_is_not_skipped_again() {
+        let encoding = ClientEncoding::for_code_page(949).unwrap();
+        for (bytes, expected) in [
+            (&b"{\"k\":\"\xa2\xe8x\"}"[..], "{\"k\":\"?x\"}"),
+            (&b"a\xa2\xe8"[..], "a?"),
+            (&b"\xa2\xe8\xa2\xe8b"[..], "??b"),
+        ] {
+            let decoded = encoding.decode_lossy(bytes);
+            // A glibc with bug 35016 fixed decodes the pair, not `?`.
+            if decoded.as_deref().is_ok_and(|text| !text.contains('?')) {
+                continue;
+            }
+            assert_eq!(decoded.unwrap(), expected, "bytes {bytes:02x?}");
+        }
     }
 
     #[test]
@@ -646,12 +709,46 @@ mod platform {
         }
     }
 
+    /// `Globalization.h::DefaultWChar`: the legacy code-page default.
+    fn default_char(encoding: ClientEncoding) -> char {
+        if encoding.0 == 932 { '\u{30fb}' } else { '?' }
+    }
+
+    /// `IsDBCSLeadByteEx` (msodbcsql xplat `StringFunctions.cpp`).
+    fn is_dbcs_lead_byte(code_page: u32, byte: u8) -> bool {
+        match code_page {
+            932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
+            936 | 949 | 950 => matches!(byte, 0x81..=0xfe),
+            _ => false,
+        }
+    }
+
+    /// Bytes to skip after iconv reports `EILSEQ`, having read `consumed` in
+    /// that call and left `rest`. As msodbcsql's `EncodingConverter::Convert`
+    /// does since its PR 9227, and as `MultiByteToWideChar` does, an invalid
+    /// DBCS lead byte takes the byte after it along and any other invalid byte
+    /// stands alone, so it cannot swallow the valid character that follows.
+    fn invalid_sequence_len(encoding: ClientEncoding, consumed: &[u8], rest: &[u8]) -> usize {
+        // iconv already read the invalid sequence: none is left, or glibc bug
+        // 35016, which reports CP949 `A2 E8` only after consuming it.
+        if rest.is_empty() || (encoding.0 == 949 && consumed.ends_with(&[0xa2, 0xe8])) {
+            return 0;
+        }
+        // GB18030 keeps the pair skip that msodbcsql's bcp buffer cut assumes.
+        let pair = encoding.0 == 54936 || is_dbcs_lead_byte(encoding.0, rest[0]);
+        if pair && rest.get(1).is_some_and(|&byte| byte != 0) {
+            2
+        } else {
+            1
+        }
+    }
+
     fn convert_all(
         input: &[u8],
         to: &CStr,
         from: &CStr,
         source_text: Option<&str>,
-        replacement: Option<char>,
+        lossy_source: Option<ClientEncoding>,
     ) -> Result<(Vec<u8>, bool), ConvError> {
         let mut size = input.len().max(16);
         'retry: loop {
@@ -698,23 +795,22 @@ mod platform {
                         tracing::trace!(%error, ?to, offset = read, "Substituting unrepresentable client character");
                         continue;
                     }
-                    if let Some(replacement) = replacement
+                    if let Some(source) = lossy_source
                         && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL))
                     {
                         let mut utf8 = [0; 4];
-                        let replacement = replacement.encode_utf8(&mut utf8).as_bytes();
+                        let replacement = default_char(source).encode_utf8(&mut utf8).as_bytes();
                         if output.len() - written < replacement.len() {
                             size = size.checked_mul(2).ok_or(ConvError::Internal)?;
                             continue 'retry;
                         }
                         output[written..written + replacement.len()].copy_from_slice(replacement);
                         written += replacement.len();
-                        // Globalization.h::Convert uses SkipDoubleCh for every
-                        // char-source EILSEQ, including single-byte code pages.
-                        read += if error.raw_os_error() == Some(libc::EILSEQ)
-                            && input.get(read + 1).is_some_and(|byte| *byte != 0)
-                        {
-                            2
+                        read += if error.raw_os_error() == Some(libc::EILSEQ) {
+                            let (consumed, rest) = remaining
+                                .split_at_checked(converted.read)
+                                .ok_or(ConvError::Internal)?;
+                            invalid_sequence_len(source, consumed, rest)
                         } else {
                             1
                         };
@@ -776,14 +872,12 @@ mod platform {
         encoding: ClientEncoding,
         bytes: &[u8],
     ) -> Result<String, ConvError> {
-        // Globalization.h::DefaultWChar chooses the legacy code-page default.
-        let replacement = if encoding.0 == 932 { '\u{30fb}' } else { '?' };
         let (converted, _) = convert_all(
             bytes,
             c"UTF-8",
             charset(encoding, false)?,
             None,
-            Some(replacement),
+            Some(encoding),
         )?;
         String::from_utf8(converted).map_err(|error| {
             tracing::error!(%error, code_page = encoding.0, "iconv returned invalid UTF-8");
@@ -837,6 +931,61 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn dbcs_lead_bytes_match_is_dbcs_lead_byte_ex() {
+            for (code_page, leads) in [
+                (932, &[0x81, 0x9f, 0xe0, 0xfc][..]),
+                (936, &[0x81, 0xfe][..]),
+                (949, &[0x81, 0xfe][..]),
+                (950, &[0x81, 0xfe][..]),
+            ] {
+                for &byte in leads {
+                    assert!(
+                        is_dbcs_lead_byte(code_page, byte),
+                        "{code_page} {byte:#04x}"
+                    );
+                }
+            }
+            for (code_page, others) in [
+                (932, &[0x00, 0x41, 0x80, 0xa0, 0xdf, 0xfd, 0xff][..]),
+                (936, &[0x41, 0x80, 0xff][..]),
+                (949, &[0x41, 0x80, 0xff][..]),
+                (950, &[0x41, 0x80, 0xff][..]),
+                (1253, &[0x81, 0xd2, 0xfe][..]),
+                (54936, &[0x81, 0xfe][..]),
+            ] {
+                for &byte in others {
+                    assert!(
+                        !is_dbcs_lead_byte(code_page, byte),
+                        "{code_page} {byte:#04x}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn invalid_sequence_len_follows_globalization_convert() {
+            let cases: [(u32, &[u8], &[u8], usize); 10] = [
+                (1253, b"", b"\xd2x", 1),
+                (932, b"", b"\x80x", 1),
+                (932, b"", b"\x82x", 2),
+                (932, b"", b"\x82\0", 1),
+                (932, b"", b"\x82", 1),
+                (54936, b"", b"\xffx", 2),
+                (949, b"\xa2\xe8", b"x", 0),
+                (949, b"a\xa2\xe8", b"", 0),
+                (936, b"\xa2\xe8", b"x", 1),
+                (1253, b"ab", b"", 0),
+            ];
+            for (code_page, consumed, rest, expected) in cases {
+                assert_eq!(
+                    invalid_sequence_len(ClientEncoding(code_page), consumed, rest),
+                    expected,
+                    "{code_page} {consumed:02x?} {rest:02x?}"
+                );
+            }
+        }
 
         #[test]
         fn non_strict_legacy_decode_respects_the_system_error_contract() {
