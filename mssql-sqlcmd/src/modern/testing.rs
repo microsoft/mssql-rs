@@ -131,6 +131,8 @@ pub(crate) struct FakeRuntime {
     pub fail: RefCell<Option<&'static str>>,
     /// The environment each `exec` was given, in order.
     pub exec_envs: RefCell<Vec<Vec<(String, String)>>>,
+    /// The time each `exec` was given, in order.
+    pub exec_timeouts: RefCell<Vec<Duration>>,
     /// Where the runtime says SQL Server is reached, when not on this computer's
     /// loopback address.
     pub sql_endpoint: RefCell<Option<SqlEndpoint>>,
@@ -142,6 +144,8 @@ pub(crate) struct FakeRuntime {
     pub fail_log_with_timeout: RefCell<bool>,
     /// What the next xec fails with.
     pub exec_failure: RefCell<Option<ContainerError>>,
+    /// How long each inspection takes, on the harness's clock.
+    pub inspect_takes: Cell<Duration>,
     /// The command a user types to drive this runtime.
     pub tool: Cell<&'static str>,
     clock: Rc<FakeClock>,
@@ -157,11 +161,13 @@ impl FakeRuntime {
             exec_results: RefCell::default(),
             fail: RefCell::default(),
             exec_envs: RefCell::default(),
+            exec_timeouts: RefCell::default(),
             sql_endpoint: RefCell::default(),
             log_timeouts: RefCell::default(),
             log_wait_takes: Cell::default(),
             fail_log_with_timeout: RefCell::default(),
             exec_failure: RefCell::default(),
+            inspect_takes: Cell::default(),
             tool: Cell::new("docker"),
             clock,
             locks,
@@ -239,6 +245,7 @@ impl ContainerRuntime for FakeRuntime {
 
     fn inspect(&self, _id: &ContainerId) -> Result<Option<ContainerState>, ContainerError> {
         self.locks.observe("inspect");
+        self.clock.advance(self.inspect_takes.get());
         Ok(*self.state.borrow())
     }
 
@@ -272,12 +279,14 @@ impl ContainerRuntime for FakeRuntime {
         }
     }
 
-    fn exec_with_env(
+    fn exec_with_env_within(
         &self,
         id: &ContainerId,
         env: &[EnvVar],
         command: &[&str],
+        within: Duration,
     ) -> Result<ExecOutput, ContainerError> {
+        self.exec_timeouts.borrow_mut().push(within);
         self.exec_envs.borrow_mut().push(
             env.iter()
                 .map(|var| (var.name.clone(), var.value.clone()))
@@ -391,6 +400,8 @@ pub(crate) struct FakeSql {
     /// The time each connection was given.
     pub within: RefCell<Vec<Duration>>,
     pub queries: Rc<RefCell<Vec<String>>>,
+    /// The time each batch run with [`SqlSession::query_within`] was given.
+    pub limits: Rc<RefCell<Vec<Duration>>>,
     pub fail_on: RefCell<Option<&'static str>>,
     /// What a batch that returns rows answers with.
     pub rows: Rc<RefCell<Vec<String>>>,
@@ -407,6 +418,7 @@ impl FakeSql {
             logins: RefCell::default(),
             within: RefCell::default(),
             queries: Rc::default(),
+            limits: Rc::default(),
             fail_on: RefCell::default(),
             rows: Rc::default(),
             connect_errors: RefCell::default(),
@@ -418,6 +430,7 @@ impl FakeSql {
 struct FakeSession {
     locks: Rc<LockProbe>,
     queries: Rc<RefCell<Vec<String>>>,
+    limits: Rc<RefCell<Vec<Duration>>>,
     rows: Rc<RefCell<Vec<String>>>,
     fail_on: Option<&'static str>,
     sees_some_databases: bool,
@@ -434,6 +447,7 @@ impl SqlConnector for FakeSql {
         Ok(Box::new(FakeSession {
             locks: Rc::clone(&self.locks),
             queries: Rc::clone(&self.queries),
+            limits: Rc::clone(&self.limits),
             rows: Rc::clone(&self.rows),
             fail_on: *self.fail_on.borrow(),
             sees_some_databases: *self.sees_some_databases.borrow(),
@@ -450,6 +464,16 @@ impl SqlSession for FakeSession {
         }
         out.line("(server message)");
         Ok(())
+    }
+
+    fn query_within(
+        &mut self,
+        text: &str,
+        out: &mut Output,
+        within: Duration,
+    ) -> Result<(), SqlError> {
+        self.limits.borrow_mut().push(within);
+        self.query(text, out)
     }
 
     fn first_column(&mut self, text: &str) -> Result<Vec<String>, SqlError> {

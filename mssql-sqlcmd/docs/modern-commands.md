@@ -118,11 +118,14 @@ runs the commands against fakes, and a wait takes no time in a test.
   within 150 seconds), so that a runtime that stalls cannot hold up the other
   commands for long.
 - **Nothing waits for ever.** A connection to SQL Server is given 30 seconds, and
-  a batch 30 seconds (a session whose batch timed out is not used again). A
-  request to the container runtime is given a minute to answer, and a minute to
-  send an answer that has an end (JSON and errors); the download's progress and
-  a container's log are streams, and end with their work, or with the time that
-  `create` gives the log.
+  a batch 30 seconds (a session whose batch timed out is not used again); a
+  restore is given an hour. A request to the container runtime is given a
+  minute to answer, and a minute to send an answer that has an end (JSON and
+  errors). A command run in the container (`find`, the `--using` download) has
+  one deadline over starting it, reading its output and learning its exit
+  code: five minutes, and half an hour for the download. The download's
+  progress and a container's log are streams, and end with their work, or with
+  the time that `create` gives the log.
 - **Commands to paste** are quoted for the shell they will go to. On Windows a
   value that cmd or PowerShell expands inside double quotes (`%`, `$`, `` ` ``,
   `"`, `^`, `&`, `|`, `<`, `>`, `!`) cannot be written for both, so the command
@@ -130,8 +133,9 @@ runs the commands against fakes, and a wait takes no time in a test.
 - **Next steps** printed by `create` connect with this sqlcmd
   (`sqlcmd -S 127.0.0.1,<port> -U <user>`), and say which hints are
   go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
-- **A restored backup** gets its files under `/var/opt/mssql/data`, named after
-  the database and the file id, whatever paths the backup came with.
+- **A restored backup** gets its files under `/var/opt/mssql/data/restored`,
+  named after the database and the file id, whatever paths the backup came
+  with; the folder keeps them apart from the files of a `--user-database`.
 - **A download that fails inside the container** (`wget`) is reported as such,
   where go-sqlcmd goes on and fails in the restore.
 - **`sqlcmd create mssql --help` and errors** use `clap`: the wording of usage

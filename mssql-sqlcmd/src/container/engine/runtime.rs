@@ -25,7 +25,7 @@ use super::api::{
 };
 use super::client::{ANSWER_TIMEOUT, EngineClient};
 use super::http::Request;
-use super::stream::{Channel, Decoder, Encoding, LineSplitter};
+use super::stream::{Channel, Decoder, Encoding, LineSearch, LineSplitter};
 
 /// Stopping waits for the container to exit, which an engine allows ten
 /// seconds for before it kills it.
@@ -86,6 +86,9 @@ impl EngineRuntime {
         const OPERATION: &str = "pull";
         let (repository, tag) = split_reference(image);
         let mut target = format!("/images/create?fromImage={}", url_encode(repository));
+        // Without a tag the engine pulls every tag of the repository. A digest
+        // names its image already.
+        let tag = tag.or_else(|| (!repository.contains('@')).then_some("latest"));
         if let Some(tag) = tag {
             target.push_str(&format!("&tag={}", url_encode(tag)));
         }
@@ -236,40 +239,32 @@ impl EngineRuntime {
             .await?;
 
         let mut decoder = Decoder::new(encoding);
-        let mut lines = LineSplitter::new(LINE_LIMIT);
+        let mut search = LineSearch::new(text);
         loop {
             let piece = response
                 .body
                 .next()
                 .await
                 .map_err(|error| self.client.read_error(OPERATION, error))?;
-            let complete = match piece {
-                Some(piece) => {
-                    let frames = decoder
-                        .feed(&piece)
-                        .map_err(|error| self.client.unexpected(OPERATION, error.to_string()))?;
-                    let mut complete = Vec::new();
-                    for frame in frames.iter().filter(|f| f.channel == Channel::Stdout) {
-                        complete.extend(lines.push(&frame.data));
-                    }
-                    complete
-                }
-                None => {
-                    decoder
-                        .finish()
-                        .map_err(|_| ContainerError::IncompleteOutput {
-                            operation: OPERATION,
-                            fault: OutputFault::EndedInFrame,
-                        })?;
-                    let last: Vec<String> = lines.finish().into_iter().collect();
-                    return Ok(if last.iter().any(|line| line.contains(text)) {
-                        LogWait::Found
-                    } else {
-                        LogWait::StreamEnded
-                    });
-                }
+            let Some(piece) = piece else {
+                decoder
+                    .finish()
+                    .map_err(|_| ContainerError::IncompleteOutput {
+                        operation: OPERATION,
+                        fault: OutputFault::EndedInFrame,
+                    })?;
+                return Ok(LogWait::StreamEnded);
             };
-            if complete.iter().any(|line| line.contains(text)) {
+            let frames = decoder
+                .feed(&piece)
+                .map_err(|error| self.client.unexpected(OPERATION, error.to_string()))?;
+            // The text is searched for as it arrives, so that a line too long
+            // to keep does not lose it.
+            if frames
+                .iter()
+                .filter(|frame| frame.channel == Channel::Stdout)
+                .any(|frame| search.push(&frame.data))
+            {
                 return Ok(LogWait::Found);
             }
         }
@@ -423,6 +418,21 @@ impl ContainerRuntime for EngineRuntime {
         self.tool
     }
 
+    fn manual_command(&self, args: &[&str]) -> Vec<String> {
+        // Docker's flag names the engine to reach; Podman's is for a remote one.
+        let flag = if self.tool == "podman" {
+            "--url"
+        } else {
+            "--host"
+        };
+        [self.tool, flag]
+            .into_iter()
+            .map(str::to_string)
+            .chain(std::iter::once(self.client.endpoint()))
+            .chain(args.iter().map(|arg| (*arg).to_string()))
+            .collect()
+    }
+
     fn pull(
         &self,
         image: &str,
@@ -491,13 +501,21 @@ impl ContainerRuntime for EngineRuntime {
         }
     }
 
-    fn exec_with_env(
+    fn exec_with_env_within(
         &self,
         id: &ContainerId,
         env: &[EnvVar],
         command: &[&str],
+        within: Duration,
     ) -> Result<ExecOutput, ContainerError> {
-        self.runtime.block_on(self.exec_async(id, env, command))
+        self.runtime.block_on(async {
+            tokio::time::timeout(within, self.exec_async(id, env, command))
+                .await
+                .map_err(|_| ContainerError::TimedOut {
+                    operation: "exec",
+                    after: within,
+                })?
+        })
     }
 }
 
@@ -618,6 +636,24 @@ mod tests {
         assert_eq!(
             request(&transport, 1).0,
             "POST /v1.45/images/create?fromImage=mcr.microsoft.com%2Fmssql%2Fserver&tag=2022-latest&platform=linux%2Famd64 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn a_pull_without_a_tag_asks_for_latest_and_a_digest_asks_for_no_tag() {
+        let (runtime, transport) =
+            engine(vec![Script::chunked(200, &[]), Script::chunked(200, &[])]);
+        runtime.pull("alpine", &platform(), &mut |_| {}).unwrap();
+        runtime
+            .pull("alpine@sha256:abc123", &platform(), &mut |_| {})
+            .unwrap();
+        assert_eq!(
+            request(&transport, 1).0,
+            "POST /v1.45/images/create?fromImage=alpine&tag=latest&platform=linux%2Famd64 HTTP/1.1"
+        );
+        assert_eq!(
+            request(&transport, 2).0,
+            "POST /v1.45/images/create?fromImage=alpine%40sha256%3Aabc123&platform=linux%2Famd64 HTTP/1.1"
         );
     }
 
@@ -912,6 +948,19 @@ mod tests {
     }
 
     #[test]
+    fn the_text_is_found_in_a_line_too_long_to_keep() {
+        let mut log = b"SQL Server is now ready for client connections".to_vec();
+        log.extend(std::iter::repeat_n(b'x', 2 * LINE_LIMIT));
+        let (runtime, _) = engine(vec![tty_container(), Script::stream(200, &log)]);
+        assert_eq!(
+            runtime
+                .wait_for_log(&id(), "ready for client", None)
+                .unwrap(),
+            LogWait::Found
+        );
+    }
+
+    #[test]
     fn waiting_for_a_log_that_stays_silent_times_out() {
         let (runtime, _) = engine_with(
             docker_version(),
@@ -1034,6 +1083,47 @@ mod tests {
     }
 
     #[test]
+    fn exec_that_stops_answering_after_its_headers_times_out() {
+        let (runtime, _) = engine_with(
+            docker_version(),
+            vec![
+                Script::json(201, r#"{"Id":"e1"}"#),
+                Script::bytes(b"HTTP/1.1 200 OK\r\n\r\n").then_hang(),
+            ],
+            {
+                let mut clock = tokio::runtime::Builder::new_current_thread();
+                clock.start_paused(true);
+                clock
+            },
+        );
+        let error = runtime
+            .exec_with_env_within(&id(), &[], &["find"], Duration::from_secs(20))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::TimedOut {
+                    operation: "exec",
+                    after
+                } if after == Duration::from_secs(20)
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failure_the_engine_reports_in_the_output_is_not_a_result() {
+        let mut output = frame(1, b"partial output\n");
+        output.extend(frame(3, b"error from the engine"));
+        let (runtime, transport) =
+            engine(exec_scripts(output, r#"{"Running":false,"ExitCode":0}"#));
+        let error = runtime.exec(&id(), &["find"]).unwrap_err();
+        assert!(error.to_string().contains("stream 3"), "{error}");
+        // The exit code of a command whose output failed is not asked.
+        assert_eq!(transport.requests().len(), 3);
+    }
+
+    #[test]
     fn a_framed_log_that_ends_inside_a_frame_is_an_error() {
         let (runtime, _) = engine(vec![
             Script::json(200, r#"{"State":{"Running":true},"Config":{"Tty":false}}"#),
@@ -1089,6 +1179,27 @@ mod tests {
             tokio::runtime::Builder::new_current_thread(),
         );
         assert_eq!(runtime.tool(), "podman");
+    }
+
+    #[test]
+    fn a_command_to_type_names_the_engine_it_is_for() {
+        let (runtime, _) = engine(Vec::new());
+        assert_eq!(
+            runtime.manual_command(&["logs", "c0ffee"]),
+            ["docker", "--host", "scripted://engine", "logs", "c0ffee"]
+        );
+        let (runtime, _) = engine_with(
+            version(
+                "Libpod/5.8.11 (linux)",
+                r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+            ),
+            Vec::new(),
+            tokio::runtime::Builder::new_current_thread(),
+        );
+        assert_eq!(
+            runtime.manual_command(&["rm", "c0ffee"]),
+            ["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+        );
     }
 
     #[test]

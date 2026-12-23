@@ -181,6 +181,11 @@ impl Delete {
         let name = config.config().current_context.clone();
         config.config().current()?;
         let planned = container_of(config.config(), &name)?;
+        // What the context is made of is kept whether or not it has a
+        // container, so that a context another command replaced while this
+        // one waited is not deleted in its place.
+        let endpoint_then = config.config().endpoint_of(&name).cloned();
+        let user_then = config.config().user_of(&name).cloned();
         let shared = config
             .config()
             .context_sharing_container(&name)
@@ -188,7 +193,10 @@ impl Delete {
 
         let plan = match (&planned, &shared) {
             (Some(container), None) => self.plan_for(env, container, config, out)?,
-            (Some(_), Some(other)) => {
+            (Some(container), Some(other)) => {
+                // Sharing keeps the container, not the context from being
+                // asked about.
+                self.confirm(env, container, out)?;
                 out.info(&tr("modern.delete.container_shared", &[("context", other)]));
                 Plan::ContextOnly
             }
@@ -200,7 +208,9 @@ impl Delete {
         // context while the question or the checks waited.
         config.update(|config| {
             let changed = || CommandError::new(tr("modern.delete.changed", &[("context", &name)]));
-            if config.endpoint_of(&name).is_none() {
+            if config.endpoint_of(&name) != endpoint_then.as_ref()
+                || config.user_of(&name) != user_then.as_ref()
+            {
                 return Err(changed());
             }
             let now = container_of(config, &name)?;
@@ -350,9 +360,11 @@ fn not_running(container: &CurrentContainer, sqlconfig: &Path) -> CommandError {
 /// What is said after a context was removed and its container, which was not
 /// running, was left: where it is, and how to remove it.
 fn left_in_place(selected: &Selected, container: &CurrentContainer) -> String {
-    let remove = CommandLine::new(selected.runtime.tool())
-        .word("rm")
-        .value(container.id.as_str());
+    let remove = CommandLine::from_words(
+        &selected
+            .runtime
+            .manual_command(&["rm", container.id.as_str()]),
+    );
     tr(
         "modern.delete.left_container",
         &[
@@ -1156,6 +1168,7 @@ mod tests {
     #[test]
     fn a_container_another_context_uses_is_left_alone() {
         let mut harness = with_context("mssql", 1433);
+        harness.prompt = super::super::testing::FakePrompt("y");
         let shared = harness.config.config().contexts[0].context.clone();
         harness
             .config
@@ -1179,6 +1192,26 @@ mod tests {
         assert_eq!(config.endpoints.len(), 1);
         assert_eq!(config.users.len(), 1);
         assert_eq!(config.current_context, "other");
+    }
+
+    #[test]
+    fn a_shared_container_does_not_spare_the_question() {
+        let mut harness = with_context("mssql", 1433);
+        harness.prompt = super::super::testing::FakePrompt("n");
+        let shared = harness.config.config().contexts[0].context.clone();
+        harness
+            .config
+            .config_mut()
+            .contexts
+            .push(super::super::config::model::Context {
+                context: shared,
+                name: "other".into(),
+            });
+        harness.config.save().unwrap();
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(error.message(), "Operation cancelled.");
+        assert_eq!(harness.config.config().contexts.len(), 2);
+        assert_eq!(harness.config.config().current_context, "mssql");
     }
 
     #[test]
@@ -1828,6 +1861,31 @@ mod tests {
         delete(&mut harness, &Delete::default()).unwrap();
         assert!(harness.runtime.events().is_empty());
         assert!(harness.config.config().contexts.is_empty());
+    }
+
+    #[test]
+    fn a_context_without_a_container_replaced_while_waiting_is_not_deleted() {
+        let mut harness = with_context("mssql", 1433);
+        harness.config.config_mut().endpoints[0].asset = None;
+        harness.config.save().unwrap();
+        let path = harness.config.path().to_path_buf();
+        // Another command points the same context at another server before
+        // this one takes the lock.
+        let mut other = ConfigFile::open(&path).unwrap();
+        other
+            .update(|config| {
+                config.endpoints[0].endpoint.port = 1500;
+                Ok::<(), ConfigError>(())
+            })
+            .unwrap();
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Context \"mssql\" changed while waiting, nothing was deleted"
+        );
+        let saved = ConfigFile::open(&path).unwrap();
+        assert_eq!(saved.config().contexts.len(), 1);
+        assert_eq!(saved.config().endpoints[0].endpoint.port, 1500);
     }
 
     #[test]

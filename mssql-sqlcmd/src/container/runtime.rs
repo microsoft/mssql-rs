@@ -7,6 +7,10 @@ use std::time::Duration;
 
 use super::error::ContainerError;
 
+/// How long a command run in a container has to finish when its caller does
+/// not say. Commands that read a whole disk or download a file should say.
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// Where SQL Server in a container is reached from this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqlEndpoint {
@@ -134,6 +138,16 @@ pub trait ContainerRuntime {
     /// container by hand, for the messages that tell the user how.
     fn tool(&self) -> &str;
 
+    /// The words that run the runtime's own command with `args` against the
+    /// engine this runtime is connected to, which is not always the one the
+    /// command reaches on its own. The program comes first.
+    fn manual_command(&self, args: &[&str]) -> Vec<String> {
+        std::iter::once(self.tool())
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Where SQL Server in the container is reached, given the port the
     /// container published for it. A runtime that publishes ports on this
     /// computer is reached on the loopback address; one that does not, as some
@@ -184,14 +198,28 @@ pub trait ContainerRuntime {
         self.exec_with_env(id, &[], command)
     }
 
-    /// Runs `command` in the running container with `env` set. The values go
-    /// to the runtime in its own environment, not on a command line other
-    /// users can read.
+    /// Runs `command` in the running container with `env` set, giving it
+    /// [`EXEC_TIMEOUT`]. The values go to the runtime in its own environment,
+    /// not on a command line other users can read.
     fn exec_with_env(
         &self,
         id: &ContainerId,
         env: &[EnvVar],
         command: &[&str],
+    ) -> Result<ExecOutput, ContainerError> {
+        self.exec_with_env_within(id, env, command, EXEC_TIMEOUT)
+    }
+
+    /// Like [`exec_with_env`](Self::exec_with_env), with `within` to do all of
+    /// it: start the command, read what it prints and learn how it ended. A
+    /// command that is not done by then is an error, and it may still be
+    /// running in the container.
+    fn exec_with_env_within(
+        &self,
+        id: &ContainerId,
+        env: &[EnvVar],
+        command: &[&str],
+        within: Duration,
     ) -> Result<ExecOutput, ContainerError>;
 
     /// Creates and starts a container. One that fails to start is removed, as
