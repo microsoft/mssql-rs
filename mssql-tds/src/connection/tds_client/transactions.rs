@@ -362,6 +362,12 @@ impl TdsClient {
     ) -> TdsResult<()> {
         loop {
             let token = self.next_response_token(&ParserContext::None(())).await?;
+            // MS-TDS 2.2.7.6-2.2.7.8: DONEINPROC never ends a response, and a
+            // DONE or DONEPROC with DONE_MORE or DONE_RPCINBATCH leaves tokens unread.
+            let ends_response = match &token {
+                Tokens::Done(done) | Tokens::DoneProc(done) => done.ends_response(),
+                _ => false,
+            };
 
             match token {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
@@ -378,8 +384,7 @@ impl TdsClient {
                     // Use saturating_add to prevent integer overflow from malicious/corrupted TDS responses
                     *count = count.saturating_add(done.row_count);
 
-                    // MS-TDS 2.2.7.6-2.2.7.8: DONE_MORE leaves response tokens unread.
-                    if !done.has_more() {
+                    if ends_response {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
                         return Ok(());
                     }
@@ -410,7 +415,8 @@ impl TdsClient {
                 }
                 _ => {
                     return Err(crate::error::Error::ProtocolError(format!(
-                        "Unexpected token while reading transaction request response: {token:?}"
+                        "Unexpected token while reading transaction request response: {}",
+                        Self::token_variant_name(&token)
                     )));
                 }
             }

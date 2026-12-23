@@ -3,21 +3,37 @@
 
 #[tokio::test]
 async fn transaction_response_drains_each_done_variant_before_applying_envchange() {
-    let more = || DoneToken {
-        status: DoneStatus::MORE,
+    let intermediate = |status| DoneToken {
+        status,
         cur_cmd: CurrentCommand::None,
         row_count: 0,
     };
+    let more = || intermediate(DoneStatus::MORE);
     let final_done = || DoneToken {
         status: DoneStatus::COUNT,
         cur_cmd: CurrentCommand::BeginXact,
         row_count: 17,
     };
+    // MS-TDS 2.2.7.7-2.2.7.8: DONEINPROC never ends a response, and
+    // DONE_RPCINBATCH keeps a DONE or DONEPROC from ending it.
     for (intermediate, terminal) in [
         (Tokens::Done(more()), Tokens::Done(final_done())),
         (Tokens::DoneProc(more()), Tokens::DoneProc(final_done())),
         (Tokens::DoneInProc(more()), Tokens::DoneProc(final_done())),
+        (
+            Tokens::DoneInProc(intermediate(DoneStatus::empty())),
+            Tokens::Done(final_done()),
+        ),
+        (
+            Tokens::Done(intermediate(DoneStatus::RPC_IN_BATCH)),
+            Tokens::Done(final_done()),
+        ),
+        (
+            Tokens::DoneProc(intermediate(DoneStatus::RPC_IN_BATCH)),
+            Tokens::DoneProc(final_done()),
+        ),
     ] {
+        let shape = format!("{intermediate:?}");
         let mut client = create_test_client_with_tokens(vec![
             intermediate,
             Tokens::EnvChange(crate::token::tokens::EnvChangeToken {
@@ -27,11 +43,19 @@ async fn transaction_response_drains_each_done_variant_before_applying_envchange
             terminal,
         ]);
 
-        assert!(!client.has_active_transaction());
+        assert!(!client.has_active_transaction(), "{shape}");
         client.consume_transaction_response().await.unwrap();
-        assert_eq!(client.execution_context.get_transaction_descriptor(), 47);
-        assert_eq!(client.count_map.get(&CurrentCommand::BeginXact), Some(&17));
-        assert!(!client.is_connection_dead());
+        assert_eq!(
+            client.execution_context.get_transaction_descriptor(),
+            47,
+            "{shape}"
+        );
+        assert_eq!(
+            client.count_map.get(&CurrentCommand::BeginXact),
+            Some(&17),
+            "{shape}"
+        );
+        assert!(!client.is_connection_dead(), "{shape}");
     }
 }
 
@@ -74,6 +98,43 @@ async fn transaction_response_retires_on_unexpected_token() {
         "Unexpected token while reading transaction request response: ReturnStatus",
     )
     .await;
+}
+
+#[tokio::test]
+async fn transaction_response_drain_warning_omits_token_payload() {
+    use tracing::instrument::WithSubscriber;
+    // RETURNSTATUS 0x12345678 stands in for a decoded application value.
+    let mut stream = error_token_bytes(3902, 16, "no matching BEGIN");
+    stream.extend(done_bytes(DONE_MORE_ERROR));
+    stream.extend([0x79, 0x78, 0x56, 0x34, 0x12]);
+    let mut client = client_over_bytes(stream);
+
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,mssql_tds=warn")
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
+    let error = client
+        .save_transaction("point".into())
+        .with_subscriber(subscriber)
+        .await
+        .unwrap_err();
+
+    assert_eq!(expect_sql_error(error).errors[0].number, 3902);
+    let logs = std::fs::read_to_string(logs.path()).unwrap();
+    let warning = logs
+        .lines()
+        .find(|line| line.contains("Transaction response drain failed after server errors"))
+        .unwrap_or_else(|| panic!("{logs}"));
+    assert!(
+        warning.contains(
+            "ProtocolError(\"Unexpected token while reading transaction request response: ReturnStatus\")"
+        ),
+        "{warning}"
+    );
+    assert!(!logs.contains("305419896"), "{logs}");
 }
 
 #[tokio::test]

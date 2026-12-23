@@ -340,6 +340,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   variant assertion and falsify it with an alternate-error mutant.
 - **Can a cleanup warning claim an action that was skipped?** Check exemption paths and assert
   the logged outcome alongside the actual resource state.
+- **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
+  DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
+  fixture for each DONE kind.
+- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
+  RETURNVALUE or RETURNSTATUS values. Require the variant name and a log capture that omits a
+  distinctive value.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
