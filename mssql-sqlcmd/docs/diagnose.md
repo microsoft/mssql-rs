@@ -113,7 +113,7 @@ only, since the driver used `-M`). The text report's depth line names each
 option given (`; read-only application intent`, `; MultiSubnetFailover`,
 `; packet size <n> bytes`, `; dedicated administrator connection`,
 `; workstation <name>`), with where it came from under connection input; the
-JSON report's `target` carries `applicationIntent`, `multiSubnetFailover`,
+JSON report's `connection` carries `applicationIntent`, `multiSubnetFailover`,
 `packetSize`, `dedicatedAdminConnection` and `workstationName`, each left out
 at its default, and connection input's `sources` their origins. The server is
 reported as given to `-S`.
@@ -153,7 +153,7 @@ A directory or a missing file is given to it, which reports it at once. The
 text report's depth line names each (`; SPN <spn>`,
 `; database file <file>`, `; server certificate file <file>`,
 `; failover partner <name>`, `; IP address preference <value>`,
-`; transparent network IP resolution enabled|disabled`); the JSON `target`
+`; transparent network IP resolution enabled|disabled`); the JSON `connection`
 carries `serverSpn`, `attachDbFile`, `serverCertificate`, `failoverPartner`,
 `ipAddressPreference` and `transparentNetworkIpResolution`, left out when not
 given, and connection input's `sources` their origins.
@@ -238,7 +238,7 @@ does not exist; check the instance name"), and the JSON record's `code` is the
 status's name (`LOCALDB_ERROR_UNKNOWN_INSTANCE`); other statuses keep the
 generic sentence, and `code` is `failed`. The JSON report keeps
 `tlsFailure` and its `phases` as they
-are, and its `errors[].message` has the same plain wording for the records of
+are, and its `message` of an `error` has the same plain wording for the records of
 diagnose's own checks (`tls`, `client`, `sspi`, `gssapi`), with the platform's symbolic status of a TLS failure, when the
 library gives one, in the record's `code` (`SEC_E_UNTRUSTED_ROOT`); no string
 anywhere in the JSON carries the library's text. A period is never added after
@@ -718,24 +718,118 @@ apply). The report adds:
 The diagnostic coverage matrix the checks follow is
 [documented separately](diagnose-coverage.md).
 
+## JSON output
+
+`--format json` writes one document with the header the query output of
+`--format json` has (see [JSON output](json-output.md)), then what is specific
+to diagnose, and everything the run produced in one ordered `output` array. The
+`sqlcmd` and `connection` objects are the same definition in both documents,
+and `contractVersion` stays `1.0` (the feature is unreleased, so the shape
+could change without a migration):
+
+```json
+{
+  "contractVersion": "1.0",
+  "sqlcmd": { "version": "18.7.0002.1", "platform": "win-x64" },
+  "connection": { "server": "tcp:db01,1433", "database": "database-1", "authentication": "SqlPassword",
+                  "encrypt": true, "encryptMode": "mandatory", "trustServerCertificate": false,
+                  "serverVersion": "17.0.4085", "connectMs": 150,
+                  "user": "user-1", "authenticationOutcome": "succeeded" },
+  "startTime": "2026-12-23T06:41:13.669Z",
+  "durationMs": 170,
+  "executionStatus": "completed",
+  "diagnosticOutcome": "issueDetected",
+  "exitCode": 1,
+  "exitCategory": { "name": "issueDetected", "meaning": "the diagnosis identified an issue" },
+  "specialistDomain": { "primary": "target.sqlServer", "candidates": [] },
+  "command": "diagnose",
+  "sharingWarning": "Diagnostic output may contain unobfuscated server names, ...",
+  "reviewBeforeSharing": [ "Review error messages before sharing: ..." ],
+  "requestedDepth": "sessionValidation",
+  "requestedDepthIsDefault": true,
+  "client": { "os": "windows", "osVersion": "Windows 10.0.26300" },
+  "localDetail": false,
+  "deepestPhaseEvaluated": "connectionAttempt",
+  "server": { "name": "DB01", "targetType": "sqlServer" },
+  "output": [
+    { "type": "check", "check": "connectionInput", "depth": "connectionInput", "status": "passed", ... },
+    { "type": "check", "check": "connectionAttempt", "depth": "connectionAttempt", "status": "diagnosed", ... },
+    { "type": "error", "source": "driver", "check": "connectionAttempt", "number": 18456, "nativeError": 18456,
+      "sqlState": "28000", "category": "authentication", "message": "Login failed for user 'user-2'.", ... },
+    { "type": "finding", "certainty": "confirmed", "check": "connectionAttempt", "text": "..." },
+    { "type": "limitation", "text": "..." }
+  ]
+}
+```
+
+- **Header.** `contractVersion`, `sqlcmd`, `connection`, `startTime`,
+  `durationMs`, `executionStatus`, `diagnosticOutcome` and `exitCode` are the
+  query output's fields, in its order (it has `operationOutcome` where diagnose
+  has `diagnosticOutcome`). After them come diagnose's own: `exitCategory` and
+  `specialistDomain` (the run's classification, `primary`, `candidates` and
+  `note`, beside the outcome), `command`, `sharingWarning` and
+  `reviewBeforeSharing` (top level, never in `output`), `requestedDepth`,
+  `requestedDepthIsDefault`, `client`, `localDetail`, `deepestPhaseEvaluated`,
+  `server` and `tracingGuide`, then `output`.
+- **`connection`** is the query output's object: `server`, `database` and
+  `authentication` (`null` when unknown; `database` is the one in use once
+  connected, otherwise the one asked for, as a label unless `--local-detail`),
+  `encrypt` (whether the session was encrypted; left out when no session was
+  established or the driver did not say), `encryptMode` (what was asked for),
+  `trustServerCertificate`, and once connected `serverVersion` and `connectMs`
+  (the connection attempt's time). Diagnose adds `user` (a label unless
+  `--local-detail`), `authenticationOutcome` (`succeeded`, `failed` or
+  `notEvaluated`: what became of the login) and the connection options of the
+  request, each left out at its default (`hostNameInCertificate`,
+  `applicationIntent`, `multiSubnetFailover`, `packetSize`,
+  `dedicatedAdminConnection`, `workstationName`, `serverSpn`, `attachDbFile`,
+  `serverCertificate`, `failoverPartner`, `ipAddressPreference` and
+  `transparentNetworkIpResolution`). `server` holds what the server called
+  itself (`name`) and its `targetType`.
+- **`output`** lists what the run produced in the order it happened, each
+  element typed (the type names are English in every locale): a `check` (its
+  `check`, `depth` and `status`, why it was skipped, its fields, `sources`,
+  `attempts` and `phases`); right after the check that raised it, each `error`
+  (`source`, `check`, `number`, `nativeError`, `state`, `class`, `osError`,
+  `code`, `sqlState`, a `category`, the plain `message` and the driver's `text`,
+  `superseded`); each `finding` about it (`certainty`, `check`, `text`) and
+  each out-of-scope `observation` (`id`, `status: outOfScope`, `check`, `text`,
+  `evidence`, `specialistDomain`, `handoff`: it never changes the outcome,
+  execution status or exit category); and last the run's `limitation`s
+  (`text`). An error or finding that names a check that did not run follows
+  the checks. The old top-level `checks`, `errors`, `findings`, `limitations`
+  and `outOfScopeObservations` lists, and `target` and `login`, are gone.
+- **`category`** classifies an `error` as the query output does, where it can
+  be told: `authentication` (SQL Server's 18456 and its kin, SQLSTATE `28xxx`,
+  a failed Microsoft Entra token, or a refusal by a security library:
+  SSPI, GSSAPI, Kerberos), `timeout` (SQLSTATE `HYT00`, or a time limit the
+  client's check ran out of), `cancellation`, `connection` (name resolution,
+  the Browser, TCP, TLS, the pre-login and login of the connection attempt)
+  or `query` (session validation's query). An error of sqlcmd's own about the
+  input has none.
+
 Both reports follow sqlcmd's locale (see [localization](localization.md)). In
 JSON only sqlcmd's own prose is translated: `sharingWarning`,
-`exitCategory.meaning`, `checks[].detail`, `findings[].text`, `limitations`, `reviewBeforeSharing`,
+`exitCategory.meaning`, a check's `detail`, a finding's `text`, a limitation's
+`text`, `reviewBeforeSharing`,
 `specialistDomain.note`, `client.osVersion`'s wording and sqlcmd's own
-`errors[].message` (which includes the plain wording of diagnose's own TLS,
-client and security errors). Keys, ids, names, codes, statuses, exit codes and
+`message` of an `error` (which includes the plain wording of diagnose's own TLS,
+client and security errors). Keys, ids, names, codes, statuses, exit codes,
+element `type`s and
 `contractVersion` are the same in every locale, as are texts sqlcmd does not
 own: SQL Server's and the operating system's messages as received, and the
-driver's wording in `errors[].text`.
+driver's wording in an error's `text`.
 
 FR-097 observations are separate from required checks. After an observed
-session transport loss, `outOfScopeObservations` identifies recurrence/source
+session transport loss, an `observation` element identifies recurrence/source
 analysis as `outOfScope`, retains the check's evidence, names network and SQL
 Server specialists, and gives a tracing handoff. The text report has the same
 separate section. One loss does not prove intermittency or its cause.
 The required `sessionValidation` check remains in scope and keeps its result;
 observations never change aggregation, execution status or exit category.
-No observations property/section is emitted when nothing was observed.
+No `observation` element is emitted when nothing was observed.
+
+## Sharing and privacy
 
 Diagnose output is for review before sharing; it is never share-safe. Every
 report begins with this warning, in the report's locale
@@ -748,7 +842,13 @@ Kerberos SPNs identify the endpoint and are shown as they are. Database and
 user names, Kerberos principals and logon accounts, and file paths (a Kerberos
 credentials cache's) are replaced with labels (`database-1`, `user-1`,
 `path-1`) that are stable within one run only, in the text and JSON report
-alike, and in error text where they appear as whole words (a directory given
+alike, and in error text where they appear as whole words. The user names
+include the one given with `-U`, the login a SQL Server login failure names
+(`Login failed for user 'DOMAIN\user'`, found by the error number or SQLSTATE,
+whatever the server's language, and by the English wording) and, when a message
+quotes it, the account of the person running sqlcmd (`DOMAIN\user`,
+`user@DOMAIN` and the user principal name on Windows, the account name
+elsewhere). Names in findings and limitations are replaced the same way (a directory given
 with a trailing separator, such as `DIR:/home/alice/cache/`, also where a file
 name in it follows: `path-1/primary`; not one made only
 of punctuation that could be the text's own, such as the database `.` or the
@@ -871,7 +971,7 @@ row shows details of diagnose's own attempt, the Limitations say once that the
 evidence comes from diagnose's own connection. The JSON check keeps every
 phase, the login's included. The errors of diagnose's own attempts after
 sqlcmd's own connection failed, the evidence login and the handshake that stops
-before the login alike, are not recorded: the JSON `errors` lists what the text
+before the login alike, are not recorded: the JSON's `error` elements list what the text
 report prints (the driver's records and the preliminary checks' own), and what
 those attempts found stays in the findings (a failed handshake's reason, with
 its symbolic status), the check's fields and phases (`tlsFailure`,

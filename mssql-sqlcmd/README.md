@@ -47,7 +47,12 @@ The package does not supply automatic MSBuild integration.
 
 The formatter collects batches, result sets, row counts, server lists
 (`sqlcmd -L`), and diagnostics into
-a versioned JSON document. SQL values are strings, SQL NULL is JSON `null`,
+a versioned JSON document. Query output and the diagnose report start with the
+same header (`contractVersion`, `sqlcmd`, `connection`, `startTime`,
+`durationMs`, `executionStatus`, the outcome and `exitCode`) and list what the
+run produced in one ordered, typed `output` array. A run that produced an error
+is `failed` whatever its exit code, and an error has a stable `category`.
+SQL values are strings, SQL NULL is JSON `null`,
 and batch text is included only when echo is enabled (`-e`).
 
 The whole document is buffered until exit. Peak memory includes collected

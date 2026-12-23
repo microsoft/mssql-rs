@@ -3176,15 +3176,16 @@ mod tests {
                 .starts_with("[!!!"),
             "{rendered}"
         );
+        let errors = crate::diagnostics::report::elements(&value, "error");
         assert!(
-            !value["errors"][0]["message"]
+            !errors[0]["message"]
                 .as_str()
                 .unwrap()
                 .contains("is not a port number from 0 to 65535"),
             "{rendered}"
         );
         assert_eq!(value["executionStatus"], "completed");
-        assert_eq!(value["errors"][0]["code"], "invalidPort");
+        assert_eq!(errors[0]["code"], "invalidPort");
         assert!(crate::i18n::set_locale("en-US"));
     }
 
@@ -3219,9 +3220,9 @@ mod tests {
                 assert_eq!(status, MSSQL_SQLCMD_OK);
                 let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
                 if source == MSSQL_SQLCMD_SOURCE_UNKNOWN {
-                    assert!(json["target"].get("workstationName").is_none());
+                    assert!(json["connection"].get("workstationName").is_none());
                 } else {
-                    assert_eq!(json["target"]["workstationName"], "");
+                    assert_eq!(json["connection"]["workstationName"], "");
                 }
             }
         }
@@ -3255,7 +3256,7 @@ mod tests {
             "ipAddressPreference",
             "transparentNetworkIpResolution",
         ] {
-            assert!(plain["target"].get(key).is_none(), "{key}: {plain}");
+            assert!(plain["connection"].get(key).is_none(), "{key}: {plain}");
         }
 
         request.dsn = text(&dsn);
@@ -3275,7 +3276,7 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["serverSpn"], "MSSQLSvc/db01.contoso.com:1433");
         assert_eq!(target["attachDbFile"], "file-1");
         assert_eq!(target["serverCertificate"], "file-2");
@@ -3283,7 +3284,8 @@ mod tests {
         assert_eq!(target["ipAddressPreference"], "IPv6First");
         assert_eq!(target["transparentNetworkIpResolution"], "enabled");
         let dsn_source = serde_json::json!({ "source": "dsn", "name": "Prod" });
-        let sources = &value["checks"][0]["sources"];
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        let sources = &checks[0]["sources"];
         assert_eq!(sources["serverSpn"], dsn_source, "{rendered}");
         assert_eq!(sources["attachDbFile"], dsn_source);
         assert_eq!(sources["failoverPartner"], dsn_source);
@@ -3324,10 +3326,13 @@ mod tests {
             "dedicatedAdminConnection",
             "workstationName",
         ] {
-            assert!(plain["target"].get(key).is_none(), "{key}: {plain}");
+            assert!(plain["connection"].get(key).is_none(), "{key}: {plain}");
         }
         let expected = if cfg!(windows) { "auto" } else { "tcp" };
-        assert_eq!(plain["checks"][0]["protocol"], expected);
+        assert_eq!(
+            crate::diagnostics::report::elements(&plain, "check")[0]["protocol"],
+            expected
+        );
 
         request.application_intent = MSSQL_SQLCMD_INTENT_READ_ONLY;
         request.multi_subnet_failover = 1;
@@ -3340,7 +3345,7 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["server"], "127.0.0.1");
         assert_eq!(target["applicationIntent"], "readOnly");
         assert_eq!(target["multiSubnetFailover"], true);
@@ -3351,8 +3356,9 @@ mod tests {
             "{rendered}"
         );
         // -M connects over TCP only.
-        assert_eq!(value["checks"][0]["protocol"], "tcp", "{rendered}");
-        let sources = &value["checks"][0]["sources"];
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        assert_eq!(checks[0]["protocol"], "tcp", "{rendered}");
+        let sources = &checks[0]["sources"];
         assert_eq!(
             sources["applicationIntent"],
             serde_json::json!({ "source": "commandLine", "name": "-K" })
@@ -3378,12 +3384,13 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&dac, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["target"]["server"], "127.0.0.1");
-        assert_eq!(value["target"]["dedicatedAdminConnection"], true);
+        assert_eq!(value["connection"]["server"], "127.0.0.1");
+        assert_eq!(value["connection"]["dedicatedAdminConnection"], true);
         // -A connects as admin:, the dedicated administrator connection.
-        assert_eq!(value["checks"][0]["protocol"], "admin", "{rendered}");
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        assert_eq!(checks[0]["protocol"], "admin", "{rendered}");
         assert_eq!(
-            value["checks"][0]["sources"]["dedicatedAdminConnection"],
+            checks[0]["sources"]["dedicatedAdminConnection"],
             serde_json::json!({ "source": "commandLine", "name": "-A" })
         );
     }
@@ -3495,11 +3502,13 @@ mod tests {
             renderings.push(rendered);
         }
         let value: serde_json::Value = serde_json::from_str(&renderings[1]).unwrap();
+        let checks = crate::diagnostics::report::elements(&value, "check");
         assert_eq!(
-            value["checks"][0]["sources"]["authentication"],
+            checks[0]["sources"]["authentication"],
             serde_json::json!({ "source": "dsn", "name": "Prod" })
         );
-        let limitations = value["limitations"].as_array().unwrap();
+        let limitations = crate::diagnostics::report::elements(&value, "limitation");
+        let limitations = limitations.as_array().unwrap();
         assert_eq!(limitations.len(), 2, "{limitations:?}");
 
         // Without the client certificate only the method is reported, and
@@ -3507,14 +3516,21 @@ mod tests {
         request.client_certificate_set = 0;
         let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["limitations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            crate::diagnostics::report::elements(&value, "limitation")
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
         let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert!(
-            value
-                .get("limitations")
-                .is_none_or(|l| l.as_array().unwrap().is_empty())
+            crate::diagnostics::report::elements(&value, "limitation")
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 

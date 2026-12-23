@@ -9351,7 +9351,8 @@ pub(crate) mod tests {
 
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        let check = value["checks"]
+        let checks = report::elements(&value, "check");
+        let check = checks
             .as_array()
             .unwrap()
             .iter()
@@ -9503,9 +9504,10 @@ pub(crate) mod tests {
         assert!(!text.contains("Settings:"), "{text}");
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(value["target"].get("sources").is_none(), "{json}");
-        let input_sources = &value["checks"][0]["sources"];
-        assert_eq!(value["checks"][0]["check"], "connectionInput");
+        assert!(value["connection"].get("sources").is_none(), "{json}");
+        let checks = report::elements(&value, "check");
+        let input_sources = &checks[0]["sources"];
+        assert_eq!(checks[0]["check"], "connectionInput");
         assert_eq!(
             input_sources["server"],
             serde_json::json!({ "source": "commandLine", "name": "-S" })
@@ -9519,7 +9521,7 @@ pub(crate) mod tests {
             serde_json::json!({ "source": "environment", "name": "SQLCMDUSER" })
         );
         assert!(
-            value["checks"]
+            checks
                 .as_array()
                 .unwrap()
                 .iter()
@@ -9580,7 +9582,8 @@ pub(crate) mod tests {
         );
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let input = &value["checks"][0];
+        let checks = report::elements(&value, "check");
+        let input = &checks[0];
         assert_eq!(input["dsn"], "SalesDsn", "{json}");
         for setting in ["server", "database", "authentication"] {
             assert_eq!(
@@ -9633,8 +9636,9 @@ pub(crate) mod tests {
         assert!(text.contains("sqlcmd diagnose: DSN SalesDsn\n"), "{text}");
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["checks"][0]["error"], code, "{json}");
-        assert_eq!(value["checks"][0]["dsn"], "SalesDsn", "{json}");
+        let checks = report::elements(&value, "check");
+        assert_eq!(checks[0]["error"], code, "{json}");
+        assert_eq!(checks[0]["dsn"], "SalesDsn", "{json}");
     }
 
     /// The driver connects to the data source name when the data source names
@@ -10369,13 +10373,11 @@ pub(crate) mod tests {
             "{json}"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["errors"][0]["source"], "sqlcmd");
-        assert_eq!(value["errors"][0]["code"], "invalidPort");
+        let errors = report::elements(&value, "error");
+        assert_eq!(errors[0]["source"], "sqlcmd");
+        assert_eq!(errors[0]["code"], "invalidPort");
         assert!(
-            value["errors"][0]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("[!!!"),
+            errors[0]["message"].as_str().unwrap().starts_with("[!!!"),
             "{json}"
         );
         let english = report::json(&report).unwrap();
@@ -11001,8 +11003,9 @@ pub(crate) mod tests {
         let report = diagnosis.finish(0, 0);
         let json: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert_eq!(json["errors"][0]["nativeError"], -2146893019i64);
-        assert!(json["errors"][0].get("number").is_none());
+        let errors = report::elements(&json, "error");
+        assert_eq!(errors[0]["nativeError"], -2146893019i64);
+        assert!(errors[0].get("number").is_none());
     }
 
     #[test]
@@ -11725,7 +11728,8 @@ pub(crate) mod tests {
             assert_eq!(rendered.matches("Review findings").count(), 0, "{rendered}");
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-            let texts: Vec<&str> = value["findings"]
+            let findings = report::elements(&value, "finding");
+            let texts: Vec<&str> = findings
                 .as_array()
                 .unwrap()
                 .iter()
@@ -14177,7 +14181,7 @@ pub(crate) mod tests {
         let phase_status = |report: &Report| {
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
-            let check = value["checks"]
+            let check = report::elements(&value, "check")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -16015,7 +16019,7 @@ pub(crate) mod tests {
             );
             assert!(text.contains(&line), "{line}{text}");
             let entry = format!(
-                "{{ \"check\": \"{}\", \"depth\": \"{}\", \"status\": \"skipped\", \
+                "{{ \"type\": \"check\", \"check\": \"{}\", \"depth\": \"{}\", \"status\": \"skipped\", \
                  \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \
                  \"detail\": \"blocked by Instance resolution: SQL Server Browser gave no usable \
                  port for the named instance; give an explicit host,port\" }}",
@@ -17115,7 +17119,8 @@ pub(crate) mod tests {
         // Both accounts are a JSON list, each pseudonymized.
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        let attempt = value["checks"]
+        let checks = report::elements(&value, "check");
+        let attempt = checks
             .as_array()
             .unwrap()
             .iter()
@@ -19180,7 +19185,8 @@ pub(crate) mod tests {
         assert!(quoted.matches("[!!!").count() >= 2, "{server}: {quoted}");
         let value: serde_json::Value =
             serde_json::from_str(&report::json_in(report, "qps-ploc").unwrap()).unwrap();
-        let messages: Vec<&str> = value["errors"]
+        let errors = report::elements(&value, "error");
+        let messages: Vec<&str> = errors
             .as_array()
             .unwrap()
             .iter()
@@ -20777,7 +20783,7 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         assert!(!json.contains("Contoso"), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let attempt = value["checks"]
+        let attempt = report::elements(&value, "check")
             .as_array()
             .unwrap()
             .iter()
@@ -21665,7 +21671,8 @@ pub(crate) mod tests {
         assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
         assert!(plain::leaks(&json).is_empty(), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let record = value["errors"]
+        let errors = report::elements(&value, "error");
+        let record = errors
             .as_array()
             .unwrap()
             .iter()
@@ -21676,7 +21683,8 @@ pub(crate) mod tests {
         assert_eq!(record["message"], reason, "{record}");
         assert_eq!(record["code"], "SEC_E_UNTRUSTED_ROOT", "{record}");
         assert!(text.contains(reason), "{text}");
-        let texts: Vec<&str> = value["findings"]
+        let findings = report::elements(&value, "finding");
+        let texts: Vec<&str> = findings
             .as_array()
             .unwrap()
             .iter()
@@ -21973,7 +21981,8 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         assert!(plain::leaks(&json).is_empty(), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let record = value["errors"]
+        let errors = report::elements(&value, "error");
+        let record = errors
             .as_array()
             .unwrap()
             .iter()
@@ -22032,7 +22041,8 @@ pub(crate) mod tests {
             assert!(plain::leaks(&json).is_empty(), "{json}");
             assert!(!json.contains("0x89C5"), "{json}");
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let record = value["errors"]
+            let errors = report::elements(&value, "error");
+            let record = errors
                 .as_array()
                 .unwrap()
                 .iter()
@@ -22063,10 +22073,10 @@ pub(crate) mod tests {
             }
             let json = report::json(&report).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            for key in ["findings", "limitations"] {
-                for entry in value[key].as_array().unwrap() {
-                    let prose = entry.as_str().or_else(|| entry["text"].as_str()).unwrap();
-                    assert!(plain::leaks(prose).is_empty(), "{label}: {key}: {prose}");
+            for kind in ["finding", "limitation"] {
+                for entry in report::elements(&value, kind).as_array().unwrap() {
+                    let prose = entry["text"].as_str().unwrap();
+                    assert!(plain::leaks(prose).is_empty(), "{label}: {kind}: {prose}");
                 }
             }
         }
@@ -22088,7 +22098,8 @@ pub(crate) mod tests {
             let json = report::json(&report).unwrap();
             assert!(plain::leaks(&json).is_empty(), "{label}: {json}");
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let records = value["errors"].as_array().unwrap();
+            let errors = report::elements(&value, "error");
+            let records = errors.as_array().unwrap();
             assert!(!records.is_empty(), "{label}: {json}");
             for record in records {
                 // The summaries the driver adds have a wording of their own.
@@ -22793,14 +22804,13 @@ pub(crate) mod tests {
         );
         let json: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert_eq!(
-            json["login"],
-            serde_json::json!({ "method": "ActiveDirectoryMsi", "outcome": "succeeded" })
-        );
-        assert_eq!(json["target"].get("user"), None, "{json}");
-        let limitations = json["limitations"].as_array().unwrap();
+        assert_eq!(json["connection"]["authentication"], "ActiveDirectoryMsi");
+        assert_eq!(json["connection"]["authenticationOutcome"], "succeeded");
+        assert_eq!(json["connection"].get("user"), None, "{json}");
+        let limitations = report::elements(&json, "limitation");
+        let limitations = limitations.as_array().unwrap();
         assert!(
-            limitations.iter().any(|l| l
+            limitations.iter().any(|l| l["text"]
                 .as_str()
                 .unwrap()
                 .contains("Authentication=ActiveDirectoryMsi")),
@@ -23512,7 +23522,8 @@ pub(crate) mod tests {
         // superseded record, while the finding keeps the status.
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let listed = value["errors"].as_array().unwrap();
+        let errors = report::elements(&value, "error");
+        let listed = errors.as_array().unwrap();
         let printed: Vec<&ErrorRecord> = report
             .errors
             .iter()
@@ -24323,7 +24334,7 @@ pub(crate) mod tests {
         }
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["serverSpn"], "MSSQLSvc/db01.contoso.com:1433");
         assert_eq!(target["attachDbFile"], "file-1");
         assert_eq!(target["serverCertificate"], "file-2");
@@ -24394,7 +24405,11 @@ pub(crate) mod tests {
         assert!(!report::text(&report).contains("; dedicated administrator connection"));
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert!(value["target"].get("dedicatedAdminConnection").is_none());
+        assert!(
+            value["connection"]
+                .get("dedicatedAdminConnection")
+                .is_none()
+        );
     }
 
     /// -M connects over TCP only: a server without a prefix is checked over
@@ -24495,13 +24510,17 @@ pub(crate) mod tests {
             serde_json::from_str(&report::json(report).unwrap()).unwrap()
         };
         let value = json(&report);
-        assert_eq!(value["target"]["applicationIntent"], "readOnly");
-        assert_eq!(value["target"]["multiSubnetFailover"], true);
-        assert_eq!(value["target"]["packetSize"], 8192);
-        assert_eq!(value["target"]["workstationName"], "WS01");
-        assert!(value["target"].get("dedicatedAdminConnection").is_none());
+        assert_eq!(value["connection"]["applicationIntent"], "readOnly");
+        assert_eq!(value["connection"]["multiSubnetFailover"], true);
+        assert_eq!(value["connection"]["packetSize"], 8192);
+        assert_eq!(value["connection"]["workstationName"], "WS01");
+        assert!(
+            value["connection"]
+                .get("dedicatedAdminConnection")
+                .is_none()
+        );
         assert_eq!(
-            value["checks"][0]["sources"]["packetSize"],
+            report::elements(&value, "check")[0]["sources"]["packetSize"],
             serde_json::json!({ "source": "environment", "name": "SQLCMDPACKETSIZE" })
         );
 
@@ -24514,8 +24533,8 @@ pub(crate) mod tests {
             report::text(&report)
         );
         let value = json(&report);
-        assert_eq!(value["target"]["dedicatedAdminConnection"], true);
-        assert_eq!(value["target"]["server"], "db01");
+        assert_eq!(value["connection"]["dedicatedAdminConnection"], true);
+        assert_eq!(value["connection"]["server"], "db01");
 
         let value = json(&run(request("tcp:db01,1433", Depth::ConnectionInput)));
         for key in [
@@ -24525,7 +24544,7 @@ pub(crate) mod tests {
             "dedicatedAdminConnection",
             "workstationName",
         ] {
-            assert!(value["target"].get(key).is_none(), "{key}: {value}");
+            assert!(value["connection"].get(key).is_none(), "{key}: {value}");
         }
     }
 
@@ -24865,7 +24884,7 @@ pub(crate) mod tests {
         let session_of = |report: &Report| -> serde_json::Value {
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
-            value["checks"]
+            report::elements(&value, "check")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -25567,9 +25586,10 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            value["login"],
-            serde_json::json!({ "method": "ActiveDirectoryIntegrated", "outcome": "succeeded" })
+            value["connection"]["authentication"],
+            "ActiveDirectoryIntegrated"
         );
+        assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
     }
 
     /// sqlcmd's driver failing to get a Microsoft Entra token (FA004) is a
@@ -26127,7 +26147,7 @@ pub(crate) mod tests {
             );
             let json: serde_json::Value =
                 serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-            let in_json = json["errors"]
+            let in_json = report::elements(&json, "error")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -27054,9 +27074,10 @@ pub(crate) mod tests {
         }
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            value["login"],
-            serde_json::json!({ "method": "ActiveDirectoryAccessToken", "outcome": "succeeded" })
+            value["connection"]["authentication"],
+            "ActiveDirectoryAccessToken"
         );
+        assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
     }
 
     /// A Microsoft Entra method that needs a credential provider for its
@@ -27127,7 +27148,8 @@ pub(crate) mod tests {
             );
             let json = report::json(&report).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let check = value["checks"]
+            let checks = report::elements(&value, "check");
+            let check = checks
                 .as_array()
                 .unwrap()
                 .iter()
@@ -27136,7 +27158,10 @@ pub(crate) mod tests {
             assert_eq!(check["status"], "skipped", "{json}");
             assert_eq!(check["reason"], "notSupported", "{json}");
             assert_eq!(check["phases"][0]["phase"], "prelogin", "{json}");
-            assert_eq!(value["login"]["outcome"], "notEvaluated", "{json}");
+            assert_eq!(
+                value["connection"]["authenticationOutcome"], "notEvaluated",
+                "{json}"
+            );
             assert_eq!(value["executionStatus"], "partial", "{json}");
             for rendered in [&text, &json] {
                 assert!(!rendered.contains("Sentinel"), "{rendered}");
