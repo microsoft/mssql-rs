@@ -135,19 +135,20 @@ same token in the miss specification. It never parses token contents. Provider
 expiry is kept as known metadata; an absent or `None` expiry remains explicitly
 unknown. Known and unknown forms use separate keys. Equal token bytes with
 different known expiry share a key, so checkout verifies the request's own
-expiry before taking each cached client; an expired request fails without
-consuming idle clients. Rotation admits at most one settled generation per
-effective connection family; busy generations remain tracked until they settle
-and are pruned on a later family admission or normal idle maintenance.
-Unsupported nondefault login features fail preparation unless their effective
-values are part of the canonical descriptor. Admission hands a retired
-generation's physical destruction to a task on the owning runtime, so the
-rotating acquisition does not wait for old-token clients to close. The candidate
-stays in its per-key scheduler with an armed retirement until destruction
-finishes, so same-key callers retain that generation's close signal, bounded
-FIFO and queue limit while they wait, and shutdown waits for it through the same
-per-key retirement count. The task then removes the empty key only when no
-waiter claimed it.
+expiry at admission, before retiring family generations or queueing, and again
+before taking each cached client; an expired request fails without consuming
+idle clients. Rotation admits at most one settled generation per effective
+connection family; busy generations remain tracked until they settle and are
+pruned on a later family admission or normal idle maintenance. Unsupported
+nondefault login features fail preparation unless their effective values are
+part of the canonical descriptor. Admission hands a retired generation's
+physical destruction to a task on the owning runtime, so the rotating
+acquisition does not wait for old-token clients to close. The candidate stays in
+its per-key scheduler with an armed retirement until destruction finishes, so
+same-key callers retain that generation's close signal, bounded FIFO and queue
+limit while they wait, and shutdown waits for it through the same per-key
+retirement count. The task then removes the empty key only when no waiter
+claimed it.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
