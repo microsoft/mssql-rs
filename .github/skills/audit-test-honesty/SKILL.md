@@ -73,15 +73,18 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    - `.ok()` followed by an `is_none()` / `is_some()` assertion, which passes on an error as
      readily as on the expected outcome — including framed-stream test readers that call
      `read_exact(...).ok()?` on headers or payloads so `UnexpectedEof` on a truncated frame
-     masquerades as clean 0-byte EOF under `assert!(next_frame.is_none())`;
+     masquerades as clean 0-byte EOF under `assert!(next_frame.is_none())`, or callers that wrap a
+     strict frame reader in an outer short `timeout(...)` and treat `Err(Elapsed)` as "nothing
+     written" after byte 0 was already consumed on an open stream;
    - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts.
 
    *Fix:* propagate with `?` / `unwrap()`, or match the exact error variant a test that expects an
    error is about, and assert the outcome. In a framed-stream test helper, return `None` only on
-   `Ok(0)` before byte 0 and panic (or return `Err`) on truncated headers/payloads, falsified by
-   feeding partial header and partial payload bytes followed by EOF. `let _ =` on cleanup after
-   the asserted result was captured is acceptable when a comment says why the cleanup's outcome
-   does not matter.
+   `Ok(0)` before byte 0 or when a first-byte-only wait expires with zero bytes read, and panic (or
+   return `Err`) on truncated headers/payloads once byte 0 arrives — falsified by feeding partial
+   header and partial payload bytes both before EOF and with the stream kept open. `let _ =` on
+   cleanup after the asserted result was captured is acceptable when a comment says why the
+   cleanup's outcome does not matter.
 7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
    or dead branches asserted as tautologies. A post-state the setup already satisfies is the same
    smell: a release asserted to leave capacity `0` passes a no-op when capacity started at `0`.

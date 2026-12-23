@@ -1431,6 +1431,26 @@ fn done_token(status: u16) -> [u8; 13] {
     done_of(TokenType::Done, status)
 }
 
+/// Completes an SMP frame whose first header byte is already in `raw[0]`,
+/// panicking on truncated headers, truncated payloads, or I/O errors so callers
+/// asserting zero writes cannot swallow a partial frame.
+async fn read_peer_frame_remainder(
+    peer: &mut DuplexStream,
+    mut raw: [u8; SMP_HEADER_SIZE],
+) -> (SmpHeader, Vec<u8>) {
+    timeout(Duration::from_secs(5), peer.read_exact(&mut raw[1..]))
+        .await
+        .expect("truncated SMP header timed out")
+        .expect("truncated SMP header before EOF");
+    let header = SmpHeader::decode(&raw).unwrap();
+    let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
+    timeout(Duration::from_secs(5), peer.read_exact(&mut payload))
+        .await
+        .expect("truncated SMP payload timed out")
+        .expect("truncated SMP payload before EOF");
+    (header, payload)
+}
+
 /// The next frame the client sent the peer, skipping ACKs; `None` only on clean
 /// EOF before the first header byte. Truncated headers, truncated payloads, and
 /// I/O errors panic so callers asserting `None` cannot swallow a partial write.
@@ -1444,16 +1464,32 @@ async fn read_peer_frame(peer: &mut DuplexStream) -> Option<(SmpHeader, Vec<u8>)
         if first == 0 {
             return None;
         }
-        timeout(Duration::from_secs(5), peer.read_exact(&mut raw[1..]))
-            .await
-            .expect("truncated SMP header timed out")
-            .expect("truncated SMP header before EOF");
-        let header = SmpHeader::decode(&raw).unwrap();
-        let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
-        timeout(Duration::from_secs(5), peer.read_exact(&mut payload))
-            .await
-            .expect("truncated SMP payload timed out")
-            .expect("truncated SMP payload before EOF");
+        let (header, payload) = read_peer_frame_remainder(peer, raw).await;
+        if header.flags != SmpFlags::Ack {
+            return Some((header, payload));
+        }
+    }
+}
+
+/// The next non-`ACK` frame the client sent the peer, bounding only the wait
+/// for each frame's first header byte to `first_byte_wait`. Returns `None` only
+/// on clean 0-byte EOF or when `first_byte_wait` elapses with zero bytes read
+/// for the next frame; once the first header byte arrives, completion is
+/// required and partial headers or payloads panic even with the stream open.
+async fn read_peer_frame_within(
+    peer: &mut DuplexStream,
+    first_byte_wait: Duration,
+) -> Option<(SmpHeader, Vec<u8>)> {
+    loop {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        let first = match timeout(first_byte_wait, peer.read(&mut raw[..1])).await {
+            Ok(res) => res.expect("peer header read must not fail"),
+            Err(_) => return None,
+        };
+        if first == 0 {
+            return None;
+        }
+        let (header, payload) = read_peer_frame_remainder(peer, raw).await;
         if header.flags != SmpFlags::Ack {
             return Some((header, payload));
         }
@@ -4532,6 +4568,102 @@ async fn read_peer_frame_rejects_truncated_header_and_payload() {
             "truncated SMP payload must panic, not return None"
         );
     }
+
+    // 5. `read_peer_frame_within`: open stream with 0 bytes -> None.
+    {
+        let (writer, mut reader) = duplex(64);
+        assert!(
+            read_peer_frame_within(&mut reader, Duration::from_millis(100))
+                .await
+                .is_none()
+        );
+        drop(writer);
+    }
+
+    // 6. `read_peer_frame_within`: open stream with complete ACK then silence -> None.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        write_smp_frame(&mut writer, SmpHeader::ack(0, 0, 4), &[]).await;
+        assert!(
+            read_peer_frame_within(&mut reader, Duration::from_millis(100))
+                .await
+                .is_none()
+        );
+        drop(writer);
+    }
+
+    // 7. `read_peer_frame_within`: partial SMP header (5 bytes) with stream kept open -> panics.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 8, 1, 4).unwrap().encode(&mut raw);
+        writer.write_all(&raw[..5]).await.unwrap();
+        let handle = tokio::spawn(async move {
+            read_peer_frame_within(&mut reader, Duration::from_millis(100)).await
+        });
+        let err = handle.await.unwrap_err();
+        drop(writer);
+        assert!(
+            err.is_panic(),
+            "partial SMP header with stream kept open must panic, not return None"
+        );
+    }
+
+    // 8. `read_peer_frame_within`: complete header + partial payload (3 of 8 bytes)
+    // with stream kept open -> panics.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 8, 1, 4).unwrap().encode(&mut raw);
+        writer.write_all(&raw).await.unwrap();
+        writer.write_all(&[0x06, 0x01, 0x00]).await.unwrap();
+        let handle = tokio::spawn(async move {
+            read_peer_frame_within(&mut reader, Duration::from_millis(100)).await
+        });
+        let err = handle.await.unwrap_err();
+        drop(writer);
+        assert!(
+            err.is_panic(),
+            "partial SMP payload with stream kept open must panic, not return None"
+        );
+    }
+
+    // 9. `read_peer_frame_within`: complete ACK followed by partial header with
+    // stream kept open -> panics.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        write_smp_frame(&mut writer, SmpHeader::ack(0, 0, 4), &[]).await;
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 8, 1, 4).unwrap().encode(&mut raw);
+        writer.write_all(&raw[..5]).await.unwrap();
+        let handle = tokio::spawn(async move {
+            read_peer_frame_within(&mut reader, Duration::from_millis(100)).await
+        });
+        let err = handle.await.unwrap_err();
+        drop(writer);
+        assert!(
+            err.is_panic(),
+            "partial SMP header after ACK with stream kept open must panic, not return None"
+        );
+    }
+
+    // 10. `read_peer_frame_within`: complete DATA frame on open stream -> Some.
+    {
+        let (mut writer, mut reader) = duplex(64);
+        let payload = [0x01, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
+        write_smp_frame(
+            &mut writer,
+            SmpHeader::data(0, payload.len(), 1, 4).unwrap(),
+            &payload,
+        )
+        .await;
+        let (header, got) = read_peer_frame_within(&mut reader, Duration::from_millis(100))
+            .await
+            .expect("complete DATA frame must be returned");
+        assert_eq!(header.flags, SmpFlags::Data);
+        assert_eq!(got, payload);
+        drop(writer);
+    }
 }
 
 /// The `known_dead` early return in `NetworkWriter::send` is scoped strictly to
@@ -5374,14 +5506,14 @@ async fn a_request_send_racing_its_cancellation_or_deadline_records_what_it_send
             _ => assert!(matches!(result, Err(TimeoutError(_))), "{case}: {result:?}"),
         }
         let sent = case == "deadline unfired";
-        let written = timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await;
+        let written = read_peer_frame_within(&mut server, Duration::from_millis(100)).await;
         match &written {
-            Ok(Some((_, packet))) => {
+            Some((_, packet)) => {
                 assert!(sent, "{case}: wrote {packet:?}");
                 assert_eq!(&packet[PacketWriter::PACKET_HEADER_SIZE..], b"second");
                 assert_eq!(packet[1] & PacketStatusFlags::Eom as u8, 1, "{case}");
             }
-            _ => assert!(!sent, "{case}: nothing written: {written:?}"),
+            None => assert!(!sent, "{case}: nothing written"),
         }
         assert_eq!(transport.smp_response_owed(), sent, "{case}");
         assert_eq!(transport.is_smp_clean(), !sent, "{case}");
@@ -5944,8 +6076,8 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
                 let mut frame = vec![0u8; busy.len()];
                 server.read_exact(&mut frame).await.unwrap();
                 let mut written = Vec::new();
-                while let Ok(Some((header, payload))) =
-                    timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+                while let Some((header, payload)) =
+                    read_peer_frame_within(&mut server, Duration::from_millis(100)).await
                 {
                     if header.sid == sid && !payload.is_empty() {
                         written.push(payload);
@@ -6295,8 +6427,8 @@ async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written()
             let (_, result) = settle.await.unwrap();
             assert!(result.is_err(), "{case}");
             assert!(mux.is_dead(), "{case}: retired");
-            while let Ok(Some((header, payload))) =
-                timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+            while let Some((header, payload)) =
+                read_peer_frame_within(&mut server, Duration::from_millis(100)).await
             {
                 assert!(
                     header.flags != SmpFlags::Data || payload.is_empty(),
@@ -6484,8 +6616,8 @@ async fn a_send_failing_after_peer_fin_marks_the_session_dead_and_spares_sibling
                 let mut frame = vec![0u8; busy.len()];
                 server.read_exact(&mut frame).await.unwrap();
                 let mut written = Vec::new();
-                while let Ok(Some((header, payload))) =
-                    timeout(Duration::from_millis(100), read_peer_frame(&mut server)).await
+                while let Some((header, payload)) =
+                    read_peer_frame_within(&mut server, Duration::from_millis(100)).await
                 {
                     if header.sid == sid && !payload.is_empty() {
                         written.push(payload);

@@ -646,9 +646,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
   (clean `Ok(0)` only at frame boundaries or zero-capacity reads), that 3+ /
-  one-byte-per-read tests span consecutive frames, and that test frame readers never
+  one-byte-per-read tests span consecutive frames, that test frame readers never
   use `read_exact(...).ok()?` (which conflates truncated headers/payloads with clean
-  0-byte EOF under `is_none()` assertions).
+  0-byte EOF under `is_none()` assertions), and that zero-write assertions never wrap
+  a strict frame reader in an outer short `timeout(...)` that drops a partially read
+  frame on an open stream and treats `Err(Elapsed)` as silence (bound only the wait
+  for byte 0, require completion once byte 0 arrives, and cover partial header/payload
+  controls with the stream kept open).
 - **Protocol state machines need atomic transitions, encapsulated state, invariant-preserving clamping, and full dark-launched coverage.**
   When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
