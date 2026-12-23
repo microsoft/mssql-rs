@@ -765,6 +765,34 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
 }
 
 #[tokio::test]
+async fn reconfiguration_clears_the_exact_token_family_index() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let mut old = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    old.install(Client::new(1, &observations)).unwrap();
+    old.return_quiescent().unwrap();
+
+    manager.disable();
+    manager.enable(config(1, None, 601)).unwrap();
+    drop(
+        manager
+            .reserve(exact_key(2), control())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let state = manager.state.lock().unwrap();
+    assert!(!state.pools.contains_key(&exact_key(1)));
+    assert_eq!(state.exact_families[&[255][..]].len(), 1);
+    drop(state);
+    assert_eq!(observations.lock().unwrap().destroyed, [1]);
+}
+
+#[tokio::test]
 async fn exact_token_family_validation_is_atomic_before_retirement() {
     let manager = manager(config(1, None, 600));
     let observations: Arc<Mutex<Observations>> = Arc::default();
