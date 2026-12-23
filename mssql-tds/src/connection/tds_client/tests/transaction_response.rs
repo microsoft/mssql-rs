@@ -212,7 +212,10 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
         })
         .await
         .unwrap_or_else(|_| panic!("{next_request:?} read the abandoned response"));
-        assert!(next.is_err(), "{next_request:?}: {next:?}");
+        assert!(
+            matches!(next, Err(Error::ConnectionClosed(_))),
+            "{next_request:?}: {next:?}"
+        );
         assert!(client.transport.connection_known_dead(), "{next_request:?}");
         assert!(!client.is_session_recovery_enabled(), "{next_request:?}");
     }

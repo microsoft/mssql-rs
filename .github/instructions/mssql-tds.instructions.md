@@ -270,8 +270,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
   external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through
-  each boundary fails with `ConnectionClosed`). For transaction-manager responses, a returned
-  read failure must also abort the transport after `retire_after_failed_drain` marks it dead: some
+  each boundary returns `Error::ConnectionClosed(_)`, not merely any error). For
+  transaction-manager responses, a returned read failure must also abort the transport after
+  `retire_after_failed_drain` marks it dead: some
   transaction APIs send without checking the cached dead flag. Preserve the settled-ATTENTION
   exemption. Test this on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
