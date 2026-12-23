@@ -1888,10 +1888,16 @@ fn run_prepared(
                         () = wait_until(canceled) => true,
                         () = diagnosis.execute() => false,
                     };
-                    if stopped || canceled() {
+                    let was_canceled = stopped || canceled();
+                    if was_canceled {
                         diagnosis.canceled().await;
                     }
                     diagnosis.resolve_accounts(canceled).await;
+                    // A cancel that came while the accounts were resolved
+                    // counts too.
+                    if !was_canceled && canceled() {
+                        diagnosis.canceled().await;
+                    }
                 }),
                 Err(error) => {
                     diagnosis.status = ExecutionStatus::Failed;
@@ -1961,6 +1967,9 @@ struct Diagnosis {
     /// redacting an account an error or finding quotes: resolved once, within
     /// a bound, by [`Diagnosis::resolve_accounts`].
     accounts: Vec<String>,
+    /// The names the operating system knows the current user by, read on a
+    /// thread of its own; tests read them their own way.
+    account_lookup: fn() -> Vec<String>,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -2188,6 +2197,7 @@ impl Diagnosis {
             },
             evidence_wants_spn_lookup: false,
             accounts: Vec::new(),
+            account_lookup: || identity::account_names(true),
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -7432,16 +7442,15 @@ impl Diagnosis {
         if self.request.local_detail || (self.errors.is_empty() && self.findings.is_empty()) {
             return;
         }
-        self.accounts = identity::account_names(false);
+        self.accounts = identity::environment_account_names();
         if canceled() {
             return;
         }
         let budget = self.request.timeout().min(ACCOUNT_LOOKUP_BOUND);
         let caller = identity::CallerIdentity::capture();
+        let read = self.account_lookup;
         let lookup = within(budget, move || {
-            caller
-                .and_then(|caller| caller.run(|| identity::account_names(true)))
-                .ok()
+            caller.and_then(|caller| caller.run(read)).ok()
         });
         tokio::select! {
             biased;
@@ -25706,6 +25715,37 @@ pub(crate) mod tests {
                 },
             )
         }
+    }
+
+    /// A cancel that comes while the account names are being read still makes
+    /// the run canceled (exit code 4), and the run does not wait for a lookup
+    /// that is slow.
+    #[test]
+    fn a_cancel_during_the_account_lookup_cancels_the_run() {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn slow() -> Vec<String> {
+            STARTED.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            Vec::new()
+        }
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.driver = Some(hook);
+        let started = Instant::now();
+        let report = run_prepared(request, &|| STARTED.load(Ordering::SeqCst), |diagnosis| {
+            diagnosis.account_lookup = slow
+        });
+        assert_eq!(
+            report.execution_status,
+            ExecutionStatus::Canceled,
+            "{report:#?}"
+        );
+        assert_eq!(report.exit_code(), 4);
+        assert!(started.elapsed() < Duration::from_millis(1_500));
     }
 
     /// With sqlcmd's own driver connection, an ActiveDirectoryIntegrated login

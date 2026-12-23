@@ -49,13 +49,31 @@ impl CallerIdentity {
 
 /// The names the operating system knows the current user by, which an error
 /// message can quote: `DOMAIN\user`, `user@DOMAIN` and, when `with_upn`, the
-/// user principal name on Windows, the account name elsewhere. The user
-/// principal name can need a domain controller, so it is asked for only when a
-/// text has an `@` that could be part of one. The user name alone is left out
-/// on Windows, where it is an ordinary word of a path or a message, and a
+/// user principal name on Windows, the account name elsewhere. Asking the
+/// system can wait on a domain controller or a name service, so a caller that
+/// has a time limit runs this on its own thread. The user name alone is left
+/// out on Windows, where it is an ordinary word of a path or a message, and a
 /// message quotes the domain form.
 pub(super) fn account_names(with_upn: bool) -> Vec<String> {
     let mut names = platform_account_names(with_upn);
+    names.retain(|name| !name.trim().is_empty());
+    names
+}
+
+/// The names the environment gives (`USERDOMAIN` and `USERNAME` on Windows,
+/// `USER` and `LOGNAME` elsewhere), without asking the operating system: what
+/// is left when [`account_names`] cannot finish in time.
+pub(super) fn environment_account_names() -> Vec<String> {
+    let mut names = Vec::new();
+    if cfg!(windows) {
+        if let (Ok(user), Ok(domain)) = (std::env::var("USERNAME"), std::env::var("USERDOMAIN")) {
+            names.push(format!("{domain}\\{user}"));
+            names.push(format!("{user}@{domain}"));
+        }
+    } else {
+        names.extend(std::env::var("USER").ok());
+        names.extend(std::env::var("LOGNAME").ok());
+    }
     names.retain(|name| !name.trim().is_empty());
     names
 }
