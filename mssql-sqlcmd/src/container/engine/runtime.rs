@@ -411,6 +411,21 @@ impl ContainerRuntime for EngineRuntime {
         self.tool
     }
 
+    fn manual_command(&self, args: &[&str]) -> Vec<String> {
+        // Docker's flag names the engine to reach; Podman's is for a remote one.
+        let flag = if self.tool == "podman" {
+            "--url"
+        } else {
+            "--host"
+        };
+        [self.tool, flag]
+            .into_iter()
+            .map(str::to_string)
+            .chain(std::iter::once(self.client.endpoint()))
+            .chain(args.iter().map(|arg| (*arg).to_string()))
+            .collect()
+    }
+
     fn pull(
         &self,
         image: &str,
@@ -1111,6 +1126,27 @@ mod tests {
             tokio::runtime::Builder::new_current_thread(),
         );
         assert_eq!(runtime.tool(), "podman");
+    }
+
+    #[test]
+    fn a_command_to_type_names_the_engine_it_is_for() {
+        let (runtime, _) = engine(Vec::new());
+        assert_eq!(
+            runtime.manual_command(&["logs", "c0ffee"]),
+            ["docker", "--host", "scripted://engine", "logs", "c0ffee"]
+        );
+        let (runtime, _) = engine_with(
+            version(
+                "Libpod/5.8.11 (linux)",
+                r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+            ),
+            Vec::new(),
+            tokio::runtime::Builder::new_current_thread(),
+        );
+        assert_eq!(
+            runtime.manual_command(&["rm", "c0ffee"]),
+            ["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+        );
     }
 
     #[test]
