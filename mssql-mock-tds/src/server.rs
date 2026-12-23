@@ -389,12 +389,14 @@ impl ConnectionProcessor {
     /// Sends `tokens` up to their final DONE in non-EOM packets, then holds
     /// that DONE back for `stall` unless an `Attention` ends the batch first
     /// (see [`QueryRegistry::stall_before_final_done`]). Returns the packets
-    /// that finish the message.
+    /// that finish the message. `close_after` applies only when the original
+    /// response completes: an `Attention` cancels the batch, not the connection.
     async fn send_with_stalled_final_done<S>(
         &mut self,
         socket: &mut S,
         mut tokens: BytesMut,
         stall: Duration,
+        close_after: bool,
     ) -> Result<Option<BytesMut>, ProtocolError>
     where
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -411,6 +413,7 @@ impl ConnectionProcessor {
                 DelayOutcome::Attention(ack) => Some(ack),
                 DelayOutcome::Closed => None,
                 DelayOutcome::Elapsed => {
+                    self.close_after_response = close_after;
                     Some(frame_packets(PacketType::TabularResult, &tokens, next_id, true).0)
                 }
             },
@@ -726,10 +729,8 @@ impl ConnectionProcessor {
                                 DelayOutcome::Attention(ack) => Some(ack),
                                 DelayOutcome::Closed => None,
                                 DelayOutcome::Elapsed => {
-                                    let (packet, stall) = {
+                                    let (packet, stall, close_after) = {
                                         let registry = self.query_registry.lock().await;
-                                        self.close_after_response =
-                                            registry.closes_connection_after(&sql);
                                         (
                                             prepend_env_changes(
                                                 packet,
@@ -737,6 +738,7 @@ impl ConnectionProcessor {
                                                 registry.language_change(&sql),
                                             ),
                                             registry.final_done_stall(&sql),
+                                            registry.closes_connection_after(&sql),
                                         )
                                     };
                                     match stall {
@@ -750,10 +752,18 @@ impl ConnectionProcessor {
                                                 tokens = acked;
                                                 reset_ack_pending = false;
                                             }
-                                            self.send_with_stalled_final_done(socket, tokens, stall)
-                                                .await?
+                                            self.send_with_stalled_final_done(
+                                                socket,
+                                                tokens,
+                                                stall,
+                                                close_after,
+                                            )
+                                            .await?
                                         }
-                                        None => Some(packet),
+                                        None => {
+                                            self.close_after_response = close_after;
+                                            Some(packet)
+                                        }
                                     }
                                 }
                             }
@@ -2095,7 +2105,8 @@ mod tests {
             ),
         ];
         for (case, query, first_token, unstalled) in cases {
-            for attention in [true, false] {
+            for (attention, closes) in [(true, false), (true, true), (false, false), (false, true)]
+            {
                 let registry = Arc::new(Mutex::new(QueryRegistry::new()));
                 let stall = if attention {
                     Duration::from_secs(30)
@@ -2103,6 +2114,9 @@ mod tests {
                     Duration::from_millis(1)
                 };
                 registry.lock().await.stall_before_final_done(query, stall);
+                if closes {
+                    registry.lock().await.close_connection_after(query);
+                }
                 let mut processor =
                     ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
                 processor.is_authenticated = true;
@@ -2158,6 +2172,12 @@ mod tests {
                 } else {
                     assert_eq!(payload, unstalled, "{case}");
                 }
+                // Only a completed response closes; ATTENTION cancels the batch alone.
+                assert_eq!(
+                    processor.close_requested(),
+                    closes && !attention,
+                    "{case}: attention={attention}, closes={closes}"
+                );
             }
         }
     }

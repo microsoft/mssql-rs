@@ -121,7 +121,8 @@ delays cancellation acknowledgements, including those interrupting a delayed
 query, so tests can exercise unresponsive-peer cleanup.
 `QueryRegistry::stall_before_final_done` sends a SQL batch's answer up to its
 final DONE and holds that DONE back, so the batch is still running on the
-server until the stall ends or an `Attention` ends it with `DONE_ATTN`.
+server until the stall ends or an `Attention` ends it with `DONE_ATTN`. Combined
+with `close_connection_after`, only the completed answer closes the connection.
 
 ### Supported data types
 
