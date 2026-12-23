@@ -25723,7 +25723,9 @@ pub(crate) mod tests {
     #[test]
     fn a_cancel_during_the_account_lookup_cancels_the_run() {
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         fn slow() -> Vec<String> {
+            *STARTED_AT.lock().unwrap() = Some(Instant::now());
             STARTED.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(2));
             Vec::new()
@@ -25735,7 +25737,6 @@ pub(crate) mod tests {
         ));
         let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
         request.driver = Some(hook);
-        let started = Instant::now();
         let report = run_prepared(request, &|| STARTED.load(Ordering::SeqCst), |diagnosis| {
             diagnosis.account_lookup = slow
         });
@@ -25745,6 +25746,9 @@ pub(crate) mod tests {
             "{report:#?}"
         );
         assert_eq!(report.exit_code(), 4);
+        // The latency of the cancel from the moment it was observable, not
+        // the time the run spent before the lookup (DNS, the transport).
+        let started = STARTED_AT.lock().unwrap().expect("the lookup started");
         assert!(started.elapsed() < Duration::from_millis(1_500));
     }
 
