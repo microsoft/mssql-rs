@@ -2797,8 +2797,17 @@ impl Diagnosis {
             None => lookup_blocks.or(tcp_blocks),
             _ => None,
         };
-        // Preliminary client failures cannot replace the actual driver's result.
-        if let Some(skip) = blocked.filter(|_| driver.is_none()) {
+        // Preliminary client failures cannot replace the actual driver's
+        // result, with one exception: a named instance with no confirmed
+        // port. No port is guessed, so sqlcmd's own driver is not asked to
+        // connect either (FR-067): the attempt and every check after it are
+        // blocked by instance resolution, which asks for an explicit
+        // `host,port`. Except that a Windows client without a protocol prefix
+        // goes on to the instance's named pipe, which needs no port: the
+        // driver's attempt is then the evidence.
+        let pipes_follow = self.windows && target.protocol == Protocol::Default;
+        let port_required = blocked == Some(Skip::PortRequired) && !pipes_follow;
+        if let Some(skip) = blocked.filter(|_| driver.is_none() || port_required) {
             self.checks
                 .push(Check::skipped(CheckId::ConnectionAttempt, skip.clone()));
             self.skip_rest(CheckId::ConnectionAttempt, &skip);
@@ -16000,21 +16009,107 @@ pub(crate) mod tests {
                 "{id:?}"
             );
             let line = format!(
-                "  {:<20}  SKIPPED                 blocked by Instance resolution: give an \
-                 explicit host,port for the named instance\n",
+                "  {:<20}  SKIPPED                 blocked by Instance resolution: SQL Server \
+                 Browser gave no usable port for the named instance; give an explicit host,port\n",
                 id.title_in("en-US")
             );
             assert!(text.contains(&line), "{line}{text}");
             let entry = format!(
                 "{{ \"check\": \"{}\", \"depth\": \"{}\", \"status\": \"skipped\", \
                  \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \
-                 \"detail\": \"blocked by Instance resolution: give an explicit host,port for \
-                 the named instance\" }}",
+                 \"detail\": \"blocked by Instance resolution: SQL Server Browser gave no usable \
+                 port for the named instance; give an explicit host,port\" }}",
                 id.name(),
                 id.depth().name()
             );
             assert!(json.contains(&entry), "{entry}\n{json}");
         }
+    }
+
+    /// The report of a named instance whose Browser answer had no port, made
+    /// with a driver that fails the test when called.
+    fn without_a_port_with_a_driver(
+        server: &str,
+        windows: bool,
+        result: &str,
+    ) -> (Report, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let hook = driver::DriverHook::new(move |_, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            driver_failure("08001", -1, "The driver was called")
+        });
+        let mut diagnosis = Diagnosis::new(request(server, Depth::SessionValidation));
+        diagnosis.windows = windows;
+        diagnosis.credentials_lookup = None;
+        let target = input(&mut diagnosis).unwrap();
+        let ended = Ended::Failed(Error::ConnectionError("no endpoint".to_string()));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.observe(
+                &target,
+                no_port_stages(result).list,
+                &ended,
+                10,
+                None,
+                Some(hook),
+            ));
+        diagnosis.skip_rest(
+            CheckId::ConnectionAttempt,
+            &Skip::BlockedBy(CheckId::ConnectionAttempt),
+        );
+        (diagnosis.finish(0, 0), calls)
+    }
+
+    /// FR-067: no port is guessed, so sqlcmd's own driver is not asked to
+    /// connect to a named instance whose port is not confirmed: the attempt
+    /// and the session validation after it are skipped, blocked by instance
+    /// resolution, and the driver is never called.
+    #[test]
+    fn a_named_instance_without_a_port_never_calls_the_driver() {
+        for (server, windows) in [
+            (r"tcp:db01\SQL2022", true),
+            (r"tcp:db01\SQL2022", false),
+            (r"db01\SQL2022", false),
+        ] {
+            let (report, calls) = without_a_port_with_a_driver(server, windows, cs::NO_ENDPOINT);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{server} windows={windows}"
+            );
+            for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+                let check = checked(&report, id);
+                assert_eq!(check.skip, Some(Skip::PortRequired), "{server} {check:#?}");
+                assert_eq!(check.coverage, Coverage::Skipped);
+            }
+            // The driver made no attempt: no login, and none of its errors.
+            assert_eq!(report.authentication, None);
+            assert!(
+                report.errors.iter().all(|e| e.source != "driver"),
+                "{:#?}",
+                report.errors
+            );
+            assert_port_requested(&report);
+            // A named instance whose Browser gave no usable port is a
+            // diagnosis of the Browser; one that gave no answer is not.
+            assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
+        }
+        let (report, calls) =
+            without_a_port_with_a_driver(r"tcp:db01\SQL2022", true, "receiveFailed");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(report.outcome, DiagnosticOutcome::Inconclusive);
+        assert_eq!(report.exit_code(), 2);
+    }
+
+    /// A Windows client without a protocol prefix goes on to the instance's
+    /// named pipe, which needs no port: sqlcmd's own attempt is the evidence.
+    #[test]
+    fn a_windows_client_without_a_prefix_still_lets_the_driver_try_the_pipe() {
+        let (_, calls) = without_a_port_with_a_driver(r"db01\SQL2022", true, cs::NO_ENDPOINT);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// When this computer would not let the Browser request out, the run is

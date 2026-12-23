@@ -323,8 +323,14 @@ tried on port 1433 or any other port. At `endpointResolution` and every deeper
 depth, the `instanceResolution` check reports the Browser's `result`, carries
 `"requires": "explicitPort"`, and its finding asks for the instance's port as
 `-S <host>,<port>`. The checks that need the port (`tcpConnect` and the ones
-after it) are skipped with `"reason": "explicitPortRequired"` and
-`"blockedBy": "instanceResolution"`. A pipe instance (`np:`) has no port to
+after it, `connectionAttempt` and `sessionValidation` included) are skipped with
+`"reason": "explicitPortRequired"` and
+`"blockedBy": "instanceResolution"`, and sqlcmd's own driver is not asked to
+connect: no connection attempt is made without a confirmed port. (A Windows
+client given no protocol prefix goes on to the instance's named pipe, which
+needs no port, so the driver's own attempt is still made there.) The outcome
+follows the checks that ran: `issueDetected` when the Browser's answer had no
+usable port, `inconclusive` (exit code 2) when it gave no answer. A pipe instance (`np:`) has no port to
 give: the checks after it are `blockedByPrerequisite`. That includes an answer
 that lists no pipe (`"result": "noTcpPort"`, no usable endpoint): as SNI does,
 the client opens only the pipe the Browser listed, on the server as given (or

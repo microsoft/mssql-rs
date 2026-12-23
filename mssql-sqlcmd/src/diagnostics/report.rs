@@ -292,7 +292,7 @@ fn skip_text(skip: &Skip, locale: &str) -> String {
         ),
         Skip::PortRequired => tr(
             locale,
-            "diagnose.skip.blocked_by_explicit_port",
+            "diagnose.skip.blocked_by_no_browser_port",
             &[(
                 "check",
                 &super::CheckId::InstanceResolution.title_in(locale),
@@ -3544,14 +3544,14 @@ Limitations:
         ));
         assert!(
             text(&report).contains(
-                "  Connection attempt    SKIPPED                 blocked by Instance resolution: give an explicit host,port for the named instance\n"
+                "  Connection attempt    SKIPPED                 blocked by Instance resolution: SQL Server Browser gave no usable port for the named instance; give an explicit host,port\n"
             ),
             "{}",
             text(&report)
         );
         let json = json(&report).unwrap();
         assert!(
-            json.contains("{ \"check\": \"connectionAttempt\", \"depth\": \"connectionAttempt\", \"status\": \"skipped\", \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \"detail\": \"blocked by Instance resolution: give an explicit host,port for the named instance\" }"),
+            json.contains("{ \"check\": \"connectionAttempt\", \"depth\": \"connectionAttempt\", \"status\": \"skipped\", \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \"detail\": \"blocked by Instance resolution: SQL Server Browser gave no usable port for the named instance; give an explicit host,port\" }"),
             "{json}"
         );
     }
