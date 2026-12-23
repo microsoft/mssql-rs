@@ -141,7 +141,7 @@ fn connect_tds(
     let server = format!("tcp:{},{}", login.address, login.port);
     tracing::trace!("Connecting to server {server}");
     let provider = TdsConnectionProvider::new();
-    let connecting = provider.create_client(client_context(login), &server, None);
+    let connecting = provider.create_client(client_context(login, within), &server, None);
     let client = runtime
         .block_on(async { tokio::time::timeout(within, Box::pin(connecting)).await })
         .map_err(|_| SqlError::ConnectTimedOut {
@@ -162,9 +162,16 @@ fn connect_tds(
 
 /// How go-sqlcmd connects when it is not asked to encrypt: the login is
 /// encrypted, and so is the rest when the server insists, with whatever
-/// certificate a container's SQL Server made for itself.
-fn client_context(login: &SqlLogin) -> ClientContext {
+/// certificate a container's SQL Server made for itself. The provider's own
+/// connect and login deadlines are set to `within`, which the caller enforces
+/// from outside, so they do not end the attempt sooner than that.
+fn client_context(login: &SqlLogin, within: Duration) -> ClientContext {
     let mut context = ClientContext::default();
+    let seconds = u32::try_from(within.as_secs() + u64::from(within.subsec_nanos() > 0))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    context.connect_timeout = seconds;
+    context.login_timeout = Some(seconds);
     context.tds_authentication_method = TdsAuthenticationMethod::Password;
     context.user_name.clone_from(&login.username);
     context.password.clone_from(&login.password);
@@ -662,7 +669,7 @@ mod tests {
 
     #[test]
     fn the_connection_logs_in_without_requiring_encryption_and_trusts_the_certificate() {
-        let context = client_context(&login(1433));
+        let context = client_context(&login(1433), CONNECT_TIMEOUT);
         assert_eq!(
             context.encryption_options.mode,
             EncryptionSetting::PreferOff
@@ -670,5 +677,18 @@ mod tests {
         assert!(context.encryption_options.trust_server_certificate);
         assert_eq!(context.application_name, "sqlcmd");
         assert_eq!(context.database, "master");
+    }
+
+    #[test]
+    fn the_providers_deadlines_follow_the_time_the_caller_gives() {
+        // The default of 15 seconds would end a 30 second attempt at half.
+        let context = client_context(&login(1433), Duration::from_secs(30));
+        assert_eq!(context.connect_timeout, 30);
+        assert_eq!(context.login_timeout, Some(30));
+        // A part of a second is a whole one, and never none.
+        let context = client_context(&login(1433), Duration::from_millis(200));
+        assert_eq!(context.login_timeout, Some(1));
+        let context = client_context(&login(1433), Duration::from_millis(2500));
+        assert_eq!(context.login_timeout, Some(3));
     }
 }

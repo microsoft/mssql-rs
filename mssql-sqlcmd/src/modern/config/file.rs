@@ -470,20 +470,39 @@ mod tests {
             let mut file = ConfigFile::open(&path).unwrap();
             file.save().unwrap();
 
-            let output = std::process::Command::new("icacls")
+            // The access control list as SDDL, whose trustee codes (`SY` for
+            // the system, `BA` for the administrators) are the same on every
+            // language of Windows, unlike the names `icacls` prints.
+            let saved = dir.path().join(format!("acl{existing}.txt"));
+            let status = std::process::Command::new("icacls")
                 .arg(&path)
+                .arg("/save")
+                .arg(&saved)
                 .output()
-                .unwrap();
-            // Without the path, which is in a folder of `users`.
-            let acl = String::from_utf8_lossy(&output.stdout)
-                .to_lowercase()
-                .replace(&path.display().to_string().to_lowercase(), "");
-            for group in ["everyone", "builtin\\users", "authenticated users"] {
-                assert!(!acl.contains(group), "{group} can open the file:\n{acl}");
+                .unwrap()
+                .status;
+            assert!(status.success());
+            let bytes = fs::read(&saved).unwrap();
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let sddl = String::from_utf16_lossy(&units);
+            for (trustee, group) in [
+                ("WD", "everyone"),
+                ("BU", "users"),
+                ("AU", "authenticated users"),
+            ] {
+                assert!(
+                    !sddl.contains(&format!(";;;{trustee})")),
+                    "{group} can open the file:\n{sddl}"
+                );
             }
-            assert!(acl.contains("nt authority\\system"), "{acl}");
+            assert!(sddl.contains(";;;SY)"), "{sddl}");
             // Inherited access would have added the administrators.
-            assert!(!acl.contains("administrators"), "{acl}");
+            assert!(!sddl.contains(";;;BA)"), "{sddl}");
         }
     }
 
