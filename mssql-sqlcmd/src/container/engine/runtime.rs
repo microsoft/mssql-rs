@@ -118,6 +118,14 @@ impl EngineRuntime {
                 Some(piece) => (false, lines.push(&piece)),
                 None => (true, lines.finish().into_iter().collect()),
             };
+            // A line that did not fit may be the one that reports the failure,
+            // and what is kept of it cannot be read: that is not a success.
+            if lines.truncated() {
+                return Err(ContainerError::IncompleteOutput {
+                    operation: OPERATION,
+                    fault: OutputFault::TooLong { limit: LINE_LIMIT },
+                });
+            }
             for line in complete {
                 report_progress(&line, on_progress)?;
             }
@@ -358,8 +366,9 @@ impl EngineRuntime {
         })
     }
 
-    /// The exit code of a command whose output has ended, or `None` if the
-    /// engine still reports it running after a few seconds.
+    /// The exit code of a command whose output has ended. An engine that
+    /// still reports it running after a few seconds is an error: the command
+    /// is not known to have finished.
     async fn exec_exit_code(&self, exec: &str) -> Result<Option<i32>, ContainerError> {
         const OPERATION: &str = "exec";
         let path = self.client.path(&format!("/exec/{exec}/json"));
@@ -379,7 +388,10 @@ impl EngineRuntime {
             }
             tokio::time::sleep(EXIT_CODE_WAIT).await;
         }
-        Ok(None)
+        Err(ContainerError::TimedOut {
+            operation: OPERATION,
+            after: EXIT_CODE_WAIT * EXIT_CODE_POLLS,
+        })
     }
 }
 
@@ -419,16 +431,18 @@ impl ContainerRuntime for EngineRuntime {
     }
 
     fn manual_command(&self, args: &[&str]) -> Vec<String> {
-        // Docker's flag names the engine to reach; Podman's is for a remote one.
-        let flag = if self.tool == "podman" {
-            "--url"
-        } else {
-            "--host"
+        let endpoint = self.client.endpoint();
+        // Docker's flag names the engine to reach; Podman's is for a remote
+        // one, and Podman takes no pipe, so a Podman reached by one is the
+        // connection its own command already uses.
+        let flag = match self.tool {
+            "podman" if endpoint.starts_with("npipe:") => None,
+            "podman" => Some("--url"),
+            _ => Some("--host"),
         };
-        [self.tool, flag]
-            .into_iter()
-            .map(str::to_string)
-            .chain(std::iter::once(self.client.endpoint()))
+        std::iter::once(self.tool.to_string())
+            .chain(flag.map(str::to_string))
+            .chain(flag.map(|_| endpoint))
             .chain(args.iter().map(|arg| (*arg).to_string()))
             .collect()
     }
@@ -1159,6 +1173,49 @@ mod tests {
     }
 
     #[test]
+    fn a_command_the_engine_always_reports_running_is_an_error_not_a_result() {
+        let mut scripts = exec_scripts(frame(1, b"ok"), r#"{"Running":true,"ExitCode":null}"#);
+        scripts.extend(
+            (1..EXIT_CODE_POLLS).map(|_| Script::json(200, r#"{"Running":true,"ExitCode":null}"#)),
+        );
+        let (runtime, _) = engine_with(docker_version(), scripts, {
+            let mut clock = tokio::runtime::Builder::new_current_thread();
+            clock.start_paused(true);
+            clock
+        });
+        let error = runtime.exec(&id(), &["true"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::TimedOut {
+                    operation: "exec",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pull_line_too_long_to_read_is_an_error_not_a_success() {
+        let mut line = br#"{"error":""#.to_vec();
+        line.extend(std::iter::repeat_n(b'x', 2 * LINE_LIMIT));
+        line.extend_from_slice(b"\"}\n");
+        let (runtime, _) = engine(vec![Script::stream(200, &line)]);
+        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "pull",
+                    fault: OutputFault::TooLong { .. }
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn exec_in_a_container_that_is_not_running_says_why() {
         let (runtime, _) = engine(vec![Script::json(
             409,
@@ -1201,6 +1258,22 @@ mod tests {
         assert_eq!(
             runtime.manual_command(&["rm", "c0ffee"]),
             ["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+        );
+    }
+
+    #[test]
+    fn podman_reached_by_a_pipe_is_not_given_a_url_it_would_refuse() {
+        let transport = ScriptedTransport::new([version(
+            "Libpod/5.8.11 (linux)",
+            r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+        )])
+        .described("npipe:////./pipe/podman-machine-default");
+        let runtime = runtime_on(tokio::runtime::Builder::new_current_thread());
+        let (client, info) = runtime.block_on(connect(Box::new(transport))).unwrap();
+        let podman = EngineRuntime::new(client, runtime, &info.identity);
+        assert_eq!(
+            podman.manual_command(&["logs", "c0ffee"]),
+            ["podman", "logs", "c0ffee"]
         );
     }
 

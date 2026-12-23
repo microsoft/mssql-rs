@@ -110,6 +110,21 @@ pub fn configured(host: &dyn Host) -> Option<Configured> {
                 .map_err(|error| format!("DOCKER_HOST is `{address}`, and {error}")),
         });
     }
+    if host
+        .var("DOCKER_CONTEXT")
+        .is_some_and(|value| value.trim() == "default")
+    {
+        // The default context is Docker's own address. The user asked for it
+        // by name, so an engine that is not there is not replaced by another.
+        let endpoint = match host.os() {
+            HostOs::Windows => Endpoint::NamedPipe("docker_engine".to_string()),
+            _ => Endpoint::Unix(PathBuf::from("/var/run/docker.sock")),
+        };
+        return Some(Configured {
+            source: "DOCKER_CONTEXT".to_string(),
+            endpoint: Ok(endpoint),
+        });
+    }
     let config = docker_config_folder(host)?;
     let context = host
         .var("DOCKER_CONTEXT")
@@ -246,7 +261,7 @@ pub(crate) mod tests {
         /// Paths that are links, and where they lead.
         pub links: HashMap<PathBuf, PathBuf>,
         /// What each address answers: the scripts of the connections made to it.
-        pub engines: RefCell<HashMap<Endpoint, Vec<Script>>>,
+        pub engines: RefCell<HashMap<String, Vec<Script>>>,
     }
 
     impl FakeHost {
@@ -287,8 +302,14 @@ pub(crate) mod tests {
         pub(crate) fn engine(self, address: &str, scripts: Vec<Script>) -> Self {
             self.engines
                 .borrow_mut()
-                .insert(Endpoint::parse(address).unwrap(), scripts);
+                .insert(Self::key(&Endpoint::parse(address).unwrap()), scripts);
             self
+        }
+
+        /// What an address is called, whatever case and separators it was
+        /// written with.
+        fn key(endpoint: &Endpoint) -> String {
+            endpoint.identity().replace('\\', "/").to_lowercase()
         }
     }
 
@@ -330,7 +351,7 @@ pub(crate) mod tests {
         }
 
         fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {
-            let transport = match self.engines.borrow_mut().get_mut(endpoint) {
+            let transport = match self.engines.borrow_mut().get_mut(&Self::key(endpoint)) {
                 Some(scripts) => ScriptedTransport::new(std::mem::take(scripts)),
                 None => ScriptedTransport::refusing(),
             };
@@ -431,6 +452,29 @@ pub(crate) mod tests {
         assert_eq!(
             configured(&host).unwrap().endpoint,
             Ok(Endpoint::Unix("/x.sock".into()))
+        );
+    }
+
+    #[test]
+    fn an_explicit_default_context_is_dockers_own_address_and_not_nothing() {
+        let linux = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&linux),
+            Some(Configured {
+                source: "DOCKER_CONTEXT".to_string(),
+                endpoint: Ok(Endpoint::Unix("/var/run/docker.sock".into())),
+            })
+        );
+        let windows = FakeHost::new(HostOs::Windows).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&windows).unwrap().endpoint,
+            Ok(Endpoint::NamedPipe("docker_engine".into()))
+        );
+        // DOCKER_HOST still wins over it.
+        let both = linux.var("DOCKER_HOST", "unix:///other.sock");
+        assert_eq!(
+            configured(&both).unwrap().endpoint,
+            Ok(Endpoint::Unix("/other.sock".into()))
         );
     }
 
