@@ -602,7 +602,7 @@ impl TokenCompletion {
                     return Err(TokenAcquisitionError::InvalidExpiryType);
                 }
                 Err(error) => return Err(error.into()),
-                // An exact-token provider may state that its expiry is unknown.
+                // A provider may report unknown expiry as None instead of omitting it.
                 Ok(expiry) if matches!(policy, ExpiryPolicy::Optional) && expiry.is_none() => None,
                 Ok(expiry) => {
                     if expiry.is_instance_of::<PyBool>() || !expiry.is_instance_of::<PyInt>() {
