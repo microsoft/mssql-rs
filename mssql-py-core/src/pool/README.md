@@ -133,25 +133,25 @@ binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
 and other authentication modes remain separate work.
 
-The exact-token foundation accepts one already-resolved opaque token, fingerprints
-it with a process-keyed domain-separated HMAC, and installs that same token in
-the miss specification. It never parses token contents. Provider expiry is kept
-as known metadata; absent expiry remains explicitly unknown. Known and unknown
-forms use separate keys. Equal token bytes with different known expiry share a
-key, so checkout verifies the request's own expiry before taking each cached
-client; an expired request fails without consuming idle clients. Rotation admits
-at most one settled generation per effective connection family; busy generations
-remain tracked until they settle and are pruned on a later family admission or
-normal idle maintenance. Unsupported
-nondefault login features fail preparation unless their effective values are
-part of the canonical descriptor. Admission hands a retired generation's
-physical destruction to a task on the owning runtime, so the rotating
-acquisition does not wait for old-token clients to close. The candidate stays
-in its per-key scheduler with an armed retirement until destruction finishes, so
-same-key callers retain that generation's close signal, bounded FIFO and queue
-limit while they wait, and shutdown waits for it through the same per-key
-retirement count. The task then removes the empty key only when no waiter
-claimed it.
+The exact-token foundation accepts one already-resolved opaque token,
+fingerprints it with a process-keyed domain-separated HMAC, and installs that
+same token in the miss specification. It never parses token contents. Provider
+expiry is kept as known metadata; an absent or `None` expiry remains explicitly
+unknown. Known and unknown forms use separate keys. Equal token bytes with
+different known expiry share a key, so checkout verifies the request's own
+expiry before taking each cached client; an expired request fails without
+consuming idle clients. Rotation admits at most one settled generation per
+effective connection family; busy generations remain tracked until they settle
+and are pruned on a later family admission or normal idle maintenance.
+Unsupported nondefault login features fail preparation unless their effective
+values are part of the canonical descriptor. Admission hands a retired
+generation's physical destruction to a task on the owning runtime, so the
+rotating acquisition does not wait for old-token clients to close. The candidate
+stays in its per-key scheduler with an armed retirement until destruction
+finishes, so same-key callers retain that generation's close signal, bounded
+FIFO and queue limit while they wait, and shutdown waits for it through the same
+per-key retirement count. The task then removes the empty key only when no
+waiter claimed it.
 
 With a `token_provider`, `prepare_exact_token_context` validates the adapted
 options before the provider is awaited or any socket opens: the provider must be

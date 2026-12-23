@@ -217,6 +217,16 @@ async def run():
     future, _ = start(ProviderWithoutExpiry(), 5, False)
     assert await future == (True, False)
 
+    class ProviderWithNoneExpiry:
+        async def get_token(self, scope):
+            result = type("TokenResult", (), {})()
+            result.token = chr(115) * 32
+            result.expires_on = None
+            return result
+
+    future, _ = start(ProviderWithNoneExpiry(), 5, False)
+    assert await future == (True, False)
+
     prestart_calls = 0
     class PreStartProvider:
         async def get_token(self, scope):
