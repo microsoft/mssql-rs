@@ -330,6 +330,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
   `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
   `sp_prepare` and `sp_prepexec` answers echo the request's name.
+- `mssql-mock-tds`: `protocol::build_commit_without_transaction_tokens` now
+  emits `ERROR 3902` with state `3` (was `1`) and `DONE` `CurCmd` `0xFD` (was
+  `0xC1`), matching SQL Server 2025 LocalDB.
 - `mssql-mock-tds`: `protocol::parse_prelogin_mars_requested` now validates
   the client `PRELOGIN` option directory against `[MS-TDS] 2.2.6.5` and returns
   `Result<bool, ProtocolError>` instead of `bool`, so malformed `PRELOGIN`

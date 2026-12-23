@@ -32,7 +32,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.5.1.6` | Padded `DECIMALN` and `NUMERICN` values | The mock accepts compact and zero-padded values within the declared length, and declared lengths below the precision's width, and checks the unscaled magnitude against precision, not the nominal storage width; it rejects sign byte 2 and noncanonical widths (6, 8, 10, 16), which SQL Server accepted. |
 | `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves years 0001 to 9999, in every container, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
-| `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); the output handle echoes the request's name |
+| `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); both release a live OUTPUT handle with `>= 3` args, echo the request's handle name, and answer `590` on `NoExecFlag` |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
@@ -328,10 +328,14 @@ at least three arguments were supplied — on success, on invalid `@options = 0`
 failing SQL statement (`208`) — so a subsequent `sp_execute` got `8179`. With fewer than three
 arguments (`201`), a by-value handle (`591`), or a trailing `NoExecFlag` (`0xFE`), the handle
 stayed live. `NoExecFlag` returned error `590` (state 1, class 16, `"RPC was aborted without
-execution."`) and `DONEPROC` (`DONE_ERROR`) on `sp_prepare`, `sp_prepexec`, and `sp_unprepare`.
-`sp_unprepare` with a second argument returned error `8144` (state 5) and kept the handle live.
-When `@handle` carried `fDefaultValue` (`0x02`/`0x03`) alongside an encoded live handle, SQL
-Server still used that value on `sp_prepare`, `sp_prepexec`, `sp_execute`, and `sp_unprepare`.
+execution."`) and `DONEPROC` (`DONE_ERROR`) on `sp_executesql`, `sp_prepare`, `sp_execute` (with a
+handle or by name), `sp_prepexec`, and `sp_unprepare` (both by ProcID and by name) as well as named
+procedures (`sp_who`, `sys.sp_help`, and a nonexistent `dbo.NoSuchProc_1139`); only 0-argument
+`sp_execute` by ProcID 12 returned error `4002` (state 2, class 16) + `DONE` (`DONE_ERROR`,
+`CurCmd` `0xFD`). `sp_unprepare` with a second argument returned error `8144` (state 5) and kept the
+handle live. When `@handle` carried `fDefaultValue` (`0x02`/`0x03`) alongside an encoded live
+handle, SQL Server still used that value on `sp_prepare`, `sp_prepexec`, `sp_execute`, and
+`sp_unprepare`.
 
 `sp_prepexec` passed a by-value handle (NULL or 5, by ProcID or name) yielded only error 591
 (state 53, class 16) and `DONEPROC` with `DONE_ERROR`: no `RETURNSTATUS`, and nothing ran.
@@ -344,13 +348,16 @@ The 591 `ProcName` was empty for a ProcID call and `sp_prepexec` for a call by n
 executing the query. Only success allocates a handle. Both `sp_prepare` and `sp_prepexec` free a
 live OUTPUT handle whenever `>= 3` arguments are present and `NoExecFlag` is absent (including on
 `214` and `208`), and keep it on `< 3` arguments, by-value `591`, and `NoExecFlag` (`590` state 1).
-`sp_unprepare` frees a handle only when `count == 1` (leaving extra-argument calls as lookup-miss
-`DONE` with the handle intact rather than `8144`). The mock keeps ignoring `fDefaultValue` on
-`@handle` and `@stmt` (`default_value_flag_discards_handle_and_statement_payloads`). It uses the
-registered shape, not SQL analysis: the example above uses the mock's nullable `INTN` and
-`nvarchar(4000)` rather than the server's computed `INT4` and `nvarchar(1)`. Zero columns or
-multiple registered sets omit metadata. Multiple registered sets return `RETURNSTATUS` 8182, as
-two `SELECT`s did. A second statement without its own registered result cannot be detected.
+`NoExecFlag` answers `590` (state 1) on every validated RPC (including 0-argument ProcID 12
+`sp_execute`, where SQL Server returned `4002`). `sp_unprepare` frees a handle only when
+`count == 1` (leaving extra-argument calls as lookup-miss `DONE` with the handle intact rather than
+`8144`). The mock still honors `fDefaultValue` on `@handle` and `@stmt` by discarding the encoded
+payload (`default_value_flag_discards_handle_and_statement_payloads`), whereas SQL Server ignores
+the flag and uses the encoded value. It uses the registered shape, not SQL analysis: the example
+above uses the mock's nullable `INTN` and `nvarchar(4000)` rather than the server's computed `INT4`
+and `nvarchar(1)`. Zero columns or multiple registered sets omit metadata. Multiple registered sets
+return `RETURNSTATUS` 8182, as two `SELECT`s did. A second statement without its own registered
+result cannot be detected.
 
 Otherwise the mock returns `RETURNSTATUS` 0 on success. It doesn't return the observed 8182 for
 `SET`/`DECLARE` followed by a `SELECT` (registered as one rowset), nor the last error (e.g. 214)
@@ -364,12 +371,15 @@ preparing or running anything, and echoes the request's name with flags 0 for bo
 It leaves the ERROR `ProcName` empty for calls by name, returns a lone `DONE` rather than 8179 for
 `sp_execute` of a released handle, and omits `DONE_COUNT` from every result set's `DONE` or `DONEINPROC`.
 
-**Authoritative source.** SQL Server 2025 LocalDB 17.0.4025.3 only. Raw TDS 7.4 ProcID 11
-captures over the instance's named pipe, with integrated authentication and no encryption, with a
-NULL output `int` and NULL declaration, plus `System.Data.SqlClient`
-stored-procedure calls checking field and row counts, output values and diagnostics. Raw TDS 7.4
-`sp_prepexec` captures by ProcID 13 and by name, with NULL, 5 and live handles, by value and as
-OUTPUT, named empty, `@handle` and `@h`.
+**Authoritative source.** SQL Server 2025 LocalDB 17.0.4025.3 only. Raw TDS 7.4 captures over the
+instance's named pipe, with integrated authentication and no encryption: ProcID 11 and named
+`sp_prepare` with NULL and live output/by-value `int` handles (including `@options` 0/1/2/3/NULL,
+failing SQL `208`, `< 3` arguments, and `fDefaultValue`), plus `System.Data.SqlClient`
+stored-procedure calls checking field and row counts, output values and diagnostics; ProcID 13 and
+named `sp_prepexec` with NULL, 5 and live handles (by value and as OUTPUT, named empty, `@handle`
+and `@h`, `< 3` arguments, and `fDefaultValue`); ProcID 12 `sp_execute` and ProcID 15 `sp_unprepare`
+(1- and 2-argument and `fDefaultValue`); and trailing `NoExecFlag` (`0xFE`) on ProcIDs 10, 11, 12,
+13, 15, their named equivalents, `sp_who`, `sys.sp_help`, and `dbo.NoSuchProc_1139`.
 
 **Pinned by.** `mssql-mock-tds/src/prepared.rs` +
 `sp_prepare_returns_columns_without_rows_for_omitted_or_one`,
@@ -378,7 +388,10 @@ OUTPUT, named empty, `@handle` and `@h`.
 `sp_prepare_rejects_by_value_before_lookup_or_handle_allocation`,
 `sp_prepare_skips_metadata_for_empty_or_multiple_result_sets`,
 `sp_prepare_invalid_options_return_214_after_validation_without_mutating_handles`,
-`prepexec_echoes_output_handle_and_refuses_by_value`.
+`sp_prepare_allocates_handle_without_rows_and_round_trips_with_execute_and_unprepare`,
+`prepexec_echoes_output_handle_and_refuses_by_value`,
+`prepexec_releases_piggybacked_input_handle`,
+`default_value_flag_discards_handle_and_statement_payloads`.
 
 ## MS-TDS 2.2.6.9 — Transaction manager names
 
@@ -466,8 +479,10 @@ measured above. It lowercases savepoint names for the case-insensitive match. It
 when a transaction ends, including by `3981` or `3978`. Not modelled: names over 32 UTF-16 code
 units (error 103, see the `2.2.6.9` names entry above); names set by `SAVE TRAN` or
 `BEGIN TRAN` text, which the mock doesn't run, so a rollback to one fails with `6401`; a
-`TM_BEGIN_XACT` inside a transaction, which resets the names; case-sensitive collations;
-`RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Every
+`TM_BEGIN_XACT` inside a transaction, which resets the names; the old value of the `ENVCHANGE`
+ending a transaction that `fBeginXact` began (SQL Server sends that transaction's descriptor; the
+mock always sends `1`); case-sensitive collations; `RESETCONNECTION`; and requests outside a
+transaction, which are answered as inside one. Every
 `DONE` it sends for a transaction manager request it reads, success or error, carries `CurCmd`
 0xFD as measured, including with `3981` and `3988` (`2.2.5.3.2` above). A request withdrawn by
 `EOM | IGNORE`, or rejected for its Trace Activity header before it is read (`2.2.5.3.3` above),
