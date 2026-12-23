@@ -1527,6 +1527,38 @@ def test_pipeline_diagnostics_run_with_bash_in_shared_validation():
     assert "scripts/test_pipeline_diagnostics.py" not in step["pwsh"].split()
 
 
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+@pytest.mark.parametrize("script_exit", [0, 1])
+def test_node_install_step_exits_before_task_lastexitcode_check(tmp_path, script_exit):
+    stages = load_template("validation-stages.yml")["stages"]
+    steps = [
+        step
+        for stage in stages
+        for job in stage.get("jobs", [])
+        for step in job.get("steps", [])
+        if step.get("displayName") == "Install Node.js to agent externals folder"
+    ]
+    assert steps
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "install-nodejs-to-agent.ps1").write_text(
+        f"Write-Host installed\nexit {script_exit}\n", encoding="utf-8"
+    )
+    for step in steps:
+        # The PowerShell task appends its LASTEXITCODE check to the inline
+        # script and dot-sources the result.
+        inline = tmp_path / "inline.ps1"
+        inline.write_text(
+            step["pwsh"] + "\nWrite-Host 'task check reached'\nexit 7\n", encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f". '{inline}'"],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert "installed" in result.stdout
+        assert "task check reached" not in result.stdout
+        assert result.returncode == script_exit, result.stdout + result.stderr
+
+
 def test_windows_validation_has_room_for_driver_test_suite():
     stages = load_template("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")

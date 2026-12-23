@@ -255,8 +255,11 @@ ODBC replacement use the full commit SHA in
 Non-PR pipeline runs fetch the latest upstream `main` instead. The shared script
 uses Azure Pipelines' `BUILD_REASON`: `PullRequest` (or unset for local use) selects
 the pin; other reasons, including manual and scheduled CI, select `main`.
-Both modes check out detached and log HEAD. Invalid or unavailable PR pins fail
-without falling back to main; an unavailable CI main fails without using the pin.
+Both modes check out detached and log HEAD. A failed fetch is retried twice on
+the same ref (15 s apart; set `MSSQL_PYTHON_FETCH_RETRY_DELAY` to change the
+delay) to ride out network blips such as DNS failures. Invalid or unavailable
+PR pins still fail without falling back to main; an unavailable CI main fails
+without using the pin.
 PR-description overrides are not supported.
 
 From the repository root, with Bash and Git installed, reproduce the checkout:
