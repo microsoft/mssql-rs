@@ -2562,6 +2562,11 @@ mod tests {
         let full = sizes.iter().filter(|size| **size == SEGMENT_BYTES).count();
         let longer = sizes.iter().filter(|size| **size > SEGMENT_BYTES).count();
         assert!(full >= 3 && longer == 1, "{sizes:?}");
+        // The row longer than a segment has one of its own length.
+        assert!(
+            sizes.iter().all(|size| *size < 2 * SEGMENT_BYTES),
+            "{sizes:?}"
+        );
         assert!(document.line.capacity() <= SEGMENT_BYTES);
 
         let rendered = document
@@ -2621,6 +2626,8 @@ mod tests {
             assert_eq!(used, count * "[\"1\"]\n".len());
             assert!(reserved < 2 * used, "{count} rows: {reserved} for {used}");
         }
+        // The segments grow, so that they stay few as well.
+        assert!(segments(&document.output[0]).len() < 10);
     }
 
     /// `FOR JSON` output is ordinary rows: one string per row the server sent,

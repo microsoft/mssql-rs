@@ -946,8 +946,19 @@ struct Pieces {
     write: MssqlSqlcmdWriteTextFn,
     context: *mut std::ffi::c_void,
     piece: Vec<u16>,
-    /// Whether the callback failed, as opposed to the rendering.
-    refused: bool,
+    /// The status of a failure: the rendering's until the callback has one.
+    failure: i32,
+}
+
+impl Pieces {
+    fn new(write: MssqlSqlcmdWriteTextFn, context: *mut std::ffi::c_void) -> Self {
+        Self {
+            write,
+            context,
+            piece: Vec::with_capacity(PIECE_UNITS),
+            failure: MSSQL_SQLCMD_INTERNAL_ERROR,
+        }
+    }
 }
 
 impl io::Write for Pieces {
@@ -974,8 +985,8 @@ impl io::Write for Pieces {
         // and its context; the piece outlives the call.
         let status = unsafe { (self.write)(self.context, piece) };
         self.piece.clear();
-        self.refused = status != MSSQL_SQLCMD_OK;
-        if self.refused {
+        if status != MSSQL_SQLCMD_OK {
+            self.failure = MSSQL_SQLCMD_WRITE_FAILED;
             return Err(io::Error::other("the callback could not write a piece"));
         }
         Ok(())
@@ -1014,21 +1025,11 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_write(
             connection,
             end,
             |document, version, connection, end| {
-                let mut pieces = Pieces {
-                    write: write.ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?,
-                    context,
-                    piece: Vec::with_capacity(PIECE_UNITS),
-                    refused: false,
-                };
+                let write = write.ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?;
+                let mut pieces = Pieces::new(write, context);
                 document
                     .write(version, connection, exit_code, end, &mut pieces)
-                    .map_err(|_| {
-                        if pieces.refused {
-                            MSSQL_SQLCMD_WRITE_FAILED
-                        } else {
-                            MSSQL_SQLCMD_INTERNAL_ERROR
-                        }
-                    })
+                    .map_err(|_| pieces.failure)
             },
         )
     }
@@ -2739,17 +2740,23 @@ mod tests {
             (a(PIECE_UNITS + 1), vec![a(PIECE_UNITS), a(1)]),
         ] {
             let mut collected = Collected::default();
-            let mut pieces = Pieces {
-                write: collect,
-                context: std::ptr::from_mut(&mut collected).cast(),
-                piece: Vec::new(),
-                refused: false,
-            };
+            let mut pieces = Pieces::new(collect, std::ptr::from_mut(&mut collected).cast());
             io::Write::write_all(&mut pieces, written.as_bytes()).unwrap();
             io::Write::flush(&mut pieces).unwrap();
-            assert!(!pieces.refused);
             assert!(collected.texts() == expected, "{:?}", collected.sizes());
         }
+    }
+
+    /// Bytes that are not UTF-8 are an error of the rendering, not replaced and
+    /// not blamed on the callback, which gets no empty piece either.
+    #[test]
+    fn pieces_reject_bytes_that_are_not_text() {
+        let mut collected = Collected::default();
+        let mut pieces = Pieces::new(collect, std::ptr::from_mut(&mut collected).cast());
+        assert!(io::Write::write_all(&mut pieces, b"a\xff").is_err());
+        assert_eq!(pieces.failure, MSSQL_SQLCMD_INTERNAL_ERROR);
+        io::Write::flush(&mut pieces).unwrap();
+        assert!(collected.pieces.is_empty());
     }
 
     /// A document with three pieces. Before the value, the text has a few
