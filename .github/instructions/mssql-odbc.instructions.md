@@ -766,6 +766,14 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- A delivery fast path that computes its own slot, indicator or octet-length
+  pointers repeats address math the general path's tests already pin, so its
+  tests must pin that math again. Audit question: does any test drive this
+  path with a nonzero `SQL_ATTR_ROW_BIND_OFFSET_PTR`, a row index above 0, and
+  split indicator and octet-length pointers? Test shape: displace all three
+  pointers by one `SqlLen`, write row 1, assert each value in its displaced
+  slot and every other byte untouched, then drop `bind_offset` from each use in
+  turn and confirm the test fails.
 - The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
   scope each call enters) runs on every API call, so anything added there,
   including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.

@@ -450,8 +450,8 @@ struct BoundRowWriter<'a> {
 }
 
 // The ODBC call owns the bound buffers for the duration of the synchronous
-// fetch. Moving its decode future between runtime workers cannot make the
-// pointers concurrently accessible.
+// fetch. Moving its decode future between threads cannot make the pointers
+// concurrently accessible.
 unsafe impl Send for BoundRowWriter<'_> {}
 
 impl<'a> BoundRowWriter<'a> {
@@ -8763,6 +8763,41 @@ mod tests {
         assert_eq!(writer.outcome, RowOutcome::Success);
         assert_eq!(&text[..5], b"01AB\0");
         assert_eq!(indicator, 4);
+    }
+
+    /// `SQL_ATTR_ROW_BIND_OFFSET_PTR` displaces the data, indicator and
+    /// octet-length pointers by the same byte count.
+    #[test]
+    fn bound_binary_honors_the_row_bind_offset() {
+        let offset = std::mem::size_of::<SqlLen>();
+        let stride = 4;
+        let mut data = [0xA5_u8; 32];
+        let mut indicators = [SQL_NULL_DATA; 3];
+        let mut octet_lengths: [SqlLen; 3] = [-7; 3];
+        let bindings = [ColumnBinding {
+            column_number: 1,
+            target_type: SQL_C_BINARY,
+            target_value_ptr: data.as_mut_ptr().cast(),
+            buffer_length: stride as SqlLen,
+            strlen_or_ind_ptr: indicators.as_mut_ptr(),
+            octet_length_ptr: octet_lengths.as_mut_ptr(),
+        }];
+
+        let mut writer = BoundRowWriter::new(&bindings, 1, offset, TextOutput::UTF8);
+        writer.write_bytes(0, Cow::Borrowed(&[1, 2, 3]));
+
+        assert_eq!(writer.outcome, RowOutcome::Success);
+        let slot = offset + stride;
+        assert_eq!(&data[slot..slot + stride], &[1, 2, 3, 0xA5]);
+        assert!(
+            data[..slot]
+                .iter()
+                .chain(&data[slot + stride..])
+                .all(|b| *b == 0xA5),
+            "only the displaced row 1 slot may change"
+        );
+        assert_eq!(indicators, [SQL_NULL_DATA, SQL_NULL_DATA, 0]);
+        assert_eq!(octet_lengths, [-7, -7, 3]);
     }
 
     #[test]

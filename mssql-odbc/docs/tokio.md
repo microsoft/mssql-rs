@@ -87,8 +87,16 @@ ODBC path:
   connection as a `tokio::spawn`ed task (hyper-util's `TokioExecutor`), which
   the requesting `block_on` drives to completion.
 
-mssql-tds's own `tokio::spawn` is in `diagnose_client` only, which sqlcmd uses
-and the ODBC driver does not.
+mssql-tds's own spawns are not on the ODBC path today:
+
+- `diagnose_client`, which sqlcmd uses and the ODBC driver does not.
+- The `[MC-SMP]` (MARS) driver task that `SmpMultiplexer::start` spawns
+  (`connection/transport/smp/multiplexer.rs`), which is not wired into
+  connections yet. Once MARS reaches ODBC, that task would live on the DBC's
+  runtime and run only while some thread is inside its `block_on`, so nothing
+  would read the socket between ODBC calls. Decide how it is driven (a thread
+  per MARS connection, or a driver polled from the calling thread) before
+  wiring it in.
 
 ## Lifecycle
 
