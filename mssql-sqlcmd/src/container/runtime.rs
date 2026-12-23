@@ -137,6 +137,16 @@ pub trait ContainerRuntime {
     /// container by hand, for the messages that tell the user how.
     fn tool(&self) -> &str;
 
+    /// The words that run the runtime's own command with `args` against the
+    /// engine this runtime is connected to, which is not always the one the
+    /// command reaches on its own. The program comes first.
+    fn manual_command(&self, args: &[&str]) -> Vec<String> {
+        std::iter::once(self.tool())
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Where SQL Server in the container is reached, given the port the
     /// container published for it. A runtime that publishes ports on this
     /// computer is reached on the loopback address; one that does not, as some
