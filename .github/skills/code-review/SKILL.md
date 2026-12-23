@@ -656,6 +656,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   Does a doc or comment say the mock answers one request "like" another, or extend a measured
   outcome by analogy? Ask for a server measurement of each sibling request type and argument
   form, or for the unmeasured ones to be listed as not modelled.
+  If an incremental delta publisher updates a multi-map store while a connection is active, what
+  happens after `clear()` before disconnect? Require a post-clear live-request test checking every
+  joined view and confirming normal frames stay `O(1)`.
+  When a test checks a withheld trailing packet or frame, does it time the whole response from
+  request submission? Require reading the non-terminal prefix first, proving the trailing packet is
+  withheld, and measuring the hold after prefix delivery.
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.

@@ -125,7 +125,8 @@ configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`), t
 `TM_COMMIT`, `TM_SAVE` and `TM_ROLLBACK` to a savepoint with the measured `3981` tokens and
 forgets the transaction's names, refuses an outer `TM_BEGIN` with `3988`, answers a full
 `TM_ROLLBACK` with `fBeginXact` with the rollback `ENVCHANGE` and `3988` and begins nothing, and
-answers a full `TM_ROLLBACK` and an unmatched name as without pending work (`2.2.6.9` below). Not
+answers a full `TM_ROLLBACK` and an unmatched name as without pending work (`2.2.6.9`
+`TM_ROLLBACK_XACT` entry below). Not
 modelled: a request that has sent nothing yet, beside which the mock refuses instead of waiting;
 a `TM_BEGIN` inside a transaction, answered as usual instead of with a bare `DONE`; and the
 reader's `3998` ending, which a registered response doesn't include.
@@ -447,13 +448,14 @@ and UTF-16LE names. Every `DONE` below has `CurCmd` 0xFD.
 **Resolution (what we do).** On both the SMP and non-SMP paths, the mock keeps the names that
 `TM_BEGIN_XACT`, `TM_SAVE_XACT` and `fBeginXact` set on the connection and answers rollbacks as
 measured above. It lowercases savepoint names for the case-insensitive match. It forgets the names
-when a transaction ends, including by `3981` or `3978`. Not modelled: names set by `SAVE TRAN` or
+when a transaction ends, including by `3981` or `3978`. Not modelled: names over 32 UTF-16 code
+units (error 103, see the `2.2.6.9` names entry above); names set by `SAVE TRAN` or
 `BEGIN TRAN` text, which the mock doesn't run, so a rollback to one fails with `6401`; a
 `TM_BEGIN_XACT` inside a transaction, which resets the names; case-sensitive collations;
 `RESETCONNECTION`; and requests outside a transaction, which are answered as inside one. Every
 `DONE` it sends for a transaction manager request it reads, success or error, carries `CurCmd`
 0xFD as measured, including with `3981` and `3988` (`2.2.5.3.2` above). A request withdrawn by
-`EOM | IGNORE`, or rejected for its Trace Activity header before it is read (`2.2.5.3.3` below),
+`EOM | IGNORE`, or rejected for its Trace Activity header before it is read (`2.2.5.3.3` above),
 gets the mock's generic `DONE` with 0xC1. Errors other than `3981` carry state 1, as `6401`,
 `3978` and `3988` did; the state of `3902` was not measured.
 

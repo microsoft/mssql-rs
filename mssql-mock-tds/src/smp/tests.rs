@@ -1830,6 +1830,20 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     }
                     false
                 };
+                let complete_payload_matches = |wire: &[u8]| {
+                    let mut rest = wire;
+                    let mut payload = Vec::new();
+                    while rest.len() >= PACKET_HEADER_SIZE {
+                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                        if length < PACKET_HEADER_SIZE || rest.len() < length {
+                            return false;
+                        }
+                        payload.extend_from_slice(&rest[PACKET_HEADER_SIZE..length]);
+                        rest = &rest[length..];
+                    }
+                    rest.is_empty() && payload == expected
+                };
+                let mut done_arrived_at: Option<tokio::time::Instant> = None;
                 while !ends_message(&wire) {
                     let (hdr, body) = read_frame_within(&mut client_io).await;
                     if hdr.sid != 0 || hdr.flags != SmpFlags::Data {
@@ -1848,6 +1862,26 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     wire.extend_from_slice(&body);
                     let window = hdr.seqnum.wrapping_add(64);
                     write_frame(&mut client_io, SmpHeader::ack(0, 1, window), &[]).await;
+                    if held
+                        && done_arrived_at.is_none()
+                        && !ends_message(&wire)
+                        && complete_payload_matches(&wire)
+                    {
+                        done_arrived_at = Some(tokio::time::Instant::now());
+                        if query == "SELECT 1" {
+                            // Confirm the empty EOM is actually withheld after DONE arrives,
+                            // rather than sent alongside DONE after a whole-response delay.
+                            let probe = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                read_frame(&mut client_io),
+                            )
+                            .await;
+                            assert!(
+                                probe.is_err(),
+                                "{case}: empty EOM arrived during withhold window after DONE"
+                            );
+                        }
+                    }
                 }
                 let waited = sent.elapsed();
 
@@ -1867,7 +1901,19 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     empty_eom,
                     "{case}: a payload-free EOM packet ends the message"
                 );
-                assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
+                if held {
+                    let done_at = done_arrived_at.unwrap_or_else(|| {
+                        panic!("{case}: full non-EOM DONE payload never arrived before empty EOM")
+                    });
+                    if query == "SELECT 1" {
+                        let eom_gap = done_at.elapsed();
+                        assert!(
+                            eom_gap >= delay / 2,
+                            "{case}: empty EOM arrived only {eom_gap:?} after DONE"
+                        );
+                    }
+                    assert!(waited >= delay, "{case}: EOM after {waited:?}");
+                }
             }
         }
     }

@@ -226,6 +226,14 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       knob with each sibling knob exceed the test's elapsed bound or break a phase assertion?
       *Fix:* set sibling timeouts strictly above the elapsed ceiling (or assert phase-specific
       retries) and re-falsify every sibling-knob substitution mutant after tightening budgets.
+    - **Whole-response timing on split-delivery delays:** timing a multi-part response from
+      request submission through the final terminator collapses unheld prefix delivery and
+      trailing-packet withholding into one interval, so delaying the entire response and emitting
+      both parts together still passes. *Audit question:* if the peer delayed the whole response
+      and sent the payload and trailing marker back-to-back, would the test still pass? *Fix:*
+      read and assert the non-terminal prefix separately first, probe that no trailing packet
+      arrives during a short read timeout, then assert the trailing packet arrives after the
+      withhold interval; falsify by moving the delay ahead of the full response.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the

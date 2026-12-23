@@ -57,25 +57,30 @@ def _read_tds_message(sock: socket.socket) -> list[bytes]:
             return packets
 
 
-def _read_smp_message(sock: socket.socket, sid: int) -> list[bytes]:
-    wire = bytearray()
-    packets = []
+def _read_smp_packet(sock: socket.socket, sid: int, wire: bytearray) -> bytes:
     while True:
+        if len(wire) >= 8:
+            pkt_len = struct.unpack(">H", wire[2:4])[0]
+            if len(wire) >= pkt_len:
+                pkt = bytes(wire[:pkt_len])
+                del wire[:pkt_len]
+                return pkt
         hdr = _recv_exact(sock, 16)
         flags, frame_sid, length = struct.unpack_from("<BHI", hdr, 1)
         payload = _recv_exact(sock, length - 16)
         if flags != 0x08 or frame_sid != sid:
             continue
         wire.extend(payload)
-        while len(wire) >= 8:
-            pkt_len = struct.unpack(">H", wire[2:4])[0]
-            if len(wire) < pkt_len:
-                break
-            pkt = bytes(wire[:pkt_len])
-            del wire[:pkt_len]
-            packets.append(pkt)
-            if pkt[1] & 0x01:
-                return packets
+
+
+def _read_smp_message(sock: socket.socket, sid: int) -> list[bytes]:
+    wire = bytearray()
+    packets = []
+    while True:
+        pkt = _read_smp_packet(sock, sid, wire)
+        packets.append(pkt)
+        if pkt[1] & 0x01:
+            return packets
 
 
 def _connect_and_login(port: int, *, mars: bool) -> socket.socket:
@@ -196,18 +201,73 @@ def test_mars_telemetry_reports_negotiation_sids_and_violations():
             assert violation.startswith(prefix), violation
 
 
+def test_clear_connections_reseeds_live_mars_connection_before_disconnect():
+    with PyMockTdsServer(port=0) as server:
+        with _connect_and_login(server.port, mars=True) as sock:
+            sock.sendall(
+                _smp_frame(0x01, 0, 0, 4) + _smp_frame(0x08, 0, 1, 4, _sql_batch("SELECT 1"))
+            )
+            _read_smp_message(sock, sid=0)
+            before_clear = _wait_for_connection(server, lambda c: c.request_count == 1)
+            assert before_clear.mars_negotiated is True
+            assert before_clear.opened_sids == [0]
+            assert before_clear.transport_closed is False
+
+            server.clear_connections()
+            assert server.connection_count() == 0
+            assert server.get_connections() == []
+
+            # A subsequent request on the still-live MARS connection must re-seed a
+            # coherent snapshot before disconnect.
+            sock.sendall(_smp_frame(0x08, 0, 2, 4, _sql_batch("SELECT 1")))
+            _read_smp_message(sock, sid=0)
+            after_clear = _wait_for_connection(server, lambda c: c.request_count == 2)
+            assert server.connection_count() == 1
+            assert after_clear.authenticated is True
+            assert after_clear.mars_negotiated is True
+            assert after_clear.opened_sids == [0]
+            assert after_clear.protocol_violations == []
+            assert after_clear.transport_closed is False
+
+            # A third request returns to incremental delta appends without duplicating history.
+            sock.sendall(_smp_frame(0x08, 0, 3, 4, _sql_batch("SELECT 1")))
+            _read_smp_message(sock, sid=0)
+            third = _wait_for_connection(server, lambda c: c.request_count == 3)
+            assert third.opened_sids == [0]
+            assert third.transport_closed is False
+
+        closed = _wait_for_connection(server, lambda c: c.transport_closed)
+        assert closed.request_count == 3
+        assert closed.opened_sids == [0]
+        assert closed.protocol_violations == []
+
+
 def test_empty_eom_delay_ms_holds_back_the_payload_free_eom_packet():
-    delay_ms = 200
+    delay_ms = 300
+    hold_probe_s = 0.08
     with PyMockTdsServer(port=0, empty_eom_delay_ms=delay_ms) as server:
         with _connect_and_login(server.port, mars=True) as sock:
             sock.sendall(_smp_frame(0x01, 0, 0, 4))
             batch = _sql_batch("SELECT 1")
-            started = time.monotonic()
             sock.sendall(_smp_frame(0x08, 0, 1, 4, batch))
-            packets = _read_smp_message(sock, sid=0)
-            elapsed = time.monotonic() - started
+            wire = bytearray()
+
+            # Read and assert the non-EOM DONE packet separately from the withheld empty EOM.
+            done_pkt = _read_smp_packet(sock, sid=0, wire=wire)
+            done_arrived = time.monotonic()
+            assert (done_pkt[1] & 0x01) == 0x00, "DONE packet must clear EOM while empty EOM is held"
+            assert _parse_int_rows(done_pkt[8:]) == ([""], [[1]])
+            assert not wire, "empty EOM must not be coalesced with the DONE packet"
+
+            sock.settimeout(hold_probe_s)
+            with pytest.raises(TimeoutError):
+                _read_smp_packet(sock, sid=0, wire=wire)
+
+            sock.settimeout(5.0)
+            eom_pkt = _read_smp_packet(sock, sid=0, wire=wire)
+            eom_gap = time.monotonic() - done_arrived
         closed = _wait_for_connection(server, lambda c: c.transport_closed)
         assert closed.protocol_violations == []
-        assert len(packets) >= 2
-        assert len(packets[-1]) == 8 and (packets[-1][1] & 0x01) == 0x01
-        assert elapsed >= (delay_ms / 1000.0) * 0.85, f"EOM arrived in {elapsed:.3f}s"
+        assert len(eom_pkt) == 8 and (eom_pkt[1] & 0x01) == 0x01
+        assert eom_pkt[6] == ((done_pkt[6] + 1) & 0xFF)
+        assert eom_gap >= (delay_ms / 1000.0) * 0.5, f"empty EOM arrived only {eom_gap:.3f}s after DONE"

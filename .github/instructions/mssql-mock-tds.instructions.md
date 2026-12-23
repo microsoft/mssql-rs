@@ -331,6 +331,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   telemetry must wait (with a timeout) until every expected connection reports
   `is_transport_closed` (`transport_closed` in bindings) before reading `protocol_violations` or
   final packet/header logs, so late `FIN`/EOF violations cannot escape unread.
+- **Keep incremental telemetry stores coherent after a mid-connection `clear()`.** An incremental
+  delta publisher appending into a multi-map store while a connection is active can recreate only
+  one map after `clear()` and leave joined views empty or out of sync until disconnect overwrites
+  them. If the store is cleared while a live connection is active, does the next published event
+  re-seed a coherent snapshot across every joined map without copying history on normal frames?
+  Publish on a live connection, call `clear()`, send another request before disconnecting, assert
+  every store and binding getter observes the active connection (`transport_closed == false`) with
+  coherent history and updated request counts, then send one more request and assert normal frames
+  resume `O(1)` incremental updates without duplicating history.
 - Known gap: the non-MARS path records no violations yet (#989).
 
 ## Combinations, not single knobs

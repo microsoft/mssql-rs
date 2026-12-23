@@ -35,7 +35,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Snapshot/restore state:* cross initially absent vs pre-existing state (including
        pre-existing but empty, so existence is recorded separately from content), missing vs
        present values, each stored value type (including forms a convenience reader rewrites,
-       such as expandable strings), and sibling entries that cleanup must preserve.
+       such as expandable strings), sibling entries that cleanup must preserve, and mid-lifecycle
+       store `clear()` / reset while an incremental delta publisher remains active (verifying every
+       joined view observes a coherent snapshot before teardown and returns to `O(1)` deltas).
      - *Fixed-width and length-prefixed blocks:* for fixed-width options, headers, or TLV fields
        of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
        buffer and overrunning its end) rather than holding the declared length at `N`; for
