@@ -184,12 +184,12 @@ fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
             .any(|number| super::LOGIN_ERRORS.contains(&number))
             || error.sql_state.as_deref() == Some("28000");
         if login_failure {
-            names.extend(redact::single_quoted(&error.message.render("en-US")));
+            names.extend(redact::quoted_names(&error.message.render("en-US")));
             names.extend(
                 error
                     .text
                     .iter()
-                    .flat_map(|text| redact::single_quoted(&text.render("en-US"))),
+                    .flat_map(|text| redact::quoted_names(&text.render("en-US"))),
             );
         }
     }
@@ -1959,7 +1959,11 @@ pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Erro
         user: user.as_deref(),
         encrypt: session.and_then(|server| server.encrypted),
         encrypt_mode: Some(request.encrypt.name()),
-        trust_server_certificate: Some(request.trust_server_certificate),
+        // Strict encryption validates the certificate whatever -C or the DSN
+        // asked, so trust is reported only where it is in effect.
+        trust_server_certificate: Some(
+            request.trust_server_certificate && request.encrypt != super::Encrypt::Strict,
+        ),
         server_version: session.and_then(|server| server.version.as_deref()),
         connect_ms: session.and_then(|server| server.connect_ms),
         target_type: session.and_then(super::ServerInfo::target_type),
@@ -4101,6 +4105,33 @@ Limitations:
     }
 
     #[test]
+    fn a_korean_login_failure_is_labelled_in_text_and_json() {
+        let login = "CONTOSO\\alice";
+        let message = format!("사용자 '{login}'에 대한 로그인이 실패했습니다.");
+        let mut report = integrated_login_failed_report(login);
+        report.errors[0].message = LocalizedText::literal(message.clone());
+        report.errors[0].text = Some(report.errors[0].message.clone());
+        report.errors[0].printed = Some(format!(
+            "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : {message}"
+        ));
+        report.errors[0].source = "sqlServer";
+
+        let text = text(&report);
+        assert!(!text.contains(login), "{text}");
+        assert!(text.contains("사용자 'user-1'에 대한 로그인이"), "{text}");
+
+        let document: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        let mut all = Vec::new();
+        strings(&document, &mut all);
+        assert!(all.iter().all(|s| !s.contains(login)), "{all:#?}");
+        assert!(
+            all.iter()
+                .any(|s| s == "사용자 'user-1'에 대한 로그인이 실패했습니다."),
+            "{all:#?}"
+        );
+    }
+
+    #[test]
     fn local_detail_shows_the_login_a_failure_names() {
         let login = "CONTOSO\\alice";
         let mut report = integrated_login_failed_report(login);
@@ -4315,6 +4346,29 @@ Limitations:
         assert_eq!(value["connection"]["trustServerCertificate"], true);
         assert_eq!(value["connection"]["authentication"], "SqlPassword");
         assert!(value.get("server").is_none(), "{value:#}");
+    }
+
+    /// Strict encryption (`-Ns`) validates the certificate whatever `-C` asked,
+    /// so the connection does not report the certificate as trusted; the other
+    /// modes report the setting.
+    #[test]
+    fn strict_encryption_reports_the_certificate_as_not_trusted() {
+        for (encrypt, trust, reported) in [
+            (crate::diagnostics::Encrypt::Strict, true, false),
+            (crate::diagnostics::Encrypt::Strict, false, false),
+            (crate::diagnostics::Encrypt::Mandatory, true, true),
+            (crate::diagnostics::Encrypt::Mandatory, false, false),
+            (crate::diagnostics::Encrypt::Optional, true, true),
+        ] {
+            let mut report = failing_report();
+            report.request.encrypt = encrypt;
+            report.request.trust_server_certificate = trust;
+            let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+            assert_eq!(
+                value["connection"]["trustServerCertificate"], reported,
+                "{encrypt:?} {trust}"
+            );
+        }
     }
 
     #[test]

@@ -55,7 +55,9 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   (a connection that failed, `-L`) or when sqlcmd cannot tell: with
   `-N` `optional` the driver does not say whether the server asked for
   encryption. `encryptMode` (`mandatory`, `optional` or `strict`) and
-  `trustServerCertificate` are what was asked for (`-N`, `-C`). `connectMs` and
+  `trustServerCertificate` are what was asked for (`-N`, `-C`); with strict
+  encryption (`-Ns`), which validates the certificate whatever `-C` asked,
+  `trustServerCertificate` is `false`. `connectMs` and
   `serverVersion` appear once connected, `serverVersion` when the driver
   supplies it.
 - **Status.** `executionStatus` says whether sqlcmd carried out the run:

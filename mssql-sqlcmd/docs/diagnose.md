@@ -780,7 +780,8 @@ could change without a migration):
   login name of a SQL login, a label unless `--local-detail`; the query output
   has the name itself), `encrypt` (whether the session was encrypted; left out
   when no session was established or the driver did not say), `encryptMode`
-  (what was asked for), `trustServerCertificate`, and, only when a session was
+  (what was asked for), `trustServerCertificate` (what was asked for; `false`
+  with strict encryption, which validates the certificate whatever `-C` asked), and, only when a session was
   established, `serverVersion` (as the session validation's connection reports
   it), `connectMs` (the time the connect itself took, not the connection
   attempt check's `durationMs`, which also holds the diagnostics that follow

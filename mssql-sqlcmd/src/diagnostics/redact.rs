@@ -15,8 +15,17 @@
 //! the known user names are the one `-U` gave, the login a SQL Server
 //! login-failure message names (`Login failed for user 'DOMAIN\user'`) and the
 //! account of the person running sqlcmd, when a message quotes it;
-//! anything else in it is flagged for review rather than trusted. With local
-//! detail requested, they are shown as they are too.
+//! anything else in it is flagged for review rather than trusted. A login
+//! failure's name is read between the message's quotes (`'x'`, `"x"`, `‘x’`,
+//! `“x”`) in any language. A quote closes it at the end of the text, before
+//! punctuation, before a space and a word that does not start with a capital,
+//! or before a character of a language written without spaces, which joins a
+//! particle to the name (Korean `'x'에`, Japanese `'x'は`, Chinese `'x'的`,
+//! full-width `'x'。`); a quote inside a name (`O'Brien`, `O'-Brien`) closes
+//! nothing, and neither does the apostrophe of a word (`l'utilisateur`). Where
+//! no quote closes by these rules, a localized login failure, which names one
+//! login, ends it at its last quote. With local detail requested, they are
+//! shown as they are too.
 //!
 //! Certificate subject or SAN names and connection-option file paths are
 //! pseudonymized the same way (`certificate-1`, `file-1`). (`-F`, the host
@@ -180,7 +189,7 @@ pub fn mentions(text: &str, value: &str) -> bool {
 
 /// The names a SQL Server login failure quotes: `Login failed for user 'x'.`,
 /// `Logon failed for login 'x' due to trigger execution.`. Found by the
-/// English words around them; [`single_quoted`] reads a message of a
+/// English words around them; [`quoted_names`] reads a message of a
 /// localized server, when its error number says it is a login failure.
 pub fn logins_in(text: &str) -> Vec<String> {
     let mut names = Vec::new();
@@ -189,7 +198,7 @@ pub fn logins_in(text: &str) -> Vec<String> {
         while let Some(found) = find_ignoring_case(text, marker, from) {
             from = found + marker.len();
             let rest = text[from..].trim_start();
-            if let Some((name, end)) = quoted_at_start(rest) {
+            if let Some((name, end)) = read_quoted(rest, false) {
                 from = text.len() - rest.len() + end;
                 names.push(name);
             }
@@ -198,54 +207,70 @@ pub fn logins_in(text: &str) -> Vec<String> {
     names
 }
 
-/// Every name in single quotes in `text`. An opening quote has no letter or
-/// digit before it: the apostrophe of `l'utilisateur` opens nothing.
-pub fn single_quoted(text: &str) -> Vec<String> {
+/// Every quoted name in `text`, the message of a login failure of a localized
+/// server (`'x'`, `"x"`, `‘x’`, `“x”`). An opening quote has no letter or
+/// digit before it: the apostrophe of `l'utilisateur` opens nothing. A name
+/// is read as [`logins_in`] reads one, and where that finds no closing quote
+/// the message is a login failure, which names one login: the name then ends
+/// at the last quote of the quoted text, for a language that joins a word to
+/// the closing quote with a letter this cannot tell from the rest of a name
+/// (Turkish `'x'in`).
+pub fn quoted_names(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut from = 0;
-    while let Some(open) = text[from..].find('\'') {
-        let at = from + open;
-        let rest = &text[at..];
+    for (at, c) in text.char_indices() {
+        if at < from || closing_quote(c).is_none() {
+            continue;
+        }
         let in_word = text[..at]
             .chars()
             .next_back()
             .is_some_and(char::is_alphanumeric);
-        match quoted_at_start(rest).filter(|_| !in_word) {
-            Some((name, end)) => {
-                names.push(name);
-                from = at + end;
-            }
-            None => from = at + 1,
+        if in_word {
+            continue;
+        }
+        if let Some((name, end)) = read_quoted(&text[at..], true) {
+            names.push(name);
+            from = at + end;
         }
     }
     names
+}
+
+fn closing_quote(open: char) -> Option<char> {
+    match open {
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        '\u{2018}' => Some('\u{2019}'),
+        '\u{201C}' => Some('\u{201D}'),
+        _ => None,
+    }
 }
 
 /// The name quoted at the start of `text` and where the quote closes. A name
 /// can hold quotes of its own (`O'Brien`, `O'-Brien`), so a closing quote is
 /// read from what follows it, in the way a message ends a quoted name: the end
 /// of the text; sentence punctuation that ends there or is followed by a space
-/// (`'.`, `',`, `')`); or a space and then a word that does not start with a
+/// (`'.`, `',`, `')`); a space and then a word that does not start with a
 /// capital (`'sa' due to ...`), where a capital would be the rest of a name
-/// (`O' Brien`).
-fn quoted_at_start(text: &str) -> Option<(String, usize)> {
-    let mut chars = text.char_indices();
-    let (_, open) = chars.next()?;
-    let close = match open {
-        '\'' => '\'',
-        '"' => '"',
-        '\u{2018}' => '\u{2019}',
-        '\u{201C}' => '\u{201D}',
-        _ => return None,
-    };
+/// (`O' Brien`); or a character that joins a word to the quote without being
+/// part of a Latin-script name (Korean `'x'에`, Japanese `'x'は`, Chinese
+/// `'x'的`, and full-width punctuation `'x'。`). With `last_quote`, a text no
+/// quote of which closes by these rules ends at its last quote.
+fn read_quoted(text: &str, last_quote: bool) -> Option<(String, usize)> {
+    let open = text.chars().next()?;
+    let close = closing_quote(open)?;
     let start = open.len_utf8();
-    for (at, c) in chars {
-        if c == close && ends_a_quoted_name(&text[at + c.len_utf8()..]) {
-            let name = &text[start..at];
-            return (!name.trim().is_empty()).then(|| (name.to_string(), at + c.len_utf8()));
-        }
-    }
-    None
+    let mut closings = text[start..]
+        .char_indices()
+        .filter(|(_, c)| *c == close)
+        .map(|(at, c)| (start + at, start + at + c.len_utf8()));
+    let (name_end, end) = closings
+        .clone()
+        .find(|&(_, end)| ends_a_quoted_name(&text[end..]))
+        .or_else(|| last_quote.then(|| closings.next_back()).flatten())?;
+    let name = &text[start..name_end];
+    (!name.trim().is_empty()).then(|| (name.to_string(), end))
 }
 
 /// Whether `after`, what follows a quote, shows that the quote closed a name.
@@ -261,7 +286,10 @@ fn ends_a_quoted_name(after: &str) -> bool {
         Some('.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') => {
             chars.next().is_none_or(|n| !n.is_alphanumeric())
         }
-        Some(_) => false,
+        // A particle or punctuation of a language written without spaces:
+        // neither a Latin letter or digit, nor a cased letter, which could
+        // continue the name.
+        Some(c) => !c.is_ascii() && !c.is_uppercase() && !c.is_lowercase() && !c.is_numeric(),
     }
 }
 
@@ -482,26 +510,108 @@ mod tests {
     #[test]
     fn a_localized_message_gives_its_quoted_names() {
         assert_eq!(
-            single_quoted("Fehler bei der Anmeldung für Benutzer 'CONTOSO\\alice'."),
+            quoted_names("Fehler bei der Anmeldung für Benutzer 'CONTOSO\\alice'."),
             ["CONTOSO\\alice"]
         );
-        assert!(single_quoted("no quotes here").is_empty());
+        assert!(quoted_names("no quotes here").is_empty());
+    }
+
+    /// A particle joined to the closing quote with no space (Korean's
+    /// published 18456 text is `사용자 '%.*ls'에 ...`) does not hide the name.
+    #[test]
+    fn a_particle_joined_to_the_closing_quote_does_not_hide_the_name() {
+        for (message, names) in [
+            (
+                "사용자 'CONTOSO\\alice'에 대한 로그인이 실패했습니다.",
+                vec!["CONTOSO\\alice"],
+            ),
+            (
+                "사용자 'CONTOSO\\alice' 에 대한 로그인이 실패했습니다.",
+                vec!["CONTOSO\\alice"],
+            ),
+            ("사용자 'O'Brien'에 로그인하지 못했습니다.", vec!["O'Brien"]),
+            (
+                "ユーザー 'CONTOSO\\alice'のログインに失敗しました。",
+                vec!["CONTOSO\\alice"],
+            ),
+            (
+                "ユーザー 'CONTOSO\\alice' は ログインに失敗しました。",
+                vec!["CONTOSO\\alice"],
+            ),
+            ("ユーザー 'CONTOSO\\alice'。", vec!["CONTOSO\\alice"]),
+            ("用户 'CONTOSO\\alice'的登录失败。", vec!["CONTOSO\\alice"]),
+            (
+                "사용자 'alice'에 대한 로그인이 실패했습니다. 이유: 데이터베이스 'sales'를 열지 못했습니다.",
+                vec!["alice", "sales"],
+            ),
+        ] {
+            assert_eq!(quoted_names(message), names, "{message}");
+        }
+        let message = "사용자 'CONTOSO\\alice'에 대한 로그인이 실패했습니다.";
+        let mut r = Redactor::new(false);
+        for name in quoted_names(message) {
+            r.name(Category::User, &name);
+        }
+        assert_eq!(
+            r.text(message),
+            "사용자 'user-1'에 대한 로그인이 실패했습니다."
+        );
+    }
+
+    /// A login failure names one login: where a Latin letter follows its
+    /// closing quote, which the rest of a name could be, the name ends at the
+    /// last quote. An English message read by its own words is not given that
+    /// latitude.
+    #[test]
+    fn a_login_failure_with_no_closing_by_the_rules_ends_at_its_last_quote() {
+        assert_eq!(quoted_names("Login failed for user 'alice'in."), ["alice"]);
+        assert!(logins_in("Login failed for user 'alice'in.").is_empty());
+    }
+
+    #[test]
+    fn double_and_curly_quotes_open_a_name_too() {
+        for (message, name) in [
+            (
+                "Login failed for user \"CONTOSO\\alice\".",
+                "CONTOSO\\alice",
+            ),
+            ("Login failed for user ‘CONTOSO\\alice’.", "CONTOSO\\alice"),
+            ("Login failed for user “CONTOSO\\alice”.", "CONTOSO\\alice"),
+            ("Login failed for user \"al-ice\" (Reason: x).", "al-ice"),
+            ("Logon failed for login “sa” due to a trigger.", "sa"),
+            (
+                "Ошибка входа пользователя \"CONTOSO\\alice\".",
+                "CONTOSO\\alice",
+            ),
+            (
+                "사용자 “CONTOSO\\alice”에 로그인하지 못했습니다.",
+                "CONTOSO\\alice",
+            ),
+        ] {
+            assert_eq!(quoted_names(message), [name], "{message}");
+            if message.contains("for ") {
+                assert_eq!(logins_in(message), [name], "{message}");
+            }
+        }
+        // A curly apostrophe in a word opens nothing.
+        assert!(quoted_names("Impossible d’ouvrir la base").is_empty());
+        assert!(logins_in("Login failed for user \"\".").is_empty());
     }
 
     /// An apostrophe inside a word opens no quote, whatever the language.
     #[test]
     fn an_apostrophe_in_a_word_is_not_an_opening_quote() {
         assert_eq!(
-            single_quoted("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'."),
+            quoted_names("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'."),
             ["CONTOSO\\alice"]
         );
         assert_eq!(
-            single_quoted("Impossible d'ouvrir la base de données 'ventes' demandée."),
+            quoted_names("Impossible d'ouvrir la base de données 'ventes' demandée."),
             ["ventes"]
         );
         let mut r = Redactor::new(false);
         for name in
-            single_quoted("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'.")
+            quoted_names("Échec de l'ouverture de session de l'utilisateur 'CONTOSO\\alice'.")
         {
             r.name(Category::User, &name);
         }
@@ -535,10 +645,10 @@ mod tests {
             ),
         ] {
             assert_eq!(logins_in(message), [name], "{message}");
-            assert_eq!(single_quoted(message), [name], "{message}");
+            assert_eq!(quoted_names(message), [name], "{message}");
         }
         let mut r = Redactor::new(false);
-        for name in single_quoted("Login failed for user 'CONTOSO\\O'-Brien'.") {
+        for name in quoted_names("Login failed for user 'CONTOSO\\O'-Brien'.") {
             r.name(Category::User, &name);
         }
         assert_eq!(

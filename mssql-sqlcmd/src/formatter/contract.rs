@@ -97,7 +97,8 @@ pub(crate) struct NoExtras {}
 ///   left out when no session was established, or the client cannot tell.
 /// - `encryptMode`: the mode asked for (`mandatory`, `optional`, `strict`).
 /// - `trustServerCertificate`: whether the server's certificate was trusted
-///   without validation, as asked for.
+///   without validation, as asked for; always `false` with strict
+///   encryption, which validates the certificate whatever `-C` asked.
 /// - `serverVersion`, `connectMs` and `targetType`: once connected, when known.
 ///
 /// A document's own fields follow, flattened in.
