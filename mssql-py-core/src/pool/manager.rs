@@ -233,15 +233,27 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }
     }
 
-    /// Reserves capacity only; session acquisition initializes before publication.
+    #[cfg(test)]
     pub(super) async fn reserve(
         &self,
         key: PoolKey,
         control: AcquireControl,
     ) -> PoolResult<Option<SlotGuard<C>>> {
+        self.reserve_checked(key, control, |_| Ok(())).await
+    }
+
+    /// Reserves capacity only; session acquisition initializes before publication.
+    /// `eligible` receives the effective token refresh margin and runs at enabled
+    /// admission, before family retirement or demand registration.
+    pub(super) async fn reserve_checked(
+        &self,
+        key: PoolKey,
+        control: AcquireControl,
+        eligible: impl FnOnce(Duration) -> PoolResult<()>,
+    ) -> PoolResult<Option<SlotGuard<C>>> {
         self.check_runtime()?;
         control.check(AcquireStage::Admission)?;
-        let Some((request, admission)) = self.admit(key, control)? else {
+        let Some((request, admission)) = self.admit(key, control, eligible)? else {
             return Ok(None);
         };
         let result = request.await.map(Some);
@@ -253,6 +265,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         &self,
         key: PoolKey,
         control: AcquireControl,
+        eligible: impl FnOnce(Duration) -> PoolResult<()>,
     ) -> PoolResult<Option<(AcquireSlot<C>, Admission)>> {
         let mut retirements = Vec::new();
         let mut keyed_retirements = Vec::new();
@@ -265,6 +278,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             Lifecycle::ShuttingDown | Lifecycle::Closed => return Err(PoolError::Closed),
             Lifecycle::Enabled => {}
         }
+        eligible(state.config.token_refresh_margin())?;
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
         let now = Instant::now();
