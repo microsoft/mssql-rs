@@ -565,6 +565,7 @@ impl SmpSession {
         // Whether the last wait suspended for the peer's credit, and whether any did.
         let mut promote = false;
         let mut waited_for_peer = false;
+        let mut coop_checked = inline;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
@@ -578,6 +579,10 @@ impl SmpSession {
                 return Err(Error::TimeoutError(TimeoutErrorType::String(
                     "Timed out waiting for SMP send window".to_string(),
                 )));
+            }
+            if !coop_checked {
+                coop_checked = true;
+                tokio::task::coop::consume_budget().await;
             }
 
             // Written on this thread when nothing else writes ([`write_inline`]).
@@ -856,15 +861,43 @@ impl SmpSession {
         }
         let mut charge_data = true;
         loop {
+            // Queue pops bypass `AsyncRead::poll_read`, so async reads consume
+            // Tokio's cooperative budget explicitly to preserve sibling and
+            // cancellation fairness across multi-packet reads. Keep
+            // `RestoreOnPending` scoped to `take_recv_data` so it never nests
+            // over `read_inline`'s own `poll_read`.
+            let coop = if wait && charge_data {
+                match tokio::task::coop::poll_proceed(cx) {
+                    Poll::Ready(coop) => Some(coop),
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                None
+            };
+            let budget_before = *budget;
             match self.take_recv_data(budget, charge_data) {
-                Taken::Ready(ready) => return Poll::Ready(ready),
+                Taken::Ready(ready) => {
+                    if let Some(coop) = coop {
+                        coop.made_progress();
+                    }
+                    return Poll::Ready(ready);
+                }
                 Taken::Budget => {
+                    if let Some(coop) = coop {
+                        coop.made_progress();
+                    }
                     if wait {
                         cx.waker().wake_by_ref();
                     }
                     return Poll::Pending;
                 }
                 Taken::Nothing => {
+                    if *budget < budget_before
+                        && let Some(ref coop) = coop
+                    {
+                        coop.made_progress();
+                    }
+                    drop(coop);
                     charge_data = true;
                 }
             }

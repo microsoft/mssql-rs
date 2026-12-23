@@ -130,7 +130,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the transition at both `remaining == 0` and `0 < remaining < cap` with ready sibling frames
   behind it, assert the exact synchronous sibling dispatch count before yielding (`0` and
   `remaining`, respectively) and that the driver task wakes to deliver the rest, and falsify by
-  minting a fresh budget or dropping the driver wake. Test with a delay injected at each wait before
+  minting a fresh budget or dropping the driver wake. Async `poll_*` / `poll_fn` operations backed
+  by in-memory queues, coalesced byte buffers, or non-blocking enqueues bypass Tokio I/O's built-in
+  cooperative budget (`tokio::task::coop`), so callers looping across ready items can drain an
+  entire window or driver-fed stream in one poll, starving sibling tasks, cancellations, and
+  `timeout_at` deadlines. Every async queue pop, buffered-slice read, or non-blocking enqueue must
+  participate in `tokio::task::coop::poll_proceed` (without nesting `RestoreOnPending` across inner
+  Tokio I/O, which would erase inner decrements on drop), re-park unread bytes on `Pending`, and
+  re-check cancellation and deadlines after yielding. *Audit question:* can a multi-packet async
+  reader or non-inline sender drain ready items from an in-memory queue or coalesced buffer without
+  calling `tokio::task::coop::poll_proceed`, or hold `RestoreOnPending` across inner Tokio I/O?
+  *Required test shape:* drive > 128 ready items through each async queue, coalesced-buffer, and
+  non-inline send path against a ready sibling task, an expired `timeout_at` deadline, and a
+  sibling-triggered cancellation, assert cooperative yield (`polls >= 2`), byte preservation across
+  the yield, and cancellation/timeout observance, and falsify each coop guard and re-park step
+  independently. Test with a delay injected at each wait before
   the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting

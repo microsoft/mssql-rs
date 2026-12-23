@@ -622,7 +622,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   check whether any mode-transition catch-up hook invoked inside a budgeted poll (such as ending
   demand mode on end-of-message) mints a fresh budget instead of charging the caller's remaining
   `&mut budget` and waking the driver at zero, requiring exact-exhaustion and partial-remaining
-  sibling-frame regressions. For retry loops, check that a
+  sibling-frame regressions. For async `poll_*` / `poll_fn` operations backed by in-memory queues,
+  coalesced byte buffers, or non-blocking enqueues, ask whether multi-packet callers can drain
+  > 128 ready items in one poll without calling `tokio::task::coop::poll_proceed` (or whether a
+  nested `RestoreOnPending` wraps inner Tokio I/O and erases its decrements on drop), starving
+  sibling tasks, cancellations, and `timeout_at` deadlines; require > 128-item sibling-fairness,
+  expired-deadline, sibling-cancellation, and coalesced-buffer byte-preservation regressions
+  falsifying each coop guard and re-park step independently. For retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.

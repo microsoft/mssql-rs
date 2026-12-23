@@ -1380,6 +1380,11 @@ impl SmpTransportIo {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => return Poll::Pending,
             }
+        } else if wait {
+            match tokio::task::coop::poll_proceed(cx) {
+                Poll::Ready(coop) => coop.made_progress(),
+                Poll::Pending => return Poll::Pending,
+            }
         }
         let take = (self.pending.len() - self.pending_offset).min(dst.len());
         dst[..take].copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + take]);
@@ -2437,17 +2442,7 @@ impl NetworkTransport {
                 SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
                 SmpSettlement::Tail => SmpSettlement::Tail,
                 _ if self.smp_request.withdrawal_owed => SmpSettlement::Unsettleable,
-                SmpSettlement::Close
-                    if self.smp_request.ended_cleanly
-                        && session.ended_by_peer()
-                        && !self.smp_request_may_be_active()
-                        && !self.smp_response_owed
-                        && !self.has_unframed_smp_bytes()
-                        && self.tds_read_buffer.get_remaining_byte_count() == 0
-                        && self.attention_settlement.is_none() =>
-                {
-                    SmpSettlement::Ended
-                }
+                SmpSettlement::Close if self.smp_request.ended_cleanly => SmpSettlement::Ended,
                 _ => SmpSettlement::Close,
             },
             SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
@@ -3619,13 +3614,36 @@ impl NetworkTransport {
     ) -> TdsResult<Option<usize>> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
+        let mut from_pending = bytes_available > 0;
 
         loop {
-            if let Some(packet_size) =
+            if from_pending
+                && wait
+                && matches!(self.stream, Some(TransportIo::Smp(_)))
+                && bytes_available >= PacketWriter::PACKET_HEADER_SIZE
+            {
+                let coop = match tokio::task::coop::poll_proceed(context) {
+                    Poll::Ready(coop) => coop,
+                    Poll::Pending => {
+                        self.park_partial_packet(base_offset, bytes_available);
+                        return Ok(None);
+                    }
+                };
+                if let Some(packet_size) =
+                    self.complete_tds_packet_if_available(base_offset, bytes_available, budget)?
+                {
+                    coop.made_progress();
+                    return Ok(Some(packet_size));
+                }
+                // Partial packet in `pending_bytes`: `set_end_of_message` did
+                // not run, so dropping `coop` restores budget before `poll_read`.
+                drop(coop);
+            } else if let Some(packet_size) =
                 self.complete_tds_packet_if_available(base_offset, bytes_available, budget)?
             {
                 return Ok(Some(packet_size));
             }
+            from_pending = false;
 
             let io = self.stream.as_mut().ok_or_else(|| {
                 crate::error::Error::ConnectionClosed(

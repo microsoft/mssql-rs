@@ -5386,6 +5386,34 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
             .unwrap();
         assert!(transport.is_smp_clean());
     }
+
+    // 10. Untaken `attention_settlement` tokens + peer `FIN`: settling discards
+    // unapplied tokens, so `smp_settlement()` must classify `Close`
+    // (`skips_response() == true`) both before and after `settle_smp_session`,
+    // never `Ended`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport.attention_settlement = Some(Box::new(AttentionSettlement::default()));
+        write_smp_frame(&mut server, SmpHeader::fin(0, 0, 4), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(transport.smp_settlement().skips_response());
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+        assert!(transport.smp_settlement().skips_response());
+        assert!(!mux.is_dead());
+    }
 }
 
 /// `read_framing_tail` and `frame_previous_response` (reached via
@@ -6990,5 +7018,353 @@ async fn a_send_failing_after_peer_fin_marks_the_session_dead_and_spares_sibling
         assert!(client.is_connection_dead());
         assert!(!mux.is_dead());
         assert_sibling_alive(&mut sibling, sibling_sid, &mut server, "tds client").await;
+    }
+}
+
+/// Multi-packet SMP reads (`read_bytes`, `drain_to_attention_ack`, and
+/// coalesced packets sitting in `tds_read_buffer.pending_bytes` or
+/// `SmpTransportIo.pending`) participate in Tokio's cooperative budget rather
+/// than draining an entire receive window in one task poll, so ready sibling
+/// tasks, expired attention deadlines, and cancellations still get a turn.
+#[tokio::test(start_paused = true)]
+async fn multi_packet_smp_reads_yield_cooperatively_to_siblings_and_deadlines() {
+    use crate::connection::transport::smp::session::SmpRecvWindow;
+
+    const BASE: u32 = 64;
+    const PACKETS: usize = 200;
+
+    /// Creates an SMP transport whose receive window has grown from 64 to 256
+    /// via one fast 64-packet warm-up block, returning the transport, peer
+    /// stream, and next peer sequence number to send.
+    async fn grown_smp_transport(packet_size: u32) -> (NetworkTransport, DuplexStream, u32) {
+        let (client_side, mut server_side) = duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(client_side),
+            SmpRecvWindow {
+                base: BASE,
+                max: 256,
+            },
+        );
+        let session = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server_side.read_exact(&mut syn).await.unwrap();
+        assert_eq!(SmpHeader::decode(&syn).unwrap(), SmpHeader::syn(0, BASE));
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(session, &template);
+        let mut seq = 1u32;
+        for i in 0..BASE {
+            let pkt = tabular_packet(&[0xAA], i + 1 == BASE);
+            write_smp_frame(
+                &mut server_side,
+                SmpHeader::data(0, pkt.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+                &pkt,
+            )
+            .await;
+            seq += 1;
+        }
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < BASE as usize {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("warm-up block queued");
+        let mut warm = vec![0u8; BASE as usize];
+        transport.read_bytes(&mut warm).await.unwrap();
+        assert_eq!(
+            transport.smp_session_for_test().granted_growth(),
+            192,
+            "window grew from 64 to 256"
+        );
+        // Drain any ACK frames written by the client so the duplex stays clear.
+        loop {
+            match read_peer_frame_within(&mut server_side, Duration::from_millis(5)).await {
+                Some((hdr, _)) if hdr.flags == SmpFlags::Ack => {}
+                Some(other) => panic!("unexpected warm-up frame: {other:?}"),
+                None => break,
+            }
+        }
+        (transport, server_side, seq)
+    }
+
+    // 1. Pre-queued single-frame TDS packets in `recv_queue`: a ready sibling
+    // task must run mid-read before all 200 packets complete in one poll.
+    {
+        let (mut transport, mut server, mut seq) = grown_smp_transport(512).await;
+        let mut expected = Vec::with_capacity(PACKETS * 2);
+        for i in 0..PACKETS {
+            let payload = [(i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8];
+            expected.extend_from_slice(&payload);
+            let pkt = tabular_packet(&payload, i + 1 == PACKETS);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, pkt.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+                &pkt,
+            )
+            .await;
+            seq += 1;
+        }
+        let session = transport.smp_session_for_test();
+        timeout(Duration::from_secs(5), async {
+            while session.recv_queue_len() < PACKETS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 200 packets queued");
+
+        let sibling_ran = Arc::new(AtomicBool::new(false));
+        let sibling_flag = Arc::clone(&sibling_ran);
+        let sibling = tokio::spawn(async move {
+            sibling_flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut out = vec![0u8; expected.len()];
+        let mut polls = 0usize;
+        let mut sibling_ran_before_finish = false;
+        {
+            let fut = transport.read_bytes(&mut out);
+            tokio::pin!(fut);
+            let read_len = poll_fn(|cx| {
+                polls += 1;
+                if polls > 1 && sibling_ran.load(Ordering::SeqCst) {
+                    sibling_ran_before_finish = true;
+                }
+                fut.as_mut().poll(cx)
+            })
+            .await
+            .unwrap();
+            assert_eq!(read_len, expected.len());
+        }
+        sibling.await.unwrap();
+        assert_eq!(out, expected);
+        assert!(
+            polls >= 2,
+            "200 queued SMP packets must yield cooperatively (got {polls} poll)"
+        );
+        assert!(
+            sibling_ran_before_finish,
+            "ready sibling task must run before a 200-packet SMP read finishes"
+        );
+    }
+
+    // 2. `wait_for_attention_ack` draining 200 pre-queued non-ATTN packets
+    // ahead of DONE_ATTN with an already-expired deadline must yield to
+    // `timeout_at` and return `Ok(false)` instead of draining all 201 packets.
+    {
+        let (mut transport, mut server, mut seq) = grown_smp_transport(512).await;
+        let non_attn = done_of(TokenType::Done, 0x0001); // DONE_MORE, not ATTN
+        let attn = done_of(TokenType::Done, 0x0020); // DONE_ATTN
+        for _ in 0..PACKETS {
+            let pkt = tabular_packet(&non_attn, false);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, pkt.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+                &pkt,
+            )
+            .await;
+            seq += 1;
+        }
+        let final_pkt = tabular_packet(&attn, true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, final_pkt.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+            &final_pkt,
+        )
+        .await;
+        let session = transport.smp_session_for_test();
+        timeout(Duration::from_secs(5), async {
+            while session.recv_queue_len() < PACKETS + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 201 attention-drain packets queued");
+
+        let expired = Instant::now();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let ctx = ParserContext::ColumnEncryption(false);
+        let acked = transport
+            .wait_for_attention_ack(&ctx, None, expired)
+            .await
+            .unwrap();
+        assert!(
+            !acked,
+            "expired attention deadline must fire before draining 201 queued SMP packets"
+        );
+    }
+
+    // 3. Coalesced tiny TDS packets inside ONE SMP DATA frame:
+    // (a) `packet_size = 2048` (`working_buffer = 4096`), 200 x 10-byte packets
+    //     -> all 199 follow-up packets sit in `tds_read_buffer.pending_bytes`
+    //     (`SmpTransportIo.pending` unused); exercises `from_pending` coop +
+    //     `park_partial_packet` preservation.
+    // (b) `packet_size = 64` (`working_buffer = 128`), 140 x 64-byte packets
+    //     -> `from_pending` runs 70 times (< 128) and `SmpTransportIo.pending`
+    //     runs 69 times (total 140 > 128); both guards are required to yield.
+    for (label, packet_size, count, payload_len) in [
+        ("pending_bytes", 2048u32, PACKETS, 2usize),
+        ("smp_pending", 64u32, 140usize, 56usize),
+    ] {
+        let (mut transport, mut server) =
+            create_smp_network_transport_with_window(packet_size, 16).await;
+        let mut frame_payload = Vec::with_capacity(count * (8 + payload_len));
+        let mut expected = Vec::with_capacity(count * payload_len);
+        for i in 0..count {
+            let payload: Vec<u8> = (0..payload_len)
+                .map(|j| ((i.wrapping_mul(3).wrapping_add(j)) & 0xFF) as u8)
+                .collect();
+            expected.extend_from_slice(&payload);
+            frame_payload.extend_from_slice(&tabular_packet(&payload, i + 1 == count));
+        }
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, frame_payload.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+            &frame_payload,
+        )
+        .await;
+        let session = transport.smp_session_for_test();
+        timeout(Duration::from_secs(5), async {
+            while session.recv_queue_len() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("coalesced SMP frame queued");
+
+        let mut out = vec![0u8; expected.len()];
+        let mut polls = 0usize;
+        {
+            let fut = transport.read_bytes(&mut out);
+            tokio::pin!(fut);
+            let read_len = timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    polls += 1;
+                    fut.as_mut().poll(cx)
+                }),
+            )
+            .await
+            .expect("coalesced read finishes without losing bytes")
+            .unwrap();
+            assert_eq!(read_len, expected.len(), "{label}: read length");
+        }
+        assert_eq!(
+            out, expected,
+            "{label}: bytes must be preserved across cooperative yield"
+        );
+        assert!(
+            polls >= 2,
+            "{label}: {count} coalesced TDS packets must yield cooperatively (got {polls} poll)"
+        );
+    }
+
+    // 4. Mid-read `CancelHandle` cancellation by a ready sibling task during a
+    // 200-packet `read_active_plp_bytes` read must fire via
+    // `read_to_attention_boundary` (returning `OperationCancelledError` and
+    // sending ATTENTION) instead of draining all 200 packets first.
+    {
+        let (mut transport, mut server, mut seq) = grown_smp_transport(512).await;
+        const CHUNK_BYTES: usize = 2;
+        const VALUE_LEN: usize = PACKETS * CHUNK_BYTES;
+        let mut plp_wire = Vec::with_capacity(4 + VALUE_LEN + 4);
+        plp_wire.extend_from_slice(&(VALUE_LEN as u32).to_le_bytes());
+        plp_wire.extend_from_slice(&[0xCD; VALUE_LEN]);
+        plp_wire.extend_from_slice(&0u32.to_le_bytes());
+        let slices: Vec<&[u8]> = plp_wire.chunks(CHUNK_BYTES).collect();
+        for (i, chunk) in slices.iter().enumerate() {
+            let pkt = tabular_packet(chunk, i + 1 == slices.len());
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, pkt.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+                &pkt,
+            )
+            .await;
+            seq += 1;
+        }
+        let total_frames = slices.len();
+        timeout(Duration::from_secs(5), async {
+            while transport.smp_session_for_test().recv_queue_len() < total_frames {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all PLP packets queued");
+
+        let metadata = ColumnMetadata {
+            user_type: 0,
+            flags: 0,
+            type_info: TypeInfo::partial_len(
+                TdsDataType::BigVarBinary,
+                usize::from(u16::MAX),
+                None,
+            )
+            .unwrap(),
+            data_type: TdsDataType::BigVarBinary,
+            column_name: "payload".to_string(),
+            multi_part_name: None,
+            crypto_metadata: None,
+        };
+        let (stream, _) =
+            PlpColumnStream::try_begin_buffered(&metadata, &(VALUE_LEN as u64).to_le_bytes())
+                .unwrap()
+                .unwrap();
+        let mut plp_state = PlpPauseState {
+            row_pause_state: RowPauseState {
+                next_column_index: 1,
+                metadata: Arc::new(ColMetadataToken {
+                    column_count: 1,
+                    columns: vec![metadata],
+                    cek_table: Vec::new(),
+                }),
+                nbc_null_bitmap: None,
+                decryptor: None,
+            },
+            plp_stream: stream.unwrap(),
+        };
+
+        let cancel_handle = CancelHandle::new();
+        let sibling_token = cancel_handle.cancel_token.clone();
+        let sibling = tokio::spawn(async move {
+            sibling_token.cancel();
+        });
+
+        let server_ack = tokio::spawn(async move {
+            loop {
+                let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                if hdr.flags == SmpFlags::Data
+                    && payload.first() == Some(&(PacketType::Attention as u8))
+                {
+                    let ack = tabular_packet(&done_of(TokenType::Done, 0x0020), true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, ack.len(), seq, INITIAL_SMP_WINDOW).unwrap(),
+                        &ack,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+
+        let mut out = vec![0u8; VALUE_LEN];
+        let mut read_buf = ReadBuf::new(&mut out);
+        let err = transport
+            .read_active_plp_bytes(&mut plp_state, None, Some(&cancel_handle), &mut read_buf)
+            .await
+            .expect_err("sibling cancellation must interrupt 200-packet PLP read");
+        assert!(
+            matches!(err, crate::error::Error::OperationCancelledError(_)),
+            "expected OperationCancelledError, got {err:?}"
+        );
+        sibling.await.unwrap();
+        server_ack.await.unwrap();
     }
 }
