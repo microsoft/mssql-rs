@@ -1586,8 +1586,14 @@ fn fill_rowset(
             };
             // msodbcsql reads past a full rowset only once its bound columns are
             // read; unbound rows, like a row left for SQLGetData, leave the
-            // outputs to the next fetch (measured on 18.07.0001).
-            let read_the_done = rows_filled < row_budget || !bindings.is_empty();
+            // outputs to the next fetch (measured on 18.07.0001). A binding
+            // past this result's last column is skipped by the fill loop and
+            // counts as unbound here too (measured with a column 2 binding left
+            // from a wider result).
+            let read_the_done = rows_filled < row_budget
+                || bindings.iter().any(|binding| {
+                    (1..=column_count).contains(&usize::from(binding.column_number))
+                });
             if delivery != RowDelivery::Buffered && read_the_done && !outcome.2 {
                 output_rc = super::output_params::deliver_pending_output_params(stmt);
             }
@@ -7160,12 +7166,20 @@ mod tests {
     fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
         for row_count in 0..=2 {
             for poison_ipd in [false, true] {
-                assert_unbound_fetch_output_failure(row_count, poison_ipd);
+                for stale_binding in [false, true] {
+                    assert_unbound_fetch_output_failure(row_count, poison_ipd, stale_binding);
+                }
             }
         }
     }
 
-    fn assert_unbound_fetch_output_failure(row_count: usize, poison_ipd: bool) {
+    /// `stale_binding` binds column 2 of this one-column result, as left over
+    /// from a wider one: the fill loop skips it, so the rowset is still unbound.
+    fn assert_unbound_fetch_output_failure(
+        row_count: usize,
+        poison_ipd: bool,
+        stale_binding: bool,
+    ) {
         use crate::api::bind_param::sql_bind_parameter;
         use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
         use mssql_tds::datatypes::column_values::ColumnValues;
@@ -7180,6 +7194,18 @@ mod tests {
         let has_rows = row_count != 0;
         if has_rows {
             set_row_array_size(&h, 2);
+        }
+        let mut stale = [-7_i32; 2];
+        let mut stale_lengths: [SqlLen; 2] = [-7; 2];
+        if stale_binding {
+            bind_ok(
+                h.stmt,
+                2,
+                SQL_C_SLONG,
+                stale.as_mut_ptr().cast(),
+                4,
+                &mut stale_lengths[0],
+            );
         }
         let mut value = -1_i32;
         let mut indicator = -1;
@@ -7273,6 +7299,7 @@ mod tests {
             "row_count={row_count}, poison_ipd={poison_ipd}"
         );
         assert_eq!((value, indicator), (-1, if poison_ipd { -1 } else { 0 }));
+        assert_eq!((stale, stale_lengths), ([-7; 2], [-7; 2]));
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.diag_records.len(), 1);
         assert_eq!(

@@ -336,24 +336,30 @@ ODBC_TEST_F(OutputParamsTest, FractionalTruncationIsNotStringTruncation) {
 // the SQLMoreResults that reaches an empty final row set. The terminal
 // SQLMoreResults is then a clean SQL_NO_DATA. A block cursor requested before
 // execute, or a counted DONEINPROC ahead of the return tokens, moves the report
-// to that terminal SQLMoreResults.
+// to that terminal SQLMoreResults. A rowset filled without reading a bound
+// column, including through a binding past the result's last column, leaves
+// the report to the next fetch.
 ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndErrorsOnce) {
     struct Shape {
         const char* name;
         const char* rows;
-        bool bind_column;
+        SQLUSMALLINT bind_column;  // 0 leaves the result unbound
         SQLULEN rowset;
         int reporting_call;  // 0 is the execute, n the nth fetch, -1 SQLMoreResults
         SQLRETURN warning_rc;
         SQLRETURN error_rc;
     };
     const Shape shapes[] = {
-        {"bound last row", "SELECT 1", true, 1, 1, SQL_SUCCESS_WITH_INFO, SQL_ERROR},
-        {"row left for SQLGetData", "SELECT 1", false, 1, 2, SQL_NO_DATA, SQL_ERROR},
-        {"short rowset", "SELECT 1", false, 2, 1, SQL_SUCCESS_WITH_INFO, SQL_SUCCESS_WITH_INFO},
-        {"empty row set", "SELECT 1 WHERE 1 = 0", true, 1, 0, SQL_SUCCESS_WITH_INFO, SQL_ERROR},
-        {"empty final row set", "SELECT 1; SELECT 1 WHERE 1 = 0", true, 1, -1,
+        {"bound last row", "SELECT 1", 1, 1, 1, SQL_SUCCESS_WITH_INFO, SQL_ERROR},
+        {"row left for SQLGetData", "SELECT 1", 0, 1, 2, SQL_NO_DATA, SQL_ERROR},
+        {"short rowset", "SELECT 1", 0, 2, 1, SQL_SUCCESS_WITH_INFO, SQL_SUCCESS_WITH_INFO},
+        {"empty row set", "SELECT 1 WHERE 1 = 0", 1, 1, 0, SQL_SUCCESS_WITH_INFO, SQL_ERROR},
+        {"empty final row set", "SELECT 1; SELECT 1 WHERE 1 = 0", 1, 1, -1,
          SQL_SUCCESS_WITH_INFO, SQL_ERROR},
+        {"full unbound rowset", "SELECT 1 UNION ALL SELECT 2", 0, 2, 2, SQL_NO_DATA,
+         SQL_ERROR},
+        {"full rowset, binding past the last column", "SELECT 1 UNION ALL SELECT 2", 2, 2, 2,
+         SQL_NO_DATA, SQL_ERROR},
     };
     int proc = 0;
     for (const auto& shape : shapes) {
@@ -364,15 +370,16 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
             SCOPED_TRACE(std::string(shape.name) + (invalid_conversion ? " 22018" : " 01004"));
             std::array<char, 4> output = {};
             SQLLEN length = -1;
-            SQLINTEGER column = 0;
-            SQLLEN column_length = 0;
+            std::array<SQLINTEGER, 2> column = {-7, -7};
+            std::array<SQLLEN, 2> column_length = {-7, -7};
             ASSERT_SQL_OK(SQLBindParameter(
                               stmt_, 1, SQL_PARAM_OUTPUT,
                               invalid_conversion ? SQL_C_SLONG : SQL_C_CHAR,
                               SQL_VARCHAR, 8, 0, output.data(), output.size(), &length),
                           SQL_HANDLE_STMT, stmt_);
-            if (shape.bind_column) {
-                ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &column, 0, &column_length),
+            if (shape.bind_column != 0) {
+                ASSERT_SQL_OK(SQLBindCol(stmt_, shape.bind_column, SQL_C_SLONG, column.data(), 0,
+                                         column_length.data()),
                               SQL_HANDLE_STMT, stmt_);
             }
             bool failed = false;
@@ -418,6 +425,10 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
             } else {
                 EXPECT_STREQ("abc", output.data());
                 EXPECT_EQ(8, length);
+            }
+            if (shape.bind_column == 2) {
+                EXPECT_EQ((std::array<SQLINTEGER, 2>{-7, -7}), column);
+                EXPECT_EQ((std::array<SQLLEN, 2>{-7, -7}), column_length);
             }
             EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
             ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
