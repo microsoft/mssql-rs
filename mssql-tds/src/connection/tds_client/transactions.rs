@@ -102,7 +102,7 @@ impl TdsClient {
             ));
         }
         let params = TransactionManagementType::Save(name);
-        params.name_byte_lengths()?;
+        params.payload_lengths()?;
         self.begin_command();
         let transaction = TransactionManagementRequest::new(params, &self.execution_context);
         let mut packet_writer =
@@ -212,7 +212,7 @@ impl TdsClient {
                     .to_string(),
             ));
         }
-        transaction_params.name_byte_lengths()?;
+        transaction_params.payload_lengths()?;
         Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,

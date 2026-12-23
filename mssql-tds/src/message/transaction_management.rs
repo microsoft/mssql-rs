@@ -77,7 +77,11 @@ pub enum TransactionManagementType {
     /// Retrieve the address of the Distributed Transaction Coordinator.
     GetDtcAddress = 0,
     /// Propagate a distributed transaction to another server.
-    Propagate(String) = 1,
+    ///
+    /// The payload is the opaque DTC propagation cookie, sent unchanged. It
+    /// must not exceed 65,535 bytes; longer cookies are rejected with a
+    /// [`UsageError`] before sending the request.
+    Propagate(Vec<u8>) = 1,
     /// Begin a new local transaction.
     Begin(CreateTxnParams) = 5,
     /// Promote a local transaction to a distributed transaction.
@@ -101,13 +105,16 @@ pub enum TransactionManagementType {
     Save(String) = 9,
 }
 
-pub(crate) struct TransactionNameByteLengths {
+pub(crate) struct TransactionPayloadLengths {
     name: u8,
     next_name: u8,
+    cookie: u16,
 }
 
 impl TransactionManagementType {
-    pub(crate) fn name_byte_lengths(&self) -> TdsResult<TransactionNameByteLengths> {
+    /// Validates every length-prefixed field so a rejected request writes nothing.
+    pub(crate) fn payload_lengths(&self) -> TdsResult<TransactionPayloadLengths> {
+        let mut cookie = 0;
         let (name, next_name) = match self {
             Self::Begin(params) => (params.name.as_deref(), None),
             // A zero-length rollback name means full rollback (MS-TDS 2.2.6.9).
@@ -137,11 +144,22 @@ impl TransactionManagementType {
                 }
                 (Some(name.as_str()), None)
             }
-            Self::GetDtcAddress | Self::Propagate(_) | Self::Promote => (None, None),
+            Self::Propagate(payload) => {
+                // MS-TDS 2.2.6.9: the cookie is a US_VARBYTE with a USHORT byte count.
+                cookie = u16::try_from(payload.len()).map_err(|_| {
+                    UsageError(format!(
+                        "Distributed transaction propagation cookies must not exceed {} bytes.",
+                        u16::MAX
+                    ))
+                })?;
+                (None, None)
+            }
+            Self::GetDtcAddress | Self::Promote => (None, None),
         };
-        Ok(TransactionNameByteLengths {
+        Ok(TransactionPayloadLengths {
             name: name_byte_length(name)?,
             next_name: name_byte_length(next_name)?,
+            cookie,
         })
     }
 }
@@ -218,7 +236,7 @@ impl Request for TransactionManagementRequest {
     where
         'b: 'a,
     {
-        let lengths = self.transaction_params.name_byte_lengths()?;
+        let lengths = self.transaction_params.payload_lengths()?;
         write_headers(&self.headers, packet_writer).await?;
         packet_writer
             .write_u16_async(u16::from(&self.transaction_params))
@@ -228,10 +246,8 @@ impl Request for TransactionManagementRequest {
                 packet_writer.write_u16_async(0).await?;
             }
             TransactionManagementType::Propagate(payload) => {
-                packet_writer
-                    .write_u16_async((payload.len() * 2) as u16)
-                    .await?;
-                packet_writer.write_string_unicode_async(payload).await?;
+                packet_writer.write_u16_async(lengths.cookie).await?;
+                packet_writer.write_async(payload).await?;
             }
             TransactionManagementType::Begin(payload) => {
                 payload.serialize(packet_writer, lengths.name).await?;
@@ -276,17 +292,66 @@ mod tests {
     const PACKET_HEADER_LEN: usize = 8;
     const ALL_HEADERS_LEN: usize = 22;
 
-    /// The request body after the packet header and ALL_HEADERS.
-    fn request_body(transaction_params: TransactionManagementType) -> Vec<u8> {
+    /// The packet count and the request body after the packet headers and ALL_HEADERS.
+    fn request_packets(transaction_params: TransactionManagementType) -> (usize, Vec<u8>) {
         let mut mock = MockNetworkWriter::new(4096);
         let mut writer = PacketWriter::new(PacketType::TransactionManager, &mut mock, None, None);
         let request =
             TransactionManagementRequest::new(transaction_params, &ExecutionContext::new());
         block_on(request.serialize(&mut writer)).unwrap();
         drop(writer);
-        let headers = &mock.data[PACKET_HEADER_LEN..];
-        assert_eq!(&headers[..4], &(ALL_HEADERS_LEN as u32).to_le_bytes());
-        headers[ALL_HEADERS_LEN..].to_vec()
+        let (mut packets, mut payload, mut rest) = (0, Vec::new(), &mock.data[..]);
+        while !rest.is_empty() {
+            // MS-TDS 2.2.3.1: big-endian Length at bytes 2..4; Status bit 0x01 is EOM.
+            let length = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+            assert_eq!(rest[1] & 0x01 == 0x01, rest.len() == length);
+            payload.extend_from_slice(&rest[PACKET_HEADER_LEN..length]);
+            rest = &rest[length..];
+            packets += 1;
+        }
+        assert_eq!(&payload[..4], &(ALL_HEADERS_LEN as u32).to_le_bytes());
+        (packets, payload.split_off(ALL_HEADERS_LEN))
+    }
+
+    fn request_body(transaction_params: TransactionManagementType) -> Vec<u8> {
+        request_packets(transaction_params).1
+    }
+
+    #[test]
+    fn propagate_writes_cookie_as_us_varbyte() {
+        // MS-TDS 2.2.6.9: TM_PROPAGATE_XACT (1), then US_VARBYTE cookie bytes unchanged.
+        assert_eq!(
+            request_body(TransactionManagementType::Propagate(vec![
+                0x00, 0xff, 0x80, 0x41, 0x00
+            ])),
+            [1, 0, 5, 0, 0x00, 0xff, 0x80, 0x41, 0x00]
+        );
+        assert_eq!(
+            request_body(TransactionManagementType::Propagate(Vec::new())),
+            [1, 0, 0, 0]
+        );
+
+        let cookie: Vec<u8> = (0..u16::MAX as usize).map(|i| (i % 251) as u8).collect();
+        let (packets, body) = request_packets(TransactionManagementType::Propagate(cookie.clone()));
+        assert!(packets > 1);
+        let mut expected = vec![1, 0, 0xff, 0xff];
+        expected.extend(cookie);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn propagate_rejects_cookie_over_u16_before_writing() {
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::TransactionManager, &mut mock, None, None);
+        let request = TransactionManagementRequest::new(
+            TransactionManagementType::Propagate(vec![0; u16::MAX as usize + 1]),
+            &ExecutionContext::new(),
+        );
+        let err = block_on(request.serialize(&mut writer)).unwrap_err();
+        assert!(matches!(err, UsageError(message) if message.contains("65535 bytes")));
+        assert_eq!(writer.position(), 0);
+        drop(writer);
+        assert!(mock.data.is_empty());
     }
 
     fn begin_new(name: Option<&str>) -> Option<CreateTxnParams> {
