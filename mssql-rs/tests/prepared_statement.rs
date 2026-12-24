@@ -14,6 +14,9 @@ use mssql_rs::Client;
 
 #[tokio::test]
 async fn non_unicode_multibyte_parameters_roundtrip_in_utf8_database() {
+    if common::capability_missing("alter_database") {
+        return;
+    }
     let mut cfg = common::live_config_or_exit();
     cfg.send_string_parameters_as_unicode(false);
     let mut admin = Client::connect(&cfg).await.expect("admin connection");

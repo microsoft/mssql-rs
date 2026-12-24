@@ -25,6 +25,76 @@ use tracing_subscriber::FmtSubscriber;
 #[allow(dead_code)]
 static INIT: Once = Once::new();
 
+/// Capabilities a reduced SQL engine, such as the `azure-sql-db-server` container
+/// used for Linux ARM, can lack. `DB_CAPABILITIES` lists the missing ones and is
+/// set only by the capability probe, so full SQL Server jobs never skip.
+/// Keep in sync with `.pipeline/scripts/probe-sql-capabilities.sh`.
+const KNOWN_CAPABILITIES: &[&str] = &[
+    "use_database",
+    "cross_database_reference",
+    "alter_database",
+    "create_schema",
+    "login_system_db",
+    "system_dbs_listed",
+    "alias_type_names",
+    "utf8_binary_fetch",
+];
+
+/// Returns true, after recording the skip, when the server declared `capability`
+/// missing; the caller returns early. Unknown names panic so a typo cannot
+/// silently skip or run a test. Call from the test body: the skip is attributed
+/// to the current thread's name, which libtest sets to the test path.
+///
+/// Skips are appended to `DB_CAPABILITY_SKIP_LOG` when set; the pipeline checks
+/// them against `.pipeline/arm-capability-skips.txt`.
+#[allow(dead_code)]
+pub fn capability_missing(capability: &str) -> bool {
+    assert!(
+        KNOWN_CAPABILITIES.contains(&capability),
+        "unknown capability {capability:?}"
+    );
+    let declared = env::var("DB_CAPABILITIES").unwrap_or_default();
+    let mut missing = false;
+    for name in declared.split([',', ' ']).filter(|name| !name.is_empty()) {
+        assert!(
+            KNOWN_CAPABILITIES.contains(&name),
+            "DB_CAPABILITIES names unknown capability {name:?}"
+        );
+        missing |= name == capability;
+    }
+    if !missing {
+        return false;
+    }
+
+    let exe = std::env::current_exe().ok();
+    let binary = exe
+        .as_deref()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(|stem| match stem.rsplit_once('-') {
+            Some((name, hash)) if hash.len() == 16 => name,
+            _ => stem,
+        })
+        .unwrap_or("unknown");
+    let thread = std::thread::current();
+    let entry = format!(
+        "{capability} {}::{binary}::{}",
+        env!("CARGO_PKG_NAME"),
+        thread.name().unwrap_or("unknown")
+    );
+    eprintln!("Skipping: server lacks capability: {entry}");
+    if let Ok(path) = env::var("DB_CAPABILITY_SKIP_LOG") {
+        use std::io::Write;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open DB_CAPABILITY_SKIP_LOG");
+        writeln!(log, "{entry}").expect("record capability skip");
+    }
+    true
+}
+
 #[allow(dead_code)]
 pub fn init_tracing() {
     dotenv().ok();

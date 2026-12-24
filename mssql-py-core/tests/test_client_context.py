@@ -77,6 +77,7 @@ class TestDatabaseParameter:
         conn.close()
         assert result[0] == "master"
 
+    @pytest.mark.requires_capability("login_system_db")
     def test_database_tempdb(self):
         """Test connecting to tempdb database."""
         context = get_base_context()
@@ -88,6 +89,7 @@ class TestDatabaseParameter:
         conn.close()
         assert result[0] == "tempdb"
 
+    @pytest.mark.requires_capability("login_system_db")
     def test_database_msdb(self):
         """Test connecting to msdb database."""
         context = get_base_context()
@@ -298,6 +300,7 @@ class TestWorkstationIdParameter:
 class TestMultipleParametersCombined:
     """Tests for multiple parameters set together."""
 
+    @pytest.mark.requires_capability("login_system_db")
     def test_all_parameters_combined(self):
         """Test setting multiple parameters at once."""
         context = get_base_context()
@@ -421,6 +424,7 @@ class TestKeepAliveParameters:
         conn.close()
         assert result[0] == 1
 
+    @pytest.mark.requires_capability("login_system_db")
     def test_keep_alive_with_other_parameters(self):
         """Test keep_alive combined with other connection parameters."""
         context = get_base_context()

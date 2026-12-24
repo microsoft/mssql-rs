@@ -49,6 +49,14 @@ parameters:
   type: string
   default: '2025-latest'
 
+- name: armSql
+  displayName: SQL Server for Linux ARM PR tests (remote | local-sqldb)
+  type: string
+  values:
+  - remote
+  - local-sqldb
+  default: remote
+
 variables:
   # msodbcsql18 reference-driver version for the ODBC C++ e2e parity comparison.
   # Pinned so an upstream release can't silently change what the parity table
@@ -66,6 +74,7 @@ stages:
     RunLongHaul: ${{ parameters.RunLongHaul }}
     sqlInstanceMode: ${{ parameters.sqlInstanceMode }}
     sqlImageTag: ${{ parameters.sqlImageTag }}
+    armSql: ${{ parameters.armSql }}
     # This pipeline only ever runs in the mssql-rs project, so it names the
     # trusted pools outright rather than deriving them from System.TeamProject.
     poolName: RUST-X64-WUS3

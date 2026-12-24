@@ -10,6 +10,8 @@ import inspect
 import pytest
 import mssql_py_core as core
 
+from .conftest import require_capability
+
 
 def pool(**overrides):
     settings = dict(
@@ -384,10 +386,11 @@ def test_live_queue_timeout_cancellation_and_no_bypass(sql_context):
 @pytest.mark.parametrize("autocommit", [False, True])
 @pytest.mark.parametrize("pooled", [False, True])
 def test_live_fresh_and_reused_requested_isolation(
-    sql_context, level, expected, autocommit, pooled
+    request, sql_context, level, expected, autocommit, pooled
 ):
     async def run():
         if level == "SNAPSHOT" and not autocommit:
+            require_capability("system_dbs_listed", request.node.nodeid)
             inspection = await core.PyAsyncConnection.connect(
                 sql_context, autocommit=True
             )

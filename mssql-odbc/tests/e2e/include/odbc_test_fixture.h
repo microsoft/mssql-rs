@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
@@ -96,6 +97,87 @@ constexpr SQLINTEGER kUnknownAttribute = 99999;
             GTEST_SKIP() << "mssql-odbc-specific test; skipped on msodbcsql "   \
                             "comparison leg";                                  \
         }                                                                      \
+    } while (0)
+
+// Capabilities a reduced SQL engine (the azure-sql-db-server container used for
+// Linux ARM) can lack. DB_CAPABILITIES lists the missing ones and is set only by
+// the pipeline's capability probe, so tests on a full SQL Server never skip.
+// Keep in sync with .pipeline/scripts/probe-sql-capabilities.sh.
+namespace odbc_capability {
+
+inline bool IsKnown(const std::string& name) {
+    static const char* const kKnown[] = {
+        "use_database",      "cross_database_reference", "alter_database",
+        "create_schema",     "login_system_db",          "system_dbs_listed",
+        "alias_type_names",  "utf8_binary_fetch",
+    };
+    for (const char* known : kKnown) {
+        if (name == known) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Names in DB_CAPABILITIES; an unknown name is a configuration error.
+inline std::vector<std::string> Declared() {
+    std::vector<std::string> names;
+    const char* env = std::getenv("DB_CAPABILITIES");
+    std::string word;
+    for (const char* c = env ? env : ""; ; ++c) {
+        if (*c == ',' || *c == ' ' || *c == '\0') {
+            if (!word.empty()) {
+                names.push_back(word);
+                word.clear();
+            }
+            if (*c == '\0') {
+                break;
+            }
+        } else {
+            word += *c;
+        }
+    }
+    return names;
+}
+
+// Records the skip in DB_CAPABILITY_SKIP_LOG for the pipeline's allow-list check.
+inline void LogSkip(const std::string& capability) {
+    const ::testing::TestInfo* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const char* log = std::getenv("DB_CAPABILITY_SKIP_LOG");
+    if (!log || !info) {
+        return;
+    }
+    std::string test = std::string(info->test_suite_name()) + "." + info->name();
+    // Concurrency modes add a "/Mode" suffix; the allow-list names the base test.
+    test = test.substr(0, test.find('/'));
+    FILE* f = std::fopen(log, "a");
+    if (f) {
+        std::fprintf(f, "%s mssql-odbc::%s\n", capability.c_str(), test.c_str());
+        std::fclose(f);
+    }
+}
+
+}  // namespace odbc_capability
+
+// Skips the current test when the server declared `capability` missing through
+// DB_CAPABILITIES. Skips only on a declared capability, never on an error code;
+// an unknown name fails the test.
+#define REQUIRE_CAPABILITY(capability)                                     \
+    do {                                                                   \
+        const std::string _cap = (capability);                             \
+        if (!odbc_capability::IsKnown(_cap)) {                             \
+            GTEST_FAIL() << "unknown capability " << _cap;                 \
+        }                                                                  \
+        for (const std::string& _missing : odbc_capability::Declared()) {  \
+            if (!odbc_capability::IsKnown(_missing)) {                     \
+                GTEST_FAIL() << "DB_CAPABILITIES names unknown capability "\
+                       << _missing;                                        \
+            }                                                              \
+            if (_missing == _cap) {                                        \
+                odbc_capability::LogSkip(_cap);                            \
+                GTEST_SKIP() << "server lacks capability " << _cap;        \
+            }                                                              \
+        }                                                                  \
     } while (0)
 
 // ---------------------------------------------------------------------------

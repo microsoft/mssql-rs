@@ -1,0 +1,40 @@
+# Tests allowed to skip on the Linux ARM local-sqldb job, one "<capability>
+# <suite>::<test>" per line, generated from DB_CAPABILITY_SKIP_LOG. A skip not
+# listed here fails the job. Add an entry only together with the gate that needs
+# it. See .pipeline/docs/arm-sql-host-design.md.
+alias_type_names mssql-odbc::AliasTypeLiveTest.LookupOnTheSessionBeginsNoImplicitTransaction
+alias_type_names mssql-odbc::AliasTypeLiveTest.NameIsReportedOnceTheRowsAreRead
+alias_type_names mssql-odbc::AliasTypeLiveTest.NameIsReportedWhileTheCursorIsOpen
+alias_type_names mssql-odbc::AliasTypeLiveTest.TypeCreatedAfterTheReadIsNamedAfterADatabaseChange
+alter_database mssql-rs::prepared_statement::non_unicode_multibyte_parameters_roundtrip_in_utf8_database
+create_schema mssql-odbc::TvpTest.RebindingUnqualifiedTypeClearsPreviousSchema
+create_schema mssql-odbc::TvpTest.SchemaQualifiedType
+create_schema mssql-odbc::TvpTest.UnqualifiedTypeUsesTheCallersDefaultSchemaWithoutDescribe
+create_schema mssql-py-core::tests/test_bulkcopy_multipart_table_names.py::test_cursor_bulkcopy_multipart_with_different_schemas
+cross_database_reference mssql-odbc::CatalogLiveTest.TablesFindsCreatedTableInEscapedCatalogName
+login_system_db mssql-py-core::tests/test_client_context.py::TestDatabaseParameter::test_database_msdb
+login_system_db mssql-py-core::tests/test_client_context.py::TestDatabaseParameter::test_database_tempdb
+login_system_db mssql-py-core::tests/test_client_context.py::TestKeepAliveParameters::test_keep_alive_with_other_parameters
+login_system_db mssql-py-core::tests/test_client_context.py::TestMultipleParametersCombined::test_all_parameters_combined
+system_dbs_listed mssql-py-core::tests/test_async_pool.py::test_live_fresh_and_reused_requested_isolation[False-False-SNAPSHOT-5]
+system_dbs_listed mssql-py-core::tests/test_async_pool.py::test_live_fresh_and_reused_requested_isolation[True-False-SNAPSHOT-5]
+system_dbs_listed mssql-rs::integration::multiple_rows
+use_database mssql-odbc::AttributesTest.AccessModeColdGetInfoPreservesStreamingCursor
+use_database mssql-odbc::AttributesTest.AccessModeColdGetPreservesStreamingCursor
+use_database mssql-odbc::AttributesTest.AccessModeTracksReadOnlyDatabaseAndRawUse
+use_database mssql-odbc::AttributesTest.AccessModeTracksReadOnlyDatabaseDuringStream
+use_database mssql-odbc::AttributesTest.CurrentCatalogTracksRawUseStatement
+use_database mssql-odbc::AttributesTest.SetCurrentCatalogKeepsTransaction
+use_database mssql-odbc::AttributesTest.SetCurrentCatalogSwitchesDatabase
+use_database mssql-odbc::ClientCodePageTest.DatabaseDefaultCollationDiffersFromServer
+use_database mssql-odbc::ConnectionPoolLiveTest.ResetRestoresCleanStateForNextBorrower
+use_database mssql-odbc::GetInfoLiveTest.DatabaseNameTracksCurrentCatalogChange
+use_database mssql-odbc::SharedConnectionBusyLiveTest.ExecutesRacingTheUserNameLookupOnlyReportBusy
+use_database mssql-py-core::tests/test_async_description.py::test_description_vector_type_and_scale_match_fetched_value
+use_database mssql-rs::pooling::native_pool_reset_isolates_borrowers_on_the_same_connection
+use_database mssql-tds::connectivity::connectivity::session_recovery::session_state_restored_after_reconnect
+use_database mssql-tds::connectivity::connectivity::session_recovery::session_state_tracked_after_use_database
+use_database mssql-tds::test_client_read_apis::client_based_iterators::test_use_database_statement
+use_database mssql-tds::test_connection_pool_primitives::connection_pool_primitives::test_database_getter_reflects_use
+use_database mssql-tds::test_reset_connection::reset_connection::reset_restores_database_getter_to_login_default
+utf8_binary_fetch mssql-odbc::BinaryFetchLiveTest.ABoundBinaryReadOfAUtf8ColumnKeepsTheTruncatedTail
