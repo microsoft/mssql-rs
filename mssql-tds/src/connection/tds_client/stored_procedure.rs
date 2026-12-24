@@ -160,6 +160,7 @@ impl TdsClient {
                 &mut combined,
                 timeout_sec,
                 cancel_handle,
+                deadline,
             )
             .await?;
 
@@ -291,6 +292,7 @@ impl TdsClient {
                     has_output,
                     timeout_sec,
                     cancel_handle,
+                    deadline,
                 )
                 .await?;
             // A describe round-trip (on a cache miss) closes its own batch and

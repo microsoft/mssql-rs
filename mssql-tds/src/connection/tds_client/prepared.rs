@@ -621,6 +621,7 @@ impl TdsClient {
                     &mut named_params,
                     timeout_sec,
                     cancel_handle,
+                    deadline,
                 )
                 .await?,
             );

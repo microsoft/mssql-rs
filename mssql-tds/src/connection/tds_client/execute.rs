@@ -292,6 +292,7 @@ impl TdsClient {
                 &mut named_params,
                 timeout_sec,
                 cancel_handle,
+                deadline,
             )
             .await?;
             // The describe round-trip closes its own batch, which clears the

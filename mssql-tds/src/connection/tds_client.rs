@@ -2177,9 +2177,10 @@ pub struct ExecuteOptions<'a> {
     /// Absolute cutoff for sending the request, for a caller whose one
     /// deadline spans several requests. Past it the request is neither
     /// admitted, including after session recovery, nor written, and a timeout
-    /// is returned. A streamed request keeps the cutoff across its later
-    /// calls, so none of them writes past it; a request already partly sent is
-    /// withdrawn. It does not bound reading the response; `timeout` and
+    /// is returned. The cutoff also covers the `sp_describe_parameter_encryption`
+    /// request an Always Encrypted call sends first, and a streamed request
+    /// keeps it across its later calls, so none of them writes past it; a
+    /// request already partly sent is withdrawn. It does not bound reading the response; `timeout` and
     /// `cancel` do. `None` (the default) sets no cutoff.
     pub deadline: Option<Instant>,
 }

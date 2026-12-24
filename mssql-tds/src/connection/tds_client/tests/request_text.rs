@@ -222,3 +222,79 @@ async fn always_encrypted_describes_and_sends_the_same_declaration() {
     .concat();
     assert!(contains(rpc, &expected));
 }
+
+/// A cache-miss Always Encrypted call writes `sp_describe_parameter_encryption`
+/// on the caller's behalf, so the caller's deadline covers it. Its first packet
+/// completes past the cutoff: the rest of the describe is withdrawn with a bare
+/// `EOM | IGNORE` and the request it precedes is never written, on every route
+/// that describes.
+#[tokio::test]
+async fn always_encrypted_describe_sends_nothing_past_the_deadline() {
+    use crate::message::messages::PacketStatusFlags;
+
+    const PACKET: usize = 4096;
+    // Long enough that the describe request spans several packets.
+    let sql = format!("SELECT @P1{}", " ".repeat(3000));
+    let int = |name: &str| int_param(name, StatusFlags::NONE);
+    let positional: Vec<RpcParameter> = (0..300)
+        .map(|_| RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(7))))
+        .collect();
+
+    for route in ["executesql", "prepexec", "prepare", "stored_procedure"] {
+        let mut transport = TestTransport::with_tokens(vec![done_no_more()]);
+        let sent = Arc::clone(&transport.sent);
+        // The first packet completes, but only after the cutoff.
+        transport.send_completion_delay = Some(Duration::from_millis(600));
+        let mut client = create_test_client_with_transport(transport);
+        enable_always_encrypted(&mut client);
+        let options = ExecuteOptions::new()
+            .timeout_secs(30)
+            .column_encryption(ExecutionColumnEncryptionSetting::Enabled)
+            .deadline(std::time::Instant::now() + Duration::from_millis(300));
+
+        let error = match route {
+            "executesql" => client
+                .execute_sp_executesql(sql.clone(), vec![int("@P1")], options)
+                .await
+                .map(drop),
+            "prepexec" => client
+                .execute_prepared(
+                    &mut PreparedStatement::new(sql.clone()),
+                    vec![int("@P1")],
+                    &mut None,
+                    options,
+                )
+                .await
+                .map(drop),
+            "prepare" => client
+                .execute_sp_prepare(sql.clone(), vec![int("@P1")], false, options)
+                .await
+                .map(drop),
+            _ => client
+                .execute_stored_procedure("p".to_string(), Some(positional.clone()), None, options)
+                .await
+                .map(drop),
+        }
+        .unwrap_err();
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            PACKET + PacketWriter::PACKET_HEADER_SIZE,
+            "{route}: only the first describe packet and its withdrawal were written"
+        );
+        assert_eq!(sent[0], PacketType::RpcRequest as u8, "{route}");
+        assert_eq!(
+            sent[PACKET + 1],
+            PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8,
+            "{route}"
+        );
+        assert!(
+            matches!(error, crate::error::Error::TimeoutError(_)),
+            "{route}: {error:?}"
+        );
+        assert_eq!(client.describe_round_trips(), 1, "{route}");
+        assert!(!client.is_connection_dead(), "{route}");
+        assert!(!client.has_open_batch(), "{route}");
+    }
+}
