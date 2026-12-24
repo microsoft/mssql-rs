@@ -109,8 +109,10 @@ fn remove_retired<C: Send + 'static>(
 }
 
 /// Most queued retired generations one caller operation destroys. One generation
-/// holds at most one key's idle clients, the same synchronous disposal that the
-/// selected-key prune already performs at every admission. Admission and return
+/// holds at most one key's idle clients, so at most `max_size` local drops, the
+/// same synchronous disposal that the selected-key prune already performs at
+/// every admission. Production drops are non-blocking: the TDS transport is
+/// released without a TLS close or graceful logout. Admission and return
 /// each drain one, so a checkout settles two generations while a rotation
 /// normally retires one; disable and shutdown drain any remainder.
 pub(super) const RETIRED_DRAIN_BOUND: usize = 1;
