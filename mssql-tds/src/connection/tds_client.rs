@@ -712,6 +712,10 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
+    /// A forced [`probe_connection_dead`](Self::probe_connection_dead) found
+    /// the socket dead. See that method for why this is kept apart from the
+    /// transport's known-dead verdict.
+    probe_found_dead: bool,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
     /// Per-statement affected-row counts captured (in order) from every counted
@@ -1060,6 +1064,7 @@ impl TdsClient {
             buffered_row_support: None,
             count_map: HashMap::new(),
             requests_admitted: 0,
+            probe_found_dead: false,
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             prepared_batch: None,
@@ -1191,6 +1196,7 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.probe_found_dead = false;
         self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
         let case_sensitive_collation_seen = self.negotiated_settings.case_sensitive_collation_seen;
