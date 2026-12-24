@@ -7125,6 +7125,29 @@
       ]
     },
     {
+      "id": "modern.create.hint_remove_container_runtime",
+      "message": "Container \"{id}\" is still there, remove it with your container tool, connected to the runtime at {address}",
+      "translation": "Container \"{id}\" is still there, remove it with your container tool, connected to the runtime at {address}",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "address",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "address"
+        }
+      ]
+    },
+    {
       "id": "modern.create.creating_user",
       "message": "Creating user \"{user}\"",
       "translation": "Creating user \"{user}\"",
@@ -7557,6 +7580,29 @@
       ]
     },
     {
+      "id": "modern.ready.hint_check_runtime",
+      "message": "Check what the container \"{id}\" is doing by reading its log with your container tool, connected to the runtime at {address}",
+      "translation": "Check what the container \"{id}\" is doing by reading its log with your container tool, connected to the runtime at {address}",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "address",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "address"
+        }
+      ]
+    },
+    {
       "id": "modern.ready.hint_delete",
       "message": "Remove the context and the container with {command}",
       "translation": "Remove the context and the container with {command}",
@@ -7644,6 +7690,29 @@
           "underlyingType": "string",
           "argNum": 1,
           "expr": "flag"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.left_container_by_tool",
+      "message": "Container \"{id}\" is not running and was left in place, in the container runtime at {address}. The login and the runtime saved in the context were removed with it. To remove the container, use your container tool, connected to that runtime.",
+      "translation": "Container \"{id}\" is not running and was left in place, in the container runtime at {address}. The login and the runtime saved in the context were removed with it. To remove the container, use your container tool, connected to that runtime.",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "address",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "address"
         }
       ]
     },

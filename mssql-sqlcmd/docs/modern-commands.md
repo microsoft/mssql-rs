@@ -126,12 +126,21 @@ runs the commands against fakes, and a wait takes no time in a test.
   code: five minutes, and half an hour for the download. The download's
   progress and a container's log are streams, and end with their work, or with
   the time that `create` gives the log.
-- **Commands to paste** are quoted for the shell they will go to. On Windows a
+- **Messages from the server** (`PRINT`, a restore's progress) are shown when
+  each result of a batch is finished and when it ends or fails, not while a
+  statement runs: the TDS client hands them over only when a call returns.
+- **Commands to paste** are quoted for the shell they will go to. They also name
+  the engine the container is in (`docker --host <address>`, `podman --url
+  <address>`). Podman takes no pipe address and a pipe does not say which
+  connection Podman's command uses, so for a Podman reached by a pipe no command
+  is printed: the message names the runtime's address and says to use your
+  container tool connected to it. On Windows a
   value that cmd or PowerShell expands inside double quotes (`%`, `$`, `` ` ``,
   `"`, `^`, `&`, `|`, `<`, `>`, `!`) cannot be written for both, so the command
   is written for PowerShell, in single quotes, and the hint says `(PowerShell)`.
 - **Next steps** printed by `create` connect with this sqlcmd
-  (`sqlcmd -S 127.0.0.1,<port> -U <user>`), and say which hints are
+  (`sqlcmd -S 127.0.0.1,<port> -U <user> -C`; `-C` trusts the container's own
+  certificate, and the password is asked for), and say which hints are
   go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
 - **A restored backup** gets its files under `/var/opt/mssql/data/restored`,
   named after the database and the file id, whatever paths the backup came

@@ -360,19 +360,23 @@ fn not_running(container: &CurrentContainer, sqlconfig: &Path) -> CommandError {
 /// What is said after a context was removed and its container, which was not
 /// running, was left: where it is, and how to remove it.
 fn left_in_place(selected: &Selected, container: &CurrentContainer) -> String {
-    let remove = CommandLine::from_words(
-        &selected
-            .runtime
-            .manual_command(&["rm", container.id.as_str()]),
-    );
-    tr(
-        "modern.delete.left_container",
-        &[
-            ("id", &container.id),
-            ("address", &selected.destination.address),
-            ("command", &remove.text()),
-        ],
-    )
+    match selected
+        .runtime
+        .manual_command(&["rm", container.id.as_str()])
+    {
+        Ok(words) => tr(
+            "modern.delete.left_container",
+            &[
+                ("id", &container.id),
+                ("address", &selected.destination.address),
+                ("command", &CommandLine::from_words(&words).text()),
+            ],
+        ),
+        Err(address) => tr(
+            "modern.delete.left_container_by_tool",
+            &[("id", &container.id), ("address", &address)],
+        ),
+    }
 }
 
 fn no_current_context() -> CommandError {
@@ -1290,9 +1294,10 @@ mod tests {
             panic!("no suggestions");
         };
         assert!(
-            hints[0].contains("sqlcmd -S 127.0.0.1,1433 -U alice -d master -Q"),
+            hints[0].contains("sqlcmd -S 127.0.0.1,1433 -U alice -C -d master -Q"),
             "{hints:?}"
         );
+        assert!(!hints[0].contains(" -P "), "{hints:?}");
         assert!(!hints[0].contains("sqlcmd query"), "{hints:?}");
     }
 
@@ -1851,6 +1856,32 @@ mod tests {
             "{}",
             harness.printed()
         );
+    }
+
+    #[test]
+    fn a_runtime_no_command_reaches_is_named_and_no_command_is_given() {
+        let mut harness = with_saved_runtime();
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        *harness.runtime.unreachable_by_command.borrow_mut() =
+            Some("npipe:////./pipe/podman-machine-default".to_string());
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        let printed = harness.printed();
+        assert!(
+            printed.contains("use your container tool, connected to that runtime"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("npipe:////./pipe/podman-machine-default"),
+            "{printed}"
+        );
+        assert!(!printed.contains("podman rm") && !printed.contains("docker rm"));
     }
 
     #[test]
