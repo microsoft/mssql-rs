@@ -348,6 +348,13 @@ fn parse_odbc_driver_version() -> DriverVersion {
     )
 }
 
+/// EXPERIMENT (A0, benchmark-only): TCP connections do blocking socket I/O
+/// after login unless `MSSQLODBC_ASYNC_IO` is set. Unit tests keep the
+/// asynchronous transport, since a blocked read cannot be cancelled or timed out.
+fn blocking_io_requested() -> bool {
+    !cfg!(test) && std::env::var_os("MSSQLODBC_ASYNC_IO").is_none()
+}
+
 fn configure_driver_identity(context: &mut ClientContext) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
@@ -448,6 +455,7 @@ fn do_connect(
     let mut context = ClientContext::default();
     context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
     configure_driver_identity(&mut context);
+    context.blocking_io = blocking_io_requested();
     // The connection string wins over a pre-connect
     // `SQLSetConnectAttr(SQL_ATTR_CURRENT_CATALOG)`: msodbcsql overwrites the
     // attribute's `conninfo.DataBase` while parsing the keywords, so a caller

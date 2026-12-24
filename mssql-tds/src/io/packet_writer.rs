@@ -439,6 +439,44 @@ impl<'a> PacketWriter<'a> {
         self.payload_cursor.set_position(at as u64);
     }
 
+    /// EXPERIMENT (sync spike): appends `value` as UTF-16LE when it ends
+    /// strictly before the packet boundary, as
+    /// [`Self::write_bytes_within_packet`] requires; otherwise writes nothing.
+    pub(crate) fn try_write_utf16_within_packet(&mut self, value: &str) -> bool {
+        let units = value.encode_utf16().count();
+        if !self.has_space(2 * units + 1) {
+            return false;
+        }
+        Utf16Units::new(value).write_le(&mut self.payload_cursor, units);
+        true
+    }
+
+    /// EXPERIMENT (sync spike): writes the header of a message that was built
+    /// only with within-packet writes, as its single EOM packet, and returns
+    /// the packet. `None` once anything was flushed or a send attempted.
+    pub(crate) fn seal_single_packet(&mut self) -> Option<&[u8]> {
+        if !self.is_first_packet || self.send_attempted || self.eom_pending {
+            return None;
+        }
+        let length = self.payload_cursor.position() as usize;
+        if length >= self.packet_size {
+            return None;
+        }
+        self.payload_cursor.set_position(0);
+        Self::build_header(
+            &mut self.payload_cursor,
+            length,
+            self.packet_type,
+            self.packet_id,
+            true,
+            false,
+            self.reset_mode,
+        )
+        .ok()?;
+        self.payload_cursor.set_position(length as u64);
+        Some(&self.payload_cursor.get_ref()[..length])
+    }
+
     pub(crate) async fn write_fixed_bytes(&mut self, bytes: &[u8]) -> TdsResult<()> {
         // Keep exact-boundary sends on the ordinary overflow/cancellation path.
         if self.has_space(bytes.len() + 1) {

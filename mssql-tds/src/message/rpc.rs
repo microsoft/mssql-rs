@@ -370,6 +370,51 @@ impl<'a> SqlRpc<'a> {
         Ok(true)
     }
 
+    /// EXPERIMENT (sync spike): writes this RPC as the only command of its
+    /// message without awaiting, when it ends strictly before the packet
+    /// boundary and every value takes the positional fast path that
+    /// `write_named_parameters` also takes under `ByOrdinal`. Returns `false`
+    /// having written nothing otherwise, including when validation fails, so
+    /// the async path reports that error.
+    pub(crate) fn try_write_single_command_within_packet(
+        &self,
+        packet_writer: &mut PacketWriter<'_>,
+    ) -> bool {
+        let RpcType::ProcId(proc) = self.rpc_type else {
+            return false;
+        };
+        let has_named = self
+            .named_parameters
+            .as_ref()
+            .is_some_and(|parameters| !parameters.is_empty());
+        if has_named && self.value_binding != ValueBinding::ByOrdinal {
+            return false;
+        }
+        let Some(headers) = super::headers::encode_transaction_headers(&self.headers) else {
+            return false;
+        };
+        if self.validate_parameters().is_err()
+            || !packet_writer.has_space(headers.len() + PROC_ID_LEN + 1)
+        {
+            return false;
+        }
+        let start = packet_writer.position();
+        packet_writer.write_bytes_within_packet(&headers);
+        packet_writer.write_bytes_within_packet(&self.proc_id_bytes(proc));
+        let parameters = self
+            .positional_parameters
+            .iter()
+            .flatten()
+            .chain(self.named_parameters.iter().flatten());
+        for parameter in parameters {
+            if !parameter.try_write_positional_within_packet(packet_writer, self.db_collation) {
+                packet_writer.rewind_within_packet(start);
+                return false;
+            }
+        }
+        true
+    }
+
     fn proc_id_bytes(&self, proc: RpcProcs) -> [u8; PROC_ID_LEN] {
         let switch = PROC_ID_SWITCH.to_le_bytes();
         let id = i16::from(proc.get_u8_value()).to_le_bytes();
@@ -1041,6 +1086,76 @@ mod tests {
 
     fn param(value: SqlType) -> RpcParameter {
         RpcParameter::new(None, StatusFlags::NONE, value)
+    }
+
+    /// The sync spike's single-command RPC, sealed as its one packet, against
+    /// the async `serialize` of the same `sp_execute`.
+    fn single_command_wires(values: Vec<SqlType>, packet_size: u32) -> (Option<Vec<u8>>, Vec<u8>) {
+        let collation = db_collation();
+        let mut context = ExecutionContext::new();
+        context.set_transaction_descriptor(0x0102_0304_0506_0708);
+        let rpc = || {
+            SqlRpc::new(
+                RpcType::ProcId(RpcProcs::Execute),
+                Some(vec![param(SqlType::Int(Some(5)))]),
+                Some(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| named(index + 1, StatusFlags::NONE, value.clone()))
+                        .collect(),
+                ),
+                &collation,
+                &context,
+            )
+            .with_value_binding(ValueBinding::ByOrdinal)
+        };
+        let mut scratch = MockNetworkWriter::new(packet_size);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut scratch, None, None);
+        let sync = rpc()
+            .try_write_single_command_within_packet(&mut writer)
+            .then(|| writer.seal_single_packet().unwrap().to_vec());
+        if sync.is_none() {
+            assert_eq!(
+                writer.position(),
+                0,
+                "a declined write must leave nothing behind"
+            );
+        }
+        drop(writer);
+        assert!(scratch.data.is_empty(), "the sync path must not send");
+        let mut mock = MockNetworkWriter::new(packet_size);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        block_on(rpc().serialize(&mut writer)).unwrap();
+        drop(writer);
+        (sync, mock.data)
+    }
+
+    #[test]
+    fn sync_single_command_matches_the_async_wire() {
+        let shapes = [
+            vec![SqlType::Int(Some(0))],
+            vec![SqlType::Int(Some(-7)), SqlType::BigInt(Some(i64::MAX))],
+            vec![
+                SqlType::SmallInt(Some(300)),
+                SqlType::NVarchar(Some(utf16("héllo 😀")), 20),
+                SqlType::VarBinary(Some(vec![1, 2, 3]), 10),
+                SqlType::Bit(Some(true)),
+            ],
+            vec![],
+        ];
+        for values in shapes {
+            let (sync, wire) = single_command_wires(values.clone(), 4096);
+            assert_eq!(sync.as_deref(), Some(&wire[..]), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn sync_single_command_declines_what_does_not_fit_or_is_not_inline() {
+        let too_long = vec![SqlType::NVarchar(Some(utf16(&"x".repeat(300))), 4000)];
+        assert_eq!(single_command_wires(too_long, 512).0, None);
+        let not_inline = vec![SqlType::NVarcharMax(Some(utf16("max")))];
+        assert_eq!(single_command_wires(not_inline, 4096).0, None);
     }
 
     fn utf16(text: &str) -> SqlString {

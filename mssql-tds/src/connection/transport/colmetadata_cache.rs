@@ -44,6 +44,18 @@ impl ColMetadataCache {
         Some(Arc::clone(&self.metadata))
     }
 
+    /// EXPERIMENT (sync spike): whether [`Self::take`] would hit on `payload`,
+    /// the bytes after the token type, without consuming anything.
+    pub(crate) fn matches(&self, payload: &[u8], column_encryption_supported: bool) -> bool {
+        self.column_encryption_supported == column_encryption_supported
+            && payload.starts_with(&self.payload)
+    }
+
+    /// EXPERIMENT (sync spike): the cached payload's length.
+    pub(crate) fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+
     /// Makes `payload`, which just parsed to `metadata`, the entry in `slot`,
     /// or empties `slot` when the payload must not be reused.
     pub(crate) fn store(
