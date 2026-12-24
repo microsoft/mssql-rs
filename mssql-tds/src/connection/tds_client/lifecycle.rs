@@ -219,7 +219,11 @@ impl TdsClient {
     /// handle the batch was sent with. A later operation replacing an unread
     /// result passes its own handle, so its deadline or cancellation ends the
     /// drain with ATTENTION rather than leaving it to the batch's remaining
-    /// timeout.
+    /// timeout. If ATTENTION does not settle, the batch is closed and the
+    /// connection retired as in [`cancel_query`](Self::cancel_query), but the
+    /// transport stays open until dropped or closed; a caller that must stop
+    /// the server's work promptly uses
+    /// [`abort_connection`](Self::abort_connection).
     #[instrument(skip_all, level = "info")]
     pub async fn close_query_with_cancel(&mut self, cancel: &CancelHandle) -> TdsResult<()> {
         if self.has_open_batch() {

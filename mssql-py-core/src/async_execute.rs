@@ -407,7 +407,10 @@ fn operation_deadline(request: &ExecuteRequest<'_>) -> Option<tokio::time::Insta
 }
 
 /// Runs `work` on `client` within `deadline`, then settles any batch the
-/// expired deadline left open (see [`settle_expired_batch`]).
+/// expired deadline left open (see [`settle_expired_batch`]). A batch whose
+/// ATTENTION already failed inside `work`, such as a replaced result drained
+/// under this deadline, is closed but leaves its transport open and dead;
+/// that transport is dropped too, so the server stops the abandoned work.
 async fn with_client_deadline<T>(
     client: &mut TdsClient,
     deadline: Option<tokio::time::Instant>,
@@ -420,7 +423,7 @@ async fn with_client_deadline<T>(
     };
     let mut result = with_operation_deadline(deadline, cancel, Box::pin(work(&mut *client))).await;
     if let Err(failure) = &mut result
-        && client.has_open_batch()
+        && (client.has_open_batch() || (failure.break_connection && client.is_connection_dead()))
         && tokio::time::Instant::now() >= deadline
     {
         settle_expired_batch(client, cancel, failure).await;
@@ -2146,6 +2149,148 @@ def rows(snapshot):
             assert!(!failure.breaks_session(false), "many={many}");
             client.execute("SELECT 3".to_string(), ()).await.unwrap();
             client.close_query().await.unwrap();
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// When the deadline interrupts the drain of a replaced result and its
+    /// ATTENTION is not acknowledged, the drain closes the batch but keeps the
+    /// dead transport. The timeout still releases that transport, so the
+    /// server ends the old batch without waiting for the client to be dropped.
+    #[tokio::test]
+    async fn failed_settlement_of_a_replaced_result_releases_its_transport() {
+        use mssql_mock_tds::query_response::ATTENTION_DELAY_KEY;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                registry.stall_before_final_done("SELECT 1", Duration::from_secs(60));
+                registry.register(
+                    ATTENTION_DELAY_KEY,
+                    QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(3)),
+                );
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let state = AsyncConnectionState::new();
+            let replaced = state.claim_execute(1).unwrap();
+            let first = client
+                .execute(
+                    "SELECT 1".to_string(),
+                    ExecuteOptions::new()
+                        .timeout_secs(30)
+                        .cancel(&replaced.cancel_handle),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first, StatementResult::Rows);
+            assert!(state.finish_execute(replaced.operation_id, true));
+            let mut claim = state.claim_execute(1).unwrap();
+            assert!(claim.drain_previous);
+            // Settlement gives up before the server acknowledges ATTENTION.
+            claim.cancel_handle.set_cancel_timeout_secs(1);
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+
+            let started = std::time::Instant::now();
+            let work = async {
+                if many {
+                    execute_many_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteManyRequest {
+                            operation: "SELECT 2".into(),
+                            parameter_sets: vec![(Vec::new(), Vec::new())],
+                            use_prepare: false,
+                            timeout: 1,
+                            autocommit: true,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|failure| failure.failure)
+                } else {
+                    execute_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteRequest {
+                            operation: std::borrow::Cow::Borrowed("SELECT 2"),
+                            rpc_parameters: Vec::new(),
+                            parameter_signature: Vec::new(),
+                            use_prepare: false,
+                            reset_cursor: true,
+                            timeout: 1,
+                            autocommit: true,
+                            drain_previous: claim.drain_previous,
+                            streaming: None,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            let failure = tokio::time::timeout(Duration::from_secs(10), work)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the drain outlived the deadline"))
+                .expect_err("an unsettled previous result must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "many={many}: {}",
+                failure.error
+            );
+            assert!(started.elapsed() < Duration::from_secs(3), "many={many}");
+            assert!(client.is_connection_dead(), "many={many}");
+            assert!(!client.has_open_batch(), "many={many}");
+            assert!(failure.breaks_session(false), "many={many}");
+
+            // The client is still alive: only a released transport ends the session.
+            let closed = async {
+                loop {
+                    let connections = connections.lock().await;
+                    if !connections.all().is_empty()
+                        && connections
+                            .all()
+                            .keys()
+                            .all(|&id| connections.is_transport_closed(id))
+                    {
+                        break;
+                    }
+                    drop(connections);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), closed)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the dead transport outlived the timeout"));
             drop(client);
             shutdown.send(()).unwrap();
             server_task.await.unwrap().unwrap();
