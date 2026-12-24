@@ -423,21 +423,22 @@ impl ContainerRuntime for EngineRuntime {
         self.tool
     }
 
-    fn manual_command(&self, args: &[&str]) -> Vec<String> {
+    fn manual_command(&self, args: &[&str]) -> Result<Vec<String>, String> {
         let endpoint = self.client.endpoint();
-        // Docker's flag names the engine to reach; Podman's is for a remote
-        // one, and Podman takes no pipe, so a Podman reached by one is the
-        // connection its own command already uses.
+        // Docker's flag names the engine to reach. Podman's is for a remote
+        // one and takes no pipe, and a pipe does not say which connection
+        // Podman's own command uses, so no command reaches that engine.
         let flag = match self.tool {
-            "podman" if endpoint.starts_with("npipe:") => None,
-            "podman" => Some("--url"),
-            _ => Some("--host"),
+            "podman" if endpoint.starts_with("npipe:") => return Err(endpoint),
+            "podman" => "--url",
+            _ => "--host",
         };
-        std::iter::once(self.tool.to_string())
-            .chain(flag.map(str::to_string))
-            .chain(flag.map(|_| endpoint))
+        Ok([self.tool, flag]
+            .into_iter()
+            .map(str::to_string)
+            .chain(std::iter::once(endpoint))
             .chain(args.iter().map(|arg| (*arg).to_string()))
-            .collect()
+            .collect())
     }
 
     fn pull(
@@ -1190,7 +1191,9 @@ mod tests {
         let (runtime, _) = engine(Vec::new());
         assert_eq!(
             runtime.manual_command(&["logs", "c0ffee"]),
-            ["docker", "--host", "scripted://engine", "logs", "c0ffee"]
+            Ok(["docker", "--host", "scripted://engine", "logs", "c0ffee"]
+                .map(String::from)
+                .to_vec())
         );
         let (runtime, _) = engine_with(
             version(
@@ -1202,12 +1205,14 @@ mod tests {
         );
         assert_eq!(
             runtime.manual_command(&["rm", "c0ffee"]),
-            ["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+            Ok(["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+                .map(String::from)
+                .to_vec())
         );
     }
 
     #[test]
-    fn podman_reached_by_a_pipe_is_not_given_a_url_it_would_refuse() {
+    fn no_command_is_given_for_podman_reached_by_a_pipe() {
         let transport = ScriptedTransport::new([version(
             "Libpod/5.8.11 (linux)",
             r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
@@ -1216,9 +1221,11 @@ mod tests {
         let runtime = runtime_on(tokio::runtime::Builder::new_current_thread());
         let (client, info) = runtime.block_on(connect(Box::new(transport))).unwrap();
         let podman = EngineRuntime::new(client, runtime, &info.identity);
+        // Podman takes no pipe, and a command without one would act on
+        // whichever connection the tool defaults to, not on this engine.
         assert_eq!(
             podman.manual_command(&["logs", "c0ffee"]),
-            ["podman", "logs", "c0ffee"]
+            Err("npipe:////./pipe/podman-machine-default".to_string())
         );
     }
 
