@@ -1961,3 +1961,12 @@ msodbcsql build is measured.
     `pending_cleanup_preserves_rejected_login_without_retrying_the_command`
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
+57. **Registered application ID follows msodbcsql master ahead of retail.**
+    The Windows x64 standalone drivers 18.6.2.1 (`SQL_DRIVER_VER=18.06.0002`)
+    and 18.7.1.1 (`18.07.0001`) returned `HY092` for direct pre-connect
+    `SQLGetConnectAttrW` and `SQLSetConnectAttrW` calls with attribute 1406.
+    This driver implements the newer `msodbcsql.h` definition and
+    `odbc/sqlcmisc.cpp` `SQL_COPT_SS_REGISTERED_APPLICATION` set/get cases:
+    accept a pre-connect 16-bit ID and report a `SQLUSMALLINT`. This lets
+    applications identify themselves at login without changing the application
+    name. The contract is source-backed, not a claim of retail support.

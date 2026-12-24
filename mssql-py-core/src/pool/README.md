@@ -98,18 +98,29 @@ result delivery.
 
 ## Pooled key preparation
 
-The private entry point accepts only the 21 canonical context fields currently
-produced by Python's connection-string adaptation and login-timeout argument.
-It rejects unknown fields, token/provider/attribute hooks, trusted authentication,
-invalid types and unsigned/range violations. It reuses native authentication,
-enum and context validation rather than adding a connection-string parser.
+The private entry point accepts the 21 canonical context fields produced by
+Python's connection-string adaptation and login-timeout argument, plus two
+optional driver-owned fields from `mssql-python`. These are internal dictionary
+entries, not connection-string keywords or public Python options. Deploy native
+support before sending them from the consumer.
+
+Sync, async and pooled connections accept `application_id` (unsigned 16-bit)
+and `driver_properties` (unsigned 64-bit) as Python integers. Each omitted
+field defaults to zero; `None`, booleans and non-integers are invalid.
+Neither field is inferred from `application_name`. Both values partition
+physical logins through the driver fingerprint, not the authentication binding.
+
+Pooled preparation rejects unknown fields, token/provider/attribute hooks,
+trusted authentication, invalid types and unsigned/range violations. It reuses
+native authentication, enum and context validation rather than adding a
+connection-string parser.
 
 | Classification | Effective settings |
 |---|---|
-| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout and recovery count/interval |
+| Partition | Endpoint/instance, database, exact SQL principal/password, application name/intent, application ID, driver properties, TLS/trust/certificate/SPN, packet size, IP preference, keep-alive, login timeout and recovery count/interval |
 | Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password and Trusted_Connection=No, inherited MSF matching an explicit effective value |
 | Rust ODBC behavior | PacketSize=0/omission uses TDS default 8000; nonzero sizes clamp to 512-32768. Unknown IP preference resolves to IPv4First. Keep-alive inputs have already been converted to milliseconds by the existing Python adapter |
-| Fixed native defaults | Workstation, language, library/version and User-Agent are taken from the prepared native context, not guessed by Python |
+| Fixed native defaults | Workstation, language, library/version and remaining User-Agent fields are taken from the prepared native context, not guessed by Python |
 | Rejected | Unsupported fields and authentication modes; no arbitrary key, token provider or attrs_before seam |
 
 Structured serialization is versioned and preserves empty strings, Unicode and

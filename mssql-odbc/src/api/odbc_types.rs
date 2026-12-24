@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 
+pub use mssql_tds::connection::registered_application::*;
+
 pub type SqlSmallInt = i16;
 pub type SqlUSmallInt = u16;
 pub type SqlInteger = i32;
@@ -92,6 +94,7 @@ pub const DATACLASSIFICATION_VERSION_MAX: u8 = 2;
 pub const SQL_COPT_SS_AUTOBEGINTXN: SqlInteger = 1402;
 pub const SQL_COPT_SS_LONGASMAX: SqlInteger = 1403;
 pub const SQL_COPT_SS_GETDATA_EXTENSIONS: SqlInteger = 1404;
+pub const SQL_COPT_SS_REGISTERED_APPLICATION: SqlInteger = 1406;
 pub const SQL_XL_OFF: usize = 0;
 pub const SQL_XL_ON: usize = 1;
 
@@ -188,6 +191,8 @@ pub const DEFAULT_PACKET_SIZE: u32 = 8000;
 
 // Sentinel `StringLength` meaning "the value is a pointer" (ODBC).
 pub const SQL_IS_POINTER: SqlInteger = -4;
+pub const SQL_IS_UINTEGER: SqlInteger = -5;
+pub const SQL_IS_USMALLINT: SqlInteger = -7;
 
 // Four types of descriptor handles
 pub const SQL_ATTR_APP_ROW_DESC: SqlInteger = 10010;

@@ -27,12 +27,12 @@ use crate::api::odbc_types::{
     SQL_ATTR_MAX_LENGTH, SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT, SQL_ATTR_RESET_CONNECTION,
     SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_ACCESS_TOKEN, SQL_COPT_SS_AUTOBEGINTXN,
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
-    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
-    SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
-    SQL_COPT_SS_USER_DATA, SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR,
-    SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_SUCCESS,
-    SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn,
-    SqlWChar,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_REGISTERED_APPLICATION,
+    SQL_COPT_SS_RESET_CONNECTION, SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
+    SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_USER_DATA, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT, SQL_ERROR,
+    SQL_INVALID_HANDLE, SQL_NTS, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES,
+    SqlHandle, SqlInteger, SqlPointer, SqlReturn, SqlWChar,
 };
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::dbc::ConnectionState;
@@ -249,6 +249,21 @@ unsafe fn sql_set_connect_attr_w_impl(
                 post_diag(&mut state, WARN_OPTION_VALUE_CHANGED);
                 return SQL_SUCCESS_WITH_INFO;
             }
+            SQL_SUCCESS
+        }
+        // msodbcsql sqlcmisc.cpp: SQL_COPT_SS_REGISTERED_APPLICATION checks
+        // connection state before validating the pointer-sized integer.
+        SQL_COPT_SS_REGISTERED_APPLICATION => {
+            if state.connection_state != ConnectionState::Disconnected {
+                post_diag(&mut state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                return SQL_ERROR;
+            }
+
+            let Ok(id) = u16::try_from(value_ptr as usize) else {
+                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            state.registered_application = id;
             SQL_SUCCESS
         }
         SQL_COPT_SS_ACCESS_TOKEN => {

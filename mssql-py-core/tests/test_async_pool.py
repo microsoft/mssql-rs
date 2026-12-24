@@ -19,6 +19,101 @@ def pool(**overrides):
     return core._AsyncPool(**settings)
 
 
+@pytest.fixture
+def mock_sql_context(mock_client_context):
+    context = dict(mock_client_context)
+    del context["access_token"]
+    context.update(
+        user_name="test-user", password="test-password",
+        trust_server_certificate="Yes", application_name="Independent app",
+    )
+    return context
+
+
+def user_agent_fields(server):
+    fields = []
+    for login in server.get_connections():
+        parts = login.user_agent.split("|")
+        assert len(parts) == 9
+        assert parts[:2] == ["2", "MS-PYTHON"]
+        assert parts[6].startswith("Python ")
+        fields.append(tuple(parts[7:]))
+    return sorted(fields)
+
+
+@pytest.mark.parametrize("metadata, expected", [
+    ({"application_id": 3, "driver_properties": 1 << 63}, ("3", "8000000000000000")),
+    ({"application_id": 65535, "driver_properties": (1 << 64) - 1},
+     ("FFFF", "FFFFFFFFFFFFFFFF")),
+])
+def test_direct_user_agent(mock_tds_server, mock_sql_context, metadata, expected):
+    context = {**mock_sql_context, **metadata}
+    core.PyCoreConnection(context).close()
+    assert user_agent_fields(mock_tds_server) == [expected]
+
+    async def run():
+        connection = await core.PyAsyncConnection.connect(context)
+        await connection.close()
+
+    asyncio.run(run())
+    assert user_agent_fields(mock_tds_server) == [expected, expected]
+
+
+def test_pool_partitions_physical_logins_by_user_agent(mock_tds_server, mock_sql_context):
+    mock_tds_server.set_reset_connection_ack(True)
+
+    async def run():
+        async with pool() as manager:
+            expected = []
+            for metadata, new_login in [
+                ({}, ("0", "0")),
+                ({"application_id": 0, "driver_properties": 0}, None),
+                ({"application_id": 3}, ("3", "0")),
+                ({"application_id": 3, "driver_properties": 1 << 63},
+                 ("3", "8000000000000000")),
+                ({"driver_properties": 1 << 63}, ("0", "8000000000000000")),
+                ({"application_id": 65535, "driver_properties": (1 << 64) - 1},
+                 ("FFFF", "FFFFFFFFFFFFFFFF")),
+                ({"application_id": 3}, None),
+            ]:
+                connection = await core.PyAsyncConnection.connect(
+                    {**mock_sql_context, **metadata}, pool=manager
+                )
+                await connection.close()
+
+                if new_login is not None:
+                    expected.append(new_login)
+                assert user_agent_fields(mock_tds_server) == sorted(expected)
+
+    asyncio.run(run())
+
+
+class IndexOnly:
+    def __index__(self):
+        return 3
+
+
+@pytest.mark.parametrize("field, bits", [("application_id", 16), ("driver_properties", 64)])
+def test_invalid_user_agent_before_login(mock_tds_server, mock_sql_context, field, bits):
+    async def run():
+        async with pool() as manager:
+            for value, error in [
+                (True, TypeError), (False, TypeError), (None, TypeError),
+                ("3", TypeError), (3.0, TypeError), (IndexOnly(), TypeError),
+                (-1, OverflowError), (1 << bits, OverflowError),
+            ]:
+                context = {**mock_sql_context, field: value}
+                with pytest.raises(error):
+                    core.PyCoreConnection(context)
+                with pytest.raises(error):
+                    await core.PyAsyncConnection.connect(context)
+                with pytest.raises(core.InterfaceError, match="Invalid or unsupported pooled"):
+                    await core.PyAsyncConnection.connect(context, pool=manager)
+
+    asyncio.run(run())
+    assert mock_tds_server.connection_count() == 0
+
+
 def test_native_connect_positional_slots_are_unchanged():
     parameters = inspect.signature(core.PyAsyncConnection.connect).parameters
     assert list(parameters)[:3] == [
