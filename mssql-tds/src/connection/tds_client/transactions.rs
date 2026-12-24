@@ -314,9 +314,69 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
-        let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        // A drop guard cannot hold `&mut self` across the drain, so the flag is
+        // the guard: every return below clears it, and a dropped future leaves
+        // it for the next request boundary to retire.
+        self.transaction_response_pending = true;
+        let mut errors = Vec::new();
+        let drained = self.drain_transaction_response(&mut errors).await;
+        self.transaction_response_pending = false;
+        if let Err(error) = drained {
+            self.retire_after_failed_drain(&error);
+            let connection_retired = self.transport.connection_known_dead();
+            if connection_retired {
+                // Transaction APIs that send directly may not consult the dead
+                // flag before writing. Drop the stream so they cannot consume
+                // this failed response's trailing tokens as their own.
+                self.transport.abort_transport();
+            }
+            if errors.is_empty() {
+                return Err(error);
+            }
+            // Same precedence as the drain after a statement error: the server's
+            // COMMIT/ROLLBACK failure reason outranks the drain failure, which has
+            // already decided how the connection is retired. That includes a
+            // timeout or cancellation whose ATTENTION settled: the stream is in
+            // sync and the request failed on the server before it was cut short.
+            warn!(connection_retired, error = ?error, "Transaction response drain failed after server errors");
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::error::Error::from_sql_errors(errors))
+        }
+    }
+
+    /// Retires the connection when a transaction-manager response was abandoned
+    /// mid-read because its future was dropped. Its remaining tokens are still
+    /// unread, so the next request would read them as its own response.
+    ///
+    /// Called from both request-boundary sites, like
+    /// `settle_abandoned_reset_verification`, and idempotent.
+    pub(super) fn settle_abandoned_transaction_response(&mut self) {
+        if !std::mem::take(&mut self.transaction_response_pending) {
+            return;
+        }
+        warn!("A transaction-manager response was abandoned mid-read; retiring the connection");
+        // Drop the stream, not just mark it dead: `save_transaction` and
+        // `get_dtc_address` send without consulting the dead flag, and the
+        // abandoned response's tokens are still in the socket.
+        self.transport.abort_transport();
+        self.recovery_context.session_recovery_negotiated = false;
+    }
+
+    async fn drain_transaction_response(
+        &mut self,
+        collected_errors: &mut Vec<SqlErrorInfo>,
+    ) -> TdsResult<()> {
         loop {
             let token = self.next_response_token(&ParserContext::None(())).await?;
+            // MS-TDS 2.2.7.6-2.2.7.8: DONEINPROC never ends a response, and a
+            // DONE or DONEPROC with DONE_MORE or DONE_RPCINBATCH leaves tokens unread.
+            let ends_response = match &token {
+                Tokens::Done(done) | Tokens::DoneProc(done) => done.ends_response(),
+                _ => false,
+            };
 
             match token {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
@@ -333,13 +393,10 @@ impl TdsClient {
                     // Use saturating_add to prevent integer overflow from malicious/corrupted TDS responses
                     *count = count.saturating_add(done.row_count);
 
-                    if !done.has_more() {
+                    if ends_response {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
-                        if !collected_errors.is_empty() {
-                            return Err(crate::error::Error::from_sql_errors(collected_errors));
-                        }
+                        return Ok(());
                     }
-                    break;
                 }
                 Tokens::Error(error_token) => {
                     info!(?error_token);
@@ -367,12 +424,11 @@ impl TdsClient {
                 }
                 _ => {
                     return Err(crate::error::Error::ProtocolError(format!(
-                        "Unexpected token while reading transaction request response: {token:?}"
+                        "Unexpected token while reading transaction request response: {}",
+                        Self::token_variant_name(&token)
                     )));
                 }
             }
         }
-
-        Ok(())
     }
 }

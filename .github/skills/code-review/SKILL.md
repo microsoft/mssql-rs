@@ -366,6 +366,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **A retired connection can still have a writable transport.** After a response-read failure
+  marks a connection dead, do any direct-send request paths skip the dead-state check and consume
+  trailing tokens from the failed response? Require a real-transport fixture with a queued final
+  DONE and a follow-up through each such sender; verify retirement drops the transport.
+- **Does an error assertion pin the promised error kind?** When an API promises a specific
+  failure variant, could `is_err()` still pass for a timeout or protocol error? Require an exact
+  variant assertion and falsify it with an alternate-error mutant.
+- **Can a cleanup warning claim an action that was skipped?** Check exemption paths and assert
+  the logged outcome alongside the actual resource state.
+- **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
+  DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
+  fixture for each DONE kind.
+- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
+  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
+  returned error (a prefix match accepts an appended value) and a log capture that omits a
+  distinctive value.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
