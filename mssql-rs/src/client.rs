@@ -95,9 +95,11 @@ impl IsolationLevel {
 ///
 /// The transaction methods drain unread results before sending a request. If
 /// the drain returns an error, the request is not sent. An unread SQL error is
-/// from the previous statement, not from begin, commit, or rollback. After a
-/// commit or rollback call fails this way, the transaction is still open if
-/// the earlier statement did not end it and the session remains usable.
+/// from the previous statement, not from begin, commit, or rollback. A fatal
+/// SQL error (severity 20 or higher) retires the connection. Check
+/// [`is_connection_dead`](Self::is_connection_dead) before reusing the client.
+/// If the session survives, a failed commit or rollback leaves the transaction
+/// open unless the previous statement already ended it.
 /// See the [Tiberius compatibility guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#transactions).
 ///
 /// # Transaction deadlines

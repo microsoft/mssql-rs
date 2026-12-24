@@ -331,7 +331,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   point return the unread diagnostic without changing server state? Leave a real error unread
   and assert both outcomes for each operation. In parity docs, distinguish peers that discard
   unread payloads from those that interpret diagnostics; compare an unread SQL error, not
-  just the successful drain order.
+  just the successful drain order. A completed drain doesn't guarantee reuse: test a nonfatal
+  and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
   draining retire the connection without dispatching? Hold the previous response open and check
   the peer for unexpected requests as well as checking client health.
