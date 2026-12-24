@@ -405,6 +405,8 @@ fi
 # identity resolution and keying, idle lookup and reuse, reset, and capacity
 # after failed or cancelled checkouts. Built from source in both modes, since
 # mssql-py-core is outside the workspace the nextest archive covers.
+# Called as `run_pool_tests || pool_status=$?`, which disables errexit inside
+# it, so every step that must stop the run returns its failure explicitly.
 run_pool_tests() {
     if [ "$POOL_TESTS" != true ]; then
         echo "Pooled integrated tests run on the debian and ubuntu24 profiles; skipped on $PROFILE"
@@ -419,7 +421,7 @@ run_pool_tests() {
             mssql-py-core/Cargo.toml mssql-py-core/pytest.ini mssql-py-core/src \
             mssql-py-core/tests/__init__.py mssql-py-core/tests/test_async_pool_kerberos.py \
             | docker exec -i "$CONTAINER_NAME" tar -xf - -C /workspace
-    )
+    ) || return $?
     docker exec "$CONTAINER_NAME" bash -c '
         set -e
         if ! python3 -c "import pytest" 2>/dev/null; then
@@ -440,7 +442,7 @@ run_pool_tests() {
             -rA --junitxml=target/pytest-kerberos-pool.xml tests/test_async_pool_kerberos.py
     ' || status=$?
     if [ "$CI_MODE" = true ]; then
-        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE"
+        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE" || return $?
         docker cp "$CONTAINER_NAME:/workspace/mssql-py-core/target/pytest-kerberos-pool.xml" \
             "$SCRIPT_DIR/test-results/$PROFILE/pytest-kerberos-pool.xml" || \
             echo "Warning: Could not copy pytest-kerberos-pool.xml"
