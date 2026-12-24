@@ -525,8 +525,9 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_diagnostics_cancel(void);
    line when its first argument names one. 32-bit builds have none. */
 
 /* 1 when argument, the first on sqlcmd's command line, names a modern command
-   (create, install, start, stop, delete, uninstall, drop, remove) or is --help,
-   which lists them, else 0. */
+   (create, install, start, stop, delete, uninstall, drop, remove), is --help,
+   which lists them, or is --sqlconfig or --verbosity (alone or as --name=value),
+   which may come before the command, else 0. */
 int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_modern_is_command(MssqlSqlcmdText argument);
 
 /* Runs the modern command on the count arguments, the program's name first.

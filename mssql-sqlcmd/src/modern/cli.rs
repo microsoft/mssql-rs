@@ -19,6 +19,26 @@ use super::tags;
 #[command(
     name = "sqlcmd",
     disable_version_flag = true,
+    // `-h` is the classic sqlcmd's headers option, and is never routed here,
+    // and nothing routes `sqlcmd help`: only what works is listed. The
+    // commands have the usual `-h, --help` of their own.
+    disable_help_subcommand = true,
+    // The options are written out because the default listing has `-h, --help`
+    // and `-h` is not an option here: it is classic sqlcmd's headers option.
+    help_template = "\
+{about}
+
+{usage-heading} {usage}
+
+Commands:
+{subcommands}
+
+Options:
+      --sqlconfig <SQLCONFIG>  configuration file
+      --verbosity <VERBOSITY>  log level, error=0, warn=1, info=2, debug=3, trace=4 [default: 2]
+      --help                   Print help
+
+{after-help}",
     about = "Modern sqlcmd commands",
     after_help = "The classic sqlcmd options (-S, -Q, -i, ...) are listed by: sqlcmd -?"
 )]
@@ -83,10 +103,13 @@ pub enum MssqlCommand {
 }
 
 /// Whether `argument`, the first on sqlcmd's command line, names a modern
-/// command, or is `--help`, which lists them. Classic sqlcmd has no `--help`;
-/// its own help is `-?`.
+/// command, or is `--help`, which lists them, or is one of the options that
+/// come before the command (`--sqlconfig`, `--verbosity`, alone or as
+/// `--name=value`). Classic sqlcmd has none of them; its own help is `-?`.
 pub fn is_modern_command(argument: &str) -> bool {
-    argument == "--help"
+    let option = argument.split_once('=').map_or(argument, |(name, _)| name);
+    matches!(argument, "--help")
+        || matches!(option, "--sqlconfig" | "--verbosity")
         || Cli::command().get_subcommands().any(|command| {
             command.get_name() == argument
                 || command.get_all_aliases().any(|alias| alias == argument)
@@ -138,6 +161,10 @@ mod tests {
             "drop",
             "remove",
             "--help",
+            "--sqlconfig",
+            "--verbosity",
+            "--sqlconfig=x.yaml",
+            "--verbosity=4",
         ] {
             assert!(is_modern_command(argument), "{argument}");
         }
@@ -145,17 +172,75 @@ mod tests {
 
     #[test]
     fn classic_options_and_other_words_are_not_modern_commands() {
-        for argument in ["-S", "-Q", "-?", "-h", "mssql", "get-tags", ""] {
+        for argument in [
+            "-S",
+            "-Q",
+            "-?",
+            "-h",
+            "mssql",
+            "get-tags",
+            "",
+            "--sqlconfigs",
+            "--verbosity-x=1",
+            "sqlconfig",
+        ] {
             assert!(!is_modern_command(argument), "{argument:?}");
         }
     }
 
     #[test]
-    fn the_top_level_help_lists_the_commands_and_points_to_the_classic_help() {
+    fn the_top_level_help_lists_only_what_works() {
         let help = Cli::command().render_help().to_string();
-        for expected in ["create", "start", "stop", "delete", "sqlcmd -?"] {
+        for expected in ["create", "start", "stop", "delete", "sqlcmd -?", "--help"] {
             assert!(help.contains(expected), "{expected} is not in:\n{help}");
         }
+        // `sqlcmd -h` is the classic headers option and `sqlcmd help` is not
+        // routed, so neither is offered.
+        assert!(!help.contains("-h,"), "{help}");
+        let commands: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert!(!commands.contains(&"help"), "{help}");
+        // The commands keep the usual help flag.
+        let start = Cli::command()
+            .find_subcommand("start")
+            .unwrap()
+            .clone()
+            .render_help()
+            .to_string();
+        assert!(start.contains("-h, --help"), "{start}");
+    }
+
+    #[test]
+    fn the_options_before_the_command_work_as_well_as_after_it() {
+        let before = parse(&["--sqlconfig", "x.yaml", "--verbosity", "4", "start"]).unwrap();
+        assert_eq!(before.sqlconfig, Some(PathBuf::from("x.yaml")));
+        assert_eq!(before.verbosity, 4);
+        let equals = parse(&["--sqlconfig=y.yaml", "--verbosity=0", "stop"]).unwrap();
+        assert_eq!(equals.sqlconfig, Some(PathBuf::from("y.yaml")));
+        assert_eq!(equals.verbosity, 0);
+        let after = parse(&["start", "--sqlconfig", "z.yaml"]).unwrap();
+        assert_eq!(after.sqlconfig, Some(PathBuf::from("z.yaml")));
+        // Every way the line can start is one the library takes.
+        for first in ["--sqlconfig", "--verbosity=4", "start"] {
+            assert!(is_modern_command(first), "{first}");
+        }
+    }
+
+    #[test]
+    fn top_level_help_is_the_long_flag_only() {
+        let error = parse(&["--help"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(
+            parse(&["help"]).unwrap_err().kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
+        // The commands take -h.
+        assert_eq!(
+            parse(&["start", "-h"]).unwrap_err().kind(),
+            clap::error::ErrorKind::DisplayHelp
+        );
     }
 
     #[test]

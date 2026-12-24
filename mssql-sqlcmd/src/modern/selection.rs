@@ -144,10 +144,17 @@ fn found_hint(found: &[Found], known: &[String]) -> Option<String> {
 /// What stopped a runtime from being chosen, and what to do about it. `known`
 /// are the names `--runtime` takes.
 pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
-    let address_hint = || {
+    // Every way `--runtime` takes a runtime, for the errors that say what to
+    // give instead.
+    let choose_hint = || {
+        let names = known
+            .iter()
+            .map(|name| format!("--runtime {name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         tr(
-            "modern.runtime.hint_address",
-            &[("example", &EXAMPLE_ADDRESS)],
+            "modern.runtime.hint_choose",
+            &[("names", &names), ("example", &EXAMPLE_ADDRESS)],
         )
     };
     let start_hint = || tr("modern.runtime.hint_start", &[]);
@@ -156,17 +163,17 @@ pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
             "modern.runtime.unknown_name",
             &[("name", &name), ("known", &known.join(", "))],
         ))
-        .with_suggestions(vec![address_hint()]),
+        .with_suggestions(vec![choose_hint()]),
         SelectError::BadAddress { address, reason } => CommandError::new(tr(
             "modern.runtime.bad_address",
             &[("address", &address), ("reason", &reason)],
         ))
-        .with_suggestions(vec![address_hint()]),
+        .with_suggestions(vec![choose_hint()]),
         SelectError::AddressUnreachable { address, reason } => CommandError::new(tr(
             "modern.runtime.address_unreachable",
             &[("address", &address), ("reason", &reason)],
         ))
-        .with_suggestions(vec![start_hint()]),
+        .with_suggestions(vec![start_hint(), choose_hint()]),
         SelectError::NotFound {
             wanted: None,
             found: _,
@@ -176,7 +183,7 @@ pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
                 "modern.create.hint_runtime_running",
                 &[("podman", &"podman ps"), ("docker", &"docker ps")],
             ),
-            address_hint(),
+            choose_hint(),
         ]),
         SelectError::NotFound {
             wanted: Some(name),
@@ -184,6 +191,10 @@ pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
         } => {
             let mut suggestions = vec![start_hint()];
             suggestions.extend(found_hint(&found, known));
+            // With nothing else running there is nothing specific to offer.
+            if found.is_empty() {
+                suggestions.push(choose_hint());
+            }
             CommandError::new(tr("modern.runtime.name_not_found", &[("name", &name)]))
                 .with_suggestions(suggestions)
         }
@@ -195,6 +206,9 @@ pub fn runtime_error(error: SelectError, known: &[String]) -> CommandError {
         } => {
             let mut suggestions = vec![start_hint()];
             suggestions.extend(found_hint(&alternatives, known));
+            if alternatives.is_empty() {
+                suggestions.push(choose_hint());
+            }
             CommandError::new(tr(
                 "modern.runtime.configured_unreachable",
                 &[
@@ -260,9 +274,9 @@ mod tests {
         }
     }
 
-    fn address_hint() -> String {
+    fn choose_hint() -> String {
         format!(
-            "Give the address of a Docker-compatible runtime instead, for example {EXAMPLE_ADDRESS}"
+            "Use --runtime docker, --runtime podman, --runtime auto (the default), or the address of a Docker-compatible runtime, for example {EXAMPLE_ADDRESS}"
         )
     }
 
@@ -387,9 +401,9 @@ mod tests {
         });
         assert_eq!(
             error.message(),
-            "wslc is not a container runtime sqlcmd knows (docker, podman)"
+            "wslc is not a container runtime sqlcmd knows (docker, podman, auto, or an address)"
         );
-        assert_eq!(suggestions(&error), [address_hint()]);
+        assert_eq!(suggestions(&error), [choose_hint()]);
     }
 
     #[test]
@@ -402,6 +416,7 @@ mod tests {
             error.message(),
             "tcp://10.0.0.1:2375 cannot be used: `10.0.0.1` is not on this computer"
         );
+        assert_eq!(suggestions(&error), [choose_hint()]);
         let error = error_of(SelectError::AddressUnreachable {
             address: "unix:///gone.sock".into(),
             reason: "no such file".into(),
@@ -410,7 +425,9 @@ mod tests {
             error.message(),
             "No container runtime answers at unix:///gone.sock: no such file"
         );
-        assert!(suggestions(&error)[0].contains("Start it and try again"));
+        let hints = suggestions(&error);
+        assert!(hints[0].contains("Start it and try again"));
+        assert_eq!(hints[1], choose_hint());
     }
 
     #[test]
@@ -423,7 +440,7 @@ mod tests {
         let hints = suggestions(&error);
         assert!(hints[0].contains("installed on this machine"), "{hints:?}");
         assert!(hints[1].contains("`podman ps`") && hints[1].contains("`docker ps`"));
-        assert_eq!(hints[2], address_hint());
+        assert_eq!(hints[2], choose_hint());
     }
 
     #[test]
@@ -439,12 +456,14 @@ mod tests {
             hints[1],
             "Running now: Podman 5.8.11 (npipe:////./pipe/podman-machine-default). Choose one with --runtime podman"
         );
-        // Nothing else is running: nothing to offer.
+        // Nothing else is running: nothing specific to offer, so every way
+        // of choosing a runtime is.
         let error = error_of(SelectError::NotFound {
             wanted: Some("docker".into()),
             found: Vec::new(),
         });
-        assert_eq!(suggestions(&error).len(), 1);
+        assert_eq!(suggestions(&error).len(), 2);
+        assert_eq!(suggestions(&error)[1], choose_hint());
     }
 
     #[test]
