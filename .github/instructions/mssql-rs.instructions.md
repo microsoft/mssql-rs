@@ -34,9 +34,21 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
 - Preserve cancellation semantics: dropping an in-flight I/O future marks the connection dead so
   `is_connection_dead()` reports true and deadpool `TdsManager` discards it rather than recycling
   a desynchronized session.
+- When an async facade omits native timeout options, document the effective deadline and what
+  dropping the future means for connection reuse and server outcomes. Trace each public entry
+  point to the native defaults and verify that the public rustdoc exposes the contract.
 - Keep `TdsManager` default recycling on native `RESETCONNECTION` (`reset_session()`), with
   `RecyclingMethod::Ping` remaining zero-I/O cached health check.
 - Redact secrets (passwords, access tokens) in `Debug` output for `Config` and `AuthMethod`.
+- When a facade method drains unread results before sending a request, test the drain failure
+  through each entry point: leave a real SQL error unread, assert its exact diagnostic and unchanged
+  server state when the session survives. A completed drain can still return a fatal diagnostic;
+  when documenting reuse, exercise both nonfatal and fatal errors and check the next request.
+- Check cancellation both during a pending drain and after dispatch. Before dispatch, hold the
+  previous response open and assert connection retirement without a new request on the wire.
+- If a transaction helper must own the outer transaction, document that it requires a session
+  with no active transaction. Test nesting against both the server's count and the persisted
+  rows after an inner commit followed by an outer rollback.
 
 ## Validation
 
