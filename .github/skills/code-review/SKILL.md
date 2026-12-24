@@ -324,6 +324,11 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A changed shared conversion helper changes every caller.** When a diff changes what a
+  conversion or delivery helper returns, does its stated scope list every API that reaches the
+  helper (for ODBC: bound fetch, cursor fetch, `SQLGetData` and output parameters)? Grep the
+  callers, and check that each one is measured and tested or stated as unchanged.
+
 - **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
   does each public entry point document its effective deadline and what an external timeout means
   for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
