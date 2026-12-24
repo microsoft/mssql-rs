@@ -20,6 +20,7 @@ pub(crate) mod datetime;
 pub(crate) mod error;
 pub(crate) mod fetch_convert;
 pub(crate) mod numeric;
+pub(crate) mod numeric_text;
 mod param_buffer;
 pub(crate) mod param_convert;
 pub(crate) mod vector;

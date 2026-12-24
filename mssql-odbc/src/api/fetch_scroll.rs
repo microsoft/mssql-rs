@@ -67,8 +67,10 @@ use crate::api::util::{
 use crate::conversion::datetime::DateTimeParts;
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
-    TextOutput, date_parts, datetime2_parts, datetimeoffset_parts, is_typed_c_target, time_parts,
+    TextOutput, date_parts, datetime2_parts, datetimeoffset_parts, is_typed_c_target, money_scaled,
+    time_parts,
 };
+use crate::conversion::numeric_text::ExactNumeric;
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::OdbcVersion;
 use crate::handles::stmt::{
@@ -77,6 +79,7 @@ use crate::handles::stmt::{
 };
 use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{DescHandle, HandleType, StmtHandle, handle_from_raw};
+use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 
 #[derive(Clone, Copy)]
 struct PlpColumnInfo {
@@ -510,6 +513,25 @@ impl<'a> BoundRowWriter<'a> {
         self.outcome = self.outcome.merge(delivered);
     }
 
+    /// Delivers an exact numeric through [`deliver_exact_numeric`]; `value` is
+    /// its materialized form for targets that are not text.
+    fn write_exact_numeric(&mut self, col: usize, number: ExactNumeric, value: ColumnValues) {
+        let Some(binding) = self.take_binding(col) else {
+            return;
+        };
+        let delivered = unsafe {
+            deliver_exact_numeric(
+                binding,
+                self.row_index,
+                self.bind_offset,
+                number,
+                &value,
+                self.text_output,
+            )
+        };
+        self.outcome = self.outcome.merge(delivered);
+    }
+
     /// Writes `value` directly when the bound C type is exact, otherwise lazily
     /// materializes the equivalent `ColumnValues` for normal conversion.
     fn write_exact<T, F>(&mut self, col: usize, target_type: SqlSmallInt, value: T, fallback: F)
@@ -657,14 +679,14 @@ impl RowWriter for BoundRowWriter<'_> {
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Delivers a decoded `decimal` through the established conversion path.
+    /// Delivers a decoded `decimal`, as text from a stack buffer when possible.
     fn write_decimal(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Decimal(val));
+        self.write_exact_numeric(col, ExactNumeric::Decimal(val), ColumnValues::Decimal(val));
     }
 
-    /// Delivers a decoded `numeric` through the established conversion path.
+    /// Delivers a decoded `numeric`, as text from a stack buffer when possible.
     fn write_numeric(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Numeric(val));
+        self.write_exact_numeric(col, ExactNumeric::Decimal(val), ColumnValues::Numeric(val));
     }
 
     /// Writes a `date` directly into `SQL_DATE_STRUCT` when requested.
@@ -748,14 +770,16 @@ impl RowWriter for BoundRowWriter<'_> {
         );
     }
 
-    /// Delivers `money` through the established numeric conversion path.
+    /// Delivers `money`, as text from a stack buffer when possible.
     fn write_money(&mut self, col: usize, val: SqlMoney) {
-        self.write_value(col, ColumnValues::Money(val));
+        let number = ExactNumeric::Money(money_scaled(val.lsb_part, val.msb_part));
+        self.write_exact_numeric(col, number, ColumnValues::Money(val));
     }
 
-    /// Delivers `smallmoney` through the established numeric conversion path.
+    /// Delivers `smallmoney`, as text from a stack buffer when possible.
     fn write_smallmoney(&mut self, col: usize, val: SqlSmallMoney) {
-        self.write_value(col, ColumnValues::SmallMoney(val));
+        let number = ExactNumeric::Money(i64::from(val.int_val));
+        self.write_exact_numeric(col, number, ColumnValues::SmallMoney(val));
     }
 
     /// Writes a GUID directly in the ODBC `SQLGUID` field layout when requested.
@@ -1485,13 +1509,23 @@ fn fill_rowset(
                 columns_read = column;
                 let result = match pulled {
                     Ok(CursorColumn::Value { value, .. }) => unsafe {
-                        deliver_bound(
-                            binding,
-                            rows_filled as usize,
-                            bind_offset,
-                            &value,
-                            text_output,
-                        )
+                        match ExactNumeric::from_value(&value) {
+                            Some(number) => deliver_exact_numeric(
+                                binding,
+                                rows_filled as usize,
+                                bind_offset,
+                                number,
+                                &value,
+                                text_output,
+                            ),
+                            None => deliver_bound(
+                                binding,
+                                rows_filled as usize,
+                                bind_offset,
+                                &value,
+                                text_output,
+                            ),
+                        }
                     },
                     Ok(CursorColumn::PlpStreaming { .. }) => {
                         let scratch = plp_scratch.get_or_insert_with(|| vec![0u8; PLP_BOUND_CHUNK]);
@@ -3140,6 +3174,78 @@ unsafe fn deliver_bound(
     RowOutcome::Success
 }
 
+/// Delivers a `decimal`, `numeric`, `money` or `smallmoney` value. Text that
+/// reaches the application unchanged goes from a stack buffer; any other
+/// target or client encoding takes [`deliver_bound`] with `value`, which must
+/// be the same number.
+///
+/// # Safety
+/// Same contract as [`deliver_bound`].
+unsafe fn deliver_exact_numeric(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
+    number: ExactNumeric,
+    value: &ColumnValues,
+    text_output: TextOutput,
+) -> RowOutcome {
+    if matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR) {
+        let mut buf = [0_u8; DECIMAL_STR_LEN];
+        let text = number.render(&mut buf);
+        // The same test `deliver_bound` applies before copying text verbatim.
+        if binding.target_type == SQL_C_WCHAR || text_output.can_copy_utf8(text) {
+            return unsafe { deliver_ascii_text(binding, row_index, bind_offset, text) };
+        }
+    }
+    unsafe { deliver_bound(binding, row_index, bind_offset, value, text_output) }
+}
+
+/// Copies ASCII text into one bound `SQL_C_CHAR` or `SQL_C_WCHAR` slot, widening
+/// each byte to one UTF-16 unit for the wide target.
+///
+/// # Safety
+/// Same contract as [`deliver_bound`]; `text` must be ASCII.
+unsafe fn deliver_ascii_text(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
+    text: &[u8],
+) -> RowOutcome {
+    debug_assert!(text.is_ascii());
+    let wide = binding.target_type == SQL_C_WCHAR;
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
+    let slot = if binding.target_value_ptr.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
+    };
+    unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    let unit = if wide {
+        std::mem::size_of::<SqlWChar>()
+    } else {
+        1
+    };
+    unsafe { write_if_some(octet_length, (text.len() * unit) as SqlLen) };
+    let capacity = char_buf_elements(binding.target_type, stride);
+    // SAFETY: `slot` is null or writable for `stride` bytes, which is
+    // `capacity` target elements. CP1252 maps ASCII to the same code points.
+    let truncated = unsafe {
+        if wide {
+            copy_cp1252_with_nul(slot.cast(), capacity, text)
+        } else {
+            copy_with_nul(slot, capacity, text)
+        }
+    };
+    if truncated || (slot.is_null() && !text.is_empty()) {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
+}
+
 /// Copies binary data into one bound `SQL_C_BINARY` slot.
 ///
 /// Binary is not a string: no terminator, and the untruncated byte count goes
@@ -3254,6 +3360,7 @@ mod tests {
     use crate::handles::dbc::DbcHandle;
     use crate::handles::stmt::STMT_STATE_CURSOR_OPEN;
     use crate::test_support::TestHandles;
+    use crate::test_support::allocations_during;
     use crate::test_support::assert_last_diag;
     use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
     use mssql_tds::test_client_support::{
@@ -9043,6 +9150,225 @@ mod tests {
             ColumnValues::SmallMoney(smallmoney.clone()),
             |w: &mut BoundRowWriter<'_>| w.write_smallmoney(0, smallmoney.clone())
         );
+    }
+
+    /// Decimal, numeric, money and smallmoney values at the scale, magnitude
+    /// and sign boundaries of their text: scale 0 (no point), scale 38, scales
+    /// past the 45 `format_into` clamps to, zero, negative zero and sub-one.
+    fn exact_numeric_values() -> Vec<ColumnValues> {
+        let mut values = Vec::new();
+        for scale in [0_u8, 1, 4, 10, 37, 38, 45, 255] {
+            let digits = u32::from(scale.min(38));
+            for magnitude in [
+                0,
+                1,
+                5,
+                10_u128.pow(digits) - 1,
+                10_u128.pow(digits),
+                12_345_678,
+                10_u128.pow(38) - 1,
+            ] {
+                for is_positive in [true, false] {
+                    let parts = DecimalParts::new(is_positive, 38, scale, magnitude);
+                    values.push(ColumnValues::Decimal(parts));
+                    values.push(ColumnValues::Numeric(parts));
+                }
+            }
+        }
+        for scaled in [
+            0_i64,
+            1,
+            -1,
+            5_000,
+            -5_000,
+            123_400,
+            -123_400,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            values.push(ColumnValues::Money(SqlMoney {
+                lsb_part: scaled as i32,
+                msb_part: (scaled >> 32) as i32,
+            }));
+        }
+        for int_val in [0, 5_000, -123_000, i32::MIN, i32::MAX] {
+            values.push(ColumnValues::SmallMoney(SqlSmallMoney { int_val }));
+        }
+        values
+    }
+
+    fn write_exact_numeric_value(
+        writer: &mut BoundRowWriter<'_>,
+        col: usize,
+        value: &ColumnValues,
+    ) {
+        match value {
+            ColumnValues::Decimal(parts) => writer.write_decimal(col, *parts),
+            ColumnValues::Numeric(parts) => writer.write_numeric(col, *parts),
+            ColumnValues::Money(money) => writer.write_money(col, money.clone()),
+            ColumnValues::SmallMoney(money) => writer.write_smallmoney(col, money.clone()),
+            _ => unreachable!("not an exact numeric"),
+        }
+    }
+
+    /// Everything one bound delivery can touch, captured for comparison.
+    #[derive(Debug, PartialEq)]
+    struct BoundCell {
+        outcome: RowOutcome,
+        data: Vec<u8>,
+        indicators: [SqlLen; 4],
+        octet_lengths: [SqlLen; 4],
+    }
+
+    #[derive(Clone, Copy)]
+    enum Pointers {
+        /// Indicator and octet length at different addresses, both holding a
+        /// stale `SQL_NULL_DATA`, displaced by one `SqlLen` and written at row 1.
+        Split,
+        NullTarget,
+        NullLengths,
+    }
+
+    /// Delivers `value` into row 1 of a binding displaced by one `SqlLen`,
+    /// through the writer when `writer` is set and `deliver_bound` otherwise,
+    /// returning the captured buffers and the allocations the delivery made.
+    fn deliver_exact_numeric_cell(
+        value: &ColumnValues,
+        target_type: SqlSmallInt,
+        buffer_length: SqlLen,
+        text_output: TextOutput,
+        pointers: Pointers,
+        writer: bool,
+    ) -> (BoundCell, usize) {
+        let bind_offset = std::mem::size_of::<SqlLen>();
+        let stride = element_stride(target_type, buffer_length);
+        let mut data = vec![0xA5_u8; bind_offset + 3 * stride + 8];
+        let mut indicators = [SQL_NULL_DATA; 4];
+        let mut octet_lengths: [SqlLen; 4] = [-7; 4];
+        let binding = ColumnBinding {
+            column_number: 1,
+            target_type,
+            target_value_ptr: match pointers {
+                Pointers::NullTarget => ptr::null_mut(),
+                _ => data.as_mut_ptr().cast(),
+            },
+            buffer_length,
+            strlen_or_ind_ptr: match pointers {
+                Pointers::NullLengths => ptr::null_mut(),
+                _ => indicators.as_mut_ptr(),
+            },
+            octet_length_ptr: match pointers {
+                Pointers::NullLengths => ptr::null_mut(),
+                _ => octet_lengths.as_mut_ptr(),
+            },
+        };
+        let bindings = [binding];
+        let (outcome, allocations) = if writer {
+            let mut row = BoundRowWriter::new(&bindings, 1, bind_offset, text_output);
+            let ((), allocations) =
+                allocations_during(|| write_exact_numeric_value(&mut row, 0, value));
+            assert_eq!(row.last_column_read, 1);
+            (row.outcome, allocations)
+        } else {
+            allocations_during(|| unsafe {
+                deliver_bound(&bindings[0], 1, bind_offset, value, text_output)
+            })
+        };
+        let cell = BoundCell {
+            outcome,
+            data,
+            indicators,
+            octet_lengths,
+        };
+        (cell, allocations)
+    }
+
+    /// The writer's stack-buffer text path against the established
+    /// `deliver_bound` path, across every buffer size around each value's text
+    /// length, both character targets, displaced split pointers, a null target
+    /// and null length pointers, under UTF-8 and CP1252 clients. Where the
+    /// writer takes the stack path it must not allocate at all, while the
+    /// established path must (so a zero count is not the counter failing).
+    #[test]
+    fn bound_row_writer_exact_numerics_match_established_conversion_path() {
+        let encodings = [
+            TextOutput::UTF8,
+            client_output(1252, true),
+            // A client whose narrow text is not ASCII: `SQL_C_CHAR` must keep
+            // the established transcoding path there, while `SQL_C_WCHAR` does
+            // not depend on the client encoding. Unix-only because Windows has
+            // no UTF-32LE client code page.
+            #[cfg(unix)]
+            client_output(12000, false),
+        ];
+        let mut direct = 0_usize;
+        for value in exact_numeric_values() {
+            let text_len = column_value_to_text(&value).ok().unwrap().len() as SqlLen;
+            for target_type in [SQL_C_CHAR, SQL_C_WCHAR] {
+                let unit = if target_type == SQL_C_WCHAR { 2 } else { 1 };
+                let lengths = (0..=unit * text_len + unit + 1).chain([128]);
+                for buffer_length in lengths {
+                    for &text_output in &encodings {
+                        let pointers: &[Pointers] = if buffer_length == unit * (text_len + 1) {
+                            &[Pointers::Split, Pointers::NullTarget, Pointers::NullLengths]
+                        } else {
+                            &[Pointers::Split]
+                        };
+                        for &pointers in pointers {
+                            let case = format!(
+                                "{value:?} into {target_type} {buffer_length} under code page {}",
+                                text_output.encoding.code_page()
+                            );
+                            let deliver = |writer| {
+                                deliver_exact_numeric_cell(
+                                    &value,
+                                    target_type,
+                                    buffer_length,
+                                    text_output,
+                                    pointers,
+                                    writer,
+                                )
+                            };
+                            let (written, writer_allocations) = deliver(true);
+                            let (expected, baseline_allocations) = deliver(false);
+                            assert_eq!(written, expected, "{case}");
+                            if target_type == SQL_C_WCHAR
+                                || text_output.encoding.is_ascii_compatible()
+                            {
+                                assert_eq!(writer_allocations, 0, "{case}");
+                                assert!(baseline_allocations > 0, "{case}");
+                                direct += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(direct > 10_000, "{direct}");
+    }
+
+    /// A numeric's truncation is merged into the row's outcome, not replaced by
+    /// the next numeric column's success.
+    #[test]
+    fn bound_row_writer_keeps_an_exact_numeric_truncation_for_the_row() {
+        let mut short = [0xA5_u8; 4];
+        let mut wide = [0xA5_u8; 32];
+        let (mut short_len, mut wide_len): (SqlLen, SqlLen) = (0, 0);
+        let bindings = [
+            binding(1, SQL_C_CHAR, short.as_mut_ptr().cast(), 4, &mut short_len),
+            binding(2, SQL_C_CHAR, wide.as_mut_ptr().cast(), 32, &mut wide_len),
+        ];
+        let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+        writer.write_decimal(0, DecimalParts::new(true, 18, 4, 123_456_789));
+        writer.write_money(
+            1,
+            SqlMoney {
+                lsb_part: 70_000,
+                msb_part: 0,
+            },
+        );
+        assert_eq!(writer.outcome, RowOutcome::Info(RowIssue::StringTruncated));
+        assert_eq!(&wide[..8], b"7.0000\0\xA5");
     }
 
     #[test]
