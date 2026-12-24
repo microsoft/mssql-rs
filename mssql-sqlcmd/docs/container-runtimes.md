@@ -12,7 +12,8 @@ RuntimeCatalog          src/container/select.rs: the choice, over providers
   RuntimeProvider       src/container/provider.rs: finds and opens one kind
     EngineProvider      src/container/engine/provider.rs: the Docker Engine API
       locate            engine/locate.rs: where engines listen, found without asking
-      client, http      engine/client.rs, http.rs: a small HTTP/1.1 client on tokio
+      client, http      engine/client.rs, http.rs: HTTP/1.1 through hyper's client
+                        connection, one connection per request, over a transport
   ContainerRuntime      src/container/runtime.rs: what the commands need
     EngineRuntime       engine/runtime.rs: pull, create, start, stop, remove,
                         inspect, follow the log, run a command
