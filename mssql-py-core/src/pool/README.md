@@ -145,14 +145,20 @@ idle clients. Rotation admits at most one settled generation per effective
 connection family; busy generations remain tracked until they settle and are
 pruned on a later family admission or normal idle maintenance. Unsupported
 nondefault login features fail preparation unless their effective values are
-part of the canonical descriptor. Admission hands a retired generation's
-physical destruction to a task on the owning runtime, so the rotating
-acquisition does not wait for old-token clients to close. The candidate stays in
-its per-key scheduler with an armed retirement until destruction finishes, so
-same-key callers retain that generation's close signal, bounded FIFO and queue
-limit while they wait, and shutdown waits for it through the same per-key
-retirement count. The task then removes the empty key only when no waiter
-claimed it.
+part of the canonical descriptor. Admission detaches a retired generation's
+idle clients into a manager-owned retirement queue instead of destroying them,
+so the rotating acquisition does not wait for old-token clients to close. No
+task or blocking-pool work is spawned: later callers destroy queued generations
+synchronously, off-lock, through the same retirement path as idle pruning. Each
+admission and each slot return drains at most one queued generation (one key's
+idle clients, the work a selected-key prune already does); a waiter blocked on a
+queued generation's barrier destroys that generation itself; `disable()` and
+`shutdown()` drain the rest, and shutdown reports `ShutdownTimeout` rather than
+success if that disposal overruns its budget. Until destroyed, the candidate
+stays in its per-key scheduler with an armed retirement, so same-key callers
+retain that generation's close signal, bounded FIFO and queue limit, and
+shutdown waits for it through the same per-key retirement count. The draining
+caller then removes the empty key only when no waiter claimed it.
 
 A rotation family groups exact tokens by physical settings, not by credential
 source, and keeps one settled key. Callers that share one pool across several
