@@ -1220,6 +1220,27 @@ impl TdsClient {
                     self.execution_context.set_has_open_batch(false);
                     return processing_error.map_or(Ok(()), Err);
                 }
+                // A statement DONE that navigation collapses: no count, no error,
+                // and no message ahead of it (a message is parked above). A
+                // procedure called from a prepared or parameterized batch puts
+                // its EXEC statement's DONEINPROC between the row set's and the
+                // return tokens; msodbcsql reads through it to deliver output
+                // parameters on the fetch that ends the row set. It stops at a
+                // counted one, even SELECT-tagged (a `SET @v = ...` under
+                // NOCOUNT OFF), and leaves the outputs to the terminal
+                // SQLMoreResults (both measured on 18.07.0001). MS-TDS 2.2.7.7
+                // says DONEPROC or DONEINPROC follows; SQL Server sends the
+                // wrapper's RETURNSTATUS — see docs/protocols/spec-ambiguities.md.
+                Tokens::DoneInProc(done)
+                    if done.has_more()
+                        && !done.has_count()
+                        && !done.status.intersects(
+                            DoneStatus::ERROR | DoneStatus::ATTN | DoneStatus::SERVER_ERROR,
+                        ) =>
+                {
+                    let count = self.count_map.entry(done.cur_cmd).or_insert(0);
+                    *count = count.saturating_add(done.row_count);
+                }
                 other => {
                     self.parked_token = Some(Box::new(other));
                     return match processing_error {
@@ -1602,8 +1623,7 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
-        // Mirrors `settle_rpc_terminator` reading these tokens one at a time
-        // through `next_response_token`.
+        // The pre-scan leaves tails containing DONEINPROC to the async reader.
         while let Some((token, length)) = self.transport.peek_buffered_tail_token(0)
             && Self::is_sync_rpc_tail_token(&token)
         {
@@ -1661,8 +1681,9 @@ impl TdsClient {
         false
     }
 
-    /// A procedure-tail token the synchronous reader handles as
-    /// `settle_rpc_terminator` does. An encrypted RETURNVALUE is excluded
+    /// A procedure-tail token the synchronous reader can consume.
+    /// DONEINPROC read-through belongs to `settle_rpc_terminator`.
+    /// An encrypted RETURNVALUE is excluded
     /// because decrypting it can fail; `buffered_return_value_token` never
     /// yields one, and this keeps both loops of the reader from relying on that.
     fn is_sync_rpc_tail_token(token: &Tokens) -> bool {

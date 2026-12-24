@@ -9,20 +9,23 @@
 //! Values arrive as TDS `RETURNVALUE` (0xAC) tokens plus the `RETURNSTATUS`
 //! (0x79) token, both already collected by `mssql-tds`.
 
-use tracing::debug;
+use tracing::{debug, error};
 
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::query::result::ReturnValue;
 use mssql_tds::token::tokenitems::ReturnValueStatus;
 
-use crate::api::exec_common::ParamArrayHeader;
+use crate::api::exec_common::{ParamArrayHeader, snapshot_bound_params};
 use crate::api::fetch_scroll::{RowOutcome, deliver_bound_value};
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_PARAM_INPUT_OUTPUT, SQL_PARAM_OUTPUT, SQL_RETURN_VALUE, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SqlReturn,
 };
-use crate::api::sqlstate::{ERR_INVALID_STRING_OR_BUFFER_LENGTH, post_diag};
+use crate::api::sqlstate::{ERR_INVALID_STRING_OR_BUFFER_LENGTH, SQLSTATE_HY000, post_diag};
+use crate::api::util::write_if_some;
 use crate::conversion::fetch_convert::TextOutput;
+use crate::error::post_sql_error;
+use crate::handles::StmtHandle;
 use crate::handles::stmt::{ColumnBinding, StmtState};
 use crate::params::{BoundParam, ParamSnapshot};
 
@@ -123,6 +126,67 @@ pub(crate) unsafe fn write_back_output_params(
     result
 }
 
+/// Outputs to stage once a batch ends: `None` when it returned no values and
+/// no status (a plain SELECT or DML), so no reader snapshots the bindings.
+pub(crate) fn staged_outputs(
+    values: Vec<ReturnValue>,
+    status: Option<i32>,
+) -> Option<(Vec<ReturnValue>, Option<i32>)> {
+    (!values.is_empty() || status.is_some()).then_some((values, status))
+}
+
+/// Writes back the outputs a read past the batch's final DONE parked on the
+/// statement, from the call that msodbcsql reports them on: it reads them when
+/// it reads that DONE (measured on 18.07.0001), which is the fetch that read
+/// every bound column of the last row, the `SQL_NO_DATA` fetch after a row
+/// left for `SQLGetData`, or the execute or `SQLMoreResults` that reaches an
+/// empty final row set. Under a block cursor the outputs stay parked for the
+/// terminal `SQLMoreResults` (`outputs_await_more_results`). Returns
+/// `Ok(SQL_SUCCESS)` when nothing is delivered, and `Err(())` for an internal
+/// failure that callers must not downgrade to a conversion warning.
+pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> Result<SqlReturn, ()> {
+    match stmt.inner.lock() {
+        Ok(stmt_state)
+            if stmt_state.pending_output_params.is_none()
+                || stmt_state.outputs_await_more_results =>
+        {
+            return Ok(SQL_SUCCESS);
+        }
+        Ok(_) => {}
+        Err(_) => {
+            error!("deliver pending outputs: stmt mutex poisoned");
+            return Err(());
+        }
+    }
+    // DESC locks must not nest beneath STMT.
+    let snapshot = snapshot_bound_params(stmt);
+    let Ok(mut stmt_state) = stmt.inner.lock() else {
+        error!("deliver pending outputs: stmt mutex poisoned after snapshot");
+        return Err(());
+    };
+    let Some((values, status)) = stmt_state.pending_output_params.take() else {
+        return Ok(SQL_SUCCESS);
+    };
+    let Ok(bound_params) = snapshot else {
+        post_sql_error(
+            &mut stmt_state,
+            SQLSTATE_HY000,
+            0,
+            "Internal error snapshotting output parameter bindings",
+        );
+        return Err(());
+    };
+    Ok(unsafe {
+        write_back_output_params(
+            &mut stmt_state,
+            &bound_params.params,
+            &bound_params.header,
+            &values,
+            status,
+        )
+    })
+}
+
 /// Writes one value into a bound parameter buffer.
 ///
 /// The parameter binding is adapted to a [`ColumnBinding`] so the delivery goes
@@ -146,7 +210,14 @@ unsafe fn write_value(param: &BoundParam, value: &ColumnValues, output: TextOutp
         strlen_or_ind_ptr: param.strlen_or_ind_ptr,
         octet_length_ptr: param.octet_length_ptr,
     };
-    unsafe { deliver_bound_value(&binding, value, output) }
+    let outcome = unsafe { deliver_bound_value(&binding, value, output) };
+    // msodbcsql's `InternalGetColData` zeroes the indicator of a non-NULL value
+    // before converting it (`odbc/sqlcdata.h:532`), so a failed conversion
+    // leaves 0: measured on 18.07.0001 for `22018` and `22003`.
+    if matches!(outcome, RowOutcome::Error(_)) && !matches!(value, ColumnValues::Null) {
+        unsafe { write_if_some(param.strlen_or_ind_ptr, 0) };
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -352,18 +423,61 @@ mod tests {
     }
 
     #[test]
+    fn pending_output_snapshot_failure_reports_internal_error_without_writing() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut output = -1_i32;
+        let mut indicator = -1;
+        bind(
+            &h,
+            output_param(
+                SQL_C_SLONG,
+                SQL_INTEGER,
+                (&raw mut output).cast(),
+                4,
+                &raw mut indicator,
+            ),
+        );
+        stmt.inner.lock().unwrap().pending_output_params =
+            Some((vec![returned("@P1", 0, ColumnValues::Int(73))], None));
+
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = dbc.inner.lock().unwrap();
+                panic!("poison the dbc lock");
+            }))
+            .is_err()
+        );
+        assert_eq!(deliver_pending_output_params(stmt), Err(()));
+        dbc.inner.clear_poison();
+
+        assert_eq!(output, -1);
+        assert_eq!(indicator, -1);
+        let state = stmt.inner.lock().unwrap();
+        assert!(state.pending_output_params.is_none());
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+        assert!(
+            state.diag_records[0]
+                .message
+                .ends_with("Internal error snapshotting output parameter bindings")
+        );
+    }
+
+    #[test]
     fn pending_output_diagnostics_preserve_severity_and_fractional_sqlstate() {
         for (value, c_type, expected_rc, expected_state) in [
             (
                 ColumnValues::String(SqlString::new(b"abcdefgh".to_vec(), EncodingType::Utf8)),
                 SQL_C_CHAR,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 *b"01004",
             ),
             (
                 ColumnValues::Float(12.75),
                 SQL_C_SLONG,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 *b"01S07",
             ),
             (

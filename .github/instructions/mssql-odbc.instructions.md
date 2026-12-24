@@ -82,6 +82,49 @@ on the `master` branch.
   [the e2e README](../../mssql-odbc/tests/e2e/README.md).
 - A consumer-based divergence requires evidence from both the consumer's
   routing path and its delivery path.
+- Parity covers which call reports a diagnostic, not only its SQLSTATE. Ask
+  which API call reads the tokens that produce it (the fetch that reads past a
+  row set's DONE, the execute that finds an empty row set, the
+  `SQLMoreResults` that reaches an empty final row set, or the terminal
+  `SQLMoreResults`). Measure each call shape that can do so: bound and unbound
+  columns, single-row and block fetches, empty and non-empty first and final
+  row sets, and a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
+  `SQL_ROWSET_SIZE`) set before or after execute, and before `SQLPrepare` for
+  a prepared statement. Include the batch's earlier results (a row count
+  before or between row sets, and a message-only result such as PRINT or
+  low-severity RAISERROR, at execute and when `SQLMoreResults` lands on it)
+  and the tokens between a row set's DONE and the
+  return tokens: a counted `DONEINPROC` (an assignment under
+  `SET NOCOUNT OFF` at the procedure's end) versus a count-less one, so
+  measure `NOCOUNT ON` and `OFF` at the procedure's end. Classify such a
+  `DONEINPROC` by its count flag, not by its command tag.
+  Cross the axes: measure every row-set shape under each
+  cursor setting, since a shape can change which call reports only under one
+  setting. Every branch that opens a batch (row set first, count or message
+  first) must set the same reporting state; pin each branch under each cause
+  that defers reporting (a block cursor on a count-first batch, not only on a
+  row-set-first one). When a measured rule is reverted, invert its assertions
+  instead of deleting them, so a reintroduction fails. Pin each driver's reporting call in e2e. A test
+  that accepts the diagnostic from whichever call happens to post it cannot
+  fail when delivery moves. At an exact fetch budget, can read-ahead publish
+  an unbound rowset's outputs too soon? Fill the budget, assert the outputs
+  are untouched, then assert delivery on the next fetch.
+- Take any application setting an execute depends on (rowset size, bindings,
+  attributes) while staging that execute under its `EXEC_STARTED` claim, and
+  store it with the execute. Ask: can another thread change the setting
+  between staging and the code that reads it? Reading it after the wire I/O
+  lets a concurrent setter change the result of an execute already in
+  flight. Pin it with a test hook that runs the setter on another thread
+  after staging and asserts the staged value wins.
+- Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,
+  the IRD) must read one description source. When a fix changes what one of
+  them answers in a statement state, assert the others in that same state,
+  including the IRD's `SQL_DESC_COUNT` through `SQLGetStmtAttr`
+  (`SQL_ATTR_IMP_ROW_DESC`) and `SQLGetDescField` on both legs. Cover the
+  failure arm of every call that can end a batch (an execute, fetch or
+  `SQLMoreResults` that fails while reading the return tokens), not only its
+  success arm, and check the describe calls again after the terminal
+  `SQLMoreResults`.
 - Record every deliberate deviation that meets the registry's
   [entry criteria](../../mssql-odbc/docs/parity-deviations.md#updating-this-document)
   in that file as part of the same change. The registry entry must state what
@@ -152,6 +195,10 @@ on the `master` branch.
 - Use `.unwrap_or()`, `.unwrap_or_else()`, `.unwrap_or_default()`, or
   pattern matching instead.
 - For `Mutex::lock()`, return `SQL_ERROR` on poison — use `let Ok(state) = handle.inner.lock() else { return SQL_ERROR; }`. Do **not** recover via `e.into_inner()`.
+  A helper that reads handle or descriptor state returns a `Result` rather
+  than a default value (`false`, `0`, empty) on poison or a failed descriptor
+  lookup, so its callers post `HY000` and fail. Test each caller with the
+  lock poisoned.
 - Never use `unreachable!()`, `todo!()`, or `unimplemented!()` in non-test code.
   Use explicit error returns instead.
 - Array/slice access: prefer `.get()` over indexing (`[]`), which panics on
@@ -159,6 +206,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- When a block operation softens per-item conversion errors, can it also soften
+  an internal failure? Keep those outcomes separate. Cross a failed descriptor
+  read and a conversion error with single-item, partial, empty and
+  already-exhausted fetches; pin the return codes, diagnostics and buffer effects.
 - For best-effort cleanup before another command, did the connection check admit
   the cleanup? Propagate pre-admission failures by phase, not by an error list.
   Reject a recovery login and assert one attempt, the original diagnostic, a

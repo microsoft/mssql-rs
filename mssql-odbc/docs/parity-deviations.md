@@ -1961,3 +1961,22 @@ msodbcsql build is measured.
     `pending_cleanup_preserves_rejected_login_without_retrying_the_command`
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
+
+57. **A block cursor requested before execute is not a server cursor.** With
+    `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE` above 1 before a direct
+    execute, or before both `SQLPrepare` and `SQLExecute`, msodbcsql asks for a
+    server cursor. SQL Server declines one for a procedure call, and msodbcsql
+    returns `SQL_SUCCESS_WITH_INFO` from the execute with `01000` (native 16954,
+    "Executing SQL directly; no cursor."). This driver has no server cursors and
+    returns `SQL_SUCCESS`. Both drivers then read the procedure's return tokens
+    only when `SQLMoreResults` ends the batch, so a truncated or unconvertible
+    output is reported there (`SQL_NO_DATA` with `01004`, or `SQL_ERROR` with
+    `22018`), whether or not the row set is empty, and the fetches report
+    nothing. When the batch starts with a count, msodbcsql's execute lands on a
+    separate result carrying the `01000` (`SQLRowCount` -1) and reaches the
+    count one `SQLMoreResults` later; this driver's execute lands on the count.
+    Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server
+    17.00.4025 LocalDB. Pinned by
+    `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce` in
+    `tests/e2e/tests/output_params_test.cpp`; see
+    [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128).

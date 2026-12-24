@@ -217,6 +217,8 @@ fn sql_exec_direct_w_operation(
             let mut sent_dimensions = unsafe {
                 super::exec_common::sent_vector_dimensions(&bound_params, &header)
             };
+            let block_cursor =
+                super::exec_common::snapshot_block_cursor(stmt, "SQLExecDirectW")?;
 
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLExecDirectW: stmt mutex poisoned");
@@ -360,6 +362,7 @@ fn sql_exec_direct_w_operation(
             // later execute failure cannot expose stale SQLNumResultCols/DescribeCol state.
             stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
             stmt_state.clear_result_metadata();
+            stmt_state.execute_block_cursor = block_cursor;
             stmt_state.reset_row_stream();
             stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
             stmt_state.pending_row_counts.clear();
@@ -1238,40 +1241,43 @@ mod tests {
         }));
     }
 
-    /// A `snapshot_bound_params` failure (here, a poisoned APD) must still
-    /// post an HY000 diagnostic, and post it as record 1 — not leave
-    /// `SQLGetDiagRec` reporting `SQL_NO_DATA`, and not append after a stale
-    /// record a previous call left behind (`free_errors` must run first).
+    /// A staging snapshot failure (a poisoned APD, or a poisoned ARD read for
+    /// the block-cursor request) must still post an HY000 diagnostic, and post
+    /// it as record 1 — not leave `SQLGetDiagRec` reporting `SQL_NO_DATA`, and
+    /// not append after a stale record a previous call left behind
+    /// (`free_errors` must run first).
     #[test]
     fn snapshot_failure_posts_hy000_as_the_first_diagnostic_record() {
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner
-            .lock()
-            .unwrap()
-            .diag_records
-            .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
-        poison_apd(h.apd());
+        for poison_ard in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
+            poison_apd(if poison_ard { h.ard() } else { h.apd() });
 
-        let sql: Vec<u16> = "SELECT 1"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
-        assert_eq!(ret, SQL_ERROR);
+            let sql: Vec<u16> = "SELECT 1"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+            assert_eq!(ret, SQL_ERROR);
 
-        let state = stmt.inner.lock().unwrap();
-        assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
-        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
-        assert!(
-            state.diag_records[0]
-                .message
-                .contains("Internal error reading parameter bindings")
-        );
-        assert!(
-            !state.has_state(STMT_STATE_EXEC_STARTED),
-            "a failed snapshot must release the claim"
-        );
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
+            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+            assert!(state.diag_records[0].message.contains(if poison_ard {
+                "Internal error reading the row descriptor"
+            } else {
+                "Internal error reading parameter bindings"
+            }));
+            assert!(
+                !state.has_state(STMT_STATE_EXEC_STARTED),
+                "a failed snapshot must release the claim"
+            );
+        }
     }
 
     #[test]
