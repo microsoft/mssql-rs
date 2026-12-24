@@ -1596,4 +1596,158 @@ mod mock_server_tests {
 
         Ok(())
     }
+
+    /// A drain under a replacing handle stops on that handle: its cancellation
+    /// ends the unread batch with ATTENTION long before the batch's own timeout,
+    /// and the acknowledged stream serves the next request.
+    #[tokio::test]
+    async fn close_query_with_cancel_settles_on_the_replacing_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::core::CancelHandle;
+        use std::time::{Duration, Instant};
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        server
+            .query_registry()
+            .lock()
+            .await
+            .stall_before_final_done("SELECT 1", Duration::from_secs(60));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut context = ClientContext::default();
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &datasource, None)
+            .await?;
+        let sent_with = CancelHandle::new();
+        let first = client
+            .execute(
+                "SELECT 1".to_string(),
+                ExecuteOptions::new().timeout_secs(30).cancel(&sent_with),
+            )
+            .await?;
+        assert_eq!(first, StatementResult::Rows);
+
+        let replacing = CancelHandle::new();
+        replacing.cancel();
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.close_query_with_cancel(&replacing),
+        )
+        .await
+        .expect("the drain waited out the batch's own timeout")
+        .expect_err("a cancelled drain reports the cancellation");
+        assert!(
+            matches!(error, mssql_tds::error::Error::OperationCancelledError(_)),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!client.is_connection_dead());
+        assert!(!client.has_open_batch());
+        client.execute("SELECT 2".to_string(), ()).await?;
+        client.close_query().await?;
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
+
+    /// A stalled answer that is only its final DONE (the fallback for an
+    /// unregistered batch, or an update count) sends nothing before that DONE,
+    /// so a real client reads it whether the stall ends on its own or an
+    /// ATTENTION ends it with `DONE_ATTN`.
+    #[tokio::test]
+    async fn stalled_done_only_answers_reach_a_real_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use std::time::Duration;
+
+        const UNREGISTERED: &str = "SELECT unregistered";
+        const UPDATE: &str = "UPDATE t SET v = 1";
+        const STALLED_UNREGISTERED: &str = "SELECT stalled_unregistered";
+        const STALLED_UPDATE: &str = "UPDATE t SET v = 2";
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        {
+            let registry = server.query_registry();
+            let mut registry = registry.lock().await;
+            registry.set_update_count(UPDATE, 3);
+            registry.set_update_count(STALLED_UPDATE, 3);
+            for query in [UNREGISTERED, UPDATE] {
+                registry.stall_before_final_done(query, Duration::from_millis(200));
+            }
+            for query in [STALLED_UNREGISTERED, STALLED_UPDATE] {
+                registry.stall_before_final_done(query, Duration::from_secs(60));
+            }
+        }
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let mut context = ClientContext::default();
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &datasource, None)
+            .await?;
+
+        // The stall ends on its own and the DONE completes the answer.
+        let result = client
+            .execute(
+                UNREGISTERED.to_string(),
+                ExecuteOptions::new().timeout_secs(30),
+            )
+            .await?;
+        assert!(!matches!(result, StatementResult::Rows), "{result:?}");
+        client.close_query().await?;
+        let result = client
+            .execute(UPDATE.to_string(), ExecuteOptions::new().timeout_secs(30))
+            .await?;
+        assert_eq!(
+            result,
+            StatementResult::NoRows {
+                rows_affected: Some(3)
+            }
+        );
+        client.close_query().await?;
+
+        // The client's timeout sends ATTENTION, answered by DONE_ATTN alone.
+        for query in [STALLED_UNREGISTERED, STALLED_UPDATE] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.execute(query.to_string(), ExecuteOptions::new().timeout_secs(1)),
+            )
+            .await
+            .expect("the timeout ended the stalled batch")
+            .expect_err("the stalled batch times out");
+            assert!(
+                matches!(error, mssql_tds::error::Error::TimeoutError(_)),
+                "{query}: {error:?}"
+            );
+            assert!(!client.is_connection_dead(), "{query}");
+            assert!(!client.has_open_batch(), "{query}");
+        }
+
+        let result = client
+            .execute(UPDATE.to_string(), ExecuteOptions::new().timeout_secs(30))
+            .await?;
+        assert_eq!(
+            result,
+            StatementResult::NoRows {
+                rows_affected: Some(3)
+            }
+        );
+        client.close_query().await?;
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
 }

@@ -73,6 +73,8 @@ struct CursorCleanup {
     fetch_state: Arc<FetchState>,
     description_state: Arc<DescriptionState>,
     buffered_results: Arc<BufferedResults>,
+    // Releasing prepared statements can recover a pooled managed-identity session.
+    auth: Option<crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory>,
 }
 
 impl CursorCleanup {
@@ -85,11 +87,16 @@ impl CursorCleanup {
     }
 
     /// Borrow through the close claim; a revoked parent needs only local cursor cleanup.
-    async fn run(self, claim: CursorCloseClaim) -> PyResult<()> {
+    async fn run(mut self, claim: CursorCloseClaim) -> PyResult<()> {
         let mut cleanup_guard =
             SessionOperationGuard::new(self.session_state.clone(), claim.operation_id);
+        let auth = self.auth.take();
         let (result, has_open_batch, info_messages) = {
-            let mut client = match self.client.lock_operation(claim.operation_id).await {
+            let mut client = match self
+                .client
+                .lock_operation_with_auth(claim.operation_id, auth)
+                .await
+            {
                 Ok(client) => client,
                 Err(ClaimError::Closing | ClaimError::Closed) => {
                     cleanup_guard.settle(false);
@@ -111,6 +118,11 @@ impl CursorCleanup {
                 Ok::<(), Error>(())
             }
             .await;
+            if let Err(error) = &result {
+                client.observe_error(error);
+            }
+            let auth = client.finish_auth();
+            let result = result.and(auth);
             let has_open_batch = client.has_open_batch();
             let info_messages = if result.is_err() {
                 client.take_info_messages()
@@ -267,6 +279,7 @@ impl PyAsyncCursor {
             fetch_state: self.fetch_state.clone(),
             description_state: self.description_state.clone(),
             buffered_results: self.buffered_results.clone(),
+            auth: None,
         })
     }
 
@@ -939,7 +952,7 @@ impl PyAsyncCursor {
     /// Returns an awaitable resolving to `None`. Closing an already closed
     /// cursor is a no-op.
     fn close<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (cleanup, cleanup_started, dispatch) = {
+        let (mut cleanup, cleanup_started, dispatch) = {
             let mut cursor = slf.borrow_mut(py);
             if matches!(
                 cursor.session_state.ensure_open(),
@@ -968,8 +981,13 @@ impl PyAsyncCursor {
                     Python::attach(|py| Ok(py.None()))
                 });
             }
+            let cleanup = cursor.cleanup()?;
+            if let Err(error) = cleanup.client.operation_loop(py) {
+                cursor.cleanup_started.store(false, Ordering::Release);
+                return Err(error);
+            }
             (
-                cursor.cleanup()?,
+                cleanup,
                 cursor.cleanup_started.clone(),
                 cursor.tracing_dispatch.clone(),
             )
@@ -991,6 +1009,19 @@ impl PyAsyncCursor {
             }
         };
         let operation_id = claim.operation_id;
+        let auth = {
+            let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
+            cleanup.client.operation_auth(py)
+        };
+        cleanup.auth = match auth {
+            Ok(auth) => auth,
+            Err(error) => {
+                session_state.release_operation(operation_id);
+                // The retired parent lets a later close finish locally.
+                cleanup_started.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
         let cursor_id = cleanup.cursor_id;
         let future = async move {
             cleanup.run(claim).await.inspect_err(|error| {

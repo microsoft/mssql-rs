@@ -31,6 +31,12 @@ pub(crate) fn map_connection_claim(error: ClaimError, busy_message: &str) -> PyE
         ClaimError::Broken => InterfaceError::new_err("Connection is broken"),
         ClaimError::Busy => InterfaceError::new_err(busy_message.to_owned()),
         ClaimError::NoResultSet => ProgrammingError::new_err("No active result set"),
+        // Mapped like the same check failing after work, not as a broken claim.
+        ClaimError::CredentialRefused => map_tds_error(
+            "Async pool operation failed",
+            crate::async_handle::pooled_credential_failure(),
+            Vec::new(),
+        ),
     }
 }
 

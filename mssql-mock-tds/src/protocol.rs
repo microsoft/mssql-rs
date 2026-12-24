@@ -739,23 +739,29 @@ fn prepend_tokens(packets: BytesMut, tokens: &[u8]) -> BytesMut {
     if packets.len() < PACKET_HEADER_SIZE {
         return packets;
     }
-    // Extract full TDS payload across all packets, prepend the tokens, and re-packetize.
-    let mut payload = BytesMut::with_capacity(tokens.len() + packets.len());
-    payload.extend_from_slice(tokens);
+    let Some(payload) = message_tokens(&packets) else {
+        return packets;
+    };
+    let mut prefixed = BytesMut::with_capacity(tokens.len() + payload.len());
+    prefixed.extend_from_slice(tokens);
+    prefixed.extend_from_slice(&payload);
+    frame_message(PacketType::TabularResult, prefixed)
+}
+
+/// The tokens of a framed response: every packet's payload, in order. `None`
+/// when `packets` does not split exactly into whole packets.
+pub(crate) fn message_tokens(packets: &[u8]) -> Option<BytesMut> {
+    let mut payload = BytesMut::with_capacity(packets.len());
     let mut pos = 0usize;
     while pos + PACKET_HEADER_SIZE <= packets.len() {
         let len = u16::from_be_bytes([packets[pos + 2], packets[pos + 3]]) as usize;
         if len < PACKET_HEADER_SIZE || pos + len > packets.len() {
-            return packets;
+            return None;
         }
         payload.extend_from_slice(&packets[pos + PACKET_HEADER_SIZE..pos + len]);
         pos += len;
     }
-    if pos != packets.len() {
-        return packets;
-    }
-
-    frame_message(PacketType::TabularResult, payload)
+    (pos == packets.len()).then_some(payload)
 }
 
 /// Build a FeatureExtAck token for FedAuth acknowledgment

@@ -156,6 +156,9 @@ struct ExecuteRequest<'a> {
     autocommit: bool,
     drain_previous: bool,
     streaming: Option<StreamingExecution>,
+    /// One absolute deadline spans an implicit BEGIN, session recovery and the
+    /// statement, instead of each step restarting the timeout. Set for pooled leases.
+    shared_deadline: bool,
 }
 
 fn rowcount_from_rows_affected(rows_affected: Option<u64>) -> i64 {
@@ -322,11 +325,160 @@ fn control_command_failure(
     }
 }
 
+fn operation_timeout_error() -> Error {
+    Error::TimeoutError(mssql_tds::error::TimeoutErrorType::String(
+        "Query timeout expired".to_string(),
+    ))
+}
+
+/// TDS budgets are whole seconds, so round the remaining time up; the caller's
+/// absolute timer, not this rounding, decides when the operation expires.
+fn step_timeout(
+    timeout: u32,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<u32>, ExecuteFailure> {
+    let Some(deadline) = deadline else {
+        return Ok((timeout != 0).then_some(timeout));
+    };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(operation_timeout_error().into());
+    }
+    Ok(Some(
+        remaining
+            .as_nanos()
+            .div_ceil(1_000_000_000)
+            .min(u128::from(u32::MAX)) as u32,
+    ))
+}
+
+/// Cancels instead of dropping the work at the deadline: TDS then stops a
+/// reconnect or settles the sent request with ATTENTION before returning.
+/// The clock is checked before every poll of `work`, so a worker resuming past
+/// the deadline cancels first and cannot let ready recovery send the statement.
+/// It is checked again after the poll that completes `work`, so a poll that
+/// outlasts the deadline is not accepted either; such work performs no further
+/// I/O, so [`with_client_deadline`] settles any batch it left open. Work that
+/// only finishes after the deadline is reported as timed out; its cancelled
+/// handle must not reach a later read or row.
+async fn with_operation_deadline<T>(
+    deadline: tokio::time::Instant,
+    cancel: &mssql_tds::core::CancelHandle,
+    work: impl Future<Output = Result<T, ExecuteFailure>>,
+) -> Result<T, ExecuteFailure> {
+    tokio::pin!(work);
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    let finished = std::future::poll_fn(|cx| {
+        // The timer wakes this task; the clock decides, even before the timer fires.
+        if timer.as_mut().poll(cx).is_ready() || tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await;
+    let late = match finished {
+        Some(result) if tokio::time::Instant::now() < deadline => return result,
+        // Completed during a poll that crossed the deadline: never poll it again.
+        Some(result) => {
+            cancel.cancel();
+            result
+        }
+        None => {
+            cancel.cancel();
+            work.await
+        }
+    };
+    match late {
+        Ok(_) => Err(operation_timeout_error().into()),
+        Err(mut failure) => {
+            if matches!(failure.error, Error::OperationCancelledError(_)) {
+                failure.error = operation_timeout_error();
+            }
+            Err(failure)
+        }
+    }
+}
+
+fn operation_deadline(request: &ExecuteRequest<'_>) -> Option<tokio::time::Instant> {
+    (request.shared_deadline && request.timeout != 0).then(|| {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(request.timeout.into())
+    })
+}
+
+/// Runs `work` on `client` within `deadline`, then settles any batch the
+/// expired deadline left open (see [`settle_expired_batch`]). A batch whose
+/// ATTENTION already failed inside `work`, such as a replaced result drained
+/// under this deadline, is closed but leaves its transport open and dead;
+/// that transport is dropped too, so the server stops the abandoned work.
+async fn with_client_deadline<T>(
+    client: &mut TdsClient,
+    deadline: Option<tokio::time::Instant>,
+    cancel: &mssql_tds::core::CancelHandle,
+    work: impl AsyncFnOnce(&mut TdsClient) -> Result<T, ExecuteFailure>,
+) -> Result<T, ExecuteFailure> {
+    // Boxed: the statement future is large and the callers run on worker stacks.
+    let Some(deadline) = deadline else {
+        return Box::pin(work(client)).await;
+    };
+    let mut result = with_operation_deadline(deadline, cancel, Box::pin(work(&mut *client))).await;
+    if let Err(failure) = &mut result
+        && (client.has_open_batch() || (failure.break_connection && client.is_connection_dead()))
+        && tokio::time::Instant::now() >= deadline
+    {
+        settle_expired_batch(client, cancel, failure).await;
+    }
+    result
+}
+
+/// Work that completes in the poll crossing its deadline may have read only
+/// the start of a response, so no further I/O stops the batch still running
+/// on the server. ATTENTION ends it; if that cannot settle, dropping the
+/// transport does, without a graceful shutdown that could outlast the
+/// timeout. Either way the connection is discarded.
+async fn settle_expired_batch(
+    client: &mut TdsClient,
+    cancel: &mssql_tds::core::CancelHandle,
+    failure: &mut ExecuteFailure,
+) {
+    failure.break_connection = true;
+    if !client.is_connection_dead() {
+        match client
+            .cancel_query(cancel.cancel_timeout_secs().unwrap_or(0))
+            .await
+        {
+            Ok(()) if !client.has_open_batch() => return,
+            Ok(()) => {}
+            Err(error) => tracing::warn!(%error, "Cancelling a timed-out batch failed"),
+        }
+    }
+    client.abort_connection();
+}
+
 async fn execute_on_client(
     client: &mut TdsClient,
     prepared_state: &Mutex<PreparedState>,
     claim: &ExecuteClaim,
     request: ExecuteRequest<'_>,
+) -> Result<ExecuteOutcome, ExecuteFailure> {
+    let deadline = operation_deadline(&request);
+    with_client_deadline(
+        client,
+        deadline,
+        &claim.cancel_handle,
+        async |client: &mut TdsClient| {
+            execute_steps(client, prepared_state, claim, request, deadline).await
+        },
+    )
+    .await
+}
+
+async fn execute_steps(
+    client: &mut TdsClient,
+    prepared_state: &Mutex<PreparedState>,
+    claim: &ExecuteClaim,
+    request: ExecuteRequest<'_>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<ExecuteOutcome, ExecuteFailure> {
     let ExecuteRequest {
         operation,
@@ -338,17 +490,22 @@ async fn execute_on_client(
         autocommit,
         drain_previous,
         mut streaming,
+        shared_deadline: _,
     } = request;
 
     if drain_previous {
+        // The replaced statement's own handle never sees this operation's deadline.
         client
-            .close_query()
+            .close_query_with_cancel(&claim.cancel_handle)
             .await
             .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
     }
-    let options = ExecuteOptions {
-        timeout: if timeout == 0 { None } else { Some(timeout) },
+    // The outer timer checks the deadline only before each poll; TDS also
+    // checks it when recovery completes and before writing the request.
+    let step_options = |timeout| ExecuteOptions {
+        timeout,
         cancel: Some(&claim.cancel_handle),
+        deadline: deadline.map(tokio::time::Instant::into_std),
         ..Default::default()
     };
     if !autocommit && !client.has_active_transaction() {
@@ -357,7 +514,7 @@ async fn execute_on_client(
             .begin_transaction_with_options(
                 TransactionIsolationLevel::NoChange,
                 None,
-                options.clone(),
+                step_options(step_timeout(timeout, deadline)?),
             )
             .await
             .map_err(|error| {
@@ -368,6 +525,8 @@ async fn execute_on_client(
                 )
             })?;
     }
+    // Recovery during an implicit BEGIN consumes the statement's remaining budget.
+    let options = step_options(step_timeout(timeout, deadline)?);
 
     let requests_admitted = client.requests_admitted();
     let mut python_error = None;
@@ -508,6 +667,7 @@ struct ExecuteManyRequest {
     use_prepare: bool,
     timeout: u32,
     autocommit: bool,
+    shared_deadline: bool,
 }
 
 type BoundParameterSet = (Vec<RpcParameter>, Vec<ParameterMetadata>);
@@ -608,6 +768,43 @@ impl Drop for ExecuteManyInterruptionGuard {
     }
 }
 
+/// Executes one executemany row and buffers every result its batch produces.
+async fn execute_row(
+    client: &mut TdsClient,
+    prepared_state: &Mutex<PreparedState>,
+    claim: &ExecuteClaim,
+    request: ExecuteRequest<'_>,
+    deadline: Option<tokio::time::Instant>,
+    results: &mut VecDeque<BufferedRowSet>,
+    total: &mut Option<i64>,
+) -> Result<(), ExecuteFailure> {
+    match execute_steps(client, prepared_state, claim, request, deadline).await? {
+        ExecuteOutcome::Rows(metadata) => {
+            results.push_back(read_buffered_row_set(client, metadata).await?);
+        }
+        ExecuteOutcome::NoRows(count) | ExecuteOutcome::TerminalNoRows(count) => {
+            accumulate_rowcount(total, count);
+        }
+    }
+    while client.has_open_batch() {
+        let next = client
+            .advance()
+            .await
+            .map_err(|error| ExecuteFailure::after_request(client, error, true))?;
+        match next {
+            StatementResult::Rows => {
+                let metadata = client.get_metadata().clone();
+                results.push_back(read_buffered_row_set(client, metadata).await?);
+            }
+            StatementResult::NoRows { rows_affected } => {
+                accumulate_rowcount(total, rowcount_from_rows_affected(rows_affected));
+            }
+            StatementResult::End => break,
+        }
+    }
+    Ok(())
+}
+
 async fn execute_many_on_client(
     client: &mut TdsClient,
     prepared_state: &Mutex<PreparedState>,
@@ -620,6 +817,7 @@ async fn execute_many_on_client(
         use_prepare,
         timeout,
         autocommit,
+        shared_deadline,
     } = request;
     let mut total = Some(0_i64);
     let mut results = VecDeque::new();
@@ -637,59 +835,39 @@ async fn execute_many_on_client(
 
     for (row_index, (rpc_parameters, parameter_signature)) in parameter_sets.into_iter().enumerate()
     {
-        let outcome = execute_on_client(
+        let request = ExecuteRequest {
+            operation: Cow::Borrowed(&operation),
+            rpc_parameters,
+            parameter_signature,
+            use_prepare,
+            reset_cursor: row_index == 0,
+            timeout,
+            autocommit,
+            drain_previous: row_index == 0 && claim.drain_previous,
+            streaming: None,
+            shared_deadline,
+        };
+        // A row's deadline also covers buffering its results and later statements.
+        let deadline = operation_deadline(&request);
+        with_client_deadline(
             client,
-            prepared_state,
-            claim,
-            ExecuteRequest {
-                operation: Cow::Borrowed(&operation),
-                rpc_parameters,
-                parameter_signature,
-                use_prepare,
-                reset_cursor: row_index == 0,
-                timeout,
-                autocommit,
-                drain_previous: row_index == 0 && claim.drain_previous,
-                streaming: None,
+            deadline,
+            &claim.cancel_handle,
+            async |client: &mut TdsClient| {
+                execute_row(
+                    client,
+                    prepared_state,
+                    claim,
+                    request,
+                    deadline,
+                    &mut results,
+                    &mut total,
+                )
+                .await
             },
         )
         .await
         .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
-        match outcome {
-            ExecuteOutcome::Rows(metadata) => {
-                results.push_back(
-                    read_buffered_row_set(client, metadata)
-                        .await
-                        .map_err(|failure| ExecuteManyFailure { failure, row_index })?,
-                );
-            }
-            ExecuteOutcome::NoRows(count) | ExecuteOutcome::TerminalNoRows(count) => {
-                accumulate_rowcount(&mut total, count);
-            }
-        }
-
-        while client.has_open_batch() {
-            let next = client
-                .advance()
-                .await
-                .map_err(|error| ExecuteFailure::after_request(client, error, true))
-                .map_err(|failure| ExecuteManyFailure { failure, row_index })?;
-            match next {
-                StatementResult::Rows => {
-                    let metadata = client.get_metadata().clone();
-                    results.push_back(
-                        read_buffered_row_set(client, metadata)
-                            .await
-                            .map_err(|failure| ExecuteManyFailure { failure, row_index })?,
-                    );
-                }
-                StatementResult::NoRows { rows_affected } => {
-                    let count = rowcount_from_rows_affected(rows_affected);
-                    accumulate_rowcount(&mut total, count);
-                }
-                StatementResult::End => break,
-            }
-        }
         client.take_dml_result_counts();
         yield_at_interval(
             row_index + 1,
@@ -906,9 +1084,17 @@ pub(crate) fn execute<'py>(
     let (operation, rpc_parameters, parameter_signature) =
         bind_parameters(operation, parameters, input_sizes.as_deref(), &mut streams)?;
     let streams = prepare_streams(py, streams)?;
+    client.operation_loop(py)?;
+    // A refused claim must not build, or fail to build, a scope that retires
+    // the lease another cursor holds.
     let claim = session_state
         .claim_execute(cursor_id)
         .map_err(map_claim_error)?;
+    let operation_auth = {
+        let _guard = dispatch.as_ref().map(tracing::dispatcher::set_default);
+        client.operation_auth(py)
+    }
+    .inspect_err(|_| session_state.release_operation(claim.operation_id))?;
     let mut request = ExecuteRequest {
         operation: Cow::Owned(operation),
         rpc_parameters,
@@ -919,6 +1105,7 @@ pub(crate) fn execute<'py>(
         autocommit,
         drain_previous: claim.drain_previous,
         streaming: None,
+        shared_deadline: false,
     };
     let operation_id = claim.operation_id;
     let future_state = session_state.clone();
@@ -956,11 +1143,24 @@ pub(crate) fn execute<'py>(
         );
 
         let (result, info_messages, has_open_batch) = {
-            let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                operation_guard.settle(false);
-                map_claim_error(error)
-            })?;
-            let result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
+            let mut client = client
+                .lock_operation_with_auth(operation_id, operation_auth)
+                .await
+                .map_err(|error| {
+                    operation_guard.settle(false);
+                    map_claim_error(error)
+                })?;
+            request.shared_deadline = client.is_pooled();
+            let mut result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
+            if let Err(failure) = &result {
+                client.observe_error(&failure.error);
+            }
+            // A failed credential check must not publish completed work.
+            if let Err(error) = client.finish_auth()
+                && result.is_ok()
+            {
+                result = Err(ExecuteFailure::broken(error));
+            }
             let info_messages = if matches!(
                 result,
                 Err(ExecuteFailure {
@@ -1105,6 +1305,7 @@ pub(crate) fn executemany<'py>(
         buffered_results,
     } = resources;
     let seq_of_parameters = seq_of_parameters.clone().unbind();
+    let operation_loop = client.operation_loop(py)?;
     let trace_dispatch = dispatch.clone();
     let task_state = session_state.clone();
     let query_control = QueryControl::for_delivery(
@@ -1159,12 +1360,13 @@ pub(crate) fn executemany<'py>(
             preflight_ms,
             "PyAsyncCursor::executemany: parameter preflight completed; cursor_id={cursor_id}; batch_count={batch_count}; parameter_count={parameter_count}; preflight_ms={preflight_ms}"
         );
-        let request = ExecuteManyRequest {
+        let mut request = ExecuteManyRequest {
             operation,
             parameter_sets,
             use_prepare,
             timeout,
             autocommit,
+            shared_deadline: false,
         };
         if closed.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err("Cursor is closed"));
@@ -1173,6 +1375,18 @@ pub(crate) fn executemany<'py>(
             .claim_execute(cursor_id)
             .map_err(map_claim_error)?;
         let operation_id = claim.operation_id;
+        // Built only once claimed, on the caller's loop, as execute does.
+        let operation_auth = match operation_loop {
+            Some(locals) => {
+                let client = client.clone();
+                pyo3_async_runtimes::tokio::scope(locals, async move {
+                    Python::attach(|py| client.operation_auth(py))
+                })
+                .await
+            }
+            None => Ok(None),
+        }
+        .inspect_err(|_| session_state.release_operation(operation_id))?;
         worker_control.register_execute(operation_id);
         let execution = async move {
             fetch_state.set(FetchStatus::NoResultSet);
@@ -1194,14 +1408,30 @@ pub(crate) fn executemany<'py>(
 
             let execution_started = Instant::now();
             let (result, info_messages, has_open_batch) = {
-                let mut client = client.lock_operation(operation_id).await.map_err(|error| {
-                    operation_guard.settle(false);
-                    interruption_guard.complete();
-                    worker_control.complete_if_released();
-                    map_claim_error(error)
-                })?;
-                let result =
+                let mut client = client
+                    .lock_operation_with_auth(operation_id, operation_auth)
+                    .await
+                    .map_err(|error| {
+                        operation_guard.settle(false);
+                        interruption_guard.complete();
+                        worker_control.complete_if_released();
+                        map_claim_error(error)
+                    })?;
+                request.shared_deadline = client.is_pooled();
+                let mut result =
                     execute_many_on_client(&mut client, &prepared_state, &claim, request).await;
+                if let Err(failure) = &result {
+                    client.observe_error(&failure.failure.error);
+                }
+                // A failed credential check must not publish completed rows.
+                if let Err(error) = client.finish_auth()
+                    && result.is_ok()
+                {
+                    result = Err(ExecuteManyFailure {
+                        failure: ExecuteFailure::broken(error),
+                        row_index: batch_count.saturating_sub(1),
+                    });
+                }
                 let info_messages = if result.is_err() {
                     client.take_info_messages()
                 } else {
@@ -1532,6 +1762,1067 @@ def rows(snapshot):
         assert!(!failure.breaks_session(false));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn operation_steps_share_one_rounded_up_deadline() {
+        use std::time::Duration;
+
+        assert_eq!(super::step_timeout(0, None).ok(), Some(None));
+        assert_eq!(super::step_timeout(7, None).ok(), Some(Some(7)));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2_200);
+        assert_eq!(super::step_timeout(7, Some(deadline)).ok(), Some(Some(3)));
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        assert_eq!(super::step_timeout(7, Some(deadline)).ok(), Some(Some(1)));
+        tokio::time::advance(Duration::from_millis(700)).await;
+        let failure =
+            super::step_timeout(7, Some(deadline)).expect_err("an expired deadline sends nothing");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        assert!(!failure.breaks_session(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operation_deadline_cancels_work_at_the_absolute_deadline() {
+        use mssql_tds::core::CancelHandle;
+        use std::time::Duration;
+
+        let cancel = CancelHandle::new();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(1_500);
+        let token = cancel.child_token();
+        // Stands in for TDS: stop at cancellation, then report it.
+        let failure = super::with_operation_deadline(deadline, &cancel, async move {
+            token.cancelled().await;
+            Err::<(), _>(Error::OperationCancelledError("cancelled".into()).into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+
+        // Work that completes after the deadline is still a timeout.
+        let cancel = CancelHandle::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let token = cancel.child_token();
+        let failure = super::with_operation_deadline(deadline, &cancel, async move {
+            token.cancelled().await;
+            Ok(())
+        })
+        .await
+        .expect_err("late success must not be published");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+
+        // A worker resuming past the deadline cannot publish work it finds ready.
+        let cancel = CancelHandle::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let failure = super::with_operation_deadline(deadline, &cancel, async { Ok(5) })
+            .await
+            .expect_err("ready work past the deadline must not be published");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        let failure = super::with_operation_deadline(deadline, &cancel, async {
+            Err::<(), _>(Error::OperationCancelledError("cancelled".into()).into())
+        })
+        .await
+        .expect_err("cancelled work stays a failure");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+
+        // Other failures, and work finishing first, are left untouched.
+        let cancel = CancelHandle::new();
+        let token = cancel.child_token();
+        let failure = super::with_operation_deadline(deadline, &cancel, async move {
+            token.cancelled().await;
+            Err::<(), _>(Error::ConnectionClosed("closed".into()).into())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(failure.error, Error::ConnectionClosed(_)));
+        let cancel = CancelHandle::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            super::with_operation_deadline(deadline, &cancel, async { Ok(5) })
+                .await
+                .ok(),
+            Some(5)
+        );
+        assert!(!cancel.child_token().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn deadline_passing_during_the_completing_poll_is_a_timeout() {
+        use mssql_tds::core::CancelHandle;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        for late in ["success", "cancelled", "closed"] {
+            let cancel = CancelHandle::new();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let counted = polls.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+            // The clock is still before the deadline when this single poll starts.
+            let work = std::future::poll_fn(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                std::task::Poll::Ready(match late {
+                    "success" => Ok(5),
+                    "cancelled" => Err(Error::OperationCancelledError("cancelled".into()).into()),
+                    _ => Err(Error::ConnectionClosed("closed".into()).into()),
+                })
+            });
+            let failure = super::with_operation_deadline(deadline, &cancel, work)
+                .await
+                .expect_err("work completed after its deadline must not be published");
+            assert_eq!(polls.load(Ordering::SeqCst), 1, "{late}");
+            assert!(cancel.child_token().is_cancelled(), "{late}");
+            if late == "closed" {
+                assert!(matches!(failure.error, Error::ConnectionClosed(_)));
+            } else {
+                assert!(matches!(failure.error, Error::TimeoutError(_)), "{late}");
+            }
+        }
+    }
+
+    /// A batch still running when its deadline passes in the completing poll
+    /// is cancelled before the timeout is reported: ATTENTION settles it, and
+    /// when the server does not acknowledge in time, the transport is closed.
+    #[tokio::test]
+    async fn deadline_passing_during_the_completing_poll_settles_a_running_batch() {
+        use mssql_mock_tds::query_response::ATTENTION_DELAY_KEY;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{StatementResult, TdsClient};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{CancelHandle, EncryptionSetting};
+        use std::time::Duration;
+
+        for acknowledged in [true, false] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                // Without ATTENTION the batch would run for a minute.
+                registry.stall_before_final_done("SELECT 1", Duration::from_secs(60));
+                if !acknowledged {
+                    registry.register(
+                        ATTENTION_DELAY_KEY,
+                        QueryResponse::new(Vec::new(), Vec::new())
+                            .with_delay(Duration::from_secs(3)),
+                    );
+                }
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(1);
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let failure = super::with_client_deadline(
+                &mut client,
+                Some(deadline),
+                &cancel,
+                async |client: &mut TdsClient| {
+                    let first = client.execute("SELECT 1".to_string(), ()).await;
+                    // Outlast the deadline in the poll that completes the work.
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                            + Duration::from_millis(50),
+                    );
+                    let first = first.map_err(ExecuteFailure::from)?;
+                    assert_eq!(first, StatementResult::Rows);
+                    assert!(client.has_open_batch());
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("work completed after its deadline must not be published");
+
+            assert!(matches!(failure.error, Error::TimeoutError(_)));
+            assert!(failure.breaks_session(false));
+            assert!(!client.has_open_batch());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            if acknowledged {
+                // DONE_ATTN left the stream synchronized for the next request.
+                assert!(!client.is_connection_dead());
+                client.execute("SELECT 2".to_string(), ()).await.unwrap();
+                client.close_query().await.unwrap();
+            } else {
+                assert!(client.is_connection_dead());
+                let closed = async {
+                    loop {
+                        let connections = connections.lock().await;
+                        if connections
+                            .all()
+                            .keys()
+                            .all(|&id| connections.is_transport_closed(id))
+                        {
+                            break;
+                        }
+                        drop(connections);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), closed)
+                    .await
+                    .expect("the server's session ends when the transport closes");
+            }
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// When ATTENTION cannot settle an expired batch, its transport is dropped
+    /// without a graceful shutdown: a close that stays pending or fails must
+    /// neither delay the timeout nor keep the stream.
+    #[tokio::test]
+    async fn unsettled_expired_batch_releases_its_transport_without_graceful_close() {
+        use mssql_tds::connection::tds_client::{StatementResult, TdsClient};
+        use mssql_tds::core::CancelHandle;
+        use mssql_tds::test_client_support::{
+            ScriptedClose, col_metadata, done_select_no_more, int_columns,
+            tds_client_pausing_before_with_close,
+        };
+        use std::time::Duration;
+
+        for close in [ScriptedClose::Pending, ScriptedClose::Fails] {
+            // The final DONE never arrives, so settlement cannot complete.
+            let (mut client, released) = tds_client_pausing_before_with_close(
+                vec![col_metadata(int_columns(1)), done_select_no_more()],
+                vec![vec![vec![1]]],
+                1,
+                close,
+            );
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(1);
+            let started = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let failure = tokio::time::timeout(
+                Duration::from_secs(5),
+                super::with_client_deadline(
+                    &mut client,
+                    Some(deadline),
+                    &cancel,
+                    async |client: &mut TdsClient| {
+                        let first = client.execute("SELECT 1".to_string(), ()).await;
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(tokio::time::Instant::now())
+                                + Duration::from_millis(20),
+                        );
+                        assert_eq!(first.map_err(ExecuteFailure::from)?, StatementResult::Rows);
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{close:?}: the timeout waited on a graceful close"))
+            .expect_err("work completed after its deadline must not be published");
+
+            assert!(matches!(failure.error, Error::TimeoutError(_)), "{close:?}");
+            assert!(failure.breaks_session(false), "{close:?}");
+            assert!(!client.has_open_batch(), "{close:?}");
+            assert!(client.is_connection_dead(), "{close:?}");
+            assert!(
+                released.load(Ordering::SeqCst),
+                "{close:?}: the transport outlived the timeout"
+            );
+            assert!(started.elapsed() < Duration::from_secs(2), "{close:?}");
+        }
+    }
+
+    /// Replacing an unread result drains it under the new operation's
+    /// deadline: ATTENTION settles the old batch at that deadline instead of
+    /// the drain waiting out the old statement's own, much longer, timeout.
+    #[tokio::test]
+    async fn deadline_settles_a_replaced_result_before_its_own_timeout() {
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            server
+                .query_registry()
+                .lock()
+                .await
+                .stall_before_final_done("SELECT 1", Duration::from_secs(60));
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let state = AsyncConnectionState::new();
+            let replaced = state.claim_execute(1).unwrap();
+            let first = client
+                .execute(
+                    "SELECT 1".to_string(),
+                    ExecuteOptions::new()
+                        .timeout_secs(30)
+                        .cancel(&replaced.cancel_handle),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first, StatementResult::Rows);
+            assert!(state.finish_execute(replaced.operation_id, true));
+            let claim = state.claim_execute(1).unwrap();
+            assert!(claim.drain_previous);
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+
+            let started = std::time::Instant::now();
+            let work = async {
+                if many {
+                    execute_many_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteManyRequest {
+                            operation: "SELECT 2".into(),
+                            parameter_sets: vec![(Vec::new(), Vec::new())],
+                            use_prepare: false,
+                            timeout: 1,
+                            autocommit: true,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|failure| failure.failure)
+                } else {
+                    execute_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteRequest {
+                            operation: std::borrow::Cow::Borrowed("SELECT 2"),
+                            rpc_parameters: Vec::new(),
+                            parameter_signature: Vec::new(),
+                            use_prepare: false,
+                            reset_cursor: true,
+                            timeout: 1,
+                            autocommit: true,
+                            drain_previous: claim.drain_previous,
+                            streaming: None,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            let failure = tokio::time::timeout(Duration::from_secs(10), work)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the drain outlived the deadline"))
+                .expect_err("an unsettled previous result must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "many={many}: {}",
+                failure.error
+            );
+            assert!(started.elapsed() < Duration::from_secs(5), "many={many}");
+            // DONE_ATTN ended the replaced batch and left the stream synchronized.
+            assert!(!client.is_connection_dead(), "many={many}");
+            assert!(!client.has_open_batch(), "many={many}");
+            assert!(!failure.breaks_session(false), "many={many}");
+            client.execute("SELECT 3".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// When the deadline interrupts the drain of a replaced result and its
+    /// ATTENTION is not acknowledged, the drain closes the batch but keeps the
+    /// dead transport. The timeout still releases that transport, so the
+    /// server ends the old batch without waiting for the client to be dropped.
+    #[tokio::test]
+    async fn failed_settlement_of_a_replaced_result_releases_its_transport() {
+        use mssql_mock_tds::query_response::ATTENTION_DELAY_KEY;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection::tds_client::{ExecuteOptions, StatementResult};
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                registry.stall_before_final_done("SELECT 1", Duration::from_secs(60));
+                registry.register(
+                    ATTENTION_DELAY_KEY,
+                    QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(3)),
+                );
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            let state = AsyncConnectionState::new();
+            let replaced = state.claim_execute(1).unwrap();
+            let first = client
+                .execute(
+                    "SELECT 1".to_string(),
+                    ExecuteOptions::new()
+                        .timeout_secs(30)
+                        .cancel(&replaced.cancel_handle),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first, StatementResult::Rows);
+            assert!(state.finish_execute(replaced.operation_id, true));
+            let mut claim = state.claim_execute(1).unwrap();
+            assert!(claim.drain_previous);
+            // Settlement gives up before the server acknowledges ATTENTION.
+            claim.cancel_handle.set_cancel_timeout_secs(1);
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+
+            let started = std::time::Instant::now();
+            let work = async {
+                if many {
+                    execute_many_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteManyRequest {
+                            operation: "SELECT 2".into(),
+                            parameter_sets: vec![(Vec::new(), Vec::new())],
+                            use_prepare: false,
+                            timeout: 1,
+                            autocommit: true,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|failure| failure.failure)
+                } else {
+                    execute_on_client(
+                        &mut client,
+                        &prepared,
+                        &claim,
+                        ExecuteRequest {
+                            operation: std::borrow::Cow::Borrowed("SELECT 2"),
+                            rpc_parameters: Vec::new(),
+                            parameter_signature: Vec::new(),
+                            use_prepare: false,
+                            reset_cursor: true,
+                            timeout: 1,
+                            autocommit: true,
+                            drain_previous: claim.drain_previous,
+                            streaming: None,
+                            shared_deadline: true,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            let failure = tokio::time::timeout(Duration::from_secs(10), work)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the drain outlived the deadline"))
+                .expect_err("an unsettled previous result must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "many={many}: {}",
+                failure.error
+            );
+            assert!(started.elapsed() < Duration::from_secs(3), "many={many}");
+            assert!(client.is_connection_dead(), "many={many}");
+            assert!(!client.has_open_batch(), "many={many}");
+            assert!(failure.breaks_session(false), "many={many}");
+
+            // The client is still alive: only a released transport ends the session.
+            let closed = async {
+                loop {
+                    let connections = connections.lock().await;
+                    if !connections.all().is_empty()
+                        && connections
+                            .all()
+                            .keys()
+                            .all(|&id| connections.is_transport_closed(id))
+                    {
+                        break;
+                    }
+                    drop(connections);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), closed)
+                .await
+                .unwrap_or_else(|_| panic!("many={many}: the dead transport outlived the timeout"));
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_deadline_cancels_before_polling_ready_work() {
+        use mssql_tds::core::CancelHandle;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        // Stands in for TDS: a reconnect may still finish once cancelled, but the
+        // request is written only if its handle is not cancelled by then.
+        let cancel = CancelHandle::new();
+        let token = cancel.child_token();
+        let sent = Arc::new(AtomicBool::new(false));
+        let statement = sent.clone();
+        let (ready, recovered) = tokio::sync::oneshot::channel::<()>();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut work = Box::pin(super::with_operation_deadline(
+            deadline,
+            &cancel,
+            async move {
+                let _ = recovered.await;
+                if token.is_cancelled() {
+                    return Err(Error::OperationCancelledError("cancelled".into()).into());
+                }
+                statement.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+        // The worker is not polled while the deadline passes and recovery completes.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        ready.send(()).unwrap();
+        let Poll::Ready(result) = work.as_mut().poll(&mut cx) else {
+            panic!("an expired operation must settle without waiting");
+        };
+        let failure = result.expect_err("expired work must time out");
+        assert!(matches!(failure.error, Error::TimeoutError(_)));
+        assert!(
+            !sent.load(Ordering::SeqCst),
+            "the statement was sent after the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_resumed_recovery_sends_no_statement_and_discards_the_lease() {
+        use crate::async_handle::{ConnHandle, LogicalConnection};
+        use crate::pool::config::PoolConfig;
+        use crate::pool::connection::{AuthBinding, ConnectSpec, PoolKey, SqlConnectionFactory};
+        use crate::pool::control::AcquireControl;
+        use crate::pool::manager::AsyncPoolManager;
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+        use mssql_tds::test_client_support::{WakeRecorder, relay_holding_login_ack};
+        use std::task::Context;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        for many in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            // Connection one is the recovery's.
+            let (address, mut held, release) =
+                relay_holding_login_ack(server.local_addr(), 1).await;
+            let connections = server.connection_store();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                registry.set_session_recovery(true);
+                registry.set_reset_connection_ack(true);
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::with_data_source(&format!(
+                "tcp:{},{}",
+                address.ip(),
+                address.port()
+            ));
+            context.user_name = "test-user".into();
+            context.password = "test-password".into();
+            context.connect_retry_count = 1;
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                ..Default::default()
+            };
+            let spec = ConnectSpec::new(
+                context,
+                AuthBinding::new(vec![1].into_boxed_slice()).unwrap(),
+            );
+            let budget = Duration::from_secs(5);
+            let config = PoolConfig::new(budget, budget, budget)
+                .unwrap()
+                .with_max_size(1)
+                .unwrap();
+            let manager = AsyncPoolManager::new(config.clone()).unwrap();
+            manager.enable(config).unwrap();
+            let acquire = || {
+                manager.acquire(
+                    PoolKey::new(vec![9].into_boxed_slice()).unwrap(),
+                    &spec,
+                    &SqlConnectionFactory,
+                    mssql_tds::message::transaction_management::TransactionIsolationLevel::ReadCommitted
+                        .try_into()
+                        .unwrap(),
+                    AcquireControl::from_timeout(
+                        tokio::time::Instant::now(),
+                        budget,
+                        CancellationToken::new(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let lease = acquire().await.unwrap().unwrap();
+            let logical = Arc::new(LogicalConnection::from_handle(
+                ConnHandle::Pooled(Box::new(lease)),
+                budget,
+            ));
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                // The borrowed session was lost while idle; the next request recovers.
+                access.mark_connection_dead();
+                let admitted = access.requests_admitted();
+                let prepared = tokio::sync::Mutex::new(PreparedState::default());
+                let claim = &claim;
+                let client = &mut *access;
+                let mut work = Box::pin(async move {
+                    if many {
+                        execute_many_on_client(
+                            client,
+                            &prepared,
+                            claim,
+                            ExecuteManyRequest {
+                                operation: "SELECT 1".into(),
+                                parameter_sets: vec![(Vec::new(), Vec::new())],
+                                use_prepare: false,
+                                timeout: 1,
+                                autocommit: true,
+                                shared_deadline: true,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|failure| failure.failure)
+                    } else {
+                        execute_on_client(
+                            client,
+                            &prepared,
+                            claim,
+                            ExecuteRequest {
+                                operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                                rpc_parameters: Vec::new(),
+                                parameter_signature: Vec::new(),
+                                use_prepare: false,
+                                reset_cursor: true,
+                                timeout: 1,
+                                autocommit: true,
+                                drain_previous: false,
+                                streaming: None,
+                                shared_deadline: true,
+                            },
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                });
+                let wakes = Arc::new(WakeRecorder::default());
+                let waker = wakes.waker();
+                let mut cx = Context::from_waker(&waker);
+                let first_poll = tokio::time::Instant::now();
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                let expired = tokio::time::Instant::now() + Duration::from_secs(1);
+                // Drive recovery until the server has acknowledged its login.
+                tokio::time::timeout(budget, async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            held = &mut held => break held.unwrap(),
+                            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                        assert!(work.as_mut().poll(&mut cx).is_pending());
+                    }
+                })
+                .await
+                .unwrap();
+                // Recovery now waits only on its own transport's read of that acknowledgement.
+                assert!(work.as_mut().poll(&mut cx).is_pending());
+                wakes.reset();
+                release.send(()).unwrap();
+                tokio::time::timeout(budget, wakes.woken())
+                    .await
+                    .expect("the client transport never reported the acknowledgement readable");
+                assert!(
+                    tokio::time::Instant::now() < first_poll + Duration::from_secs(1),
+                    "many={many}: a timer, not the client transport, woke recovery"
+                );
+                // The deadline passes before the next poll, which then finds
+                // recovery complete and the deadline expired together.
+                tokio::time::sleep_until(expired).await;
+                let failure = work.await.expect_err("late recovery must time out");
+                assert!(
+                    matches!(failure.error, Error::TimeoutError(_)),
+                    "many={many}: {}",
+                    failure.error
+                );
+                // Recovery completed, so the session is synchronized, but nothing was sent.
+                assert!(!access.is_connection_dead(), "many={many}");
+                assert_eq!(access.connection_recovery_count(), 1, "many={many}");
+                assert_eq!(access.requests_admitted(), admitted, "many={many}");
+                // As the execute worker does for every non-server error.
+                logical.discard_on_error(&failure.error);
+            }
+            assert!(logical.state.must_discard(), "many={many}");
+            {
+                let store = connections.lock().await;
+                let recovered = store
+                    .all()
+                    .iter()
+                    .filter(|(id, _)| {
+                        store
+                            .login_details(**id)
+                            .is_some_and(|login| login.recovery_login)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(recovered.len(), 1, "many={many}");
+                assert!(
+                    recovered
+                        .iter()
+                        .all(|(_, info)| info.transaction_descriptor_headers.is_empty()),
+                    "many={many}: an application request reached the server"
+                );
+            }
+            logical.state.release_operation(claim.operation_id);
+            // Close's return path on this test's runtime, which owns the lease.
+            let Some(ConnHandle::Pooled(mut lease)) = logical.take_for_close().await else {
+                panic!("the pooled handle is still owned by its logical connection");
+            };
+            if logical.state.must_discard() {
+                lease.mark_discard();
+            }
+            lease.release().await.unwrap();
+            // max_size=1: the timed-out lease was destroyed, its slot released and
+            // the next borrow opens a new physical connection.
+            let logins = connections.lock().await.count();
+            drop(
+                tokio::time::timeout(Duration::from_secs(2), acquire())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(connections.lock().await.count(), logins + 1, "many={many}");
+            manager.shutdown().await.unwrap();
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    /// Sleeps when `message` is logged, standing in for work that outlasts a
+    /// deadline inside the poll that logs it.
+    struct SleepOnEvent {
+        message: &'static str,
+        sleep: std::time::Duration,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SleepOnEvent {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message<'a>(&'a str, bool);
+            impl tracing::field::Visit for Message<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" && format!("{value:?}") == self.0 {
+                        self.1 = true;
+                    }
+                }
+            }
+            let mut message = Message(self.message, false);
+            event.record(&mut message);
+            if message.1 {
+                std::thread::sleep(self.sleep);
+            }
+        }
+    }
+
+    /// The deadline passes while recovery is adopted, inside a poll that began
+    /// before it: no statement, prepared RPC or executemany row is admitted or
+    /// written, and the recovered session stays usable.
+    #[tokio::test]
+    async fn deadline_crossed_while_adopting_recovery_sends_no_statement() {
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::time::Duration;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        use super::{
+            ExecuteManyRequest, ExecuteRequest, execute_many_on_client, execute_on_client,
+        };
+
+        let _crossing =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(SleepOnEvent {
+                message: "Reconnection successful",
+                sleep: Duration::from_millis(1_100),
+            }));
+        for (many, use_prepare) in [(false, false), (false, true), (true, false)] {
+            let case = format!("many={many}, use_prepare={use_prepare}");
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            server
+                .query_registry()
+                .lock()
+                .await
+                .set_session_recovery(true);
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.user_name = "test-user".into();
+            context.password = "test-password".into();
+            context.connect_retry_count = 1;
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            client.mark_connection_dead();
+            let admitted = client.requests_admitted();
+            let state = AsyncConnectionState::new();
+            let claim = state.claim_execute(1).unwrap();
+            let prepared = tokio::sync::Mutex::new(PreparedState::default());
+            let failure = if many {
+                execute_many_on_client(
+                    &mut client,
+                    &prepared,
+                    &claim,
+                    ExecuteManyRequest {
+                        operation: "SELECT 1".into(),
+                        parameter_sets: vec![(Vec::new(), Vec::new())],
+                        use_prepare,
+                        timeout: 1,
+                        autocommit: true,
+                        shared_deadline: true,
+                    },
+                )
+                .await
+                .map(drop)
+                .map_err(|failure| failure.failure)
+            } else {
+                execute_on_client(
+                    &mut client,
+                    &prepared,
+                    &claim,
+                    ExecuteRequest {
+                        operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                        rpc_parameters: Vec::new(),
+                        parameter_signature: Vec::new(),
+                        use_prepare,
+                        reset_cursor: true,
+                        timeout: 1,
+                        autocommit: true,
+                        drain_previous: false,
+                        streaming: None,
+                        shared_deadline: true,
+                    },
+                )
+                .await
+                .map(drop)
+            }
+            .expect_err("a deadline crossed before sending must time out");
+            assert!(
+                matches!(failure.error, Error::TimeoutError(_)),
+                "{case}: {}",
+                failure.error
+            );
+            {
+                let store = connections.lock().await;
+                let (_, recovered) = store
+                    .all()
+                    .iter()
+                    .find(|(id, _)| {
+                        store
+                            .login_details(**id)
+                            .is_some_and(|login| login.recovery_login)
+                    })
+                    .unwrap();
+                assert!(
+                    recovered.transaction_descriptor_headers.is_empty(),
+                    "{case}: the statement reached the server after its deadline"
+                );
+            }
+            assert_eq!(client.requests_admitted(), admitted, "{case}");
+            assert_eq!(client.connection_recovery_count(), 1, "{case}");
+            assert!(!client.is_connection_dead(), "{case}");
+            assert!(!client.has_open_batch(), "{case}");
+            client.execute("SELECT 1".to_string(), ()).await.unwrap();
+            client.close_query().await.unwrap();
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_deadline_spans_implicit_begin_recovery_and_the_statement() {
+        use async_trait::async_trait;
+        use mssql_mock_tds::{MockTdsServer, QueryResponse};
+        use mssql_tds::connection::client_context::{
+            ClientContext, EntraIdTokenFactory, TdsAuthenticationMethod,
+        };
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::{EncryptionSetting, TdsResult};
+        use std::time::Duration;
+
+        use super::{ExecuteRequest, execute_on_client};
+
+        // The recovery login, not the first login, is slow.
+        #[derive(Clone)]
+        struct SlowRecovery(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl EntraIdTokenFactory for SlowRecovery {
+            async fn create_token(
+                &self,
+                _: String,
+                _: String,
+                _: TdsAuthenticationMethod,
+            ) -> TdsResult<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Ok("opaque".encode_utf16().flat_map(u16::to_le_bytes).collect())
+            }
+        }
+
+        for shared in [true, false] {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            {
+                let registry = server.query_registry();
+                let mut registry = registry.lock().await;
+                registry.set_session_recovery(true);
+                registry.register(
+                    "SELECT 1",
+                    QueryResponse::select_one().with_delay(Duration::from_secs(2)),
+                );
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+            let mut context = ClientContext::default();
+            context.connect_retry_count = 1;
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            context.tds_authentication_method =
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential;
+            context.auth_method_map.insert(
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+                Box::new(SlowRecovery(Arc::new(AtomicUsize::new(0)))),
+            );
+            let mut client = TdsConnectionProvider {}
+                .create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                )
+                .await
+                .unwrap();
+            client.mark_connection_dead();
+            let state = AsyncConnectionState::new();
+            let claim = state.claim_execute(1).unwrap();
+            let started = std::time::Instant::now();
+            let result = execute_on_client(
+                &mut client,
+                &tokio::sync::Mutex::new(PreparedState::default()),
+                &claim,
+                ExecuteRequest {
+                    operation: std::borrow::Cow::Borrowed("SELECT 1"),
+                    rpc_parameters: Vec::new(),
+                    parameter_signature: Vec::new(),
+                    use_prepare: false,
+                    reset_cursor: true,
+                    timeout: 3,
+                    autocommit: false,
+                    drain_previous: false,
+                    streaming: None,
+                    shared_deadline: shared,
+                },
+            )
+            .await;
+            let elapsed = started.elapsed();
+            assert_eq!(client.connection_recovery_count(), 1);
+            if shared {
+                // Recovery in BEGIN leaves about one second for a two-second statement.
+                let failure = result.err().expect("the shared budget must expire");
+                assert!(
+                    matches!(failure.error, Error::TimeoutError(_)),
+                    "{}",
+                    failure.error
+                );
+                assert!(elapsed < Duration::from_millis(3_900), "{elapsed:?}");
+            } else {
+                // The unshared statement restarts its three-second timeout after BEGIN.
+                assert!(result.is_ok());
+                assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+                client.close_query().await.unwrap();
+            }
+            drop(client);
+            shutdown.send(()).unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn implicit_begin_recovery_failure_preserves_retryability() {
         use async_trait::async_trait;
@@ -1624,6 +2915,7 @@ def rows(snapshot):
                     autocommit: false,
                     drain_previous: false,
                     streaming: None,
+                    shared_deadline: false,
                 };
                 let initial = state.claim_execute(1).unwrap();
                 assert!(
@@ -1651,6 +2943,7 @@ def rows(snapshot):
                             use_prepare: false,
                             timeout: 5,
                             autocommit: false,
+                            shared_deadline: false,
                         },
                     )
                     .await
@@ -1737,6 +3030,7 @@ def rows(snapshot):
                         autocommit: true,
                         drain_previous: true,
                         streaming: None,
+                        shared_deadline: false,
                     },
                 )
                 .await
@@ -2000,6 +3294,7 @@ asyncio.run(run())",
                     autocommit: false,
                     drain_previous: false,
                     streaming: None,
+                    shared_deadline: false,
                 },
             )
             .await;
@@ -2080,6 +3375,7 @@ asyncio.run(run())",
                     autocommit: true,
                     drain_previous: false,
                     streaming: Some(streaming),
+                    shared_deadline: false,
                 },
             )
             .await;

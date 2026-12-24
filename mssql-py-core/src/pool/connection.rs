@@ -390,6 +390,15 @@ impl OpenedConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_recovery_for_test(
+        client: TdsClient,
+        auth: AuthMetadata,
+        recovery: RecoveryAuth,
+    ) -> Self {
+        Self::with_recovery(client, auth, recovery)
+    }
+
     pub(super) fn recovery_auth(&self) -> Option<&RecoveryAuth> {
         self.recovery.as_ref()
     }
@@ -397,6 +406,10 @@ impl OpenedConnection {
     /// Transfers the client and authentication metadata to their next owner.
     pub(crate) fn into_parts(self) -> (TdsClient, AuthMetadata) {
         (self.client, self.auth)
+    }
+
+    pub(crate) fn client(&self) -> &TdsClient {
+        &self.client
     }
 
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {

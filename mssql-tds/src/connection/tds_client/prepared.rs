@@ -76,7 +76,9 @@ impl TdsClient {
         self.begin_command();
 
         let mut opts = options.into();
-        let reconnect_elapsed = self.check_and_reconnect(opts.timeout, opts.cancel).await?;
+        let reconnect_elapsed = self
+            .check_and_reconnect_until(opts.timeout, opts.cancel, opts.deadline)
+            .await?;
         let budget = Self::deduct_timeout(opts.timeout, reconnect_elapsed);
         opts.timeout = budget.into_timeout()?.seconds();
 
@@ -208,7 +210,9 @@ impl TdsClient {
 
         self.begin_command();
         let started = Instant::now();
-        let reconnect_elapsed = self.check_and_reconnect(opts.timeout, opts.cancel).await?;
+        let reconnect_elapsed = self
+            .check_and_reconnect_until(opts.timeout, opts.cancel, opts.deadline)
+            .await?;
         let original_timeout = opts.timeout;
         let mut budget = Self::deduct_timeout(original_timeout, reconnect_elapsed);
         opts.timeout = budget.into_timeout()?.seconds();
@@ -329,8 +333,9 @@ impl TdsClient {
         }
 
         let started = Instant::now();
-        let (mut timeout_sec, _request_timeout, database_collation) =
-            self.prepare_rpc_command(opts.timeout, opts.cancel).await?;
+        let (mut timeout_sec, _request_timeout, database_collation) = self
+            .prepare_rpc_command(opts.timeout, opts.cancel, opts.deadline)
+            .await?;
 
         self.ensure_parameter_features_supported(params.in_order())?;
 
@@ -425,6 +430,7 @@ impl TdsClient {
                 params.trailing,
                 timeout_sec,
                 opts.cancel,
+                opts.deadline,
                 database_collation,
             )
             .await?;
@@ -477,7 +483,9 @@ impl TdsClient {
         self.begin_command();
 
         let mut opts = options.into();
-        let reconnect_elapsed = self.check_and_reconnect(opts.timeout, opts.cancel).await?;
+        let reconnect_elapsed = self
+            .check_and_reconnect_until(opts.timeout, opts.cancel, opts.deadline)
+            .await?;
         let budget = Self::deduct_timeout(opts.timeout, reconnect_elapsed);
         // Absent handle (never materialized, or a reconnect cleared the map):
         // already gone server-side, skip with no RPC — including the timeout
@@ -568,6 +576,7 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
+            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -611,6 +620,7 @@ impl TdsClient {
                     &mut named_params,
                     timeout_sec,
                     cancel_handle,
+                    deadline,
                 )
                 .await?,
             );
@@ -670,6 +680,7 @@ impl TdsClient {
         });
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);
@@ -772,6 +783,7 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
+            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -863,6 +875,7 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);

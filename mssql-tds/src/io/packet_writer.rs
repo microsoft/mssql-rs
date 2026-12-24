@@ -149,6 +149,9 @@ pub(crate) struct SuspendedMessage {
     send_attempted: bool,
     message_complete: bool,
     max_timeout_sec: Option<u32>,
+    /// The request's absolute send cutoff. Unlike the relative write timeout it
+    /// is not refreshed by resumption: a continuation past it sends nothing.
+    operation_deadline: Option<Instant>,
     cancel_handle: Option<CancelHandle>,
     reset_mode: ResetConnectionMode,
     eom_pending: bool,
@@ -214,6 +217,14 @@ impl SuspendedMessage {
     /// retraction exists to withdraw.
     pub(crate) fn without_cancellation(mut self) -> Self {
         self.cancel_handle = None;
+        self
+    }
+
+    /// Detaches the request's absolute send cutoff, for the same reason as
+    /// [`without_cancellation`](Self::without_cancellation): withdrawing an
+    /// expired request has its own settlement budget.
+    pub(crate) fn without_send_deadline(mut self) -> Self {
+        self.operation_deadline = None;
         self
     }
 
@@ -352,6 +363,7 @@ impl<'a> PacketWriter<'a> {
             send_attempted: self.send_attempted,
             message_complete: self.message_complete,
             max_timeout_sec: self.max_timeout_sec,
+            operation_deadline: self.operation_deadline,
             cancel_handle: self.cancel_handle.take(),
             reset_mode: self.reset_mode,
             eom_pending: self.eom_pending,
@@ -367,6 +379,8 @@ impl<'a> PacketWriter<'a> {
     /// hard wall-clock write timeout, mirroring msodbcsql's per-`SQLPutData`
     /// timeout refresh — application think-time between chunks must not count
     /// against a single deadline set when the message was first opened.
+    /// The absolute operation deadline is different: it is restored as it was,
+    /// so a message opened before it cannot be sent after it.
     pub(crate) fn resume(
         state: SuspendedMessage,
         network_writer: &'a mut dyn NetworkWriter,
@@ -384,7 +398,7 @@ impl<'a> PacketWriter<'a> {
             message_complete: state.message_complete,
             start_time: Instant::now(),
             max_timeout_sec: state.max_timeout_sec,
-            operation_deadline: None,
+            operation_deadline: state.operation_deadline,
             cancel_handle: state.cancel_handle,
             reset_mode: state.reset_mode,
             eom_pending: state.eom_pending,
@@ -2722,9 +2736,10 @@ pub(crate) mod tests {
             if !final_packet {
                 // Resuming the timed-out partial message to withdraw it (as
                 // `withdraw_sent_message` does) must emit EOM | IGNORE as packet 2
-                // without re-sending RESETCONNECTION.
+                // without re-sending RESETCONNECTION. The withdrawal runs past the
+                // expired deadline, so it detaches it as that path does.
                 mock.blocking_send = None;
-                let mut resumed = PacketWriter::resume(message, &mut mock);
+                let mut resumed = PacketWriter::resume(message.without_send_deadline(), &mut mock);
                 resumed.cancel_current_message().await.unwrap();
                 assert_eq!(mock.data.len(), 16 + 8);
                 let ignore_header = &mock.data[16..24];

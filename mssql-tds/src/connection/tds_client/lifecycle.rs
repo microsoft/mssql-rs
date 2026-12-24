@@ -215,6 +215,23 @@ impl TdsClient {
         Ok(())
     }
 
+    /// [`close_query`](Self::close_query) stopped by `cancel` instead of the
+    /// handle the batch was sent with. A later operation replacing an unread
+    /// result passes its own handle, so its deadline or cancellation ends the
+    /// drain with ATTENTION rather than leaving it to the batch's remaining
+    /// timeout. If ATTENTION does not settle, the batch is closed and the
+    /// connection retired as in [`cancel_query`](Self::cancel_query), but the
+    /// transport stays open until dropped or closed; a caller that must stop
+    /// the server's work promptly uses
+    /// [`abort_connection`](Self::abort_connection).
+    #[instrument(skip_all, level = "info")]
+    pub async fn close_query_with_cancel(&mut self, cancel: &CancelHandle) -> TdsResult<()> {
+        if self.has_open_batch() {
+            self.cancel_handle = Some(cancel.child_handle());
+        }
+        self.close_query().await
+    }
+
     /// Close the underlying transport, ending the TDS session.
     #[instrument(skip(self), level = "info")]
     pub async fn close_connection(&mut self) -> TdsResult<()> {
@@ -224,6 +241,16 @@ impl TdsClient {
         self.transport.mark_known_dead();
         self.transport.close_transport().await?;
         Ok(())
+    }
+
+    /// Ends the TDS session like [`close_connection`](Self::close_connection),
+    /// but drops the transport without I/O. Use it to discard a connection
+    /// that must be released promptly: a graceful shutdown can stay pending on
+    /// an unresponsive peer, and a failed one keeps the stream open. Any open
+    /// batch is abandoned with the transport.
+    pub fn abort_connection(&mut self) {
+        self.recovery_context.session_recovery_negotiated = false;
+        self.retire_without_writing();
     }
 
     /// Sends ATTENTION and attempts to drain the active response through DONE_ATTN.

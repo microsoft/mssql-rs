@@ -129,6 +129,8 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<async_connection::PyAsyncConnection>()?;
     m.add_class::<async_pool::PyAsyncPool>()?;
     m.add("_ASYNC_POOL_AUTH_VERSION", 2)?;
+    // Pooled connections accept nonzero ConnectRetryCount and recover transparently.
+    m.add("_ASYNC_POOL_RECOVERY_VERSION", 1)?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;
     m.add_class::<async_parameters::PyTableValuedParameter>()?;
     m.add_class::<async_tvp::PyStreamingTableValuedParameter>()?;

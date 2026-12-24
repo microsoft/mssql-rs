@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `ExecuteOptions::deadline`, an absolute cutoff for sending a
+  request. Past it the request is neither admitted, including when session
+  recovery completes, nor written, including by a streamed request's later
+  calls or the Always Encrypted describe request sent before it (AB#50757).
+
+- `mssql-tds`: `TdsClient::close_query_with_cancel` drains an unread result
+  under a replacing request's cancel handle, and `TdsClient::abort_connection`
+  ends the session without a graceful transport shutdown (AB#50757).
+
 - `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) reports a known dead
   connection or probes an available, probe-capable client without waiting
   for the liveness interval. A false result can also mean liveness could not
@@ -452,6 +461,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   federated-auth flows.
 
 ### Fixed
+
+- `mssql-tds`: a request whose session recovery finishes as its `CancelHandle`
+  is cancelled now returns `OperationCancelledError` without being sent. Before,
+  a reconnect completing in the same poll that observed cancellation still
+  wrote the request, which the server could run before the cancellation's
+  ATTENTION arrived. The recovered session is kept (AB#50757).
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can

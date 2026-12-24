@@ -3,20 +3,28 @@
 
 //! Revocable physical ownership shared by async connections, cursors, and work.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::{Error, TimeoutErrorType};
+use mssql_tds::security::SecurityError;
 use pyo3::prelude::*;
-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, watch};
+use pyo3_async_runtimes::TaskLocals;
+use tokio::sync::{Mutex, MutexGuard, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::instrument::WithSubscriber;
 
+use crate::async_entra_credentials::BuiltInEntraCredential;
+use crate::async_entra_token_factory::{AsyncPythonEntraIdTokenFactory, CleanupRegistrar};
 use crate::async_errors::{OperationalError, map_pool_error, map_tds_error};
 use crate::async_session::{AsyncConnectionState, ClaimError, OperationId};
-use crate::pool::session::PoolLease;
+use crate::pool::auth::OperationAuth;
+use crate::pool::connection::AuthBinding;
+use crate::pool::error::PoolResult;
+use crate::pool::session::{AuthCompletion, PoolLease};
 
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -64,11 +72,185 @@ pub(crate) enum ConnHandle {
 }
 
 impl ConnHandle {
+    pub(crate) fn client(&self) -> &TdsClient {
+        match self {
+            Self::Direct(client) => client,
+            Self::Pooled(lease) => lease.client(),
+        }
+    }
+
     /// Borrow the physical client without transferring ownership out of its handle.
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {
         match self {
             Self::Direct(client) => client,
             Self::Pooled(lease) => lease.client_mut(),
+        }
+    }
+}
+
+pub(crate) type BindingReader = Arc<dyn Fn() -> PoolResult<AuthBinding> + Send + Sync>;
+
+/// Builds one operation's credential bridge on the caller's running loop.
+pub(crate) type ScopeBuilder =
+    Arc<dyn Fn(Python<'_>) -> PyResult<AsyncPythonEntraIdTokenFactory> + Send + Sync>;
+
+/// Rebuilds a pooled Entra lease's credential scope for each operation that can
+/// recover. Production builders hold no Python, loop or credential object; a
+/// service principal's builder shares the connect call's secret-bearing
+/// configuration, which has no Debug or Display.
+pub(crate) struct PooledEntraAuth {
+    build: ScopeBuilder,
+    binding: BindingReader,
+    margin: Duration,
+}
+
+impl PooledEntraAuth {
+    pub(crate) fn new(build: ScopeBuilder, binding: BindingReader, margin: Duration) -> Self {
+        Self {
+            build,
+            binding,
+            margin,
+        }
+    }
+
+    /// Each scope gets its own driver-owned credential built from `credential`
+    /// (managed identity or client-secret service principal); `cleanup`
+    /// registers a token attempt with its pool only when recovery requests a token.
+    pub(crate) fn built_in(
+        credential: Arc<BuiltInEntraCredential>,
+        binding: BindingReader,
+        margin: Duration,
+        cleanup: CleanupRegistrar,
+    ) -> Self {
+        Self::new(
+            Arc::new(move |py| {
+                Ok(
+                    AsyncPythonEntraIdTokenFactory::built_in_shared(py, credential.clone())?
+                        .with_cleanup_registrar(cleanup.clone()),
+                )
+            }),
+            binding,
+            margin,
+        )
+    }
+}
+
+/// Matches pooled login failures: a controlled cause, never the provider's exception.
+fn credential_scope_error(py: Python<'_>) -> PyErr {
+    let error = OperationalError::new_err(
+        "Async Entra credential scope setup failed; connection discarded",
+    );
+    error.set_cause(
+        py,
+        Some(pyo3::exceptions::PyRuntimeError::new_err(
+            "Async Entra credential provider failed",
+        )),
+    );
+    error
+}
+
+/// A pooled operation's credential binding or expiry check failed, whether when
+/// its scope was activated or when it completed.
+pub(crate) fn pooled_credential_failure() -> Error {
+    Error::Security(SecurityError::AuthenticationDenied(
+        "Pooled Entra credential binding or expiry check failed; connection discarded".into(),
+    ))
+}
+
+/// Exclusive physical access for one claimed operation.
+///
+/// For a pooled lease, dropping this access settles the operation's credential
+/// scope and retires the logical connection if the client is known dead: an
+/// interrupted, uncertain or failed recovery is never retried on the same lease.
+pub(crate) struct OperationAccess<'a> {
+    handle: MutexGuard<'a, Option<ConnHandle>>,
+    state: &'a AsyncConnectionState,
+    auth: Option<OperationAuth>,
+}
+
+impl OperationAccess<'_> {
+    pub(crate) fn is_pooled(&self) -> bool {
+        matches!(self.handle.as_ref(), Some(ConnHandle::Pooled(_)))
+    }
+
+    /// Ends the operation's credential scope before its result is published.
+    /// A binding or metadata failure retires the connection and must replace a
+    /// successful result; an expiring recovery token only forbids reuse. Drop
+    /// still settles a scope left unfinished by an interrupted operation.
+    pub(crate) fn finish_auth(&mut self) -> Result<(), Error> {
+        let (Some(ConnHandle::Pooled(lease)), Some(auth)) =
+            (self.handle.as_mut(), self.auth.take())
+        else {
+            return Ok(());
+        };
+        match lease.complete_auth(auth) {
+            AuthCompletion::Clean => Ok(()),
+            AuthCompletion::Ineligible => {
+                self.state.mark_for_discard();
+                Ok(())
+            }
+            AuthCompletion::Failed(error) => {
+                tracing::debug!(%error, "pooled operation credential scope failed");
+                lease.mark_discard();
+                lease.client_mut().mark_connection_dead();
+                self.state.mark_broken();
+                Err(pooled_credential_failure())
+            }
+        }
+    }
+
+    /// A pooled session whose recovery failed or was refused, for example inside
+    /// a transaction, is retired rather than retried by a later operation.
+    pub(crate) fn observe_error(&mut self, error: &Error) {
+        if let Some(ConnHandle::Pooled(lease)) = self.handle.as_mut()
+            && matches!(
+                error,
+                Error::ConnectionClosed(_)
+                    | Error::SessionNotRecoverable(_)
+                    | Error::SessionRecoveryFailed { .. }
+                    | Error::ReconnectionValidationFailed { .. }
+            )
+        {
+            lease.client_mut().mark_connection_dead();
+        }
+    }
+}
+
+impl Deref for OperationAccess<'_> {
+    type Target = TdsClient;
+
+    fn deref(&self) -> &TdsClient {
+        self.handle.as_ref().expect("claimed handle").client()
+    }
+}
+
+impl DerefMut for OperationAccess<'_> {
+    fn deref_mut(&mut self) -> &mut TdsClient {
+        self.handle.as_mut().expect("claimed handle").client_mut()
+    }
+}
+
+impl Drop for OperationAccess<'_> {
+    fn drop(&mut self) {
+        let Some(ConnHandle::Pooled(lease)) = self.handle.as_mut() else {
+            return;
+        };
+        let mut retire = false;
+        if let Some(auth) = self.auth.take() {
+            match lease.complete_auth(auth) {
+                AuthCompletion::Clean => {}
+                // Completed work is still delivered; only reuse is forbidden.
+                AuthCompletion::Ineligible => self.state.mark_for_discard(),
+                AuthCompletion::Failed(error) => {
+                    tracing::debug!(%error, "pooled operation credential scope failed");
+                    retire = true;
+                }
+            }
+        }
+        if retire || lease.client().is_connection_dead() {
+            lease.mark_discard();
+            lease.client_mut().mark_connection_dead();
+            self.state.mark_broken();
         }
     }
 }
@@ -79,6 +261,9 @@ pub(crate) struct LogicalConnection {
     pub(crate) state: Arc<AsyncConnectionState>,
     close: StdMutex<Option<CloseReceiver>>,
     pub(crate) cleanup_timeout: Duration,
+    // Cleared when close begins, so a closed cell kept alive by an old cursor
+    // retains no credential configuration.
+    pooled_auth: StdMutex<Option<Arc<PooledEntraAuth>>>,
 }
 
 impl LogicalConnection {
@@ -93,6 +278,69 @@ impl LogicalConnection {
             state: Arc::new(AsyncConnectionState::new()),
             close: StdMutex::new(None),
             cleanup_timeout,
+            pooled_auth: StdMutex::new(None),
+        }
+    }
+
+    /// Requests that can recover a pooled managed-identity lease activate this
+    /// lease's retained callback under a scope built for the current operation.
+    pub(crate) fn with_pooled_auth(self, auth: PooledEntraAuth) -> Self {
+        *self
+            .pooled_auth
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(auth));
+        self
+    }
+
+    fn pooled_auth(&self) -> Option<Arc<PooledEntraAuth>> {
+        self.pooled_auth
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn release_pooled_auth(&self) {
+        drop(
+            self.pooled_auth
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take(),
+        );
+    }
+
+    /// The caller's running loop, which a pooled Entra operation's credential
+    /// scope runs on; `Ok(None)` when no scope applies. Checked before the
+    /// operation is claimed: a missing loop is a usage error, not a credential
+    /// failure, and leaves the connection usable.
+    pub(crate) fn operation_loop(&self, py: Python<'_>) -> PyResult<Option<TaskLocals>> {
+        if self.pooled_auth().is_none() {
+            return Ok(None);
+        }
+        pyo3_async_runtimes::tokio::get_current_locals(py).map(Some)
+    }
+
+    /// Builds the credential bridge for one claimed operation on the caller's
+    /// running loop. `Ok(None)` when no scope applies: a non-Entra or
+    /// recovery-disabled lease, or a closed connection. A scope that cannot be
+    /// built retires the connection, so it is never left to fail later as an
+    /// inactive callback; the caller releases its claim.
+    pub(crate) fn operation_auth(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<AsyncPythonEntraIdTokenFactory>> {
+        let Some(auth) = self.pooled_auth() else {
+            return Ok(None);
+        };
+        match (auth.build)(py) {
+            Ok(factory) => Ok(Some(factory)),
+            Err(error) => {
+                // Dependency or SDK text can name identities; never log or chain it.
+                drop(error);
+                tracing::warn!("Pooled Entra credential scope setup failed; connection discarded");
+                self.state.mark_broken();
+                self.release_pooled_auth();
+                Err(credential_scope_error(py))
+            }
         }
     }
 
@@ -106,6 +354,7 @@ impl LogicalConnection {
     /// Only used before Python delivery, when no application operation can hold access.
     pub(crate) fn discard_undelivered(&self) {
         self.state.mark_broken();
+        self.release_pooled_auth();
         match self.handle.try_lock() {
             Ok(mut handle) => {
                 drop(handle.take());
@@ -129,6 +378,8 @@ impl LogicalConnection {
         if let Some(receiver) = close.as_ref() {
             return receiver.clone();
         }
+        // No operation can start after close; running ones keep their own scope.
+        self.release_pooled_auth();
         let deadline = Instant::now() + budget;
         let mut tasks = self.state.take_close_tasks();
         let (sender, receiver) = watch::channel(None);
@@ -249,13 +500,46 @@ impl LogicalConnection {
     pub(crate) async fn lock_operation(
         &self,
         operation_id: OperationId,
-    ) -> Result<MappedMutexGuard<'_, TdsClient>, ClaimError> {
+    ) -> Result<OperationAccess<'_>, ClaimError> {
+        self.lock_operation_with_auth(operation_id, None).await
+    }
+
+    /// Like `lock_operation`, also activating a pooled lease's credential scope
+    /// for work that can send a request and therefore recover the session.
+    pub(crate) async fn lock_operation_with_auth(
+        &self,
+        operation_id: OperationId,
+        auth: Option<AsyncPythonEntraIdTokenFactory>,
+    ) -> Result<OperationAccess<'_>, ClaimError> {
         let handle = self.handle.lock().await;
-        let client =
-            MutexGuard::try_map(handle, |handle| handle.as_mut().map(ConnHandle::client_mut))
-                .map_err(|_| ClaimError::Closed)?;
+        if handle.is_none() {
+            return Err(ClaimError::Closed);
+        }
         self.state.validate_operation(operation_id)?;
-        Ok(client)
+        let mut access = OperationAccess {
+            handle,
+            state: &self.state,
+            auth: None,
+        };
+        if let (Some(factory), Some(pooled), Some(ConnHandle::Pooled(lease))) =
+            (auth, self.pooled_auth(), access.handle.as_mut())
+            && lease.has_recovery_auth()
+            // A reuse-ineligible lease keeps working but gets no new credential scope.
+            && !lease.is_marked_discard()
+        {
+            let binding = pooled.binding.clone();
+            match lease.activate_auth(factory, move || binding(), pooled.margin) {
+                Ok(scope) => access.auth = Some(scope),
+                Err(error) => {
+                    tracing::debug!(%error, "pooled operation credential scope was refused");
+                    lease.mark_discard();
+                    lease.client_mut().mark_connection_dead();
+                    // Dropping `access` retires the logical connection.
+                    return Err(ClaimError::CredentialRefused);
+                }
+            }
+        }
+        Ok(access)
     }
 
     async fn finalize_handle(
@@ -361,6 +645,53 @@ mod tests {
     fn connection() -> (Arc<LogicalConnection>, Arc<std::sync::Mutex<Vec<u8>>>) {
         let (client, transport) = tds_client_from_tokens_capturing(Vec::new());
         (Arc::new(LogicalConnection::new(client)), transport)
+    }
+
+    #[tokio::test]
+    async fn close_and_undelivered_discard_drop_the_retained_credential_configuration() {
+        use crate::async_entra_credentials::BuiltInEntraCredential;
+        use crate::pool::connection::AuthBinding;
+
+        for undelivered in [false, true] {
+            let credential = Arc::new(BuiltInEntraCredential::ClientSecret {
+                client_id: "client".into(),
+                secret: "secret".into(),
+            });
+            let (connection, _) = connection();
+            let connection = Arc::new(Arc::into_inner(connection).unwrap().with_pooled_auth(
+                PooledEntraAuth::built_in(
+                    credential.clone(),
+                    Arc::new(|| AuthBinding::new(vec![1].into_boxed_slice())),
+                    Duration::ZERO,
+                    Arc::new(|| Err(OperationalError::new_err("unused"))),
+                ),
+            ));
+            assert_eq!(Arc::strong_count(&credential), 2);
+            if undelivered {
+                connection.discard_undelivered();
+            } else {
+                // Hold the physical handle so asynchronous cleanup cannot finish yet.
+                let held = connection.handle.lock().await;
+                let closed = connection.start_close(CloseMode::Rollback, CLOSE_TIMEOUT, None);
+                // Release happens when close starts, not in the cleanup task.
+                assert_eq!(Arc::strong_count(&credential), 1);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(closed.borrow().is_none(), "cleanup finished while held");
+                drop(held);
+                LogicalConnection::wait_closed(closed).await.unwrap();
+            }
+            // A retained owner, such as an old cursor, no longer keeps the secret.
+            assert_eq!(
+                Arc::strong_count(&credential),
+                1,
+                "undelivered={undelivered}"
+            );
+            assert!(
+                Python::attach(|py| connection.operation_auth(py))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

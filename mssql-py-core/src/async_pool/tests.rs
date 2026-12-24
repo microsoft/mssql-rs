@@ -1838,3 +1838,871 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+fn opened(client: mssql_tds::connection::tds_client::TdsClient) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec().expected_auth().clone(),
+            expiry: TokenExpiry::NonToken,
+        },
+    )
+}
+
+#[test]
+fn pooled_access_retires_dead_or_refused_recovery_but_direct_access_does_not() {
+    use crate::async_session::ClaimError;
+    use mssql_tds::error::Error;
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    runtime.block_on(async {
+        for (pooled, case) in [
+            (true, "dead"),
+            (true, "refused"),
+            (true, "other"),
+            (false, "dead"),
+            (false, "refused"),
+        ] {
+            let manager = manager();
+            let (client, _) = tds_client_from_tokens_capturing(vec![
+                done_no_more(),
+                env_change_reset_connection(),
+                done_no_more(),
+            ]);
+            let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let factory = Factory {
+                clients: Mutex::new(VecDeque::from([opened(client), opened(replacement)])),
+                calls: AtomicUsize::new(0),
+            };
+            let logical = Arc::new(if pooled {
+                let lease = acquire(&manager, &factory).await;
+                LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            } else {
+                LogicalConnection::new(tds_client_from_tokens_capturing(vec![]).0)
+            });
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                assert_eq!(access.is_pooled(), pooled);
+                match case {
+                    "dead" => access.mark_connection_dead(),
+                    "refused" => access.observe_error(&Error::ConnectionClosed(
+                        "session state does not allow recovery".into(),
+                    )),
+                    _ => access.observe_error(&Error::OperationCancelledError(
+                        "attention acknowledged".into(),
+                    )),
+                }
+            }
+            let retired = pooled && case != "other";
+            assert_eq!(logical.state.is_broken(), retired, "{pooled} {case}");
+            assert_eq!(logical.state.must_discard(), retired, "{pooled} {case}");
+            if retired {
+                assert!(matches!(
+                    logical.lock_operation(claim.operation_id).await,
+                    Err(ClaimError::Broken)
+                ));
+            }
+            logical.state.release_operation(claim.operation_id);
+            LogicalConnection::wait_closed(logical.start_close(
+                CloseMode::Rollback,
+                CLOSE_TIMEOUT,
+                None,
+            ))
+            .await
+            .unwrap();
+            if pooled {
+                // max_size=1: a retired session is destroyed and its slot reopened.
+                drop(acquire(&manager, &factory).await);
+                assert_eq!(
+                    factory.calls.load(Ordering::SeqCst),
+                    if retired { 2 } else { 1 }
+                );
+            }
+            manager.shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn pooled_entra_recovery_requires_the_operations_active_bound_scope() {
+    use crate::async_handle::{BindingReader, PooledEntraAuth, ScopeBuilder};
+    use crate::async_session::ClaimError;
+    use crate::pool::auth::RecoveryAuth;
+    use mssql_mock_tds::{MockTdsServer, QueryResponse};
+    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
+    use mssql_tds::connection::tds_client::ExecuteOptions;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+    use pyo3::types::PyModule;
+
+    const CLOSING: &str = "SELECT 1 AS close_session";
+
+    Python::attach(|py| {
+        let event_loop = py
+            .import("asyncio")
+            .unwrap()
+            .call_method0("new_event_loop")
+            .unwrap();
+        let locals = pyo3_async_runtimes::TaskLocals::new(event_loop.clone())
+            .copy_context(py)
+            .unwrap();
+        let provider = PyModule::from_code(
+            py,
+            c"import time\nfrom types import SimpleNamespace\nclass Credential:\n    def __init__(self):\n        self.calls = 0\n        self.epoch = 1\n        self.switch_on = 0\n    async def get_token(self, scope):\n        self.calls += 1\n        if self.calls == self.switch_on:\n            self.epoch = 2\n        return SimpleNamespace(token='opaque', expires_on=int(time.time()) + 3600)\n",
+            c"pooled_scope_credential.py",
+            c"pooled_scope_credential",
+        )
+        .unwrap()
+        .getattr("Credential")
+        .unwrap()
+        .call0()
+        .unwrap()
+        .unbind();
+        let provider = Arc::new(provider);
+        let future =
+            pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
+                let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let address = server.local_addr();
+                let connections = server.connection_store();
+                {
+                    let registry = server.query_registry();
+                    let mut registry = registry.lock().await;
+                    registry.set_session_recovery(true);
+                    registry.set_reset_connection_ack(true);
+                    registry.register("SELECT 1", QueryResponse::select_one());
+                    registry.register(CLOSING, QueryResponse::select_one());
+                    registry.close_connection_after(CLOSING);
+                }
+                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+                let get = |name: &'static str| {
+                    Python::attach(|py| {
+                        provider
+                            .getattr(py, name)
+                            .unwrap()
+                            .extract::<usize>(py)
+                            .unwrap()
+                    })
+                };
+                let set = |name: &'static str, value: usize| {
+                    Python::attach(|py| provider.setattr(py, name, value).unwrap())
+                };
+                let factory = {
+                    let provider = provider.clone();
+                    move || {
+                        Python::attach(|py| {
+                            crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory::new(
+                                py,
+                                provider.clone_ref(py),
+                            )
+                        })
+                    }
+                };
+                let reader: BindingReader = {
+                    let provider = provider.clone();
+                    Arc::new(move || {
+                        Python::attach(|py| {
+                            let epoch = provider
+                                .getattr(py, "epoch")
+                                .unwrap()
+                                .extract::<u8>(py)
+                                .unwrap();
+                            AuthBinding::new(vec![epoch].into_boxed_slice())
+                        })
+                    })
+                };
+                let binding = AuthBinding::new(vec![1].into_boxed_slice()).unwrap();
+                let mut context = ClientContext::with_data_source(&format!(
+                    "tcp:{},{}",
+                    address.ip(),
+                    address.port()
+                ));
+                context.tds_authentication_method =
+                    TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+                context.user_name = "11111111-2222-3333-4444-555555555555".into();
+                context.connect_retry_count = 1;
+                context.connect_retry_interval = 1;
+                context.encryption_options = EncryptionOptions {
+                    mode: EncryptionSetting::PreferOff,
+                    trust_server_certificate: true,
+                    ..Default::default()
+                };
+                let spec = ConnectSpec::managed_identity(
+                    context,
+                    binding.clone(),
+                    "test-tenant".into(),
+                    None,
+                );
+                let manager = manager();
+                for mode in ["scoped", "inactive", "changed-before", "changed-during"] {
+                    set("epoch", 1);
+                    set("switch_on", 0);
+                    let login = RecoveryAuth::new(binding.clone(), "test-tenant".into())
+                        .unwrap()
+                        .activate(
+                            factory().unwrap(),
+                            {
+                                let reader = reader.clone();
+                                move || reader()
+                            },
+                            Duration::ZERO,
+                        )
+                        .unwrap();
+                    let lease = manager
+                        .acquire(
+                            PoolKey::new(Box::new([2])).unwrap(),
+                            &spec,
+                            &login,
+                            isolation(None).unwrap(),
+                            AcquireControl::from_timeout(
+                                Instant::now(),
+                                CLOSE_TIMEOUT,
+                                CancellationToken::new(),
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // The login scope ends with connect; idle clients keep only the weak callback.
+                    drop(login);
+                    let builder: ScopeBuilder = {
+                        let factory = factory.clone();
+                        Arc::new(move |_| factory())
+                    };
+                    let logical = Arc::new(
+                        LogicalConnection::from_handle(
+                            ConnHandle::Pooled(Box::new(lease)),
+                            CLOSE_TIMEOUT,
+                        )
+                        .with_pooled_auth(PooledEntraAuth::new(
+                            builder,
+                            reader.clone(),
+                            Duration::ZERO,
+                        )),
+                    );
+
+                    let claim = logical.state.claim_execute(1).unwrap();
+                    {
+                        let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                        access
+                            .execute(CLOSING.into(), ExecuteOptions::default())
+                            .await
+                            .unwrap();
+                        access.close_query().await.unwrap();
+                    }
+                    logical.state.release_operation(claim.operation_id);
+                    // The leased session is the newest login: wait until the server closed it.
+                    let session = *connections.lock().await.all().keys().max().unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !connections.lock().await.is_transport_closed(session) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    let calls = get("calls");
+                    let claim = logical.state.claim_execute(1).unwrap();
+                    if mode == "changed-before" {
+                        set("epoch", 2);
+                        let auth = Python::attach(|py| logical.operation_auth(py)).unwrap();
+                        assert!(auth.is_some());
+                        assert!(matches!(
+                            logical
+                                .lock_operation_with_auth(claim.operation_id, auth)
+                                .await,
+                            Err(ClaimError::CredentialRefused)
+                        ));
+                    } else {
+                        if mode == "changed-during" {
+                            set("switch_on", calls + 1);
+                        }
+                        let auth = if mode == "inactive" {
+                            None
+                        } else {
+                            Python::attach(|py| logical.operation_auth(py)).unwrap()
+                        };
+                        let mut access = logical
+                            .lock_operation_with_auth(claim.operation_id, auth)
+                            .await
+                            .unwrap();
+                        let result = access
+                            .execute("SELECT 1".into(), ExecuteOptions::default())
+                            .await;
+                        if mode == "scoped" {
+                            result.unwrap();
+                            access.close_query().await.unwrap();
+                            assert_eq!(access.connection_recovery_count(), 1);
+                        } else {
+                            assert!(result.is_err(), "{mode}");
+                        }
+                    }
+                    logical.state.release_operation(claim.operation_id);
+                    assert_eq!(logical.state.is_broken(), mode != "scoped", "{mode}");
+                    let acquired = usize::from(matches!(mode, "scoped" | "changed-during"));
+                    assert_eq!(get("calls"), calls + acquired, "{mode}");
+                    LogicalConnection::wait_closed(logical.start_close(
+                        CloseMode::Rollback,
+                        CLOSE_TIMEOUT,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                }
+                manager.shutdown().await.unwrap();
+                {
+                    let store = connections.lock().await;
+                    // Only the scoped recovery reached application work.
+                    let recovered_requests = store
+                        .all()
+                        .iter()
+                        .filter(|(id, info)| {
+                            store
+                                .login_details(**id)
+                                .is_some_and(|login| login.recovery_login)
+                                && !info.transaction_descriptor_headers.is_empty()
+                        })
+                        .count();
+                    assert_eq!(recovered_requests, 1);
+                }
+                shutdown.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        event_loop
+            .call_method1("run_until_complete", (future,))
+            .unwrap();
+        event_loop.call_method0("close").unwrap();
+    });
+}
+
+/// What the client had sent and read when its binding reader was called.
+#[derive(Clone, Copy, Debug)]
+struct BindingRead {
+    sent: usize,
+    reads: usize,
+}
+
+struct BoundConnection {
+    manager: AsyncPoolManager,
+    logical: Arc<LogicalConnection>,
+    transport: Arc<std::sync::Mutex<Vec<u8>>>,
+    reads: Arc<std::sync::Mutex<Vec<BindingRead>>>,
+    /// Scope builds from this zero-based attempt on fail as a missing dependency does.
+    fail_builds_from: Arc<AtomicUsize>,
+}
+
+/// A managed-identity lease whose scope's binding reader changes after
+/// `changes_after` reads; each read records how far the transport had got.
+fn bound_entra_connection(
+    tokens: Vec<mssql_tds::test_client_support::ScriptedToken>,
+    changes_after: usize,
+) -> BoundConnection {
+    use crate::async_handle::PooledEntraAuth;
+    use crate::pool::auth::RecoveryAuth;
+    use crate::pool::connection::TokenValidity;
+    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
+    use mssql_tds::test_client_support::tds_client_from_tokens_capturing_gated;
+
+    struct Scoped(Mutex<Option<OpenedConnection>>);
+
+    #[async_trait]
+    impl ConnectionFactory for Scoped {
+        async fn open(
+            &self,
+            _: &ConnectSpec,
+            _: &CancelHandle,
+        ) -> Result<OpenedConnection, OpenError> {
+            Ok(self.0.lock().unwrap().take().unwrap())
+        }
+    }
+
+    let binding = AuthBinding::new(Box::new([1])).unwrap();
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    context.tds_authentication_method = TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+    context.user_name = "11111111-2222-3333-4444-555555555555".into();
+    let spec = ConnectSpec::managed_identity(context, binding.clone(), "tenant".into(), None);
+    // Spare permits let an over-read fail on the exhausted script instead of hanging.
+    let permits = tokens.len() + 16;
+    let gate = Arc::new(tokio::sync::Semaphore::new(permits));
+    let (client, transport) = tds_client_from_tokens_capturing_gated(tokens, gate.clone());
+    let factory = Scoped(Mutex::new(Some(OpenedConnection::with_recovery_for_test(
+        client,
+        AuthMetadata {
+            binding: binding.clone(),
+            expiry: TokenExpiry::Known(
+                TokenValidity::new(
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                    Duration::ZERO,
+                )
+                .unwrap(),
+            ),
+        },
+        RecoveryAuth::new(binding.clone(), "tenant".into()).unwrap(),
+    ))));
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    let manager = runtime.block_on(async { manager() });
+    let lease = runtime
+        .block_on(
+            manager.acquire(
+                PoolKey::new(Box::new([3])).unwrap(),
+                &spec,
+                &factory,
+                isolation(None).unwrap(),
+                AcquireControl::from_timeout(
+                    Instant::now(),
+                    CLOSE_TIMEOUT,
+                    CancellationToken::new(),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    let provider = Python::attach(|py| {
+        let provider = py
+            .import("types")
+            .unwrap()
+            .getattr("SimpleNamespace")
+            .unwrap()
+            .call0()
+            .unwrap();
+        // Never called: no recovery happens, but the bridge needs a callable.
+        provider
+            .setattr(
+                "get_token",
+                py.import("builtins").unwrap().getattr("str").unwrap(),
+            )
+            .unwrap();
+        provider.unbind()
+    });
+    let provider = Arc::new(provider);
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail_builds_from = Arc::new(AtomicUsize::new(usize::MAX));
+    let builds = AtomicUsize::new(0);
+    let auth = PooledEntraAuth::new(
+        Arc::new({
+            let fail_builds_from = fail_builds_from.clone();
+            move |py| {
+                if builds.fetch_add(1, Ordering::SeqCst) >= fail_builds_from.load(Ordering::SeqCst)
+                {
+                    return Err(pyo3::exceptions::PyImportError::new_err(
+                        "azure-identity is not installed",
+                    ));
+                }
+                crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory::new(
+                    py,
+                    provider.clone_ref(py),
+                )
+            }
+        }),
+        {
+            let reads = reads.clone();
+            let transport = transport.clone();
+            Arc::new(move || {
+                let mut reads = reads.lock().unwrap();
+                let read = reads.len();
+                reads.push(BindingRead {
+                    sent: transport.lock().unwrap().len(),
+                    reads: permits - gate.available_permits(),
+                });
+                AuthBinding::new(Box::new([if read < changes_after { 1 } else { 2 }]))
+            })
+        },
+        Duration::ZERO,
+    );
+    let logical = Arc::new(
+        LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            .with_pooled_auth(auth),
+    );
+    BoundConnection {
+        manager,
+        logical,
+        transport,
+        reads,
+        fail_builds_from,
+    }
+}
+
+/// Runs `operation` on a cursor of `logical` and returns what it raised, if anything.
+/// `close` first leaves a second result set unread, so closing has a batch to drain.
+fn run_bound_operation(
+    py: Python<'_>,
+    logical: &Arc<LogicalConnection>,
+    operation: &str,
+) -> Option<PyErr> {
+    let globals = PyDict::new(py);
+    globals.set_item("operation", operation).unwrap();
+    globals
+        .set_item(
+            "connection",
+            Py::new(
+                py,
+                PyAsyncConnection::from_logical(logical.clone(), None, true),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    py.run(
+        cr"
+import asyncio
+async def run():
+    cursor = connection.cursor()
+    try:
+        if operation == 'execute':
+            await cursor.execute('SELECT 1', use_prepare=False)
+        elif operation == 'executemany':
+            await cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await cursor.execute('SELECT 1; SELECT 2', use_prepare=False)
+            await cursor.close()
+    except Exception as error:
+        result = error
+    else:
+        result = None
+    await connection.close()
+    return result
+outcome = asyncio.run(run())
+",
+        Some(&globals),
+        None,
+    )
+    .unwrap();
+    let outcome = globals.get_item("outcome").unwrap().unwrap();
+    (!outcome.is_none()).then(|| PyErr::from_value(outcome))
+}
+
+/// The isolation SET, then the application work.
+fn bound_operation_tokens(operation: &str) -> Vec<mssql_tds::test_client_support::ScriptedToken> {
+    use mssql_tds::test_client_support::{col_metadata_empty, done_more, done_select_no_more};
+
+    if operation == "close" {
+        vec![
+            done_no_more(),
+            col_metadata_empty(),
+            done_more(),
+            col_metadata_empty(),
+            done_select_no_more(),
+        ]
+    } else {
+        vec![done_no_more(), done_no_more()]
+    }
+}
+
+fn contains_utf16(wire: &[u8], text: &str) -> bool {
+    let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    wire.windows(text.len()).any(|bytes| bytes == text)
+}
+
+#[test]
+fn credential_binding_change_after_successful_work_never_publishes_success() {
+    for operation in ["execute", "executemany", "close"] {
+        // close's preceding execute activates and completes one scope first.
+        let activation = if operation == "close" { 2 } else { 0 };
+        let BoundConnection {
+            manager,
+            logical,
+            transport,
+            reads,
+            ..
+        } = bound_entra_connection(bound_operation_tokens(operation), activation + 1);
+        let outcome = Python::attach(|py| {
+            let outcome = run_bound_operation(py, &logical, operation).unwrap_or_else(|| {
+                panic!("{operation} published success after its binding changed")
+            });
+            let message = outcome.value(py).to_string();
+            assert!(
+                message.contains("credential binding"),
+                "{operation}: {message}"
+            );
+            assert!(
+                outcome.is_instance_of::<OperationalError>(py),
+                "{operation}: {message}"
+            );
+            message
+        });
+        // The scope was activated cleanly; only the check after the work failed.
+        let reads = reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), activation + 2, "{operation}: {outcome}");
+        let (activated, completed) = (reads[activation], reads[activation + 1]);
+        if operation == "close" {
+            // Closing drained the unread result set between the two checks.
+            assert!(completed.reads > activated.reads, "{operation}: {reads:?}");
+        } else {
+            let wire = transport.lock().unwrap();
+            assert!(completed.sent > activated.sent, "{operation}: {reads:?}");
+            assert!(
+                contains_utf16(&wire[activated.sent..completed.sent], "SELECT"),
+                "{operation} sent no application request before its completion check"
+            );
+        }
+        assert!(logical.state.is_broken());
+        assert!(logical.state.must_discard());
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+#[test]
+fn credential_binding_change_before_work_is_an_operational_error() {
+    for operation in ["execute", "executemany", "close"] {
+        let activation = if operation == "close" { 2 } else { 0 };
+        let BoundConnection {
+            manager,
+            logical,
+            transport,
+            reads,
+            ..
+        } = bound_entra_connection(bound_operation_tokens(operation), activation);
+        let message = Python::attach(|py| {
+            let outcome = run_bound_operation(py, &logical, operation)
+                .unwrap_or_else(|| panic!("{operation} ran after its binding changed"));
+            let message = outcome.value(py).to_string();
+            // Classified like the same check failing after work, not as a broken claim.
+            assert!(
+                outcome.is_instance_of::<OperationalError>(py),
+                "{operation}: {message}"
+            );
+            assert!(
+                message.contains("credential binding"),
+                "{operation}: {message}"
+            );
+            message
+        });
+        let reads = reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), activation + 1, "{operation}: {message}");
+        // Nothing was sent or read after the refused activation.
+        let refused = reads[activation];
+        assert_eq!(transport.lock().unwrap().len(), refused.sent, "{operation}");
+        assert!(logical.state.is_broken());
+        assert!(logical.state.must_discard());
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+fn run_scoped_script<'py>(
+    py: Python<'py>,
+    logical: &Arc<LogicalConnection>,
+    operation: &str,
+    script: &std::ffi::CStr,
+) -> Bound<'py, PyDict> {
+    let globals = PyDict::new(py);
+    globals.set_item("operation", operation).unwrap();
+    globals
+        .set_item(
+            "connection",
+            Py::new(
+                py,
+                PyAsyncConnection::from_logical(logical.clone(), None, true),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    py.run(script, Some(&globals), None).unwrap();
+    globals
+}
+
+#[test]
+fn busy_operation_neither_builds_a_scope_nor_retires_the_held_lease() {
+    for operation in ["execute", "executemany", "close"] {
+        let BoundConnection {
+            manager,
+            logical,
+            fail_builds_from,
+            ..
+        } = bound_entra_connection(bound_operation_tokens("close"), usize::MAX);
+        // Only the pending cursor's execute can build a scope.
+        fail_builds_from.store(1, Ordering::SeqCst);
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def run():
+    pending = connection.cursor()
+    await pending.execute('SELECT 1; SELECT 2', use_prepare=False)
+    other = connection.cursor()
+    try:
+        if operation == 'execute':
+            await other.execute('SELECT 3', use_prepare=False)
+        elif operation == 'executemany':
+            await other.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await other.close()
+    except Exception as error:
+        refused = error
+    else:
+        refused = None
+    advanced = await pending.nextset()
+    await connection.close()
+    return refused, advanced
+refused, advanced = asyncio.run(run())
+",
+            );
+            let refused = globals.get_item("refused").unwrap().unwrap();
+            assert!(
+                refused.is_instance_of::<crate::async_errors::InterfaceError>(),
+                "{operation}: {refused}"
+            );
+            assert!(
+                refused.to_string().contains("busy"),
+                "{operation}: {refused}"
+            );
+            // The held lease still served its cursor.
+            assert!(
+                globals
+                    .get_item("advanced")
+                    .unwrap()
+                    .unwrap()
+                    .is_truthy()
+                    .unwrap(),
+                "{operation}"
+            );
+        });
+        assert!(!logical.state.is_broken(), "{operation}");
+        assert!(!logical.state.must_discard(), "{operation}");
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+#[test]
+fn scope_setup_failure_after_a_claim_releases_it_and_retires_the_lease() {
+    for operation in ["execute", "executemany", "close"] {
+        let (tokens, first_failing_build) = if operation == "close" {
+            (bound_operation_tokens("close"), 1)
+        } else {
+            (vec![done_no_more()], 0)
+        };
+        let BoundConnection {
+            manager,
+            logical,
+            transport,
+            fail_builds_from,
+            ..
+        } = bound_entra_connection(tokens, usize::MAX);
+        fail_builds_from.store(first_failing_build, Ordering::SeqCst);
+        let sent = transport.lock().unwrap().len();
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def run():
+    cursor = connection.cursor()
+    if operation == 'close':
+        await cursor.execute('SELECT 1; SELECT 2', use_prepare=False)
+    try:
+        if operation == 'execute':
+            await cursor.execute('SELECT 1', use_prepare=False)
+        elif operation == 'executemany':
+            await cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+        else:
+            await cursor.close()
+    except Exception as error:
+        return error
+failure = asyncio.run(run())
+",
+            );
+            let failure = globals.get_item("failure").unwrap().unwrap();
+            assert!(
+                failure.is_instance_of::<OperationalError>(),
+                "{operation}: {failure}"
+            );
+            assert!(
+                failure
+                    .to_string()
+                    .contains("credential scope setup failed"),
+                "{operation}: {failure}"
+            );
+        });
+        assert_eq!(logical.state.active_operation_id(), None, "{operation}");
+        assert!(logical.state.is_broken(), "{operation}");
+        if operation != "close" {
+            assert_eq!(transport.lock().unwrap().len(), sent, "{operation}");
+        }
+        Python::attach(|py| {
+            run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+async def close():
+    await connection.close()
+asyncio.run(close())
+",
+            );
+        });
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}
+
+#[test]
+fn missing_caller_loop_is_a_usage_error_that_keeps_the_connection() {
+    for operation in ["execute", "executemany", "close"] {
+        let tokens = if operation == "close" {
+            vec![done_no_more()]
+        } else {
+            bound_operation_tokens(operation)
+        };
+        let BoundConnection {
+            manager, logical, ..
+        } = bound_entra_connection(tokens, usize::MAX);
+        Python::attach(|py| {
+            let globals = run_scoped_script(
+                py,
+                &logical,
+                operation,
+                cr"
+import asyncio
+cursor = connection.cursor()
+def start():
+    if operation == 'execute':
+        return cursor.execute('SELECT 1', use_prepare=False)
+    if operation == 'executemany':
+        return cursor.executemany('SELECT ?', [(1,)], use_prepare=False)
+    return cursor.close()
+try:
+    start()
+except Exception as error:
+    no_loop = error
+else:
+    no_loop = None
+async def run():
+    await start()
+    await connection.close()
+asyncio.run(run())
+",
+            );
+            let no_loop = globals.get_item("no_loop").unwrap().unwrap();
+            assert!(
+                no_loop.is_exact_instance_of::<pyo3::exceptions::PyRuntimeError>(),
+                "{operation}: {no_loop}"
+            );
+        });
+        assert!(!logical.state.is_broken(), "{operation}");
+        assert!(!logical.state.must_discard(), "{operation}");
+        pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(manager.shutdown())
+            .unwrap();
+    }
+}

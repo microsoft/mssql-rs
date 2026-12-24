@@ -16,8 +16,8 @@ use crate::protocol::{
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, answer_transaction_manager_request,
     build_attention_ack_packet_from, build_done_token, build_done_token_with_status,
     build_error_response, build_query_results, build_reset_connection_envchange_token,
-    build_update_count_response, check_request_body, frame_message, frame_packets, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    build_update_count_response, check_request_body, frame_message, frame_packets, message_tokens,
+    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
@@ -271,6 +271,7 @@ pub(super) async fn process_session_tds_packets(
                         let update_count = reg.update_count(&sql);
                         let fin_after = reg.fins_session_after(&sql);
                         let closes_after = reg.closes_connection_after(&sql);
+                        let final_done_stall = reg.final_done_stall(&sql);
                         let lookup = reg.get(&sql).cloned().map(|r| {
                             (
                                 r,
@@ -303,16 +304,27 @@ pub(super) async fn process_session_tds_packets(
                         } else {
                             AfterResponse::Nothing
                         };
-                        dispatch_response(
-                            session,
-                            resp_tx,
-                            config,
-                            delay,
-                            resp,
-                            wants_reset_ack,
-                            after,
-                            None,
-                        );
+                        match final_done_stall {
+                            Some(stall) => dispatch_before_final_done(
+                                session,
+                                resp_tx,
+                                delay,
+                                message_tokens(&resp).expect("a framed batch response"),
+                                wants_reset_ack,
+                                stall,
+                                after,
+                            ),
+                            None => dispatch_response(
+                                session,
+                                resp_tx,
+                                config,
+                                delay,
+                                resp,
+                                wants_reset_ack,
+                                after,
+                                None,
+                            ),
+                        }
                     }
                     Err(err) => {
                         warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
@@ -380,13 +392,14 @@ pub(super) async fn process_session_tds_packets(
                     refusal.as_ref(),
                 );
                 match answer.completion_delay {
-                    Some(completion_delay) => dispatch_begun_then_done(
+                    Some(completion_delay) => dispatch_before_final_done(
                         session,
                         resp_tx,
                         answer.delay,
                         answer.tokens,
                         wants_reset_ack,
                         completion_delay,
+                        AfterResponse::Nothing,
                     ),
                     None => dispatch_ok(
                         session,
@@ -483,16 +496,18 @@ fn dispatch_response(
     ));
 }
 
-/// Sends a BEGIN response in two parts per
-/// [`TM_BEGIN_COMPLETION_DELAY_KEY`](crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY):
-/// pre-DONE tokens without EOM, then DONE after `completion_delay`.
-fn dispatch_begun_then_done(
+/// Sends response tokens before their final DONE without EOM, then sends the
+/// DONE after `completion_delay`. A response that is only its final DONE sends
+/// nothing early, since a client rejects a payload-free packet that does not
+/// end the message: the DONE (or an ATTENTION's `DONE_ATTN`) is packet 1.
+fn dispatch_before_final_done(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
     delay: Option<Duration>,
     tokens: BytesMut,
     reset_ack: bool,
     completion_delay: Duration,
+    after: AfterResponse,
 ) {
     let tokens = if reset_ack {
         let mut acked = build_reset_connection_envchange_token();
@@ -502,7 +517,12 @@ fn dispatch_begun_then_done(
         tokens
     };
     let split = tokens.len() - build_done_token(0).len();
-    let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
+    let (begun, next_id) = if split == 0 {
+        (None, 1)
+    } else {
+        let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
+        (Some(begun), next_id)
+    };
     let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
     let sid = session.sid;
@@ -510,21 +530,23 @@ fn dispatch_begun_then_done(
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let _ = tx.send(CompletedResponse {
-            sid,
-            request,
-            response: begun,
-            after: AfterResponse::Nothing,
-            partial: true,
-            next_packet_id: next_id,
-            continues_held_eom: false,
-        });
+        if let Some(begun) = begun {
+            let _ = tx.send(CompletedResponse {
+                sid,
+                request,
+                response: begun,
+                after: AfterResponse::Nothing,
+                partial: true,
+                next_packet_id: next_id,
+                continues_held_eom: false,
+            });
+        }
         tokio::time::sleep(completion_delay).await;
         let _ = tx.send(CompletedResponse {
             sid,
             request,
             response: done,
-            after: AfterResponse::Nothing,
+            after,
             partial: false,
             next_packet_id: 1,
             continues_held_eom: false,

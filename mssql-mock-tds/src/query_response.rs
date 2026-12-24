@@ -460,6 +460,9 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
+    /// How long each listed SQL batch keeps running before its final DONE
+    /// (see [`Self::stall_before_final_done`]).
+    final_done_stalls: HashMap<String, Duration>,
     /// Queries after whose response the server closes their `[MC-SMP]` session.
     fin_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
@@ -498,6 +501,7 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
+            final_done_stalls: HashMap::new(),
             fin_queries: HashSet::new(),
             database_changes: HashMap::new(),
             language_changes: HashMap::new(),
@@ -525,6 +529,7 @@ impl QueryRegistry {
     /// tokens set by [`register_with_trailing_info`](Self::register_with_trailing_info):
     /// leaving those behind would pair a new response with the old warnings.
     /// It also clears what [`close_connection_after`](Self::close_connection_after),
+    /// [`stall_before_final_done`](Self::stall_before_final_done),
     /// [`set_database_change`](Self::set_database_change),
     /// [`set_language_change`](Self::set_language_change) and
     /// [`set_update_count`](Self::set_update_count) set for `query`, so call
@@ -536,6 +541,7 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
+        self.final_done_stalls.remove(&query);
         self.fin_queries.remove(&query);
         self.database_changes.remove(&query);
         self.language_changes.remove(&query);
@@ -553,6 +559,23 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
+    }
+
+    /// Sends the answer to the SQL batch `query` up to its final DONE, then
+    /// holds that DONE back for `duration`, as a batch still running on the
+    /// server does. An answer that is only its final DONE sends nothing before
+    /// it. An `Attention` arriving meanwhile ends the batch with
+    /// `DONE_ATTN` instead, and a query also given
+    /// [`close_connection_after`](Self::close_connection_after) then leaves the
+    /// connection open. Applies to unencrypted SQL batches.
+    pub fn stall_before_final_done(&mut self, query: impl Into<String>, duration: Duration) {
+        self.final_done_stalls
+            .insert(query.into().to_uppercase(), duration);
+    }
+
+    /// How long the final DONE of the answer to `query` is held back, if at all.
+    pub fn final_done_stall(&self, query: &str) -> Option<Duration> {
+        self.final_done_stalls.get(&query.to_uppercase()).copied()
     }
 
     /// Under MARS, closes the session that ran `query` with a server `FIN`

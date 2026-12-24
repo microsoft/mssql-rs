@@ -77,6 +77,7 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
+            deadline,
         } = options;
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -98,7 +99,9 @@ impl TdsClient {
         )?;
 
         self.begin_command();
-        let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
+        let reconnect_elapsed = self
+            .check_and_reconnect_until(timeout_sec, cancel_handle, deadline)
+            .await?;
         if connection_id.is_some_and(|id| id != self.client_connection_id()) {
             return Err(crate::error::Error::UsageError(
                 "The physical connection changed during session recovery".into(),
@@ -157,6 +160,7 @@ impl TdsClient {
                 &mut combined,
                 timeout_sec,
                 cancel_handle,
+                deadline,
             )
             .await?;
 
@@ -185,6 +189,7 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);
@@ -237,6 +242,7 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
+            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -248,7 +254,8 @@ impl TdsClient {
                 return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
             }
             self.begin_command();
-            self.check_and_reconnect(timeout_sec, cancel_handle).await?
+            self.check_and_reconnect_until(timeout_sec, cancel_handle, deadline)
+                .await?
         };
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
@@ -285,6 +292,7 @@ impl TdsClient {
                     has_output,
                     timeout_sec,
                     cancel_handle,
+                    deadline,
                 )
                 .await?;
             // A describe round-trip (on a cache miss) closes its own batch and
@@ -334,6 +342,7 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);
@@ -424,6 +433,7 @@ impl TdsClient {
             timeout: timeout_sec,
             cancel: cancel_handle,
             on_error,
+            deadline,
             ..
         } = options.into();
         Self::note_on_error_ignored(on_error);
@@ -461,6 +471,7 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);

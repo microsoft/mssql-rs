@@ -72,6 +72,16 @@ impl Drop for OperationCancel {
     }
 }
 
+/// Outcome of ending an operation's authentication scope.
+pub(crate) enum AuthCompletion {
+    /// No login occurred, or the recovery login's binding and expiry were recorded.
+    Clean,
+    /// Completed work may be delivered, but the session can no longer be reused.
+    Ineligible,
+    /// Binding or metadata validation failed; the result must not be published.
+    Failed(PoolError),
+}
+
 /// Only successful awaited release permits reuse; Drop always discards.
 pub(crate) struct PoolLease {
     slot: SlotGuard<OpenedConnection>,
@@ -100,11 +110,44 @@ impl PoolLease {
             .activate(factory, current_binding, margin)
     }
 
+    pub(crate) fn client(&self) -> &TdsClient {
+        self.slot.value().expect("published client").client()
+    }
+
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {
         self.slot
             .value_mut()
             .expect("published client")
             .client_mut()
+    }
+
+    pub(crate) fn has_recovery_auth(&self) -> bool {
+        self.slot
+            .value()
+            .is_some_and(|connection| connection.recovery_auth().is_some())
+    }
+
+    /// Ends an operation scope after its work, recording a recovery login's expiry.
+    /// Every outcome other than `Clean` irreversibly marks this lease for discard.
+    pub(crate) fn complete_auth(&mut self, auth: OperationAuth) -> AuthCompletion {
+        let completion = match auth.complete() {
+            Ok(Some(metadata)) => match self
+                .slot
+                .value_mut()
+                .expect("published client")
+                .record_auth(metadata)
+            {
+                Ok(()) => AuthCompletion::Clean,
+                Err(error) => AuthCompletion::Failed(error),
+            },
+            Ok(None) => AuthCompletion::Clean,
+            Err(PoolError::TokenExpired) => AuthCompletion::Ineligible,
+            Err(error) => AuthCompletion::Failed(error),
+        };
+        if !matches!(completion, AuthCompletion::Clean) {
+            self.mark_discard();
+        }
+        completion
     }
 
     pub(crate) fn token_validity(&mut self) -> Option<super::connection::TokenValidity> {
@@ -116,6 +159,10 @@ impl PoolLease {
 
     pub(crate) fn mark_discard(&mut self) {
         self.discard = true;
+    }
+
+    pub(crate) fn is_marked_discard(&self) -> bool {
+        self.discard
     }
 
     /// The binding reader must observe account/credential epoch changes, not JWT claims.
@@ -150,28 +197,13 @@ impl PoolLease {
         let result = self
             .run_checked(deadline, cancellation, || auth.check_binding(), operation)
             .await;
-        let metadata = auth.complete();
-        match metadata {
-            Ok(Some(metadata)) => {
-                if let Err(error) = self
-                    .slot
-                    .value_mut()
-                    .expect("published client")
-                    .record_auth(metadata)
-                {
-                    self.mark_discard();
-                    self.client_mut().mark_connection_dead();
-                    return result.and(Err(error));
-                }
-            }
-            Ok(None) => {}
-            Err(PoolError::TokenExpired) => {
-                self.mark_discard();
+        match self.complete_auth(auth) {
+            AuthCompletion::Clean => {}
+            AuthCompletion::Ineligible => {
                 self.client_mut().mark_connection_dead();
                 tracing::debug!("discarding authenticated pool session after token expiry");
             }
-            Err(error) => {
-                self.mark_discard();
+            AuthCompletion::Failed(error) => {
                 self.client_mut().mark_connection_dead();
                 return result.and(Err(error));
             }

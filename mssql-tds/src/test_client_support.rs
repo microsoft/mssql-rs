@@ -49,6 +49,131 @@ pub async fn dns_cache_fallback(
         .map(|resolution| resolution.addresses().to_vec())
 }
 
+/// Relays TDS between clients and `server`, withholding the login
+/// acknowledgement sent on the `connection`-th accepted connection (zero-based).
+///
+/// The first receiver completes once that acknowledgement has arrived from
+/// the server in full; sending on the returned sender then writes it to the
+/// client in one write. Together with [`WakeRecorder`] this lets a test learn
+/// that the client's own transport is ready to read it.
+pub async fn relay_holding_login_ack(
+    server: std::net::SocketAddr,
+    connection: usize,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (held_tx, held) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut hold = Some((held_tx, release_rx));
+        for accepted in 0.. {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = upstream.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                let _ = server_write.shutdown().await;
+            });
+            let mut withhold = if accepted == connection {
+                hold.take()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                let mut messages = 0;
+                let mut withheld = Vec::new();
+                loop {
+                    let mut header = [0; 8];
+                    if server_read.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                    let mut packet = header.to_vec();
+                    packet.resize(length.max(header.len()), 0);
+                    if server_read
+                        .read_exact(&mut packet[header.len()..])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let end_of_message = header[1] & 0x01 != 0;
+                    // The pre-login response is message one; the login response is message two.
+                    if messages == 1
+                        && let Some((held, release)) = withhold.take()
+                    {
+                        withheld.extend_from_slice(&packet);
+                        if !end_of_message {
+                            withhold = Some((held, release));
+                            continue;
+                        }
+                        let _ = held.send(());
+                        if release.await.is_err() {
+                            break;
+                        }
+                        packet = std::mem::take(&mut withheld);
+                    }
+                    messages += usize::from(end_of_message);
+                    if client_write.write_all(&packet).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = client_write.shutdown().await;
+            });
+        }
+    });
+    (addr, held, release)
+}
+
+/// Records wakes of the context a future is polled with. A future left pending
+/// on a single socket read is woken once the runtime has seen that socket
+/// ready, after which the next poll reads without waiting.
+#[derive(Debug, Default)]
+pub struct WakeRecorder {
+    woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl WakeRecorder {
+    /// A waker that records into `self`.
+    pub fn waker(self: &std::sync::Arc<Self>) -> std::task::Waker {
+        std::task::Waker::from(std::sync::Arc::clone(self))
+    }
+
+    /// Forgets earlier wakes.
+    pub fn reset(&self) {
+        self.woken.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Completes once woken since the last [`reset`](Self::reset).
+    pub async fn woken(&self) {
+        while !self.woken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notified().await;
+        }
+    }
+}
+
+impl std::task::Wake for WakeRecorder {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
 /// Uses the declaration generator used by prepared RPCs, without a server.
 pub fn rpc_parameter_declaration(
     parameter: &crate::message::parameters::rpc_parameters::RpcParameter,
@@ -337,6 +462,17 @@ pub(crate) struct TokenReplayTransport {
     /// timeout: a read there times out, while a short wait for more of it finds
     /// nothing, after which the rest has arrived.
     pause_at: Option<usize>,
+    close: Option<ScriptedClose>,
+    released: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// How a scripted transport's graceful close ends.
+#[derive(Clone, Copy, Debug)]
+pub enum ScriptedClose {
+    /// Never completes, like a shutdown an unresponsive peer holds pending.
+    Pending,
+    /// Fails and, like a network transport, keeps the stream open.
+    Fails,
 }
 
 impl TokenReplayTransport {
@@ -354,6 +490,14 @@ impl TokenReplayTransport {
             read_gate: None,
             dropped: None,
             pause_at: None,
+            close: None,
+            released: None,
+        }
+    }
+
+    fn release(&self) {
+        if let Some(released) = &self.released {
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -624,10 +768,20 @@ impl TdsTransport for TokenReplayTransport {
         4096
     }
     async fn close_transport(&mut self) -> TdsResult<()> {
-        Ok(())
+        match self.close {
+            Some(ScriptedClose::Pending) => std::future::pending().await,
+            Some(ScriptedClose::Fails) => {
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into())
+            }
+            None => {
+                self.release();
+                Ok(())
+            }
+        }
     }
     fn abort_transport(&mut self) {
         self.known_dead = true;
+        self.release();
     }
     async fn wanted_token_within(
         &mut self,
@@ -683,6 +837,37 @@ pub fn tds_client_from_tokens_capturing(
     let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
     transport.sent = Some(std::sync::Arc::clone(&sent));
     (client_over(transport), sent)
+}
+
+/// [`tds_client_from_tokens_capturing`] whose every read consumes one `gate`
+/// permit, so a consumer can also tell whether, and how far, the client read.
+pub fn tds_client_from_tokens_capturing_gated(
+    tokens: Vec<ScriptedToken>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+) -> (TdsClient, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    let sent = std::sync::Arc::default();
+    let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
+    transport.sent = Some(std::sync::Arc::clone(&sent));
+    transport.read_gate = Some(gate);
+    (client_over(transport), sent)
+}
+
+/// [`tds_client_pausing_before`] whose graceful close ends as `close`. The
+/// returned flag is set once the transport is released, which only an abort
+/// does: a pending or failed close keeps a network stream open.
+pub fn tds_client_pausing_before_with_close(
+    tokens: Vec<ScriptedToken>,
+    rowsets: Vec<Vec<Vec<i32>>>,
+    pause_before: usize,
+    close: ScriptedClose,
+) -> (TdsClient, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let released = std::sync::Arc::default();
+    let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
+    transport.pause_at = transport.pending_tokens.len().checked_sub(pause_before);
+    transport.pending_rowsets = rowsets.into();
+    transport.close = Some(close);
+    transport.released = Some(std::sync::Arc::clone(&released));
+    (client_over(transport), released)
 }
 
 /// Consumes one permit per token read and counts synchronous transport destruction.

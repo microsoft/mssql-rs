@@ -1811,6 +1811,18 @@ impl TdsClient {
             .await
     }
 
+    /// [`check_and_reconnect`](Self::check_and_reconnect) that refuses to admit
+    /// the request past `deadline`, also after a recovery completes.
+    pub(crate) async fn check_and_reconnect_until(
+        &mut self,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+        deadline: Option<Instant>,
+    ) -> TdsResult<Duration> {
+        self.check_connection(timeout_sec, cancel_handle, true, deadline)
+            .await
+    }
+
     /// Session recovery was negotiated and the server allows a retry: the part
     /// of the pre-send connection check that decides whether a dead connection
     /// is recovered or refused. Shared with
@@ -1824,14 +1836,14 @@ impl TdsClient {
                 .is_some_and(|context| context.connect_retry_count > 0)
     }
 
-    fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
+    fn operation_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
         let Some(deadline) = deadline else {
             return Ok(None);
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now().into_std());
         if remaining.is_zero() {
             return Err(crate::error::Error::TimeoutError(
-                crate::error::TimeoutErrorType::String("bulk copy timeout exhausted".to_string()),
+                crate::error::TimeoutErrorType::String("Operation deadline expired".to_string()),
             ));
         }
         Ok(Some(remaining))
@@ -1844,7 +1856,7 @@ impl TdsClient {
         allow_recovery: bool,
         operation_deadline: Option<Instant>,
     ) -> TdsResult<Duration> {
-        Self::bulk_copy_time_remaining(operation_deadline)?;
+        Self::operation_time_remaining(operation_deadline)?;
         // Request boundary. `begin_command` misses the cursor RPCs (they never
         // call it) and this misses the transaction ops (they deliberately skip
         // recovery), so the settle lives in both; it is idempotent, so a path
@@ -1917,13 +1929,22 @@ impl TdsClient {
                 Duration::from_secs(connect_timeout as u64)
             }
         };
-        let reconnect_timeout = Self::bulk_copy_time_remaining(operation_deadline)?
+        let reconnect_timeout = Self::operation_time_remaining(operation_deadline)?
             .map_or(reconnect_timeout, |remaining| {
                 reconnect_timeout.min(remaining)
             });
 
         let start = Instant::now();
         self.reconnect(reconnect_timeout, cancel_handle).await?;
+        // A reconnect can finish in the same poll that observes cancellation;
+        // the recovered session stays usable, but this request is not sent.
+        if cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            return Err(crate::error::Error::OperationCancelledError(
+                "Request was cancelled before it was sent".to_string(),
+            ));
+        }
+        // Adopting the session can outlast the caller's deadline in this poll.
+        Self::operation_time_remaining(operation_deadline)?;
         Ok(self.admit(start.elapsed()))
     }
 
@@ -2172,6 +2193,15 @@ pub struct ExecuteOptions<'a> {
     /// log at debug level when given `Continue`. Prepared batches report per-row
     /// errors through [`PreparedBatchResult`].
     pub on_error: BatchErrorMode,
+    /// Absolute cutoff for sending the request, for a caller whose one
+    /// deadline spans several requests. Past it the request is neither
+    /// admitted, including after session recovery, nor written, and a timeout
+    /// is returned. The cutoff also covers the `sp_describe_parameter_encryption`
+    /// request an Always Encrypted call sends first, and a streamed request
+    /// keeps it across its later calls, so none of them writes past it; a
+    /// request already partly sent is withdrawn. It does not bound reading the response; `timeout` and
+    /// `cancel` do. `None` (the default) sets no cutoff.
+    pub deadline: Option<Instant>,
 }
 
 /// What a statement error does to the rest of a SQL batch; set per command
@@ -2229,6 +2259,13 @@ impl<'a> ExecuteOptions<'a> {
     /// Attaches a cancellation handle.
     pub fn cancel(mut self, handle: &'a CancelHandle) -> Self {
         self.cancel = Some(handle);
+        self
+    }
+
+    /// Sets an absolute cutoff for sending the request; see
+    /// [`deadline`](Self::deadline).
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 

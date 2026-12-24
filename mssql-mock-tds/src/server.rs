@@ -12,9 +12,10 @@ use crate::protocol::{
     build_login_ack_with_collation, build_prelogin_response, build_prelogin_response_with_fedauth,
     build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
     build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
-    frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    frame_message, frame_packets, message_tokens, parse_fedauth_token, parse_login7,
+    parse_login7_auth, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -386,6 +387,49 @@ impl ConnectionProcessor {
         }
     }
 
+    /// Sends `tokens` up to their final DONE in non-EOM packets, then holds
+    /// that DONE back for `stall` unless an `Attention` ends the batch first
+    /// (see [`QueryRegistry::stall_before_final_done`]). Returns the packets
+    /// that finish the message. `close_after` applies only when the original
+    /// response completes: an `Attention` cancels the batch, not the connection.
+    ///
+    /// An answer that is only its final DONE sends nothing early, since a
+    /// client rejects a payload-free packet that does not end the message: the
+    /// DONE or `DONE_ATTN` goes out alone as packet 1.
+    async fn send_with_stalled_final_done<S>(
+        &mut self,
+        socket: &mut S,
+        mut tokens: BytesMut,
+        stall: Duration,
+        close_after: bool,
+    ) -> Result<Option<BytesMut>, ProtocolError>
+    where
+        S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let running = tokens.split_to(tokens.len() - build_done_token(0).len());
+        let next_id = if running.is_empty() {
+            1
+        } else {
+            let (packets, next_id) = frame_packets(PacketType::TabularResult, &running, 1, false);
+            socket.write_all(&packets).await?;
+            socket.flush().await?;
+            next_id
+        };
+        Ok(
+            match self
+                .wait_out_delay_or_attention(socket, Some(stall), next_id)
+                .await?
+            {
+                DelayOutcome::Attention(ack) => Some(ack),
+                DelayOutcome::Closed => None,
+                DelayOutcome::Elapsed => {
+                    self.close_after_response = close_after;
+                    Some(frame_packets(PacketType::TabularResult, &tokens, next_id, true).0)
+                }
+            },
+        )
+    }
+
     /// Records `packet_body`'s ALL_HEADERS TransactionDescriptor header (if
     /// present) in [`Self::transaction_descriptor_headers`], so a test can
     /// assert a client honored MS-TDS 2.2.5.3.2 — "The TransactionDescriptor
@@ -664,11 +708,11 @@ impl ConnectionProcessor {
                             // `set_update_count` rejects non-delay response fields, so
                             // only an empty response's delay, env changes, and close
                             // policy are consulted here.
-                            let answer = match (update_count, registered) {
-                                (Some(rows), registered) => Some((
+                            let (delay, packet) = match (update_count, registered) {
+                                (Some(rows), registered) => (
                                     registered.and_then(|(response, ..)| response.delay),
                                     build_update_count_response(rows),
-                                )),
+                                ),
                                 (
                                     None,
                                     Some((
@@ -677,7 +721,7 @@ impl ConnectionProcessor {
                                         following_result_sets,
                                         trailing_info,
                                     )),
-                                ) => Some((
+                                ) => (
                                     response_data.delay,
                                     build_query_results(
                                         &response_data,
@@ -685,44 +729,53 @@ impl ConnectionProcessor {
                                         &following_result_sets,
                                         &trailing_info,
                                     ),
-                                )),
-                                (None, None) => None,
+                                ),
+                                (None, None) => (
+                                    None,
+                                    frame_message(PacketType::TabularResult, build_done_token(0)),
+                                ),
                             };
-                            if let Some((delay, packet)) = answer {
-                                info!("Found registered response for query");
-                                match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                                    DelayOutcome::Attention(ack) => Some(ack),
-                                    DelayOutcome::Closed => None,
-                                    DelayOutcome::Elapsed => {
+                            match self.wait_out_delay_or_attention(socket, delay, 1).await? {
+                                DelayOutcome::Attention(ack) => Some(ack),
+                                DelayOutcome::Closed => None,
+                                DelayOutcome::Elapsed => {
+                                    let (packet, stall, close_after) = {
                                         let registry = self.query_registry.lock().await;
-                                        self.close_after_response =
-                                            registry.closes_connection_after(&sql);
-                                        Some(prepend_env_changes(
-                                            packet,
-                                            registry.database_change(&sql),
-                                            registry.language_change(&sql),
-                                        ))
+                                        (
+                                            prepend_env_changes(
+                                                packet,
+                                                registry.database_change(&sql),
+                                                registry.language_change(&sql),
+                                            ),
+                                            registry.final_done_stall(&sql),
+                                            registry.closes_connection_after(&sql),
+                                        )
+                                    };
+                                    match stall {
+                                        Some(stall) => {
+                                            let mut tokens = message_tokens(&packet)
+                                                .expect("a framed batch response");
+                                            if reset_ack_pending {
+                                                let mut acked =
+                                                    build_reset_connection_envchange_token();
+                                                acked.extend_from_slice(&tokens);
+                                                tokens = acked;
+                                                reset_ack_pending = false;
+                                            }
+                                            self.send_with_stalled_final_done(
+                                                socket,
+                                                tokens,
+                                                stall,
+                                                close_after,
+                                            )
+                                            .await?
+                                        }
+                                        None => {
+                                            self.close_after_response = close_after;
+                                            Some(packet)
+                                        }
                                     }
                                 }
-                            } else {
-                                info!("No registered response, returning empty result");
-                                // Return DONE token
-                                let response = build_done_token(0);
-
-                                let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                                let mut packet = BytesMut::with_capacity(total_length as usize);
-                                let resp_header =
-                                    PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                                resp_header.write(&mut packet);
-                                packet.extend_from_slice(&response);
-
-                                let registry = self.query_registry.lock().await;
-                                self.close_after_response = registry.closes_connection_after(&sql);
-                                Some(prepend_env_changes(
-                                    packet,
-                                    registry.database_change(&sql),
-                                    registry.language_change(&sql),
-                                ))
                             }
                         }
                         Err(e) => {
@@ -2032,6 +2085,131 @@ mod tests {
             first_token_of_reply(&mut processor, &[select_one]).await.0,
             COLMETADATA
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_final_done_is_withheld_until_attention_or_the_stall_ends() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const COLMETADATA: u8 = 0x81;
+        const DONE_ATTN: u16 = 0x0020;
+
+        let cases = [
+            (
+                "registered",
+                "SELECT 1",
+                Some(COLMETADATA),
+                message_payload(&build_query_results(
+                    &QueryResponse::select_one(),
+                    &[],
+                    &[],
+                    &[],
+                )),
+            ),
+            (
+                "unregistered",
+                "SELECT unregistered",
+                None,
+                build_done_token(0).to_vec(),
+            ),
+            (
+                "update count",
+                "UPDATE t SET v = 1",
+                None,
+                message_payload(&build_update_count_response(3)),
+            ),
+        ];
+        for (case, query, first_token, unstalled) in cases {
+            for (attention, closes) in [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+                let stall = if attention {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(1)
+                };
+                registry.lock().await.stall_before_final_done(query, stall);
+                if case == "update count" {
+                    registry.lock().await.set_update_count(query, 3);
+                }
+                if closes {
+                    registry.lock().await.close_connection_after(query);
+                }
+                let mut processor =
+                    ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+                processor.is_authenticated = true;
+                processor.buffer_mut().extend_from_slice(&packet(
+                    PacketType::SqlBatch,
+                    0x01,
+                    &batch_body(query),
+                ));
+                let (mut server_io, mut client_io) = tokio::io::duplex(16_384);
+                // An answer that is only its final DONE sends nothing early.
+                let has_early = first_token.is_some();
+                let client_task = tokio::spawn(async move {
+                    let mut early = Vec::new();
+                    if has_early {
+                        early.resize(PACKET_HEADER_SIZE, 0);
+                        client_io.read_exact(&mut early).await.unwrap();
+                        let length = usize::from(u16::from_be_bytes([early[2], early[3]]));
+                        early.resize(length, 0);
+                        client_io
+                            .read_exact(&mut early[PACKET_HEADER_SIZE..])
+                            .await
+                            .unwrap();
+                    }
+                    if attention {
+                        client_io
+                            .write_all(&packet(PacketType::Attention, 0x01, &[]))
+                            .await
+                            .unwrap();
+                    }
+                    // Held open so the stall can end without the connection closing.
+                    (early, client_io)
+                });
+                let reply = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    processor.process_packet(&mut server_io),
+                )
+                .await
+                .expect("Attention or the stall's end answers the batch")
+                .unwrap()
+                .unwrap();
+                let (early, _client_io) = client_task.await.unwrap();
+
+                if has_early {
+                    assert_eq!(
+                        (early[1] & 0x01, early[6]),
+                        (0, 1),
+                        "{case}: running packet"
+                    );
+                    assert_eq!(
+                        early.get(PACKET_HEADER_SIZE).copied(),
+                        first_token,
+                        "{case}: tokens before final DONE"
+                    );
+                }
+                assert_eq!(
+                    (reply[1] & 0x01, reply[6]),
+                    (1, if has_early { 2 } else { 1 }),
+                    "{case}: final packet"
+                );
+                let payload = message_payload(&[&early[..], &reply[..]].concat());
+                if attention {
+                    let done = &payload[payload.len() - 13..];
+                    assert_eq!(u16::from_le_bytes([done[1], done[2]]), DONE_ATTN);
+                } else {
+                    assert_eq!(payload, unstalled, "{case}");
+                }
+                // Only a completed response closes; ATTENTION cancels the batch alone.
+                assert_eq!(
+                    processor.close_requested(),
+                    closes && !attention,
+                    "{case}: attention={attention}, closes={closes}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

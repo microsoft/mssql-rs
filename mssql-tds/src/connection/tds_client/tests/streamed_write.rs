@@ -1422,3 +1422,106 @@ async fn begin_execute_prepared_rejects_a_second_call_while_streaming() {
         .expect_err("the connection is busy with a parked streamed write");
     assert!(matches!(err, UsageError(_)));
 }
+
+/// A continuation after the request's absolute deadline sends no data: an
+/// unsent prefix is discarded locally and a partly flushed one is withdrawn
+/// with a bare `EOM | IGNORE`, for sp_executesql and prepared streams alike.
+#[tokio::test(start_paused = true)]
+async fn streamed_continuation_past_the_deadline_sends_no_request_data() {
+    use crate::message::messages::PacketStatusFlags;
+
+    for prepared in [false, true] {
+        for flush_before_deadline in [false, true] {
+            let case = format!("prepared={prepared}, flushed={flush_before_deadline}");
+            let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+            let deadline = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+            let options = ExecuteOptions::new().timeout_secs(30).deadline(deadline);
+            let mut statement = PreparedStatement::new("INSERT INTO t(v) VALUES (@v)");
+            let mut orphaned = None;
+            if prepared {
+                client
+                    .begin_execute_prepared(
+                        &mut statement,
+                        vec![streamed_varbinary("@v")],
+                        &mut orphaned,
+                        options,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .begin_sp_executesql(
+                        "INSERT INTO t(v) VALUES (@v)".to_string(),
+                        vec![streamed_varbinary("@v")],
+                        options,
+                    )
+                    .await
+                    .unwrap();
+            }
+            if flush_before_deadline {
+                client
+                    .write_streamed_chunk(&[0xAB; 10_000])
+                    .await
+                    .unwrap();
+            }
+            let flushed = sent.lock().unwrap().len();
+            assert_eq!(flushed > 0, flush_before_deadline, "{case}");
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+            let error = async {
+                client.write_streamed_chunk(&[0xCD; 10_000]).await?;
+                if prepared {
+                    client
+                        .end_execute_prepared_param(&mut statement, &mut orphaned)
+                        .await
+                        .map(drop)
+                } else {
+                    client.end_streamed_param().await.map(drop)
+                }
+            }
+            .await
+            .unwrap_err();
+            let after = sent.lock().unwrap()[flushed..].to_vec();
+            assert!(
+                matches!(error, crate::error::Error::TimeoutError(_)),
+                "{case}: {error:?}"
+            );
+            if flush_before_deadline {
+                // Only the header-only IGNORE packet may follow the deadline.
+                assert_eq!(after.len(), PacketWriter::PACKET_HEADER_SIZE, "{case}");
+                assert_eq!(
+                    after[1],
+                    PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8,
+                    "{case}"
+                );
+            } else {
+                assert!(after.is_empty(), "{case}: an unsent request was written");
+            }
+            assert!(!client.is_connection_dead(), "{case}");
+            assert!(
+                matches!(client.streamed_write_state, StreamedWriteState::Idle),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Think time between calls still restarts the relative write timeout when a
+/// later absolute deadline is also set.
+#[tokio::test(start_paused = true)]
+async fn streamed_continuation_before_the_deadline_refreshes_the_write_timeout() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    let deadline = tokio::time::Instant::now().into_std() + Duration::from_secs(60);
+    client
+        .begin_sp_executesql(
+            "INSERT INTO t(v) VALUES (@v)".to_string(),
+            vec![streamed_varbinary("@v")],
+            ExecuteOptions::new().timeout_secs(1).deadline(deadline),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    client.write_streamed_chunk(&[0xCD; 10_000]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    client.end_streamed_param().await.unwrap();
+    assert!(sent.lock().unwrap().len() > 10_000);
+}
