@@ -344,6 +344,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Transaction examples can assume ownership they don't have.** Can a helper commit or undo
   caller-owned work on a borrowed session? State whether it requires no active transaction and
   trace the example's success and error branches with one already open.
+- **Which runtime drives a process-wide object's async state?** When a change gives
+  connections their own runtimes, find every cache, credential or client shared across
+  connections and ask whether it keeps pooled connections, spawned tasks or timers that only
+  the creating runtime polls. Ask the same of any teardown queue: can one blocked owner hold
+  back the rest?
 - **Empty input can collide with an omission sentinel.** Does that change which operation is
   sent, or can a binding normalize the two inputs into one? Test explicit empty input and the
   omitted control at the wire and through bindings that expose both forms. If the operation can
