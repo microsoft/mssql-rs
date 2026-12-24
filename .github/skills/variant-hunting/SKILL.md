@@ -49,7 +49,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        can pass those forms through.
      - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
        supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
-       code-unit count exceeds `max`.
+       code-unit count exceeds `max`. Take `max` from what SQL Server accepts, not from the
+       width of the length prefix, and also cross any count that equals an in-band flag the
+       receiver reads at the same position.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against

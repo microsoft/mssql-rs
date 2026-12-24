@@ -64,4 +64,6 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
 - Every `docs/protocols/spec-ambiguities.md` citation in the diff resolves to an existing
   `## <Doc> <Section>` heading in `docs/protocols/spec-ambiguities.md` at this commit, with zero
   unlanded files or test names in its `Pinned by` list.
+- A comment that names a specific ledger entry quotes its heading exactly as written in
+  `docs/protocols/spec-ambiguities.md`, so a text search for the quoted name finds the entry.
 - Comments stay concise and explain *why* rather than restating Rust syntax.
