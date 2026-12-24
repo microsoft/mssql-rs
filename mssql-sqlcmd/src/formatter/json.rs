@@ -1410,6 +1410,18 @@ mod tests {
             ]),
             failed
         );
+        // A category the host supplied makes the message an error, whatever
+        // its SQLSTATE or severity say.
+        for (state, number, severity) in [("01000", 5701, 10), ("01S00", 0, 0), ("01S02", 0, 0)] {
+            assert_eq!(
+                outcome_of(vec![Message {
+                    category: Some(ErrorCategory::Authentication),
+                    ..warning(state, number, severity)
+                }]),
+                failed,
+                "{state}"
+            );
+        }
     }
 
     /// The category an error is given, from what is known of it, by the stage
