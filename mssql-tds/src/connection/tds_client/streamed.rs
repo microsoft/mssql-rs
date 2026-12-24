@@ -714,7 +714,8 @@ impl TdsClient {
                 } else {
                     Some(CANCEL_WRITE_TIMEOUT_SECS)
                 })
-                .without_cancellation(),
+                .without_cancellation()
+                .without_send_deadline(),
             self.transport.as_writer(),
         );
         // A configured cancellation deadline replaces the writer's request

@@ -602,3 +602,63 @@ async fn cancelling_inside_a_table_discards_the_request() {
     ));
     assert!(sent.lock().unwrap().is_empty(), "nothing had left yet");
 }
+
+/// A streamed table opened before the request's absolute deadline sends no
+/// rows after it, whether its prefix was still buffered or already flushed.
+#[tokio::test(start_paused = true)]
+async fn rows_streamed_past_the_deadline_are_not_sent() {
+    use crate::message::messages::PacketStatusFlags;
+
+    let row = vec![
+        SqlType::Int(Some(1)),
+        text("payload"),
+        SqlType::VarBinaryMax(Some(vec![0x5A; 16])),
+    ];
+    for flush_before_deadline in [false, true] {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let deadline = tokio::time::Instant::now().into_std() + Duration::from_millis(100);
+        client
+            .begin_sp_executesql(
+                SQL.to_string(),
+                vec![streamed_table(columns())],
+                ExecuteOptions::new().timeout_secs(30).deadline(deadline),
+            )
+            .await
+            .unwrap();
+        if flush_before_deadline {
+            for _ in 0..500 {
+                client.write_streamed_tvp_cells(&row).await.unwrap();
+            }
+        }
+        let flushed = sent.lock().unwrap().len();
+        assert_eq!(flushed > 0, flush_before_deadline);
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        let error = async {
+            for _ in 0..500 {
+                client.write_streamed_tvp_cells(&row).await?;
+            }
+            client.end_streamed_param().await
+        }
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::error::Error::TimeoutError(_)),
+            "flushed={flush_before_deadline}: {error:?}"
+        );
+        let after = sent.lock().unwrap()[flushed..].to_vec();
+        if flush_before_deadline {
+            assert_eq!(after.len(), PacketWriter::PACKET_HEADER_SIZE);
+            assert_eq!(
+                after[1],
+                PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8
+            );
+        } else {
+            assert!(after.is_empty(), "an unsent table was written");
+        }
+        assert!(!client.is_connection_dead());
+        assert!(matches!(
+            client.streamed_write_state,
+            StreamedWriteState::Idle
+        ));
+    }
+}
