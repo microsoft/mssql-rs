@@ -14,7 +14,8 @@ use mssql_tds::core::CancelHandle;
 use mssql_tds::error::Error as TdsError;
 use mssql_tds::security::{
     IntegratedAuthConfig, IntegratedIdentity, SecurityContext, SecurityContextProvider,
-    SecurityError, create_security_context, current_integrated_identity,
+    SecurityError, create_bound_security_context, create_security_context,
+    current_integrated_identity,
 };
 use tokio::sync::Semaphore;
 
@@ -74,8 +75,25 @@ enum Binding {
 }
 
 type Resolve = fn() -> Result<IntegratedIdentity, SecurityError>;
-type Create =
-    fn(&IntegratedAuthConfig, &str, u16) -> Result<Box<dyn SecurityContext>, SecurityError>;
+type Create = fn(
+    &IntegratedAuthConfig,
+    Option<&IntegratedIdentity>,
+    &str,
+    u16,
+) -> Result<Box<dyn SecurityContext>, SecurityError>;
+
+/// The platform's context: bound to `initiator`'s credentials when given.
+fn platform_context(
+    config: &IntegratedAuthConfig,
+    initiator: Option<&IntegratedIdentity>,
+    server: &str,
+    port: u16,
+) -> Result<Box<dyn SecurityContext>, SecurityError> {
+    match initiator {
+        Some(initiator) => create_bound_security_context(config, initiator, server, port),
+        None => create_security_context(config, server, port),
+    }
+}
 
 /// Supplies the login's security context only for the prepared identity, and
 /// records that it did, so a login that never asked for one cannot pass as bound.
@@ -97,7 +115,7 @@ impl BoundIdentity {
                 Binding::Initiator
             },
             resolve: current_integrated_identity,
-            create: create_security_context,
+            create: platform_context,
             bound: AtomicBool::new(false),
         }
     }
@@ -114,7 +132,7 @@ impl SecurityContextProvider for BoundIdentity {
         server: &str,
         port: u16,
     ) -> Result<Box<dyn SecurityContext>, SecurityError> {
-        let config = match self.binding {
+        let initiator = match self.binding {
             Binding::Thread => {
                 if (self.resolve)()? != self.identity {
                     return Err(SecurityError::AcquireCredentialsFailed {
@@ -123,11 +141,11 @@ impl SecurityContextProvider for BoundIdentity {
                             .to_string(),
                     });
                 }
-                config.clone()
+                None
             }
-            Binding::Initiator => config.clone().with_initiator(self.identity.clone()),
+            Binding::Initiator => Some(&self.identity),
         };
-        let context = (self.create)(&config, server, port)?;
+        let context = (self.create)(config, initiator, server, port)?;
         self.bound.store(true, Ordering::SeqCst);
         Ok(context)
     }
@@ -243,16 +261,18 @@ mod tests {
     }
 
     fn mock(
-        config: &IntegratedAuthConfig,
+        _: &IntegratedAuthConfig,
+        initiator: Option<&IntegratedIdentity>,
         _: &str,
         _: u16,
     ) -> Result<Box<dyn SecurityContext>, SecurityError> {
-        CREATED.with(|created| created.borrow_mut().push(config.initiator.clone()));
+        CREATED.with(|created| created.borrow_mut().push(initiator.cloned()));
         Ok(Box::new(MockSecurityContext::single_round(vec![1])))
     }
 
     fn refuse(
         _: &IntegratedAuthConfig,
+        _: Option<&IntegratedIdentity>,
         _: &str,
         _: u16,
     ) -> Result<Box<dyn SecurityContext>, SecurityError> {

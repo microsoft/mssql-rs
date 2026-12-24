@@ -48,7 +48,7 @@ impl IntegratedIdentity {
     /// The identity's name: on Windows `sid:<hex>;logon:<hex>`, so two logon
     /// sessions of one user (such as `runas /netonly`) differ; elsewhere the
     /// Kerberos principal. A GSSAPI login can be bound to the identity with
-    /// [`IntegratedAuthConfig::initiator`](super::IntegratedAuthConfig::initiator).
+    /// [`create_bound_security_context`](super::create_bound_security_context).
     pub fn principal(&self) -> &str {
         &self.principal
     }

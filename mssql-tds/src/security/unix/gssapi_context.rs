@@ -175,7 +175,7 @@ pub struct GssapiContext {
     /// GSSAPI target name (imported SPN)
     target_name: GssNameHandle,
 
-    /// Credentials for [`IntegratedAuthConfig::initiator`]; `None` uses the
+    /// Credentials for the identity [`bound`](Self::bound) names; `None` uses the
     /// default credentials.
     credential: Option<GssCredHandle>,
 
@@ -263,6 +263,28 @@ impl GssapiContext {
         server: &str,
         port: u16,
     ) -> Result<Self, SecurityError> {
+        Self::for_login(config, None, server, port)
+    }
+
+    /// Like [`new`](Self::new), but the login uses `initiator`'s own
+    /// credentials, from the credential cache it names, instead of the default
+    /// ones (from kinit). Fails if that cache no longer holds the principal's
+    /// tickets, rather than authenticating as someone else.
+    pub fn bound(
+        config: &IntegratedAuthConfig,
+        initiator: &IntegratedIdentity,
+        server: &str,
+        port: u16,
+    ) -> Result<Self, SecurityError> {
+        Self::for_login(config, Some(initiator), server, port)
+    }
+
+    fn for_login(
+        config: &IntegratedAuthConfig,
+        initiator: Option<&IntegratedIdentity>,
+        server: &str,
+        port: u16,
+    ) -> Result<Self, SecurityError> {
         // Check GSSAPI availability first
         Self::check_availability()?;
 
@@ -270,11 +292,7 @@ impl GssapiContext {
             .server_spn
             .clone()
             .unwrap_or_else(|| make_spn_canonicalized(server, None, port));
-        let credential = config
-            .initiator
-            .as_ref()
-            .map(GssCredHandle::for_identity)
-            .transpose()?;
+        let credential = initiator.map(GssCredHandle::for_identity).transpose()?;
         let (imported_name, target_name) = import_name(&spn)?;
 
         Ok(Self {
@@ -806,11 +824,14 @@ mod tests {
     /// a name is shown dotted.
     #[test]
     fn a_required_principal_without_credentials_makes_no_context() {
-        let config = IntegratedAuthConfig::new().with_initiator(
-            IntegratedIdentity::new("nobody-pooled@NO-SUCH-REALM.INVALID".to_string())
-                .with_credential_cache("FILE:/nonexistent/pooled-ccache".to_string()),
-        );
-        match GssapiContext::new(&config, "server.contoso.com", 1433) {
+        let identity = IntegratedIdentity::new("nobody-pooled@NO-SUCH-REALM.INVALID".to_string())
+            .with_credential_cache("FILE:/nonexistent/pooled-ccache".to_string());
+        match GssapiContext::bound(
+            &IntegratedAuthConfig::new(),
+            &identity,
+            "server.contoso.com",
+            1433,
+        ) {
             Ok(_) => panic!("a principal without credentials must not yield a context"),
             Err(SecurityError::GssapiError { message, .. }) => {
                 assert!(message.contains("required"), "{message}");

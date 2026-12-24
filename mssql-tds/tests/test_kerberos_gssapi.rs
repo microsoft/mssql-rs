@@ -713,11 +713,7 @@ mod e2e {
             server: &str,
             port: u16,
         ) -> Result<Box<dyn SecurityContext>, SecurityError> {
-            mssql_tds::security::create_security_context(
-                &config.clone().with_initiator(self.0.clone()),
-                server,
-                port,
-            )
+            mssql_tds::security::create_bound_security_context(config, &self.0, server, port)
         }
     }
 

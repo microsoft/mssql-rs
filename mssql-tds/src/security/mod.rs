@@ -116,3 +116,39 @@ pub fn create_security_context(
         "Integrated authentication is only supported on Windows and Unix platforms".to_string(),
     ))
 }
+
+/// Creates a GSSAPI context that logs in with `initiator`'s own credentials,
+/// from the credential cache it names, whatever the default cache is by then.
+/// Creation fails if that cache no longer holds the principal's tickets, rather
+/// than authenticating as someone else, so a caller that chose the identity
+/// beforehand (such as a connection pool keyed by it) can rely on it.
+///
+/// # Errors
+///
+/// Returns `SecurityError` if the context cannot be created or the identity's
+/// credentials cannot be acquired. On Windows, `SecurityError::NotSupported`:
+/// SSPI logs in as the calling thread's identity, which the caller must check.
+#[cfg(unix)]
+pub fn create_bound_security_context(
+    config: &IntegratedAuthConfig,
+    initiator: &IntegratedIdentity,
+    server: &str,
+    port: u16,
+) -> Result<Box<dyn SecurityContext>, SecurityError> {
+    Ok(Box::new(unix::GssapiContext::bound(
+        config, initiator, server, port,
+    )?))
+}
+
+/// See the Unix form: SSPI cannot be given another identity's credentials.
+#[cfg(not(unix))]
+pub fn create_bound_security_context(
+    _config: &IntegratedAuthConfig,
+    _initiator: &IntegratedIdentity,
+    _server: &str,
+    _port: u16,
+) -> Result<Box<dyn SecurityContext>, SecurityError> {
+    Err(SecurityError::NotSupported(
+        "A login bound to a Kerberos identity's credentials requires GSSAPI".to_string(),
+    ))
+}
