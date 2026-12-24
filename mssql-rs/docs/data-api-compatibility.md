@@ -44,6 +44,39 @@ once and consumed; subsequent stream polling does not repeat it.
 The native `Client::query` and `Client::simple_query` methods return buffered
 results. `query_streamed` and `simple_query_streamed` provide row-only streams.
 
+## Transactions
+
+The transaction reference is [prisma/tiberius `35605c90` (v0.13.0 plus four commits)](https://github.com/prisma/tiberius/commit/35605c90adb38cc107d35c3432fd2643d9d6e1e6),
+separate from the data API scenarios above. The four matching methods take
+`&mut self` and return an async `Result<()>` using each crate's own error type.
+
+| Tiberius source | mssql-rs |
+| --- | --- |
+| [`Client::begin_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L773-L792) | Same method; both pass `Unspecified` to keep the current session isolation. |
+| [`Client::begin_transaction_with_isolation(level)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L794-L811) | Same method; takes `mssql_rs::IsolationLevel`, a separate, non-exhaustive enum with the same [six named variants](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/tds/codec/transaction_manager.rs#L27-L45). |
+| [`Client::commit_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L813-L825) | Same method; commits using SQL Server's semantics without opening another transaction. |
+| [`Client::rollback_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L827-L839) | Same method; rolls back without opening another transaction. |
+| [`Client::save_transaction(name)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L841-L857) | Not part of this explicit begin/commit/rollback API. |
+
+All four methods drain unread results before sending the transaction request,
+matching [Tiberius's `flush_stream` call](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L859-L868).
+The error behavior differs: [Tiberius discards unread packet payloads](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client/connection.rs#L471-L512)
+without interpreting their SQL diagnostics. `mssql-rs` returns an unread SQL
+error from the previous statement without sending the transaction request.
+If the session survives that drain failure, any transaction still active
+after the previous statement remains open. This is not a server rejection of
+the new request. A fatal SQL error (severity 20 or higher) retires the
+connection; check `Client::is_connection_dead()` before reusing it.
+
+A level set by `begin_transaction_with_isolation` remains in effect on the
+SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.
+Server and native errors keep their existing liveness classification. There is
+no built-in transaction deadline. An external timeout that drops an in-flight call
+retires the connection without retrying; the transaction outcome may be unknown.
+The API does not add transaction guards or nesting abstractions:
+a second begin increments SQL Server's `@@TRANCOUNT`. Each commit decrements
+it, committing the work only when it reaches zero; one rollback undoes all levels.
+
 ## Conversions and rows
 
 `ColumnData`, `FromSqlOwned`, and `IntoSql` are available at the crate root and
