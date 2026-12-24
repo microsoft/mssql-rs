@@ -482,7 +482,11 @@ impl OpenedConnection {
     pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
         self.auth.verify_binding(spec.expected_auth())?;
         match (&self.auth.expiry, &spec.auth) {
-            (TokenExpiry::NonToken, ConnectAuth::SqlPassword) if self.recovery.is_none() => Ok(()),
+            (TokenExpiry::NonToken, ConnectAuth::SqlPassword | ConnectAuth::Integrated { .. })
+                if self.recovery.is_none() =>
+            {
+                Ok(())
+            }
             (
                 TokenExpiry::Known(validity),
                 ConnectAuth::ManagedIdentity { .. } | ConnectAuth::ServicePrincipal { .. },
@@ -803,6 +807,49 @@ mod tests {
         .unwrap();
         let _ = shutdown.send(());
         task.await.unwrap().unwrap();
+    }
+
+    /// An integrated login is a non-token login without transparent recovery;
+    /// token metadata, or another identity's binding, cannot verify against it.
+    #[test]
+    fn integrated_logins_verify_only_as_non_token_logins_of_their_binding() {
+        let binding = AuthBinding::new(vec![7].into_boxed_slice()).unwrap();
+        let mut context = ClientContext::default();
+        context.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+        let spec = ConnectSpec::integrated(
+            context,
+            binding.clone(),
+            IntegratedIdentity::new("alice@EXAMPLE.LOCAL".to_string()),
+        );
+        let opened = |binding: &AuthBinding, expiry| {
+            OpenedConnection::new(
+                mssql_tds::test_client_support::tds_client_from_tokens(vec![]),
+                AuthMetadata {
+                    binding: binding.clone(),
+                    expiry,
+                },
+            )
+        };
+        opened(&binding, TokenExpiry::NonToken)
+            .verify_auth(&spec, Duration::ZERO)
+            .unwrap();
+        let known = TokenExpiry::Known(
+            TokenValidity::new(Utc::now() + chrono::Duration::hours(1), Duration::ZERO).unwrap(),
+        );
+        for expiry in [known, TokenExpiry::UnknownRawToken] {
+            assert!(matches!(
+                opened(&binding, expiry).verify_auth(&spec, Duration::ZERO),
+                Err(PoolError::InvalidRequest {
+                    field: "authentication",
+                    ..
+                })
+            ));
+        }
+        let other = AuthBinding::new(vec![8].into_boxed_slice()).unwrap();
+        assert!(matches!(
+            opened(&other, TokenExpiry::NonToken).verify_auth(&spec, Duration::ZERO),
+            Err(PoolError::IdentityMismatch)
+        ));
     }
 
     #[test]
