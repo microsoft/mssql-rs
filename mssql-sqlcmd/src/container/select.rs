@@ -240,10 +240,9 @@ impl RuntimeCatalog {
         }
     }
 
-    /// What the user's own settings name is the choice, and is opened without
-    /// looking for others, which would wait on every engine that is down. Only
-    /// when it does not answer, or nothing is configured, is the rest looked
-    /// for.
+    /// What the user's own settings name is the choice, and is opened first.
+    /// The others are looked for after it and only to be told about, so that
+    /// whatever they are cannot decide it.
     fn select_auto(&self) -> Result<Selected, SelectError> {
         let configured = self
             .providers
@@ -252,7 +251,9 @@ impl RuntimeCatalog {
         if let Some(configured) = configured
             && configured.state.is_ok()
         {
-            return self.open(&configured, Vec::new());
+            let mut selected = self.open(&configured, Vec::new())?;
+            selected.others = others(&self.discover(), &configured);
+            return Ok(selected);
         }
         self.select_automatically(self.discover())
     }
@@ -535,11 +536,13 @@ mod tests {
         let discoveries = Rc::clone(&provider.discoveries);
         let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
         let selected = catalog.select(&RuntimeRequest::Auto).ok().unwrap();
+        // The configured one is the choice, opened before anything else is
+        // looked for; the others are found after it to be told about.
         assert_eq!(selected.destination.address, "pipe-docker");
         assert_eq!(selected.origin, Origin::Configured("DOCKER_HOST".into()));
-        // Looking for the others would wait on every engine that is down.
-        assert_eq!(discoveries.get(), 0);
-        assert!(selected.others.is_empty());
+        assert_eq!(discoveries.get(), 1);
+        assert_eq!(selected.others.len(), 1);
+        assert_eq!(selected.others[0].identity.name, "podman");
     }
 
     #[test]
