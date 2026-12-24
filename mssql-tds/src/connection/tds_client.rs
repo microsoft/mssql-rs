@@ -1199,6 +1199,7 @@ impl TdsClient {
         self.transport = transport;
         self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
+        let case_sensitive_collation_seen = self.negotiated_settings.case_sensitive_collation_seen;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
         // security context, impersonation and temp tables of the old one are
@@ -1208,6 +1209,9 @@ impl TdsClient {
         // moves backwards and an entry cached before the blip can match after
         // it, which is the one direction that is unsafe.
         self.negotiated_settings.database_change_count = database_changes.wrapping_add(1);
+        // msodbcsql keeps its case-sensitivity flags on the connection across a
+        // recovery, so a session that saw a case-sensitive collation still does.
+        self.negotiated_settings.case_sensitive_collation_seen |= case_sensitive_collation_seen;
         self.execution_context = execution_context;
 
         // Reset per-request state
@@ -1525,6 +1529,14 @@ impl TdsClient {
     /// token without comparing names (`sqlctokn.cpp:2866-2882`).
     pub fn database_change_count(&self) -> u64 {
         self.negotiated_settings.database_change_count
+    }
+
+    /// Returns `true` once any database collation this session reported, at
+    /// login or on a later database change, compared identifiers
+    /// case-sensitively. Never reverts for the life of the session, matching
+    /// msodbcsql's `SQL_IDENTIFIER_CASE` (`sqlctokn.cpp:2994-2998`).
+    pub fn case_sensitive_collation_seen(&self) -> bool {
+        self.negotiated_settings.case_sensitive_collation_seen
     }
 
     /// Returns the language the connection is currently using.
