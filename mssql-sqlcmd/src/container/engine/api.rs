@@ -106,9 +106,14 @@ impl Inspected {
             .into_iter()
             .find_map(|published| {
                 let mut reached: Vec<IpAddr> = published
-                    .values()
-                    .flatten()
-                    .flatten()
+                    .iter()
+                    // The key is `port/protocol`; TCP and UDP publish the same
+                    // host port independently, and SQL Server is TCP.
+                    .filter(|(key, _)| {
+                        key.rsplit_once('/')
+                            .is_none_or(|(_, protocol)| protocol.eq_ignore_ascii_case("tcp"))
+                    })
+                    .flat_map(|(_, bindings)| bindings.iter().flatten())
                     .filter(|binding| binding.host_port == wanted)
                     .map(|binding| reachable(&binding.host_ip))
                     .collect();
@@ -258,6 +263,26 @@ pub fn split_reference(image: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_published_address_is_the_one_of_the_tcp_binding() {
+        let inspected: Inspected = serde_json::from_str(
+            r#"{"NetworkSettings":{"Ports":{
+                "123/udp":[{"HostIp":"127.0.0.1","HostPort":"1434"}],
+                "1433/tcp":[{"HostIp":"127.0.0.2","HostPort":"1434"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspected.published_address(1434).as_deref(),
+            Some("127.0.0.2")
+        );
+        // A port only UDP published is not one SQL Server is reached on.
+        let udp_only: Inspected = serde_json::from_str(
+            r#"{"HostConfig":{"PortBindings":{"123/UDP":[{"HostIp":"::1","HostPort":"1434"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(udp_only.published_address(1434), None);
+    }
 
     #[test]
     fn the_create_body_names_its_fields_as_the_api_does() {

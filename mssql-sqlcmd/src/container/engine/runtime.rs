@@ -46,19 +46,45 @@ const EXIT_CODE_WAIT: Duration = Duration::from_millis(100);
 
 pub struct EngineRuntime {
     client: EngineClient,
-    runtime: Rc<tokio::runtime::Runtime>,
+    runtime: Rc<BackgroundRuntime>,
     tool: &'static str,
     output_limit: usize,
+}
+
+/// The tokio runtime that drives the requests, shut down without waiting for
+/// blocking work in flight. Dropping a [`tokio::runtime::Runtime`] waits for
+/// it, and a hostname lookup the operating system has not answered, as for
+/// `tcp://localhost:...`, would outlive the request's time limit.
+pub struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundRuntime {
+    pub fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self(Some(runtime))
+    }
+}
+
+impl std::ops::Deref for BackgroundRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("the runtime is only taken when it is dropped")
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl EngineRuntime {
     /// `runtime` runs the requests. `identity` is what the engine said it is,
     /// which only decides what messages tell the user to type.
-    pub fn new(
-        client: EngineClient,
-        runtime: Rc<tokio::runtime::Runtime>,
-        identity: &Identity,
-    ) -> Self {
+    pub fn new(client: EngineClient, runtime: Rc<BackgroundRuntime>, identity: &Identity) -> Self {
         let tool = match identity.name.as_str() {
             "podman" => "podman",
             // Every other engine is told about with Docker's commands, which
@@ -78,6 +104,21 @@ impl EngineRuntime {
             .path(&format!("/containers/{}{rest}", url_encode(id.as_str())))
     }
 
+    /// A body that ended before it was complete is output that is not all
+    /// there, with `fault` saying how; any other failure to read it is as the
+    /// client reports it.
+    fn body_error(
+        &self,
+        operation: &'static str,
+        fault: OutputFault,
+        error: std::io::Error,
+    ) -> ContainerError {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            return ContainerError::IncompleteOutput { operation, fault };
+        }
+        self.client.read_error(operation, error)
+    }
+
     async fn pull_async(
         &self,
         image: &str,
@@ -87,8 +128,9 @@ impl EngineRuntime {
         const OPERATION: &str = "pull";
         let (repository, tag) = split_reference(image);
         let mut target = format!("/images/create?fromImage={}", url_encode(repository));
-        // Without a tag the engine pulls every tag of the repository. A digest
-        // names its image already.
+        let tag = tag.filter(|tag| !tag.is_empty());
+        // Without a tag the engine pulls every tag of the repository, and an
+        // empty one (`alpine:`) says that too. A digest names its image already.
         let tag = tag.or_else(|| (!repository.contains('@')).then_some("latest"));
         if let Some(tag) = tag {
             target.push_str(&format!("&tag={}", url_encode(tag)));
@@ -108,11 +150,10 @@ impl EngineRuntime {
         // to a line; a failure partway comes as one of them.
         let mut lines = LineSplitter::new(LINE_LIMIT);
         loop {
-            let piece = response
-                .body
-                .next()
-                .await
-                .map_err(|error| self.client.read_error(OPERATION, error))?;
+            let piece =
+                response.body.next().await.map_err(|error| {
+                    self.body_error(OPERATION, OutputFault::EndedInRecord, error)
+                })?;
             let (ended, complete) = match piece {
                 Some(piece) => (false, lines.push(&piece)),
                 None => (true, lines.finish().into_iter().collect()),
@@ -322,7 +363,7 @@ impl EngineRuntime {
             .body
             .next()
             .await
-            .map_err(|error| self.client.read_error(OPERATION, error))?
+            .map_err(|error| self.body_error(OPERATION, OutputFault::EndedInFrame, error))?
         {
             let frames = decoder
                 .feed(&piece)
@@ -586,9 +627,9 @@ mod tests {
         )
     }
 
-    fn runtime_on(clock: tokio::runtime::Builder) -> Rc<tokio::runtime::Runtime> {
+    fn runtime_on(clock: tokio::runtime::Builder) -> Rc<BackgroundRuntime> {
         let mut clock = clock;
-        Rc::new(clock.enable_all().build().unwrap())
+        Rc::new(BackgroundRuntime::new(clock.enable_all().build().unwrap()))
     }
 
     /// A runtime on an engine that answers `scripts` after the version it
@@ -682,12 +723,17 @@ mod tests {
 
     #[test]
     fn a_pull_without_a_tag_asks_for_latest_and_a_digest_asks_for_no_tag() {
-        let (runtime, transport) =
-            engine(vec![Script::chunked(200, &[]), Script::chunked(200, &[])]);
+        let (runtime, transport) = engine(vec![
+            Script::chunked(200, &[]),
+            Script::chunked(200, &[]),
+            Script::chunked(200, &[]),
+        ]);
         runtime.pull("alpine", &platform(), &mut |_| {}).unwrap();
         runtime
             .pull("alpine@sha256:abc123", &platform(), &mut |_| {})
             .unwrap();
+        // An empty tag would pull every tag of the repository.
+        runtime.pull("alpine:", &platform(), &mut |_| {}).unwrap();
         assert_eq!(
             request(&transport, 1).0,
             "POST /v1.45/images/create?fromImage=alpine&tag=latest&platform=linux%2Famd64 HTTP/1.1"
@@ -696,6 +742,64 @@ mod tests {
             request(&transport, 2).0,
             "POST /v1.45/images/create?fromImage=alpine%40sha256%3Aabc123&platform=linux%2Famd64 HTTP/1.1"
         );
+        assert_eq!(
+            request(&transport, 3).0,
+            "POST /v1.45/images/create?fromImage=alpine&tag=latest&platform=linux%2Famd64 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn exec_output_cut_short_by_the_connection_is_incomplete_whichever_way_the_body_is_sent() {
+        let whole = frame(1, b"/var/opt/mssql/data/master.mdf\n");
+        let mut counted = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            whole.len() + 100
+        )
+        .into_bytes();
+        counted.extend_from_slice(&whole);
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        chunked.extend_from_slice(format!("{:x}\r\n", whole.len()).as_bytes());
+        chunked.extend_from_slice(&whole);
+        chunked.extend_from_slice(b"\r\n");
+        for (format, response) in [("content-length", counted), ("chunked", chunked)] {
+            let (runtime, transport) = engine(vec![
+                Script::json(201, r#"{"Id":"e1"}"#),
+                Script::bytes(&response),
+                Script::json(200, r#"{"Running":false,"ExitCode":0}"#),
+            ]);
+            let error = runtime.exec(&id(), &["find"]).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ContainerError::IncompleteOutput {
+                        operation: "exec",
+                        fault: OutputFault::EndedInFrame
+                    }
+                ),
+                "{format}: {error}"
+            );
+            assert_eq!(transport.requests().len(), 3, "{format}");
+        }
+    }
+
+    #[test]
+    fn dropping_the_runtime_does_not_wait_for_blocking_work_still_running() {
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // A name lookup the operating system has not answered.
+        tokio.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        running.recv().unwrap();
+        let begun = std::time::Instant::now();
+        drop(BackgroundRuntime::new(tokio));
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let _ = release.send(());
     }
 
     #[test]
