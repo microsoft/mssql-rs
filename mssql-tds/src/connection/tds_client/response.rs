@@ -1228,7 +1228,9 @@ impl TdsClient {
                 // parameters on the fetch that ends the row set. It stops at a
                 // counted one, even SELECT-tagged (a `SET @v = ...` under
                 // NOCOUNT OFF), and leaves the outputs to the terminal
-                // SQLMoreResults (both measured on 18.07.0001).
+                // SQLMoreResults (both measured on 18.07.0001). MS-TDS 2.2.7.7
+                // says DONEPROC or DONEINPROC follows; SQL Server sends the
+                // wrapper's RETURNSTATUS — see docs/protocols/spec-ambiguities.md.
                 Tokens::DoneInProc(done)
                     if done.has_more()
                         && !done.has_count()

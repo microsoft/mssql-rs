@@ -27,6 +27,7 @@ and pin them with a unit test rather than adding ledger noise.
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
+| `MS-TDS` | `2.2.7.7` | Token after a procedure call's `EXEC` `DONEINPROC` | SQL Server follows a prepared or parameterized batch's `EXEC` `DONEINPROC` (no count) with the wrapper's `RETURNSTATUS`/`RETURNVALUE` tail, not a `DONEPROC` or `DONEINPROC`; the RPC-tail look-ahead reads through a count-less, error-free one |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
@@ -136,6 +137,48 @@ other outer or inner lengths with `Error::ProtocolError`. In
 `test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
 `mssql-tds/src/connection/execution_context.rs` +
 `test_transaction_ended_env_change_clears_descriptor`.
+
+## MS-TDS 2.2.7.7 — Token after a procedure call's `EXEC` `DONEINPROC`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.7.7` states that "a DONEINPROC token MUST be
+followed by another DONEPROC token or a DONEINPROC token". It does not cover a procedure called
+from inside an RPC (`sp_prepexec`, `sp_executesql`), where the wrapper's own return tokens come
+after the inner statements.
+
+**What really happens.** LocalDB 17.0.5075.4, with a procedure
+`#p @i int, @o int OUTPUT AS SET NOCOUNT ON; SELECT 7 AS a; SET @o = @i + 1; RETURN 3` prepared as
+`{? = call #p(?, ?)}`, `{call #p(?, ?)}` and `EXEC #p ?, ? OUTPUT` and run with `SQLExecute`. The
+response bytes were decoded independently from the driver's packet hex dumps. All three shapes send
+the same order:
+
+```text
+COLMETADATA  ROW
+DONEINPROC(MORE|COUNT, CurCmd=0xC1 SELECT, 1)
+DONEINPROC(MORE, CurCmd=0xE0 EXECUTE, 0)      <- the EXEC statement, no COUNT
+RETURNSTATUS(0)                               <- sp_prepexec's status, not DONEPROC
+RETURNVALUE(handle)  [RETURNVALUE(@ret = 3)]  RETURNVALUE(@o = 6)
+DONEPROC(FINAL, CurCmd=0xE0, 0)
+```
+
+So a `DONEINPROC` is followed by `RETURNSTATUS`. msodbcsql 18.07.0001 reads through that
+count-less `DONEINPROC` and delivers the outputs on the fetch that ends the row set. When the
+procedure ends with a counted statement (a `SET @v = ...` under `NOCOUNT OFF` sends
+`DONEINPROC(MORE|COUNT, SELECT, 1)`), it stops and leaves the outputs to the terminal
+`SQLMoreResults`.
+
+**Resolution (what we do).** The RPC-tail look-ahead (`settle_rpc_terminator`) accumulates and
+skips a `DONEINPROC` that has `MORE`, no `COUNT` and no `ERROR`/`ATTN`/`SRVERROR`, then keeps
+reading `RETURNSTATUS`/`RETURNVALUE` until the final `DONEPROC`. Any other token is parked for
+navigation, including a counted `DONEINPROC`.
+
+**Authoritative source.** Live LocalDB packet capture above (driver `MSSQL_TDS_TRACE_LEVEL` debug
+packet dumps from `network_transport`); msodbcsql 18.07.0001 output-delivery timing measured with
+the e2e tests below.
+
+**Pinned by.** `mssql-tds/src/connection/tds_client/tests/row_decoding.rs` +
+`complete_current_result_drains_rpc_tail_and_captures_prepared_handle`;
+`mssql-odbc/tests/e2e/tests/output_params_test.cpp` +
+`ExhaustedFastPathReportsConversionWarningsAndErrorsOnce`, run against both drivers.
 
 ## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
 
