@@ -551,8 +551,12 @@ pub(crate) struct StmtState {
     /// since both it and `result_set_exhausted` describe facts about the
     /// same now-superseded result set.
     pub(crate) pending_fetch_error: Option<TdsError>,
-    /// Owned before the drained client can be reused by another statement.
-    /// Delivered once by SQLMoreResults using the bindings current at that call.
+    /// Outputs read with the batch's final DONE, owned before the drained
+    /// client can be reused by another statement; `None` when the batch
+    /// returned no values or status (`staged_outputs`). Delivered once, with
+    /// the bindings current at that call, by the call that read them
+    /// (`deliver_pending_output_params`), or by the terminal `SQLMoreResults`
+    /// under `outputs_await_more_results`.
     pub(crate) pending_output_params: Option<(Vec<ReturnValue>, Option<i32>)>,
     /// The execute requested a rowset above one row, for which msodbcsql opens
     /// a server cursor and reads the return tokens only when `SQLMoreResults`
