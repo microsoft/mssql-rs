@@ -247,7 +247,11 @@ impl<C: Send + 'static> Retired<C> {
 
     /// Destroys `pool`'s queued generations for a caller blocked on its barrier.
     pub(super) fn drain_pool(&self, pool: &Arc<PerKeyPool<C>>) -> PoolResult<()> {
-        let batch = self.queue()?.take(identity(pool));
+        self.drain_owner(identity(pool))
+    }
+
+    fn drain_owner(&self, owner: usize) -> PoolResult<()> {
+        let batch = self.queue()?.take(owner);
         self.settle(batch)
     }
 
@@ -478,6 +482,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             Lifecycle::ShuttingDown | Lifecycle::Closed => return Err(PoolError::Closed),
             Lifecycle::Enabled => {}
         }
+        let admitted = state.generation;
         eligible(state.config.token_refresh_margin())?;
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
@@ -572,6 +577,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         // Retired generations wait for later caller-driven operations, so this
         // admission does not wait for old-token clients to close.
         let published: Vec<_> = queued.iter().map(|entry| entry.pool.clone()).collect();
+        let owners: Vec<_> = published.iter().map(identity).collect();
         #[cfg(test)]
         {
             let hook = self.before_publish.lock().unwrap().take();
@@ -589,14 +595,19 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 error = Some(failure);
             }
         }
-        // Disable or shutdown may have drained the queue before this publication.
-        // Checking after it means either closure drains the entry or this caller
-        // does, so a closed admission cannot strand retired clients.
-        let closed = lock(&self.state).map(|state| state.lifecycle != Lifecycle::Enabled);
+        // Disable or shutdown may have drained the queue before this publication,
+        // possibly followed by a same-configuration re-enable. Checking after it
+        // means either closure drains the entry or this caller does, so a closed
+        // admission cannot strand retired clients. Only this admission's entries
+        // are drained: any other closed admission settles its own.
+        let closed = lock(&self.state)
+            .map(|state| state.lifecycle != Lifecycle::Enabled || state.generation != admitted);
         match closed {
             Ok(true) => {
-                if let Err(failure) = self.retired.drain_all() {
-                    error = Some(failure);
+                for owner in owners {
+                    if let Err(failure) = self.retired.drain_owner(owner) {
+                        error = Some(failure);
+                    }
                 }
             }
             Ok(false) => {}
