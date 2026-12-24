@@ -150,7 +150,7 @@ impl SqlConfig {
             .contexts
             .iter()
             .find(|context| context.name == self.current_context)
-            .ok_or_else(|| ConfigError::ContextWithoutEndpoint(self.current_context.clone()))?;
+            .ok_or_else(|| ConfigError::ContextNotFound(self.current_context.clone()))?;
         let endpoint = self
             .endpoints
             .iter()
@@ -242,7 +242,11 @@ impl SqlConfig {
     /// or another endpoint that runs in the same container.
     pub fn context_sharing_container(&self, name: &str) -> Option<&str> {
         let endpoint = self.endpoint_of(name)?;
-        let container = endpoint.container().map(|container| container.id.as_str());
+        // An empty id is no container: two of them are not the same one.
+        let container = endpoint
+            .container()
+            .map(|container| container.id.as_str())
+            .filter(|id| !id.trim().is_empty());
         self.contexts
             .iter()
             .filter(|context| context.name != name)
@@ -368,10 +372,44 @@ mod tests {
             Err(ConfigError::NoCurrentContext)
         ));
         config.current_context = "gone".into();
+        // A name that is no context is not a context without an endpoint.
+        assert!(matches!(
+            config.current(),
+            Err(ConfigError::ContextNotFound(name)) if name == "gone"
+        ));
+        config.contexts.push(super::super::model::Context {
+            name: "gone".into(),
+            context: super::super::model::ContextDetails {
+                endpoint: "missing".into(),
+                user: None,
+            },
+        });
         assert!(matches!(
             config.current(),
             Err(ConfigError::ContextWithoutEndpoint(name)) if name == "gone"
         ));
+    }
+
+    #[test]
+    fn contexts_with_empty_container_ids_do_not_share_a_container() {
+        let mut config = SqlConfig::default();
+        for (name, port) in [("one", 1433), ("two", 1434)] {
+            config
+                .add_container_context(container_context(name, port))
+                .unwrap();
+        }
+        for endpoint in &mut config.endpoints {
+            endpoint
+                .asset
+                .as_mut()
+                .unwrap()
+                .container
+                .as_mut()
+                .unwrap()
+                .id = String::new();
+        }
+        assert_eq!(config.context_sharing_container("one"), None);
+        assert_eq!(config.context_sharing_container("two"), None);
     }
 
     #[test]
