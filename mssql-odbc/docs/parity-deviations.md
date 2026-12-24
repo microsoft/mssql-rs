@@ -1943,3 +1943,29 @@ msodbcsql build is measured.
     `pending_cleanup_preserves_rejected_login_without_retrying_the_command`
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
+
+57. **A `decimal` or `numeric` whose integer digits do not fit a `SQL_C_WCHAR`
+    buffer reports `22003`.** msodbcsql truncates these values to text by
+    stripping trailing fractional zeros and then the decimal point before
+    reporting `01004`, and reports `22003` when only integer digits are left
+    and they do not fit (`ConvertToChar` and `SizeToFit` in
+    `odbc/sqlccnvt.cpp`). This driver follows those rules for bound
+    `SQL_C_CHAR` and `SQL_C_WCHAR` delivery (`fit_text` in
+    `src/conversion/numeric_text.rs`), with one exception. Through
+    `SQL_C_WCHAR`, msodbcsql returns `SQL_SUCCESS` with only the leading
+    digits that fit and their byte length: `CAST(12345 AS DECIMAL(10,0))` into
+    a 6-byte buffer arrives as `12` with indicator 4, where the same value
+    into a 3-byte `SQL_C_CHAR` buffer is `22003`. This driver reports `22003`
+    for both targets, because a success that silently drops integer digits
+    hands the application a wrong number with nothing to signal it.
+    Measured against msodbcsql 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`):
+    188 of 4,032 bound and `SQLGetData` cases, all of this shape; every
+    other case matches `fit_text`. `ConvertToWChar` narrows through
+    `ConvertToChar`, but the caller that turns its `22003` into success was
+    not traced, so the measurement is the evidence here. Pinned by
+    `bound_row_writer_truncates_exact_numerics_like_msodbcsql` and the e2e
+    `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`,
+    which asserts each driver's result. Bound fetch follows these rules since
+    [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
+    `SQLGetData` still reports every truncation as `01004` until
+    [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).

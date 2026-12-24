@@ -1535,6 +1535,8 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
+    // Exact numerics still truncate plainly here; bound fetch applies
+    // msodbcsql's rules (`fit_text`), which this path adopts in AB#52304.
     let as_text = match column_value_to_text(value) {
         Ok(t) => t,
         Err(TextError::Malformed) => {

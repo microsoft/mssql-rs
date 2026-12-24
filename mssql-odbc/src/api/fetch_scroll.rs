@@ -70,7 +70,7 @@ use crate::conversion::fetch_convert::{
     TextOutput, date_parts, datetime2_parts, datetimeoffset_parts, is_typed_c_target, money_scaled,
     time_parts,
 };
-use crate::conversion::numeric_text::ExactNumeric;
+use crate::conversion::numeric_text::{ExactNumeric, TextFit, fit_text};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::OdbcVersion;
 use crate::handles::stmt::{
@@ -3124,6 +3124,22 @@ unsafe fn deliver_bound(
         Err(TextError::Malformed) => return RowOutcome::Error(RowIssue::InvalidCharacter),
         Err(TextError::Unsupported) => return RowOutcome::Error(RowIssue::Unsupported),
     };
+    // Exact numerics truncate as msodbcsql does wherever their text reaches the
+    // application unchanged. A narrow client whose text is not ASCII keeps the
+    // plain truncation below: msodbcsql has no such client encoding.
+    if let Some(number) = ExactNumeric::from_value(value)
+        && (binding.target_type == SQL_C_WCHAR || text_output.can_copy_utf8(text.as_bytes()))
+    {
+        return unsafe {
+            deliver_exact_numeric_text(
+                binding,
+                row_index,
+                bind_offset,
+                text.as_bytes(),
+                number.is_money(),
+            )
+        };
+    }
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
 
     let buf_elements = char_buf_elements(binding.target_type, stride);
@@ -3194,22 +3210,30 @@ unsafe fn deliver_exact_numeric(
         let text = number.render(&mut buf);
         // The same test `deliver_bound` applies before copying text verbatim.
         if binding.target_type == SQL_C_WCHAR || text_output.can_copy_utf8(text) {
-            return unsafe { deliver_ascii_text(binding, row_index, bind_offset, text) };
+            return unsafe {
+                deliver_exact_numeric_text(binding, row_index, bind_offset, text, number.is_money())
+            };
         }
     }
     unsafe { deliver_bound(binding, row_index, bind_offset, value, text_output) }
 }
 
-/// Copies ASCII text into one bound `SQL_C_CHAR` or `SQL_C_WCHAR` slot, widening
-/// each byte to one UTF-16 unit for the wide target.
+/// Delivers an exact numeric's ASCII text into one bound `SQL_C_CHAR` or
+/// `SQL_C_WCHAR` slot, widening each byte to one UTF-16 unit for the wide
+/// target, and truncating it as [`fit_text`] describes.
+///
+/// A `22003` writes nothing, as the other fetch conversions' range errors do;
+/// msodbcsql writes a prefix and a zero length, which ODBC leaves undefined
+/// after `SQL_ERROR`.
 ///
 /// # Safety
 /// Same contract as [`deliver_bound`]; `text` must be ASCII.
-unsafe fn deliver_ascii_text(
+unsafe fn deliver_exact_numeric_text(
     binding: &ColumnBinding,
     row_index: usize,
     bind_offset: usize,
     text: &[u8],
+    money: bool,
 ) -> RowOutcome {
     debug_assert!(text.is_ascii());
     let wide = binding.target_type == SQL_C_WCHAR;
@@ -3222,24 +3246,35 @@ unsafe fn deliver_ascii_text(
     } else {
         unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
     };
+    let capacity = char_buf_elements(binding.target_type, stride);
+    // With nowhere to write, every character goes undelivered.
+    let (shown, length, truncated) = if slot.is_null() {
+        (&text[..0], text.len(), !text.is_empty())
+    } else {
+        match fit_text(text, money, capacity) {
+            TextFit::Fits(shown) => (shown, shown.len(), false),
+            TextFit::Truncated(shown) => (shown, text.len(), true),
+            TextFit::OutOfRange => return RowOutcome::Error(RowIssue::OutOfRange),
+        }
+    };
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
     let unit = if wide {
         std::mem::size_of::<SqlWChar>()
     } else {
         1
     };
-    unsafe { write_if_some(octet_length, (text.len() * unit) as SqlLen) };
-    let capacity = char_buf_elements(binding.target_type, stride);
+    unsafe { write_if_some(octet_length, (length * unit) as SqlLen) };
     // SAFETY: `slot` is null or writable for `stride` bytes, which is
-    // `capacity` target elements. CP1252 maps ASCII to the same code points.
-    let truncated = unsafe {
+    // `capacity` target elements, and `fit_text` leaves room for the
+    // terminator. CP1252 maps ASCII to the same code points.
+    unsafe {
         if wide {
-            copy_cp1252_with_nul(slot.cast(), capacity, text)
+            copy_cp1252_with_nul(slot.cast(), capacity, shown);
         } else {
-            copy_with_nul(slot, capacity, text)
+            copy_with_nul(slot, capacity, shown);
         }
-    };
-    if truncated || (slot.is_null() && !text.is_empty()) {
+    }
+    if truncated {
         RowOutcome::Info(RowIssue::StringTruncated)
     } else {
         RowOutcome::Success
@@ -9369,6 +9404,148 @@ mod tests {
         );
         assert_eq!(writer.outcome, RowOutcome::Info(RowIssue::StringTruncated));
         assert_eq!(&wide[..8], b"7.0000\0\xA5");
+    }
+
+    /// msodbcsql's outcomes (see `fit_text`) as an application sees them
+    /// through both character targets, and what a `22003` leaves behind.
+    #[test]
+    fn bound_row_writer_truncates_exact_numerics_like_msodbcsql() {
+        let decimal = |text: &str, scale| {
+            ColumnValues::Decimal(DecimalParts::from_string(text, 38, scale).unwrap())
+        };
+        let money = |scaled: i32| {
+            ColumnValues::Money(SqlMoney {
+                lsb_part: scaled,
+                msb_part: scaled >> 31,
+            })
+        };
+        let fits = RowOutcome::Success;
+        let truncated = RowOutcome::Info(RowIssue::StringTruncated);
+        let out_of_range = RowOutcome::Error(RowIssue::OutOfRange);
+        let cases = [
+            // Trailing fractional zeros give way before anything else does.
+            (decimal("12.3400", 4), SQL_C_CHAR, 6, fits, Some("12.34"), 5),
+            (
+                decimal("12.3400", 4),
+                SQL_C_CHAR,
+                7,
+                fits,
+                Some("12.340"),
+                6,
+            ),
+            (
+                decimal("1234567.0000", 4),
+                SQL_C_CHAR,
+                9,
+                fits,
+                Some("1234567"),
+                7,
+            ),
+            // A decimal's truncated prefix drops a trailing point; money's keeps it.
+            (
+                decimal("12.3400", 4),
+                SQL_C_CHAR,
+                4,
+                truncated,
+                Some("12"),
+                7,
+            ),
+            (money(123_400), SQL_C_CHAR, 4, truncated, Some("12."), 7),
+            // Decimal integer digits may be cut while a fraction remains; money's
+            // may not.
+            (
+                decimal("123.4567", 4),
+                SQL_C_CHAR,
+                3,
+                truncated,
+                Some("12"),
+                8,
+            ),
+            (money(1_234_567), SQL_C_CHAR, 3, out_of_range, None, 0),
+            (
+                decimal("1234567.0000", 4),
+                SQL_C_CHAR,
+                7,
+                out_of_range,
+                None,
+                0,
+            ),
+            (decimal("12.3400", 4), SQL_C_CHAR, 1, out_of_range, None, 0),
+            (decimal("12.3400", 4), SQL_C_CHAR, 0, out_of_range, None, 0),
+            // Sub-one values in the smallest buffers.
+            (decimal("0.5", 4), SQL_C_CHAR, 2, truncated, Some("0"), 5),
+            (
+                decimal("-0.1234", 4),
+                SQL_C_CHAR,
+                3,
+                truncated,
+                Some("0"),
+                6,
+            ),
+            (decimal("0", 4), SQL_C_CHAR, 2, fits, Some("0"), 1),
+            // The same rules in UTF-16 units, lengths in bytes.
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                12,
+                fits,
+                Some("12.34"),
+                10,
+            ),
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                13,
+                fits,
+                Some("12.34"),
+                10,
+            ),
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                8,
+                truncated,
+                Some("12"),
+                14,
+            ),
+            (money(-5_000), SQL_C_WCHAR, 4, truncated, Some("0"), 12),
+            (decimal("12.3400", 4), SQL_C_WCHAR, 3, out_of_range, None, 0),
+            // Parity deviation 57: msodbcsql returns "12" with SQL_SUCCESS.
+            (decimal("12345", 0), SQL_C_WCHAR, 6, out_of_range, None, 0),
+        ];
+        for (value, target, buffer_length, outcome, text, length) in cases {
+            let case = format!("{value:?} into {target} {buffer_length}");
+            let mut data = [0xA5_u8; 32];
+            let mut indicators = [SQL_NULL_DATA, -7];
+            let bindings = [ColumnBinding {
+                column_number: 1,
+                target_type: target,
+                target_value_ptr: data.as_mut_ptr().cast(),
+                buffer_length,
+                strlen_or_ind_ptr: &raw mut indicators[0],
+                octet_length_ptr: &raw mut indicators[1],
+            }];
+            let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+            write_exact_numeric_value(&mut writer, 0, &value);
+            assert_eq!(writer.outcome, outcome, "{case}");
+            let Some(text) = text else {
+                assert!(data.iter().all(|byte| *byte == 0xA5), "{case}");
+                assert_eq!(indicators, [SQL_NULL_DATA, -7], "{case}");
+                assert_eq!(
+                    unsafe { deliver_bound_value(&bindings[0], &value, TextOutput::UTF8) },
+                    out_of_range,
+                    "an output parameter converts the same way: {case}"
+                );
+                continue;
+            };
+            let expected: Vec<u8> = if target == SQL_C_WCHAR {
+                text.bytes().chain([0]).flat_map(|b| [b, 0]).collect()
+            } else {
+                text.bytes().chain([0]).collect()
+            };
+            assert_eq!(&data[..expected.len()], expected, "{case}");
+            assert_eq!(indicators, [0, length], "{case}");
+        }
     }
 
     #[test]
