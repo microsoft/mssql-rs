@@ -75,8 +75,8 @@ pub(crate) enum TextFit<'a> {
 /// Source: `ConvertToChar` and `SizeToFit` in `odbc/sqlccnvt.cpp`. The rules
 /// below are measured rather than read from it — the release does not match
 /// the `master` source on when `decimal` reports `22003` — against msodbcsql
-/// 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`) for bound and `SQLGetData`
-/// delivery at buffer sizes up to 41 characters:
+/// 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`) for bound columns, procedure
+/// output parameters and `SQLGetData` at buffer sizes up to 41 characters:
 ///
 /// - A buffer of at most one character is `22003`.
 /// - A value that does not fit first loses trailing fractional zeros, only as

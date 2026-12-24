@@ -91,6 +91,14 @@ on the `master` branch.
 - Do not register an unimplemented behavior as a deliberate deviation. Track
   it as an implementation gap instead. The registry explains the exact
   boundary between these categories.
+- A conversion or delivery helper is usually shared: bound fetch, the
+  column-at-a-time cursor path, `SQLGetData` and procedure output parameters
+  can all reach it. When a change alters what such a helper returns, list
+  every API that reaches it before stating the change's scope. For each one,
+  measure msodbcsql and pin the result in a test, or state that it is
+  unchanged and why. Describe the application-visible result (values,
+  SQLSTATEs, indicators) in [`docs/driver-guide.md`](../../mssql-odbc/docs/driver-guide.md)
+  in the same change.
 
 ### 2.2. ODBC version handling
 

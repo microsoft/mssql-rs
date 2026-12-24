@@ -3125,8 +3125,11 @@ unsafe fn deliver_bound(
         Err(TextError::Unsupported) => return RowOutcome::Error(RowIssue::Unsupported),
     };
     // Exact numerics truncate as msodbcsql does wherever their text reaches the
-    // application unchanged. A narrow client whose text is not ASCII keeps the
-    // plain truncation below: msodbcsql has no such client encoding.
+    // application unchanged. Besides the fallback for bound columns, this
+    // serves procedure output parameters (`deliver_bound_value`), which
+    // msodbcsql converts by the same rules. A narrow client whose text is not
+    // ASCII keeps the plain truncation below: msodbcsql has no such client
+    // encoding.
     if let Some(number) = ExactNumeric::from_value(value)
         && (binding.target_type == SQL_C_WCHAR || text_output.can_copy_utf8(text.as_bytes()))
     {
@@ -9404,6 +9407,63 @@ mod tests {
         );
         assert_eq!(writer.outcome, RowOutcome::Info(RowIssue::StringTruncated));
         assert_eq!(&wide[..8], b"7.0000\0\xA5");
+    }
+
+    /// The equivalence sweep cannot see pointer arithmetic that the writer and
+    /// `deliver_bound` share, so this pins it with literal bytes: row 1 of a
+    /// binding displaced by one `SqlLen`, with split indicator and length
+    /// pointers both holding a stale `SQL_NULL_DATA`, through both paths.
+    #[test]
+    fn exact_numeric_text_lands_in_the_displaced_row() {
+        let value = ColumnValues::Decimal(DecimalParts::new(true, 18, 4, 123_400));
+        let ok = RowOutcome::Success;
+        let truncated = RowOutcome::Info(RowIssue::StringTruncated);
+        let out_of_range = RowOutcome::Error(RowIssue::OutOfRange);
+        for (target, buffer_length, outcome, text, length) in [
+            (SQL_C_CHAR, 6, ok, Some("12.34"), 5),
+            (SQL_C_CHAR, 4, truncated, Some("12"), 7),
+            (SQL_C_CHAR, 1, out_of_range, None, 0),
+            (SQL_C_WCHAR, 12, ok, Some("12.34"), 10),
+            (SQL_C_WCHAR, 8, truncated, Some("12"), 14),
+            (SQL_C_WCHAR, 2, out_of_range, None, 0),
+        ] {
+            let bind_offset = std::mem::size_of::<SqlLen>();
+            let stride = buffer_length as usize;
+            let mut data = vec![0xA5_u8; bind_offset + 3 * stride + 8];
+            let mut indicators = [SQL_NULL_DATA; 4];
+            let mut octet_lengths: [SqlLen; 4] = [-7; 4];
+            if let Some(text) = text {
+                let slot = bind_offset + stride;
+                let written: Vec<u8> = if target == SQL_C_WCHAR {
+                    text.bytes().chain([0]).flat_map(|b| [b, 0]).collect()
+                } else {
+                    text.bytes().chain([0]).collect()
+                };
+                data[slot..slot + written.len()].copy_from_slice(&written);
+                indicators[2] = 0;
+                octet_lengths[2] = length;
+            }
+            let expected = BoundCell {
+                outcome,
+                data,
+                indicators,
+                octet_lengths,
+            };
+            for writer in [true, false] {
+                let (cell, _) = deliver_exact_numeric_cell(
+                    &value,
+                    target,
+                    buffer_length,
+                    TextOutput::UTF8,
+                    Pointers::Split,
+                    writer,
+                );
+                assert_eq!(
+                    cell, expected,
+                    "{target} into {buffer_length}, writer {writer}"
+                );
+            }
+        }
     }
 
     /// msodbcsql's outcomes (see `fit_text`) as an application sees them

@@ -22,6 +22,9 @@
 //   5. WcharDecimalIntegerOverflowIsOutOfRange   - registry entry 57: msodbcsql
 //      returns SQL_SUCCESS with digits cut off, this driver 22003; asserted
 //      per leg.
+//   6. OutputParameterDecimalTruncatesLikeMsodbcsql - procedure output
+//      parameters follow the same rules: zero-strip fit, 01004 prefix, 22003;
+//      both legs.
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -197,5 +200,52 @@ ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, WcharDecimalIntegerOverflowIsOu
                    {"SELECT CAST(12345 AS DECIMAL(10,0))", 6, SQL_ERROR, "22003", "", 0});
         CheckBound(SQL_C_WCHAR, {"SELECT CAST(1234567.0000 AS DECIMAL(18,4))", 14, SQL_ERROR,
                                  "22003", "", 0});
+    }
+}
+
+// Procedure output parameters are written back by the same conversion. The
+// procedure is per connection, so the default modes (no shared DBC) apply.
+ODBC_TEST_F(NumericTextTruncationLiveTest, OutputParameterDecimalTruncatesLikeMsodbcsql) {
+    struct OutputCase {
+        const char* value;
+        SQLSMALLINT target;
+        SQLLEN buffer_length;
+        SQLRETURN rc;
+        const char* sqlstate;
+        const char* text;
+        SQLLEN indicator;
+    };
+    const OutputCase cases[] = {
+        {"12.3400", SQL_C_CHAR, 6, SQL_SUCCESS, "", "12.34", 5},
+        {"12.3400", SQL_C_CHAR, 4, SQL_SUCCESS_WITH_INFO, "01004", "12", 7},
+        {"1234567.0000", SQL_C_CHAR, 7, SQL_ERROR, "22003", "", 0},
+        {"0.5", SQL_C_CHAR, 2, SQL_SUCCESS_WITH_INFO, "01004", "0", 5},
+        {"12.3400", SQL_C_WCHAR, 12, SQL_SUCCESS, "", "12.34", 10},
+        {"12.3400", SQL_C_WCHAR, 8, SQL_SUCCESS_WITH_INFO, "01004", "12", 14},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string(c.value) + " into " + std::to_string(c.buffer_length));
+        ExecDirect("IF OBJECT_ID('tempdb..#numeric_out') IS NOT NULL DROP PROCEDURE #numeric_out");
+        ASSERT_SQL_OK(ExecDirect(std::string("CREATE PROCEDURE #numeric_out @p DECIMAL(18,4) "
+                                             "OUTPUT AS SET @p = ") +
+                                 c.value),
+                      SQL_HANDLE_STMT, stmt_);
+        unsigned char buf[32];
+        std::memset(buf, 0xA5, sizeof(buf));
+        SQLLEN ind = -12345;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, c.target, SQL_DECIMAL, 18, 4,
+                                       buf, c.buffer_length, &ind),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLRETURN rc = ExecDirect("{call #numeric_out(?)}");
+        EXPECT_EQ(c.rc, rc);
+        if (c.sqlstate[0] != '\0') {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, c.sqlstate);
+        }
+        if (rc != SQL_ERROR) {
+            EXPECT_EQ(c.text, DeliveredText(c.target, buf));
+            EXPECT_EQ(c.indicator, ind);
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
     }
 }
