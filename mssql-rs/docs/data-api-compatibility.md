@@ -63,10 +63,10 @@ matching [Tiberius's `flush_stream` call](https://github.com/prisma/tiberius/blo
 The error behavior differs: [Tiberius discards unread packet payloads](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client/connection.rs#L471-L512)
 without interpreting their SQL diagnostics. `mssql-rs` returns an unread SQL
 error from the previous statement without sending the transaction request.
-That error is not a rejection of the new request. A fatal SQL error (severity
-20 or higher) retires the connection; check `Client::is_connection_dead()`
-before reusing it. If the session survives, a failed commit or rollback leaves
-the transaction open unless the previous statement already ended it.
+If the session survives that drain failure, any transaction still active
+after the previous statement remains open. This is not a server rejection of
+the new request. A fatal SQL error (severity 20 or higher) retires the
+connection; check `Client::is_connection_dead()` before reusing it.
 
 A level set by `begin_transaction_with_isolation` remains in effect on the
 SQL Server session after commit or rollback; `reset_session()` restores `READ COMMITTED`.

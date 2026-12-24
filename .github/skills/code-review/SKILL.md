@@ -333,6 +333,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   unread payloads from those that interpret diagnostics; compare an unread SQL error, not
   just the successful drain order. A completed drain doesn't guarantee reuse: test a nonfatal
   and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
+  Is the documented state guarantee limited to errors before dispatch? Contrast a prior
+  statement's unread error with the server's rejection of a request sent in invalid state.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
   draining retire the connection without dispatching? Hold the previous response open and check
   the peer for unexpected requests as well as checking client health.
