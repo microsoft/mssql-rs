@@ -9246,7 +9246,7 @@ mod tests {
             assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
             let template = unsafe {
                 buffered_dae_template(
-                    Some(ParameterName::ordinal(1).unwrap()),
+                    Some(ParameterName::numbered(1).unwrap()),
                     &binding,
                     None,
                     false,
@@ -9315,7 +9315,7 @@ mod tests {
         assert!(
             unsafe {
                 buffered_dae_template(
-                    Some(ParameterName::ordinal(1).unwrap()),
+                    Some(ParameterName::numbered(1).unwrap()),
                     &param,
                     None,
                     false,

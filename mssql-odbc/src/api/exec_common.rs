@@ -1940,9 +1940,9 @@ pub(super) fn build_tvp_dae_params(
 /// it is written, so building it allocates nothing (see [`ParameterName`]).
 pub(super) fn parameter_name(index: usize) -> ParameterName {
     let ordinal = index.saturating_add(1);
-    let name = ParameterName::ordinal(ordinal);
+    let name = ParameterName::numbered(ordinal);
     // Parameter numbers are `SQLUSMALLINT` (`SQLBindParameter`), so a bound
-    // index always names a valid ordinal. The text fallback keeps a release
+    // index always fits a numbered name. The text fallback keeps a release
     // build correct, rather than panicking across FFI, if that ever drifts.
     debug_assert!(name.is_ok(), "parameter index {index} exceeds SQLUSMALLINT");
     name.unwrap_or_else(|_| ParameterName::Text(format!("@P{ordinal}")))
@@ -2384,7 +2384,7 @@ mod tests {
         for index in (0..2100).chain([2100, 9_999, 65_534]) {
             let name = parameter_name(index);
             assert!(
-                matches!(name, ParameterName::Ordinal(_)),
+                matches!(name, ParameterName::Numbered(_)),
                 "index {index} must stay a number"
             );
             assert_eq!(name.into_string(), format!("@P{}", index + 1));

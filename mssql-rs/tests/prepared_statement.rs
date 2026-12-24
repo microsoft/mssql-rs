@@ -126,7 +126,7 @@ async fn prepared_handles_do_not_survive_transparent_recovery() {
 }
 
 #[tokio::test]
-async fn multi_digit_ordinal_parameters_bind_in_order() {
+async fn multi_digit_numbered_parameters_bind_in_order() {
     let cfg = common::live_config_or_exit();
     let mut client = Client::connect(&cfg).await.expect("connect");
     let values: Vec<i32> = (1..=11).map(|n| n * 10).collect();
