@@ -497,6 +497,19 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 error = Some(failure);
             }
         }
+        // Disable or shutdown may have drained the queue before this publication.
+        // Checking after it means either closure drains the entry or this caller
+        // does, so a closed admission cannot strand retired clients.
+        let closed = lock(&self.state).map(|state| state.lifecycle != Lifecycle::Enabled);
+        match closed {
+            Ok(true) => {
+                if let Err(failure) = self.retired.drain_all() {
+                    error = Some(failure);
+                }
+            }
+            Ok(false) => {}
+            Err(failure) => error = Some(failure),
+        }
         for retirement in retirements {
             if let Err(failure) = retirement.finish() {
                 error = Some(failure);

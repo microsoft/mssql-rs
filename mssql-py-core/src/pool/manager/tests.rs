@@ -1183,6 +1183,74 @@ async fn retirement_publication_wakes_a_waiter_that_found_the_queue_empty() {
     drop(rotated);
 }
 
+async fn closure_during_publication(close: impl FnOnce(Arc<TestManager>) + Send + 'static) {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(Client::new(1, &observations)).unwrap();
+    cached.return_quiescent().unwrap();
+    let hooked = manager.clone();
+    *manager.before_publish.lock().unwrap() = Some(Box::new(move || {
+        assert!(exact_pool(&hooked, 1).counts().1 > 0, "barrier is armed");
+        assert_eq!(hooked.retired.len(), 0, "entry is not yet published");
+        close(hooked);
+    }));
+
+    assert!(matches!(
+        manager.reserve(exact_key(2), control()).await,
+        Err(PoolError::Closed)
+    ));
+    assert_eq!(manager.retired.len(), 0);
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 0);
+        assert_eq!(seen.destroyed, [1]);
+    }
+    assert!(
+        !manager
+            .state
+            .lock()
+            .unwrap()
+            .pools
+            .contains_key(&exact_key(1))
+    );
+}
+
+#[tokio::test]
+async fn disable_during_retirement_publication_settles_on_the_closed_path() {
+    let reenable = Arc::new(Mutex::new(None));
+    let captured = reenable.clone();
+    closure_during_publication(move |manager| {
+        manager.disable();
+        *captured.lock().unwrap() = Some(manager);
+    })
+    .await;
+    let manager = reenable.lock().unwrap().take().unwrap();
+    manager.enable(config(1, None, 601)).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_retirement_publication_settles_on_the_closed_path() {
+    type Shutdown = Pin<Box<dyn Future<Output = PoolResult<()>> + Send>>;
+    let pending: Arc<Mutex<Option<Shutdown>>> = Arc::default();
+    let captured = pending.clone();
+    closure_during_publication(move |manager| {
+        let mut shutdown: Shutdown = Box::pin(async move { manager.shutdown().await });
+        assert!(poll(shutdown.as_mut()).is_pending());
+        *captured.lock().unwrap() = Some(shutdown);
+    })
+    .await;
+    let shutdown = pending.lock().unwrap().take().unwrap();
+    tokio::time::timeout(RENDEZVOUS, shutdown)
+        .await
+        .expect("shutdown must settle once the closed admission ends")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn queued_retirements_drain_one_generation_per_caller_operation() {
     let manager = manager(config(1, None, 600));
