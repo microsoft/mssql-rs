@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::protocol::{
     MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
-    TM_COMMIT_XACT, build_query_results,
+    TM_COMMIT_XACT, TM_ROLLBACK_XACT, TM_SAVE_XACT, build_query_results,
 };
 use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry};
 
@@ -21,6 +21,7 @@ use crate::protocol::test_oracle::{message_payload, token_names};
 use crate::query_response::{
     ColumnDefinition, ColumnValue, InfoMessage, QueryResponse, Row, SqlDataType,
     TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_INFO_KEY,
+    TM_ROLLBACK_DELAY_KEY,
 };
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, hdr: SmpHeader, payload: &[u8]) {
@@ -551,7 +552,7 @@ async fn a_client_fin_is_published_before_its_fin_reply_is_written() {
     );
 }
 
-/// Builds a valid `MS-TDS 2.2.6.8` `BulkLoadBCP` token stream with one `INT4`
+/// Builds a valid `MS-TDS 2.2.6.1` `BulkLoadBCP` token stream with one `INT4`
 /// column named `"id"`, one `ROW` (`0xD1`) per value in `rows`, and a 9-byte
 /// client BCP `DONE` (`0xFD`) token.
 fn valid_bulk_load_stream(rows: &[i32]) -> Vec<u8> {
@@ -815,73 +816,215 @@ async fn message_on<R: AsyncRead + Unpin>(r: &mut R, sid: u16) -> Vec<u8> {
     }
 }
 
-/// A COMMIT fails with 3981 while another session's result stalls on the
-/// client's window. The refusal is a transaction manager response like any
-/// other: `TM_INFO_KEY`'s INFO precedes it however long it is, and
-/// `TM_COMMIT_DELAY_KEY` holds it back.
+/// Asserts the class, 16, and `state` of the ERROR in a refused transaction
+/// manager answer.
+fn assert_tm_refusal(payload: &[u8], state: u8) {
+    // MS-TDS 2.2.7.13 / 2.2.7.10 / 2.2.7.9: skip a leading INFO or ENVCHANGE.
+    let mut error = payload;
+    while let [0xAB | 0xE3, lo, hi, rest @ ..] = error {
+        error = &rest[usize::from(u16::from_le_bytes([*lo, *hi]))..];
+    }
+    assert_eq!(error[0], 0xAA);
+    assert_eq!(
+        (error[7], error[8]),
+        (state, 16),
+        "refusal state and class (docs/protocols/spec-ambiguities.md)"
+    );
+}
+
+/// A transaction manager request of `request_type` under `descriptor` with
+/// `payload` as its RequestPayload.
+fn tm_request(request_type: u16, descriptor: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = tm_body(request_type, descriptor);
+    body.truncate(body.len() - 2);
+    body.extend_from_slice(payload);
+    body
+}
+
+/// `text` as a UTF-16LE B_VARBYTE.
+fn tm_name(text: &str) -> Vec<u8> {
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [vec![bytes.len() as u8], bytes].concat()
+}
+
+/// Sends `body` as the next transaction manager request on SID 1 and returns
+/// the answer's token names, its payload and how long it took.
+async fn tm_ask<S: AsyncRead + AsyncWrite + Unpin>(
+    client_io: &mut S,
+    seq: &mut u32,
+    body: Vec<u8>,
+) -> (Vec<String>, Vec<u8>, Duration) {
+    let pkt = tds_packet(PacketType::TransactionManager as u8, 0x01, &body);
+    *seq += 1;
+    write_frame(client_io, SmpHeader::data(1, pkt.len(), *seq, 16), &pkt).await;
+    let sent = tokio::time::Instant::now();
+    let payload = message_payload(&message_on(client_io, 1).await);
+    (token_names(&payload), payload, sent.elapsed())
+}
+
+/// The `DONE` SQL Server 2025 ends a transaction manager answer with: `CurCmd`
+/// 0xFD and no rows, after success or with `DONE_ERROR` (MS-TDS 2.2.7.6,
+/// docs/protocols/spec-ambiguities.md).
+const TM_DONE: [u8; 13] = [0xFD, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const TM_DONE_ERROR: [u8; 13] = [0xFD, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Inside transaction `t` with savepoint `sp`, while another session's
+/// output is unsent, each request gets what SQL Server 2025 LocalDB answered
+/// over MARS, including the request's INFO and delay, the 3981 state, and the
+/// rollback ENVCHANGE of a request that ends the transaction
+/// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2 and 2.2.6.9).
 #[tokio::test]
-async fn commit_while_another_request_has_unsent_output_fails_with_3981() {
+async fn beside_unsent_output_only_a_full_rollback_succeeds() {
     let delay = Duration::from_millis(300);
-    for (info, delayed) in [(None, false), (Some("x".repeat(3000)), false), (None, true)] {
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-        let rows: Vec<Row> = (0..10_000)
-            .map(|i| Row::new(vec![ColumnValue::Int(i)]))
-            .collect();
-        {
-            let mut registry = registry.lock().await;
-            registry.register(
-                "SELECT BIG",
-                QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
-            );
-            if let Some(info) = &info {
-                registry.register(TM_INFO_KEY, tm_info(info.clone()));
-            }
-            if delayed {
+    let named = |name: &str| [tm_name(name), vec![0]].concat();
+    let begin_next = |name: &str| [tm_name(name), vec![1, 0], tm_name("nt")].concat();
+    let refused: &[&str] = &["ERROR 3981", "ENVCHANGE 10"];
+    for (case, request, payload, outcome, state, delay_key) in [
+        (
+            "COMMIT",
+            TM_COMMIT_XACT,
+            named(""),
+            refused,
+            1,
+            Some(TM_COMMIT_DELAY_KEY),
+        ),
+        (
+            "COMMIT +nt",
+            TM_COMMIT_XACT,
+            begin_next(""),
+            refused,
+            1,
+            Some(TM_COMMIT_DELAY_KEY),
+        ),
+        ("SAVE sp2", TM_SAVE_XACT, tm_name("sp2"), refused, 2, None),
+        (
+            "ROLLBACK sp",
+            TM_ROLLBACK_XACT,
+            named("sp"),
+            refused,
+            3,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK +nt",
+            TM_ROLLBACK_XACT,
+            begin_next(""),
+            &["ENVCHANGE 10", "ERROR 3988"][..],
+            1,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK",
+            TM_ROLLBACK_XACT,
+            named(""),
+            &["ENVCHANGE 10"][..],
+            0,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK t",
+            TM_ROLLBACK_XACT,
+            named("t"),
+            &["ENVCHANGE 10"][..],
+            0,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+        (
+            "ROLLBACK zz",
+            TM_ROLLBACK_XACT,
+            named("zz"),
+            &["ERROR 6401"][..],
+            1,
+            Some(TM_ROLLBACK_DELAY_KEY),
+        ),
+    ] {
+        let mut variants = vec![(None, None), (Some("x".repeat(3000)), None)];
+        if delay_key.is_some() {
+            variants.push((None, delay_key));
+        }
+        for (info, delayed) in variants {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let rows: Vec<Row> = (0..10_000)
+                .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                .collect();
+            {
+                let mut registry = registry.lock().await;
                 registry.register(
-                    TM_COMMIT_DELAY_KEY,
-                    QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
                 );
+                if let Some(info) = &info {
+                    registry.register(TM_INFO_KEY, tm_info(info.clone()));
+                }
+                if let Some(key) = delayed {
+                    registry.register(
+                        key,
+                        QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+                    );
+                }
             }
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+            let mut seq = 0;
+            let begin = tm_request(TM_BEGIN_XACT, 0, &[0, 2, b't', 0]);
+            let (begun, _, _) = tm_ask(&mut client_io, &mut seq, begin).await;
+            assert_eq!(begun[begun.len() - 2..], ["ENVCHANGE 8", "DONE"], "{case}");
+            let save = tm_request(TM_SAVE_XACT, 0x55, &tm_name("sp"));
+            let (saved, saved_payload, _) = tm_ask(&mut client_io, &mut seq, save).await;
+            assert_eq!(saved[saved.len() - 1..], ["DONE"], "{case}");
+            assert_eq!(saved.len(), 1 + usize::from(info.is_some()), "{case}");
+            assert!(saved_payload.ends_with(&TM_DONE), "{case}");
+            // Nothing pending yet, so the savepoint rollback runs; it uses up `sp`,
+            // so save it again for the case under test.
+            let back = tm_request(TM_ROLLBACK_XACT, 0x55, &named("sp"));
+            let (_, back_payload, _) = tm_ask(&mut client_io, &mut seq, back).await;
+            assert!(back_payload.ends_with(&TM_DONE), "{case}");
+            let save = tm_request(TM_SAVE_XACT, 0x55, &tm_name("sp"));
+            let (_, saved_again, _) = tm_ask(&mut client_io, &mut seq, save).await;
+            assert!(saved_again.ends_with(&TM_DONE), "{case}");
+            // SID 0's result outgrows the client's window of four frames and stalls.
+            let big = build_sql_batch_packet("SELECT BIG");
+            write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+
+            let (names, payload, waited) = tm_ask(
+                &mut client_io,
+                &mut seq,
+                tm_request(request, 0x55, &payload),
+            )
+            .await;
+            let mut expected = [outcome, &["DONE"]].concat();
+            if info.is_some() {
+                expected.insert(0, "INFO 50010");
+            }
+            assert_eq!(names, expected, "{case}");
+            if outcome.iter().any(|token| token.starts_with("ERROR")) {
+                assert_tm_refusal(&payload, state);
+                assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
+            } else {
+                assert!(payload.ends_with(&TM_DONE), "{case}");
+            }
+            assert!(
+                delayed.is_none() || waited >= delay,
+                "{case}: answered after {waited:?}"
+            );
+
+            drop(client_io);
+            let (result, details) = server_task.await.unwrap();
+            result.unwrap();
+            assert_eq!(details.tm_requests_beside_pending, [request], "{case}");
+            assert!(
+                details.protocol_violations.is_empty(),
+                "{case}: {details:?}"
+            );
         }
-        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
-        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
-        // SID 0's result outgrows the client's window of four frames and stalls.
-        let big = build_sql_batch_packet("SELECT BIG");
-        write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
-
-        let commit = tds_packet(
-            PacketType::TransactionManager as u8,
-            0x01,
-            &tm_body(TM_COMMIT_XACT, 0x55),
-        );
-        let sent = tokio::time::Instant::now();
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(1, commit.len(), 1, 4),
-            &commit,
-        )
-        .await;
-
-        let answer = message_on(&mut client_io, 1).await;
-        let waited = sent.elapsed();
-        let mut expected = vec!["ERROR 3981", "DONE"];
-        if info.is_some() {
-            expected.insert(0, "INFO 50010");
-        }
-        assert_eq!(token_names(&message_payload(&answer)), expected);
-        assert!(!delayed || waited >= delay, "answered after {waited:?}");
-
-        drop(client_io);
-        let (result, _) = server_task.await.unwrap();
-        result.unwrap();
     }
 }
 
 /// As SQL Server 2025 answers it, a BEGIN outside a transaction fails with
 /// 3988 while another request has unsent output. One inside a transaction
-/// was not measured, so it is answered as usual. Either way
-/// `TM_INFO_KEY`'s INFO comes first.
+/// gets a bare `DONE` on SQL Server, which the mock doesn't model, so it is
+/// answered as usual. Either way `TM_INFO_KEY`'s INFO comes first.
 #[tokio::test]
 async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988() {
     for (descriptor, refused) in [(0u64, true), (0x55, false)] {
@@ -923,16 +1066,90 @@ async fn begin_outside_a_transaction_while_another_request_has_unsent_output_fai
             if with_info {
                 expected.insert(0, "INFO 50010");
             }
+            let payload = message_payload(&answer);
             assert_eq!(
-                token_names(&message_payload(&answer)),
+                token_names(&payload),
                 expected,
                 "descriptor {descriptor:#x}"
             );
+            if refused {
+                assert_tm_refusal(&payload, 1);
+                assert!(payload.ends_with(&TM_DONE_ERROR));
+            }
 
             drop(client_io);
-            let (result, _) = server_task.await.unwrap();
+            let (result, details) = server_task.await.unwrap();
             result.unwrap();
+            assert!(details.protocol_violations.is_empty(), "{details:?}");
         }
+    }
+}
+
+/// Over MARS, an injected 3902 (`TM_COMMIT_ERROR_KEY`) on a COMMIT with
+/// `fBeginXact` returns 3902 (state 3, no ENVCHANGE 10) both when idle and
+/// beside an unread reader, and must not install the restart transaction name.
+#[tokio::test]
+async fn mars_commit_error_with_begin_xact_does_not_install_restart_name() {
+    for beside_pending in [false, true] {
+        let case = format!("beside_pending={beside_pending}");
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                crate::query_response::TM_COMMIT_ERROR_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()),
+            );
+            if beside_pending {
+                let rows: Vec<Row> = (0..10_000)
+                    .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+                    .collect();
+                reg.register(
+                    "SELECT BIG",
+                    QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+                );
+            }
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+        if beside_pending {
+            let big = build_sql_batch_packet("SELECT BIG");
+            write_frame(&mut client_io, SmpHeader::data(0, big.len(), 1, 4), &big).await;
+        }
+        let mut seq = 0;
+
+        let commit_next = [tm_name(""), vec![1, 0], tm_name("nt")].concat();
+        let (names, payload, _) = tm_ask(
+            &mut client_io,
+            &mut seq,
+            tm_request(TM_COMMIT_XACT, 0, &commit_next),
+        )
+        .await;
+        assert_eq!(names, ["ERROR 3902", "DONE"], "{case}");
+        assert_tm_refusal(&payload, 3);
+        assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
+
+        let rollback_nt = [tm_name("nt"), vec![0]].concat();
+        let (names, payload, _) = tm_ask(
+            &mut client_io,
+            &mut seq,
+            tm_request(TM_ROLLBACK_XACT, 0x55, &rollback_nt),
+        )
+        .await;
+        assert_eq!(
+            names,
+            ["ERROR 6401", "DONE"],
+            "refused MARS COMMIT +nt must not install restart name nt ({case})"
+        );
+        assert!(payload.ends_with(&TM_DONE_ERROR), "{case}");
+
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: {details:?}"
+        );
     }
 }
 
@@ -1681,6 +1898,20 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     }
                     false
                 };
+                let complete_payload_matches = |wire: &[u8]| {
+                    let mut rest = wire;
+                    let mut payload = Vec::new();
+                    while rest.len() >= PACKET_HEADER_SIZE {
+                        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+                        if length < PACKET_HEADER_SIZE || rest.len() < length {
+                            return false;
+                        }
+                        payload.extend_from_slice(&rest[PACKET_HEADER_SIZE..length]);
+                        rest = &rest[length..];
+                    }
+                    rest.is_empty() && payload == expected
+                };
+                let mut done_arrived_at: Option<tokio::time::Instant> = None;
                 while !ends_message(&wire) {
                     let (hdr, body) = read_frame_within(&mut client_io).await;
                     if hdr.sid != 0 || hdr.flags != SmpFlags::Data {
@@ -1699,6 +1930,26 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     wire.extend_from_slice(&body);
                     let window = hdr.seqnum.wrapping_add(64);
                     write_frame(&mut client_io, SmpHeader::ack(0, 1, window), &[]).await;
+                    if held
+                        && done_arrived_at.is_none()
+                        && !ends_message(&wire)
+                        && complete_payload_matches(&wire)
+                    {
+                        done_arrived_at = Some(tokio::time::Instant::now());
+                        if query == "SELECT 1" {
+                            // Confirm the empty EOM is actually withheld after DONE arrives,
+                            // rather than sent alongside DONE after a whole-response delay.
+                            let probe = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                read_frame(&mut client_io),
+                            )
+                            .await;
+                            assert!(
+                                probe.is_err(),
+                                "{case}: empty EOM arrived during withhold window after DONE"
+                            );
+                        }
+                    }
                 }
                 let waited = sent.elapsed();
 
@@ -1718,7 +1969,19 @@ async fn output_knobs_keep_their_contracts_in_combination() {
                     empty_eom,
                     "{case}: a payload-free EOM packet ends the message"
                 );
-                assert!(!held || waited >= delay, "{case}: EOM after {waited:?}");
+                if held {
+                    let done_at = done_arrived_at.unwrap_or_else(|| {
+                        panic!("{case}: full non-EOM DONE payload never arrived before empty EOM")
+                    });
+                    if query == "SELECT 1" {
+                        let eom_gap = done_at.elapsed();
+                        assert!(
+                            eom_gap >= delay / 2,
+                            "{case}: empty EOM arrived only {eom_gap:?} after DONE"
+                        );
+                    }
+                    assert!(waited >= delay, "{case}: EOM after {waited:?}");
+                }
             }
         }
     }
@@ -2051,9 +2314,9 @@ async fn a_queued_commit_is_refused_only_while_another_session_has_a_pending_req
         message_on(&mut client_io, 0).await;
         let answer = message_on(&mut client_io, 0).await;
         let expected = if other_pending {
-            ["ERROR 3981", "DONE"]
+            &["ERROR 3981", "ENVCHANGE 10", "DONE"][..]
         } else {
-            ["ENVCHANGE 9", "DONE"]
+            &["ENVCHANGE 9", "DONE"]
         };
         assert_eq!(token_names(&message_payload(&answer)), expected, "{case}");
 
@@ -3803,7 +4066,7 @@ fn sequence_numbers_compare_across_the_wrap() {
 }
 
 /// Prepared RPC lifecycle across multiple MARS SIDs: `sp_prepexec` prepares a
-/// connection-wide handle (`RETURNVALUE @handle` gated on `fByRefValue`,
+/// connection-wide handle (returned in `RETURNVALUE` for an OUTPUT `@handle`,
 /// procedure completion tokens `DONEINPROC + RETURNSTATUS + DONEPROC`),
 /// another SID executes that handle via `sp_execute`, a piggybacked live handle
 /// on `sp_prepexec` releases the old plan, `sp_unprepare` frees the new plan,
@@ -3889,7 +4152,7 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     assert_eq!(payload[0], 0x81);
     assert!(
         payload.contains(&0xAC),
-        "fByRefValue=1 sp_prepexec must emit RETURNVALUE @handle"
+        "fByRefValue=1 sp_prepexec must emit RETURNVALUE"
     );
     assert_eq!(
         payload[payload.len() - 13],
@@ -3920,9 +4183,9 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     );
     assert_eq!(exec1[exec1.len() - 13], 0xFE, "must close with DONEPROC");
 
-    // 3. SID 0: sp_prepexec piggybacking handle 1 with fByRefValue=0 releases handle 1
-    //    and prepares handle 2 without RETURNVALUE.
-    let mut prep2_params = intn_param(0x00, Some(1));
+    // 3. SID 0: sp_prepexec passing live handle 1 as OUTPUT releases it and
+    //    returns handle 2 under the request's empty name with flags 0.
+    let mut prep2_params = intn_param(0x01, Some(1));
     prep2_params.extend_from_slice(&nvarchar_param(None));
     prep2_params.extend_from_slice(&nvarchar_param(Some("SELECT 2")));
     let pkt = tds_packet(0x03, 0x01, &rpc_proc(SP_PREPEXEC, &prep2_params));
@@ -3938,10 +4201,12 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     let prep2 = message_payload(&wire);
     assert_eq!(prep2[0], 0x81);
     assert!(
-        !prep2.contains(&0xAC),
-        "fByRefValue=0 sp_prepexec must omit RETURNVALUE @handle"
+        prep2.ends_with(&[
+            0x79, 0, 0, 0, 0, 0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4, 2, 0, 0, 0, 0xFE, 0,
+            0, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]),
+        "{prep2:02X?}"
     );
-    assert_eq!(prep2[prep2.len() - 13], 0xFE);
 
     // 4. SID 1: sp_execute(handle=1) is now a lookup miss (lone DONE, after RPC_DELAY_KEY).
     let pkt = tds_packet(
@@ -3978,6 +4243,15 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     assert_eq!((hdr.sid, hdr.flags), (1, SmpFlags::Data));
     let noexec_payload = message_payload(&body);
     assert_eq!(noexec_payload[0], 0xAA, "NoExecFlag must emit ERROR");
+    assert_eq!(
+        &noexec_payload[3..7],
+        &590u32.to_le_bytes(),
+        "NoExecFlag must emit error 590"
+    );
+    assert_eq!(
+        noexec_payload[7], 1,
+        "NoExecFlag error 590 must use state 1"
+    );
     assert_eq!(
         noexec_payload[noexec_payload.len() - 13],
         0xFE,
@@ -4358,11 +4632,48 @@ async fn ignored_reset_request_does_not_count_reset_or_clear_prepared_plans() {
     }
 }
 
+#[tokio::test]
+async fn smp_prepare_option_error_leaves_session_ready_for_metadata() {
+    use crate::protocol::test_oracle::{
+        assert_prepare_columns, assert_prepare_option_error, prepare_requests,
+    };
+    let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+    write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+    let mut wndw = 4;
+    for (seq, body) in (1..).zip(prepare_requests()) {
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, pkt.len(), seq, wndw),
+            &pkt,
+        )
+        .await;
+        let mut wire = Vec::new();
+        read_messages(&mut client_io, seq, &mut wndw, &mut wire, 1).await;
+        let tokens = message_payload(&wire);
+        if seq == 1 {
+            assert_prepare_option_error(&tokens, "");
+        } else {
+            assert_prepare_columns(&tokens, "", "", seq as i32 - 1);
+        }
+    }
+    drop(client_io);
+    let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server exits on EOF")
+        .unwrap();
+    result.unwrap();
+    assert!(details.protocol_violations.is_empty());
+    assert_eq!(details.rpc_calls.len(), 3);
+}
+
 /// Malformed RPC targets and parameters (with valid ALL_HEADERS) must close
 /// the SMP connection immediately with EOF and record a protocol violation
 /// rather than returning a lookup-miss `DONE` or recording an `rpc_calls` entry.
 #[tokio::test]
 async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
+    use crate::protocol::test_oracle::PREPARE_WITH_METADATA;
+
     let hdrs = tm_body(0, 0)[..22].to_vec();
     let overlong_name = {
         let mut body = hdrs.clone();
@@ -4371,7 +4682,11 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 8] = [
+    let cases = [
+        (
+            "truncated parameter after sp_prepare RETURN_METADATA",
+            [PREPARE_WITH_METADATA, &[0]].concat(),
+        ),
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4395,12 +4710,45 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0x08, 0x1F]].concat(),
         ),
         (
-            "unsupported multi-RPC BatchFlag",
+            "malformed second RPC after BatchFlag (truncated ProcID)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10]].concat(),
+        ),
+        (
+            "malformed second RPC parameter after BatchFlag",
             [
                 &hdrs[..],
-                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+                &[0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0],
             ]
             .concat(),
+        ),
+        (
+            "truncated UDT parameter (00 00 F0)",
+            [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0]].concat(),
+        ),
+        (
+            "truncated UDT in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            "truncated TVP in second RPC after BatchFlag",
+            [
+                &hdrs[..],
+                &[
+                    0xFF, 0xFF, 10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1,
+                    b't', 0,
+                ],
+            ]
+            .concat(),
+        ),
+        (
+            "malformed parameter on unsupported sp_cursorprepare (ProcID 3)",
+            [&hdrs[..], &[0xFF, 0xFF, 3, 0, 0, 0, 0]].concat(),
         ),
     ];
 
@@ -4437,10 +4785,10 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         );
     }
 
-    // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this
-    // mock (UDT 0xF0, TVP 0xF3) close with UnsupportedByMock and zero client
-    // protocol violations.
-    for (case, expected_hex, param) in [
+    // Spec-valid MS-TDS 2.2.6.6 RPC constructs not yet implemented by this mock
+    // (UDT 0xF0, TVP 0xF3, and valid multi-RPC batches after BatchFlag/NoExecFlag)
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, expected_substr, suffix) in [
         (
             "UDTTYPE (0xF0) RPC parameter",
             "0xf0",
@@ -4453,8 +4801,58 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "0xf3",
             vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
         ),
+        (
+            "TVPTYPE (0xF3) with usReserved column bit 11 (0x0800) and 0xFC00 ignored (MS-TDS 2.2.5.5.5.1)",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0xFF, 0xFD, 0x26, 4, 0, 0x00, 0x01,
+                4, 7, 0, 0, 0, 0x00,
+            ],
+        ),
+        (
+            "TVPTYPE (0xF3) with CLR UDT (0xF0) column and PLP row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x01, 0xF0, 0, 3, b'd', 0,
+                b'b', 0, b'o', 0, 1, b'p', 0, 0, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0x00,
+            ],
+        ),
+        (
+            "TVPTYPE (0xF3) with IMAGE (0x22) column and LONGLEN row",
+            "0xf3",
+            vec![
+                0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x22, 16, 0, 0, 0, 0,
+                0x00, 0x01, 2, 0, 0, 0, 0xAA, 0xBB, 0x00,
+            ],
+        ),
+        (
+            "valid two-RPC batch after BatchFlag (0xFF)",
+            "BatchFlag",
+            vec![0xFF, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch after NoExecFlag (0xFE)",
+            "NoExecFlag",
+            vec![0xFE, 0xFF, 0xFF, 10, 0, 0, 0],
+        ),
+        (
+            "valid two-RPC batch with valid UDT in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ],
+        ),
+        (
+            "valid two-RPC batch with valid NULL TVP in second RPC",
+            "BatchFlag",
+            vec![
+                0xFF, 0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00,
+            ],
+        ),
     ] {
-        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &param].concat();
+        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &suffix].concat();
         let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
         let pkt = tds_packet(0x03, 0x01, &body);
@@ -4463,7 +4861,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
                 .await
-                .expect("unsupported RPC parameter type must close promptly"),
+                .expect("unsupported RPC construct must close promptly"),
             None,
             "{case}: expected immediate EOF"
         );
@@ -4472,12 +4870,52 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             .expect("server exits on UnsupportedByMock")
             .unwrap();
         assert!(
-            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_hex)),
-            "{case}: expected UnsupportedByMock({expected_hex}), got {result:?}"
+            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_substr)),
+            "{case}: expected UnsupportedByMock({expected_substr}), got {result:?}"
         );
         assert!(
             details.protocol_violations.is_empty(),
-            "{case}: spec-valid unimplemented RPC type must not record client violation: {:?}",
+            "{case}: spec-valid unimplemented RPC construct must not record client violation: {:?}",
+            details.protocol_violations
+        );
+        assert!(details.rpc_calls.is_empty(), "{case}");
+    }
+
+    // Spec-valid unimplemented system RPCs
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, body) in [
+        (
+            "sp_cursorprepare (ProcID 3)",
+            [&hdrs[..], &[0xff, 0xff, 3, 0, 0, 0]].concat(),
+        ),
+        (
+            "sp_prepexecrpc (ProcID 14)",
+            [&hdrs[..], &[0xff, 0xff, 14, 0, 0, 0]].concat(),
+        ),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("unsupported system RPC must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on UnsupportedByMock")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::UnsupportedByMock(_))),
+            "{case}: expected UnsupportedByMock, got {result:?}"
+        );
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: must not record client violation: {:?}",
             details.protocol_violations
         );
         assert!(details.rpc_calls.is_empty(), "{case}");
@@ -5084,7 +5522,7 @@ async fn delayed_attention_against_held_eom_keeps_valid_packet_ids() {
     }
 }
 
-/// `BulkLoad` (`0x07`, `MS-TDS 2.2.6.8`) validates `COLMETADATA -> ROW* -> DONE`
+/// `BulkLoad` (`0x07`, `MS-TDS 2.2.6.1`) validates `COLMETADATA -> ROW* -> DONE`
 /// across fixed, nullable, temporal, decimal, bounded string/binary, and PLP/XML/JSON
 /// columns (accepting both 9-byte client BCP `DONE` and 13-byte TDS 7.2+ `DONE`)
 /// and rejects malformed token streams immediately with EOF.
@@ -5129,7 +5567,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     multi.extend_from_slice(&[3, 1, 2, 3]); // DATEN
     multi.extend_from_slice(&[5, 0, 0, 0, 0, 0]); // TIMEN(7)
     multi.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]); // DATETIME2N(3)
-    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0]); // DATETIMEOFFSETN(0)
+    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0x48, 0x03]); // DATETIMEOFFSETN(0), +840
     multi.extend_from_slice(&[5, 1, 10, 0, 0, 0]); // DECIMALN(5 <= 9)
     multi.extend_from_slice(&[4, 0, b'h', 0, b'i', 0]); // NVARCHAR "hi"
     multi.extend_from_slice(&[2, 0, 0xAA, 0xBB]); // BIGVARBINARY
@@ -5212,7 +5650,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 22] = [
+    let malformed: [(&str, Vec<u8>); 36] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5227,33 +5665,33 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             ],
         ),
         (
-            "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF1, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden UDTTYPE (0xF0) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden UDTTYPE (0xF0) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
                 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden TVPTYPE (0xF3) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden TVPTYPE (0xF3) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0, 0, 0xFD, 0,
                 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden DECIMALTYPE (0x37) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden DECIMALTYPE (0x37) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x37, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
-            "forbidden NUMERICTYPE (0x3F) in BulkLoad (MS-TDS 2.2.6.8)",
+            "forbidden NUMERICTYPE (0x3F) in BulkLoad (MS-TDS 2.2.6.1)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x3F, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
@@ -5310,6 +5748,96 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             "zero-row 13-byte DONE undefined Status bit 0x0080",
             zero_row_done_with_status(0x0080, true),
         ),
+        (
+            "truncated BulkLoad SSVARIANT column metadata",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49],
+        ),
+        (
+            "BulkLoad VECTOR column missing terminal DONE",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0],
+        ),
+        (
+            "truncated BulkLoad IMAGE TableName",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 10, 0, 0, 0, 1],
+        ),
+        (
+            "BulkLoad SSVARIANT INT4 missing 4-byte value (02 00 00 00 38 00)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 2, 0, 0,
+                0, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN invalid sign byte 0x02",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 9, 0, 0,
+                0, 0x6A, 2, 9, 2, 0x02, 1, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DECIMALN unscaled 10,000,000,000 exceeds precision 10",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 17, 0,
+                0, 0, 0x6A, 2, 10, 2, 1, 0, 0xE4, 0x0B, 0x54, 2, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0,
+                0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT DATETIMEOFFSETN offset +841 minutes (MS-TDS 2.2.5.5.1.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 11, 0,
+                0, 0, 0x2B, 1, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x03, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad DATETIMEOFFSETN offset -841 minutes (MS-TDS 2.2.5.5.1.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x2B, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0, 0, 0,
+                0xB7, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad SSVARIANT BIGBINARY(4) unpadded 2-byte payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62, 0x49, 0x1F, 0, 0, 1, b'v', 0, 0xD1, 6, 0, 0,
+                0, 0xAD, 2, 4, 0, 0xAA, 0xBB, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad BITN invalid boolean value 0x02",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x68, 1, 1, b'b', 0, 0xD1, 1, 0x02, 0xFD, 0, 0, 0,
+                0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad VECTOR 8-byte all-zero payload",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5, 20, 0, 0, 1, b'v', 0, 0xD1, 8, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad IMAGE max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x22, 0x00, 0x00, 0x00, 0x80, 1, 1, 0, b't', 0, 1,
+                b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad TEXT max_len = 0xFFFFFFFF exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x23, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "BulkLoad NTEXT max_len = 0x80000000 exceeds 2GB limit",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x63, 0x00, 0x00, 0x00, 0x80, 0x09, 0x04, 0xD0,
+                0x00, 0x34, 1, 1, 0, b't', 0, 1, b'c', 0, 0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
     ];
 
     for (case, bad) in malformed {
@@ -5336,7 +5864,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         assert_eq!(details.protocol_violations.len(), 1, "{case}");
     }
 
-    // 3. Spec-valid MS-TDS 2.2.6.8 BulkLoad types not yet implemented by the mock
+    // 3. Spec-valid MS-TDS 2.2.6.1 BulkLoad types not yet implemented by the mock
     //    (IMAGE 0x22, TEXT 0x23, SSVARIANT 0x62, NTEXT 0x63, VECTOR 0xF5) must
     //    close with UnsupportedByMock without recording a client protocol violation.
     let lob_stream = |type_id: u8, with_collation: bool| {
@@ -5355,6 +5883,18 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     ssvariant_stream.extend_from_slice(&8009u32.to_le_bytes());
     ssvariant_stream
         .extend_from_slice(&[1, b'v', 0, 0xD1, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // MS-TDS 2.2.5.5.1.6 and 2.2.5.5.1.8: a compact decimal(10,2) and offset -840.
+    let mut ssvariant_bounds_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62];
+    ssvariant_bounds_stream.extend_from_slice(&8009u32.to_le_bytes());
+    ssvariant_bounds_stream.extend_from_slice(&[1, b'v', 0]);
+    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 9, 0, 0, 0, 0x6A, 2, 10, 2, 1, 1, 0, 0, 0]);
+    // Padded decimal(10,2) 1.23 (docs/protocols/spec-ambiguities.md).
+    ssvariant_bounds_stream.extend_from_slice(&[
+        0xD1, 17, 0, 0, 0, 0x6A, 2, 10, 2, 1, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    // DATETIMEOFFSET(0) on day 1 at -840, so the local time stays in range.
+    ssvariant_bounds_stream.extend_from_slice(&[0xD1, 11, 0, 0, 0, 0x2B, 1, 0, 0, 0, 0, 1, 0, 0]);
+    ssvariant_bounds_stream.extend_from_slice(&[0xB8, 0xFC, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut vector_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5];
     vector_stream.extend_from_slice(&20u16.to_le_bytes()); // 8-byte header + 3*f32
     vector_stream.push(0x00); // Float32 base type
@@ -5364,6 +5904,11 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         ("IMAGETYPE (0x22)", "0x22", lob_stream(0x22, false)),
         ("TEXTTYPE (0x23)", "0x23", lob_stream(0x23, true)),
         ("SSVARIANTTYPE (0x62)", "0x62", ssvariant_stream),
+        (
+            "SSVARIANTTYPE (0x62) compact and padded DECIMALN and DATETIMEOFFSETN -840",
+            "0x62",
+            ssvariant_bounds_stream,
+        ),
         ("NTEXTTYPE (0x63)", "0x63", lob_stream(0x63, true)),
         ("VECTORTYPE (0xF5)", "0xf5", vector_stream),
     ] {
@@ -5658,7 +6203,7 @@ async fn closing_session_flush_stops_before_draining_other_sessions_held_eom() {
 
 /// Every defined `TransactionManager` `RequestType` (`MS-TDS 2.2.6.9`) validates
 /// its full `RequestPayload`: valid payloads succeed with zero violations, while
-/// truncated, out-of-range, odd-UTF-16LE, reserved-flag, or trailing-byte
+/// truncated, out-of-range, odd-UTF-16LE, or trailing-byte
 /// payloads record a violation and close the connection instead of emitting a
 /// successful `ENVCHANGE`/`DONE`.
 #[tokio::test]
@@ -5691,14 +6236,36 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             &[7, 0, 0, 0x01],
             vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
         ),
+        // A name that is neither a savepoint nor the transaction's (MS-TDS 2.2.6.9).
         (
             "TM_ROLLBACK_XACT with name + fBeginXact=0",
             &[8, 0, 2, b'a', 0, 0x00],
-            vec!["ENVCHANGE 10", "DONE"],
+            vec!["ERROR 6401", "DONE"],
         ),
         (
             "TM_ROLLBACK_XACT with fBeginXact=1 and omitted optional BEGIN pair (MS-TDS 2.2.6.9)",
             &[8, 0, 0, 0x01],
+            vec!["ENVCHANGE 10", "ENVCHANGE 8", "DONE"],
+        ),
+        // MS-TDS 2.2.6.9 / 2.2.5.1: only bit 0 of XACT_FLAGS controls the next BEGIN.
+        (
+            "TM_COMMIT_XACT reserved bits without fBeginXact",
+            &[7, 0, 0, 0xFE],
+            vec!["ENVCHANGE 9", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bits without fBeginXact",
+            &[8, 0, 0, 0xFE],
+            vec!["ENVCHANGE 10", "DONE"],
+        ),
+        (
+            "TM_COMMIT_XACT reserved bits with fBeginXact and BEGIN pair",
+            &[7, 0, 0, 0xFF, 2, 0],
+            vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bits with fBeginXact and BEGIN pair",
+            &[8, 0, 0, 0xFF, 2, 0],
             vec!["ENVCHANGE 10", "ENVCHANGE 8", "DONE"],
         ),
         (
@@ -5726,7 +6293,7 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
     }
 
     // 2. Malformed payloads record MS-TDS 2.2.6.9 violation(s) and close immediately.
-    let invalid_cases: [(&str, Vec<u8>, usize); 16] = [
+    let invalid_cases: [(&str, Vec<u8>, usize); 17] = [
         (
             "TM_GET_DTC_ADDRESS non-zero payload",
             make(&std_hdr, &[0, 0, 1, 0]),
@@ -5768,8 +6335,13 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             1,
         ),
         (
-            "TM_COMMIT_XACT reserved XACT_FLAGS bit",
-            make(&std_hdr, &[7, 0, 0, 0x02]),
+            "TM_COMMIT_XACT reserved bit does not enable a follow-up BEGIN",
+            make(&std_hdr, &[7, 0, 0, 0x02, 2, 0]),
+            1,
+        ),
+        (
+            "TM_ROLLBACK_XACT reserved bit does not enable a follow-up BEGIN",
+            make(&std_hdr, &[8, 0, 0, 0x02, 2, 0]),
             1,
         ),
         (
@@ -6211,7 +6783,7 @@ impl AsyncWrite for GatedFlushIo {
 /// With a buffered `AsyncWrite` whose `poll_write` accepts whole frames before
 /// `poll_flush` drains them, accepted-but-unflushed `DATA` frames must still
 /// count as pending per SID until `flush()` succeeds (queueing same-SID
-/// requests and refusing cross-SID `COMMIT`/`ROLLBACK` with 3981), while a
+/// requests and refusing cross-SID `COMMIT` with 3981), while a
 /// client `FIN` records the active request and clears the closed SID's
 /// unflushed tracking immediately.
 #[tokio::test]
@@ -6324,7 +6896,7 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
-            ["ERROR 3981", "DONE"],
+            ["ERROR 3981", "ENVCHANGE 10", "DONE"],
             "cross-SID COMMIT must be refused while SID 0 output is unflushed"
         );
 
@@ -7489,7 +8061,7 @@ async fn delivered_ack_or_fin_during_pending_flush_defers_dependent_frames_and_r
         assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
-            ["ERROR 3981", "DONE"]
+            ["ERROR 3981", "ENVCHANGE 10", "DONE"]
         );
         drop(client_io);
         let (res, details) = server_task.await.unwrap();

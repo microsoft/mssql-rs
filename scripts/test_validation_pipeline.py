@@ -2746,7 +2746,7 @@ def test_alpine_gssapi_compilation_still_runs_on_prs():
         (".pipeline/templates/build-template.yml", "cargo llvm-cov report", 2),
     ],
 )
-def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
+def test_rust_driver_and_mock_are_included_in_ci_archives_and_pr_tests(
     relative_path, command, expected_count
 ):
     source = (_ROOT / relative_path).read_text(encoding="utf-8")
@@ -2754,6 +2754,7 @@ def test_rust_driver_is_included_in_ci_archives_and_pr_tests(
     assert len(commands) == expected_count
     for selected in commands:
         assert "--package mssql-tds" in selected
+        assert "--package mssql-mock-tds" in selected
         assert "--package mssql-rs" in selected
         if command == "cargo llvm-cov report":
             assert "--features" not in selected

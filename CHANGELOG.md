@@ -28,6 +28,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   would reuse a statement's live handle through `sp_execute` rather than
   re-declare it after a reconnect or connection reset (AB#50911).
 
+- `mssql-mock-tds`: server-side `[MC-SMP]` (MARS) multiplexing engine,
+  `SmpMockConfig` fault injection, `SmpConnectionDetails` telemetry,
+  `LoginDetails::recovery_database` (`LoginDetails` is `#[non_exhaustive]`),
+  prepared-statement handle dispatch (`sp_prepexec`, `sp_execute`,
+  `sp_unprepare`), Python mock binding MARS telemetry/helpers
+  (`mssql-mock-tds-py`), and a raw-peer SMP receive-rule matrix, now run in PR
+  CI.
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name
@@ -318,6 +326,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
+  unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
+  `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
+  `sp_prepare` and `sp_prepexec` answers echo the request's name.
+- `mssql-mock-tds`: `protocol::build_commit_without_transaction_tokens` now
+  emits `ERROR 3902` with state `3` (was `1`) and `DONE` `CurCmd` `0xFD` (was
+  `0xC1`), matching SQL Server 2025 LocalDB.
+- `mssql-mock-tds`: `protocol::parse_prelogin_mars_requested` now validates
+  the client `PRELOGIN` option directory against `[MS-TDS] 2.2.6.5` and returns
+  `Result<bool, ProtocolError>` instead of `bool`, so malformed `PRELOGIN`
+  bodies fail explicitly rather than silently returning `false`. Callers should
+  propagate the error (`?`) or map it explicitly (e.g. `.unwrap_or(false)`);
+  this is a breaking public API change for `mssql-mock-tds`.
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
   vector v1, as a parameter or by bulk copy, returns the new
   `Error::VectorVersionUnsupported { version, operation }` instead of

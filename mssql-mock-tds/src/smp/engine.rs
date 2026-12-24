@@ -14,7 +14,9 @@ use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use crate::prepared::PreparedPlans;
-use crate::protocol::{PACKET_HEADER_SIZE, PacketType, ProtocolError, debug_assert_packets_fit};
+use crate::protocol::{
+    PACKET_HEADER_SIZE, PacketType, ProtocolError, TransactionNames, debug_assert_packets_fit,
+};
 use crate::query_response::QueryRegistry;
 
 use super::codec::{
@@ -419,24 +421,78 @@ pub(super) enum AfterResponse {
     CloseConnection,
 }
 
+/// Publishes post-frame SMP telemetry while borrowing the accumulated vectors
+/// across `.await` so contended store locks never trigger eager history copies.
+pub(crate) trait SmpTelemetryPublisher: Send {
+    fn publish(
+        &mut self,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) -> impl std::future::Future<Output = ()> + Send;
+}
+
+struct FnPublisher<F>(F);
+
+impl<F, Fut> SmpTelemetryPublisher for FnPublisher<F>
+where
+    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    fn publish(
+        &mut self,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) -> impl std::future::Future<Output = ()> + Send {
+        (self.0)(details, tx_headers, tm_requests)
+    }
+}
+
 /// Runs the post-login server-side `[MC-SMP]` multiplexing loop over `socket`.
 ///
 /// Updates `details`, `tx_headers`, and `tm_requests` and notifies `on_update`
 /// after each client frame it accepts.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_smp_connection<S, F, Fut>(
+pub async fn run_smp_connection<S, F, Fut>(
     socket: S,
     query_registry: Arc<Mutex<QueryRegistry>>,
     config: SmpMockConfig,
     details: &mut SmpConnectionDetails,
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
-    mut on_update: F,
+    on_update: F,
 ) -> Result<(), ProtocolError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
-    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut + Send,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    run_smp_connection_with_publisher(
+        socket,
+        query_registry,
+        config,
+        details,
+        tx_headers,
+        tm_requests,
+        FnPublisher(on_update),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_smp_connection_with_publisher<S, P>(
+    socket: S,
+    query_registry: Arc<Mutex<QueryRegistry>>,
+    config: SmpMockConfig,
+    details: &mut SmpConnectionDetails,
+    tx_headers: &mut Vec<(u64, u32)>,
+    tm_requests: &mut Vec<(u16, Option<u8>)>,
+    mut publisher: P,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    P: SmpTelemetryPublisher,
 {
     let result: Result<(), ProtocolError> = async {
         let (mut reader, mut writer) = tokio::io::split(socket);
@@ -452,6 +508,7 @@ where
         // or for a closed lower one, and closes the connection on any SID above it.
         let mut next_new_sid: u32 = 0;
         let mut prepared = PreparedPlans::default();
+        let mut transaction_names = TransactionNames::default();
 
         'conn: loop {
             if closing {
@@ -525,7 +582,7 @@ where
                             header.sid,
                             ServerSmpSession::new(header.sid, header.wndw),
                         );
-                        on_update(details, tx_headers, tm_requests).await;
+                        publisher.publish(details, tx_headers, tm_requests).await;
                     }
                     SmpFlags::Ack => {
                         let session = sessions
@@ -542,7 +599,7 @@ where
                         }
                         session.check_peer_wndw("ACK", header.wndw)?;
                         session.high_water_for_send = header.wndw;
-                        on_update(details, tx_headers, tm_requests).await;
+                        publisher.publish(details, tx_headers, tm_requests).await;
                     }
                     SmpFlags::Fin => {
                         let mut session = sessions
@@ -567,7 +624,7 @@ where
                         if active {
                             details.fins_on_active_requests.push(header.sid);
                         }
-                        on_update(details, tx_headers, tm_requests).await;
+                        publisher.publish(details, tx_headers, tm_requests).await;
                         // MC-SMP 3.1.5.1.3 / 3.1.4.4: echo FIN only outside FIN SENT.
                         if !session.fin_sent {
                             let reply = SmpHeader::fin(
@@ -629,11 +686,12 @@ where
                             tx_headers,
                             tm_requests,
                             &mut prepared,
+                            &mut transaction_names,
                             pending_elsewhere,
                             outbound_pending,
                         )
                         .await?;
-                        on_update(details, tx_headers, tm_requests).await;
+                        publisher.publish(details, tx_headers, tm_requests).await;
                     }
                 }
                 if queue_outbound(&mut out, &mut sessions, stalled) {
@@ -686,6 +744,7 @@ where
                         tx_headers,
                         tm_requests,
                         &mut prepared,
+                        &mut transaction_names,
                         pending_elsewhere,
                         false,
                     )
@@ -695,7 +754,7 @@ where
                         break;
                     }
                 }
-                on_update(details, tx_headers, tm_requests).await;
+                publisher.publish(details, tx_headers, tm_requests).await;
                 continue;
             }
 

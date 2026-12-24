@@ -642,6 +642,73 @@ mod mock_server_fedauth_tests {
         Ok(())
     }
 
+    /// MS-TDS 2.2.3.1.2: a token longer than the 4 KiB login packet size
+    /// splits LOGIN7 (inline access token) or FEDAUTH_TOKEN (challenged
+    /// token) across packets. The server must answer once, after EOM, with
+    /// the whole token.
+    #[tokio::test]
+    async fn multi_packet_login7_and_fedauth_token_authenticate_after_eom()
+    -> Result<(), Box<dyn std::error::Error>> {
+        init_tracing();
+        let token: String = (0..3000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        for challenged in [false, true] {
+            let server = MockTdsServer::new("127.0.0.1:0").await?;
+            let server_addr = server.local_addr();
+            let connection_store = server.connection_store();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server_handle =
+                tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+            let mut context = ClientContext::default();
+            context.database = "master".to_string();
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            if challenged {
+                context.tds_authentication_method =
+                    TdsAuthenticationMethod::ActiveDirectoryServicePrincipal;
+                context.auth_method_map.insert(
+                    TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+                    Box::new(MockEntraFactory {
+                        token: token.clone(),
+                        calls: Arc::new(Mutex::new(Vec::new())),
+                    }),
+                );
+            } else {
+                context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
+                context.access_token = Some(token.clone());
+            }
+
+            let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+            let mut client = TdsConnectionProvider {}
+                .create_client(context, &datasource, None)
+                .await?;
+            client.execute("SELECT 1".to_string(), ()).await?;
+            client.close_query().await?;
+            {
+                let store = connection_store.lock().await;
+                assert_eq!(store.count(), 1, "challenged={challenged}");
+                let conn_info = store.all().values().next().unwrap();
+                assert_eq!(
+                    conn_info.received_token_as_string().as_deref(),
+                    Some(token.as_str()),
+                    "challenged={challenged}"
+                );
+            }
+            drop(client);
+            shutdown_tx.send(()).unwrap();
+            tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle)
+                .await??
+                .unwrap();
+        }
+        Ok(())
+    }
+
     /// Regression guard for eager token recording: the token must be visible in the
     /// shared store WHILE the client connection is still open, i.e. without relying on
     /// connection teardown. This mirrors the downstream ODBC pooled-connection scenario
