@@ -822,6 +822,26 @@ mod tests {
                 text
             );
         }
+        // msodbcsql's fCopyStrToBuffer path treats SQL_NO_TOTAL as room for the
+        // whole string and NUL (`sqlcmisc.cpp`); other negative lengths have
+        // no room, and a null buffer is a length query.
+        for (value, capacity, expected, text) in [
+            (out.as_mut_ptr(), SQL_NO_TOTAL as SqlInteger, SQL_SUCCESS, "rEaDoNlY"),
+            (out.as_mut_ptr(), -2, SQL_SUCCESS_WITH_INFO, ""),
+            (std::ptr::null_mut(), 0, SQL_SUCCESS, ""),
+        ] {
+            out = [0; 9];
+            bytes = -1;
+            assert_eq!(
+                unsafe { sql_get_connect_attr_w(h.dbc, attribute, value.cast(), capacity, &mut bytes) },
+                expected
+            );
+            assert_eq!(bytes, 16);
+            assert_eq!(
+                String::from_utf16_lossy(&out[..out.iter().position(|&n| n == 0).unwrap()]),
+                text
+            );
+        }
     }
 
     #[test]
@@ -1127,6 +1147,41 @@ mod tests {
             "a disconnected reusable handle reports its explicit override or default"
         );
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_TNIR), 0);
+
+        let get_text = |attribute| {
+            let mut out = [0u16; 64];
+            let mut bytes = -1;
+            let rc = unsafe {
+                sql_get_connect_attr_w(
+                    h.dbc,
+                    attribute,
+                    out.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&out) as SqlInteger,
+                    &mut bytes,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            String::from_utf16_lossy(&out[..bytes as usize / 2])
+        };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.vendor_overrides.application_intent = Some("rEaDoNlY".into());
+            state.effective_vendor_settings = Some(VendorConnOverrides {
+                server_spn: Some("MSSQLSvc/keyword.example".into()),
+                application_intent: Some("rEaDoNlY".into()),
+                ..VendorConnOverrides::default()
+            });
+            state.connection_state = ConnectionState::Connected;
+        }
+        assert_eq!(get_text(SQL_COPT_SS_SERVER_SPN), "MSSQLSvc/keyword.example");
+        assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
+        assert_eq!(
+            get_text(SQL_COPT_SS_SERVER_SPN),
+            "",
+            "a keyword-only SPN is not retained after disconnect"
+        );
+        assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
     }
 
     #[test]

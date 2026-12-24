@@ -92,9 +92,15 @@ On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
 same entry point without identifying the encoding. When the bytes are valid UTF-8
 with optional trailing NUL padding, the driver interprets them as ANSI. Use
 `SQL_NTS` or the connection-string keywords to avoid ambiguous wide replay.
+As in msodbcsql, that entry point returns `HY090` before checking connection
+state or decoding when a string's byte length is negative or exceeds
+`FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing odd byte in wide
+replay is ignored.
 
 Authentication readback reports the native `SQL_AU_*` code, not the negotiated
-authentication method. `ActiveDirectoryDefault`, `ActiveDirectoryDeviceCodeFlow`,
+authentication method. Without an explicit attribute, a login attempt records
+the keyword's mode even if login fails, as msodbcsql does.
+`ActiveDirectoryDefault`, `ActiveDirectoryDeviceCodeFlow`,
 and `ActiveDirectoryWorkloadIdentity` do not have a native attribute code and
 report `SQL_AU_NONE`; login attempts using those unsupported keyword modes
 return `HYC00`.

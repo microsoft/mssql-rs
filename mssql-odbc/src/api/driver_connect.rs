@@ -1058,6 +1058,112 @@ mod tests {
     }
 
     #[test]
+    fn application_intent_reaches_login7() {
+        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW, SQLSetConnectAttrW};
+        use crate::api::odbc_types::{SQL_COPT_SS_APPLICATION_INTENT, SqlInteger};
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, connections, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, connections, shutdown, task)
+        });
+        for (attribute, keyword, read_only) in [
+            (None, "", false),
+            (None, "ApplicationIntent=ReadOnly;", true),
+            (Some("rEaDoNlY"), "ApplicationIntent=ReadWrite;", true),
+            (Some("ReadWrite"), "ApplicationIntent=ReadOnly;", false),
+        ] {
+            let handles = TestHandles::with_env_dbc();
+            if let Some(value) = attribute {
+                let mut value: Vec<u16> = value.encode_utf16().chain([0]).collect();
+                let bytes = ((value.len() - 1) * size_of::<u16>()) as SqlInteger;
+                let attr = SQL_COPT_SS_APPLICATION_INTENT;
+                let set = unsafe { SQLSetConnectAttrW(handles.dbc, attr, value.as_mut_ptr().cast(), bytes) };
+                assert_eq!(set, SQL_SUCCESS);
+            }
+            let input: Vec<u16> = cs(&format!(
+                "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;{keyword}",
+                address.ip(),
+                address.port()
+            ))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+            let result = unsafe {
+                SQLDriverConnectW(
+                    handles.dbc,
+                    std::ptr::null_mut(),
+                    input.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
+            let sent = runtime.block_on(async {
+                let store = connections.lock().await;
+                let id = *store.all().last_key_value().unwrap().0;
+                store.login_details(id).unwrap().read_only_intent
+            });
+            assert_eq!(sent, read_only, "attribute={attribute:?} keyword={keyword}");
+            assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
+    }
+
+    #[test]
+    fn failed_login_reports_the_attempted_keyword_authentication() {
+        use crate::api::exports::{SQLDriverConnectW, SQLGetConnectAttrW};
+        use crate::api::odbc_types::{SQL_AU_AD_PASSWORD, SQL_COPT_SS_AUTHENTICATION, SqlInteger};
+
+        // msodbcsql 18.07 also reports the attempted keyword mode after its
+        // FA001 failure for this combination.
+        let handles = TestHandles::with_env_dbc();
+        let input: Vec<u16> = cs(
+            "Server=tcp:127.0.0.1,1;Authentication=ActiveDirectoryPassword;UID=u;<PW>=p;\
+             Trusted_Connection=yes",
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let result = unsafe {
+            SQLDriverConnectW(
+                handles.dbc,
+                std::ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(result, SQL_ERROR);
+        let mut value = u32::MAX;
+        assert_eq!(
+            unsafe {
+                SQLGetConnectAttrW(
+                    handles.dbc,
+                    SQL_COPT_SS_AUTHENTICATION,
+                    (&mut value as *mut u32).cast(),
+                    size_of::<u32>() as SqlInteger,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(value, SQL_AU_AD_PASSWORD);
+    }
+
+    #[test]
     fn tnir_keyword_on_and_invalid_values_have_distinct_diagnostics() {
         for (value, expected_state) in [("Enabled", "HYC00"), ("invalid", "HY024")] {
             let handles = TestHandles::with_env_dbc();

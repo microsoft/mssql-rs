@@ -147,14 +147,22 @@ unsafe fn sql_set_connect_attr_impl(
     value_ptr: SqlPointer,
     string_length: SqlInteger,
 ) -> SqlReturn {
-    // The wide SERVER_SPN path ignores StringLength, so the ANSI entry must
-    // reject a negative explicit length itself, as native does.
-    if attribute == SQL_COPT_SS_SERVER_SPN
-        && !connection_handle.is_null()
-        && !value_ptr.is_null()
-        && string_length < 0
-        && string_length != SqlInteger::from(SQL_NTS)
-    {
+    if connection_handle.is_null() || !requires_ansi_transcoding(attribute) || value_ptr.is_null() {
+        return unsafe {
+            sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
+        };
+    }
+
+    // Like msodbcsql's Unix SQLSetConnectAttr, check the byte length before the
+    // connection-state gate or any decoding.
+    let byte_len = if string_length == SqlInteger::from(SQL_NTS) {
+        // SAFETY: SQL_NTS requires a NUL-terminated SQLCHAR string, and the
+        // scan stops at its terminator or one byte past the ceiling.
+        Some(unsafe { bounded_strlen(value_ptr.cast(), MAX_REPLAY_BYTES + 1) })
+    } else {
+        usize::try_from(string_length).ok()
+    };
+    let Some(byte_len) = byte_len.filter(|&len| len <= MAX_REPLAY_BYTES) else {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(connection_handle) };
         let Ok(mut state) = dbc.inner.lock() else {
             error!("SQLSetConnectAttr: dbc mutex poisoned");
@@ -163,25 +171,10 @@ unsafe fn sql_set_connect_attr_impl(
         free_errors(&mut state);
         post_diag(&mut state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
         return SQL_ERROR;
-    }
-    if connection_handle.is_null()
-        || !requires_ansi_transcoding(attribute)
-        || value_ptr.is_null()
-        || (string_length < 0 && string_length != SqlInteger::from(SQL_NTS))
-    {
-        return unsafe {
-            sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
-        };
-    }
-
-    let bytes = if string_length == SqlInteger::from(SQL_NTS) {
-        // SAFETY: SQL_NTS requires a non-null NUL-terminated SQLCHAR string.
-        unsafe { std::ffi::CStr::from_ptr(value_ptr.cast()).to_bytes() }
-    } else {
-        let byte_len = usize::try_from(string_length).unwrap_or_default();
-        // SAFETY: a nonnegative explicit length requires that many readable bytes.
-        unsafe { std::slice::from_raw_parts(value_ptr.cast(), byte_len) }
     };
+    // SAFETY: an explicit length requires that many readable bytes, and an
+    // SQL_NTS string has `byte_len` bytes before its terminator.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(value_ptr.cast(), byte_len) };
     let limit = match attribute {
         SQL_COPT_SS_SERVER_SPN => MAX_SPN,
         SQL_COPT_SS_APPLICATION_INTENT => DEFAULT_APPLICATION_INTENT_ATTR.len(),
@@ -213,6 +206,28 @@ unsafe fn sql_set_connect_attr_impl(
     }
 }
 
+/// msodbcsql's `ATTR_VALUE_MAX_CHARS`: the largest replayed pre-connect string,
+/// in bytes, that its Unix `SQLSetConnectAttr` accepts (`sqlcmisc.cpp`).
+/// `_MAX_PATH` is `FILENAME_MAX` off Windows and dominates its other terms
+/// except `MAX_SPN`.
+#[cfg(not(windows))]
+const MAX_REPLAY_BYTES: usize = {
+    let path = libc::FILENAME_MAX as usize;
+    if path > MAX_SPN { path } else { MAX_SPN }
+};
+
+/// Returns the length of the NUL-terminated string at `ptr`, or `limit` if no
+/// terminator appears in its first `limit` bytes.
+///
+/// # Safety
+/// `ptr` must be readable through its NUL terminator or for `limit` bytes.
+#[cfg(not(windows))]
+unsafe fn bounded_strlen(ptr: *const u8, limit: usize) -> usize {
+    (0..limit)
+        .find(|&i| unsafe { *ptr.add(i) } == 0)
+        .unwrap_or(limit)
+}
+
 #[cfg(not(windows))]
 fn decode_vendor_string_replay(bytes: &[u8], limit: usize) -> Vec<SqlWChar> {
     let (text, padding) = bytes.split_at(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
@@ -224,6 +239,8 @@ fn decode_vendor_string_replay(bytes: &[u8], limit: usize) -> Vec<SqlWChar> {
         return ansi.encode_utf16().take(limit + 1).collect();
     }
 
+    // An odd trailing byte cannot complete a UTF-16 unit; msodbcsql has no
+    // diagnostic for it either, since its wide setter reads to the terminator.
     let (units, _) = bytes.as_chunks::<2>();
     if units.is_empty() {
         return String::from_utf8_lossy(text).encode_utf16().collect();
@@ -2310,6 +2327,11 @@ mod tests {
                 "MSSQLSvc/caf\u{e9}",
             ),
             (SQL_COPT_SS_SERVER_SPN, wide_bytes("\u{e9}"), "\u{e9}"),
+            (
+                SQL_COPT_SS_APPLICATION_INTENT,
+                [wide_bytes("ReadOnly"), vec![b'x']].concat(),
+                "ReadOnly",
+            ),
         ] {
             assert_eq!(
                 unsafe {
@@ -2330,6 +2352,38 @@ mod tests {
             };
             assert_eq!(actual.as_deref(), Some(expected));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn replay_length_is_checked_before_state_and_decoding() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut oversized = vec![b'x'; MAX_REPLAY_BYTES + 1];
+        let mut nts = [oversized.as_slice(), &[0]].concat();
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Connected;
+        for attribute in [
+            SQL_COPT_SS_SERVER_SPN,
+            SQL_COPT_SS_APPLICATION_INTENT,
+            SQL_ATTR_CURRENT_CATALOG,
+            SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+        ] {
+            for (value, length) in [
+                (oversized.as_mut_ptr(), -5),
+                (oversized.as_mut_ptr(), oversized.len() as SqlInteger),
+                (nts.as_mut_ptr(), SqlInteger::from(SQL_NTS)),
+            ] {
+                assert_eq!(
+                    unsafe { sql_set_connect_attr(h.dbc, attribute, value.cast(), length) },
+                    SQL_ERROR
+                );
+                assert_eq!(
+                    dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                    SQLSTATE_HY090
+                );
+            }
+        }
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
     }
 
     #[cfg(not(windows))]

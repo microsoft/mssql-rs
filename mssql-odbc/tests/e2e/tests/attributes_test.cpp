@@ -96,6 +96,12 @@
 //   68. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
 //   69. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
 //   70. ConnectRetryAttributesAreNotSettable             - HY092 after connect
+//   71. ServerSpnAttributeOutranksTheKeyword             - attribute wins; only it
+//                                                          survives disconnect
+//   72. ApplicationIntentAttributeOutranksTheKeyword     - spelling kept; keyword
+//                                                          reverts to READWRITE
+//   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
+//                                                          after connect
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
@@ -2358,6 +2364,19 @@ SQLRETURN SetVendorAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLUINTEGER value) {
         SQL_IS_UINTEGER);
 }
 
+void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expected) {
+    SQLWCHAR out[128] = {};
+    SQLINTEGER bytes = -1;
+    EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, attribute, out, sizeof(out), &bytes),
+                  SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(static_cast<SQLINTEGER>(expected.size() * sizeof(SQLWCHAR)), bytes);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out));
+    EXPECT_EQ(0, out[expected.size()]);
+}
+
+// Connected readback reports the resolved value. Disconnected readback is not
+// asserted: Driver Managers answer it with 08003 before calling the driver, so
+// retention is covered by the driver's unit tests.
 void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
                                const std::string& attr_value,
                                const std::string& keyword,
@@ -2379,17 +2398,10 @@ void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
         const SQLRETURN connected = ConnectWith(dbc, set_keyword ? keyword : "");
         EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
         if (SQL_SUCCEEDED(connected)) {
-            SQLWCHAR out[128] = {};
-            SQLINTEGER bytes = -1;
-            const auto& expected = set_attribute ? attr_value : keyword_value;
-            EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, attribute, out, sizeof(out), &bytes),
-                          SQL_HANDLE_DBC, dbc);
-            EXPECT_EQ(static_cast<SQLINTEGER>(expected.size() * sizeof(SQLWCHAR)), bytes);
-            EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out));
-            EXPECT_EQ(0, out[expected.size()]);
+            ExpectWideAttr(dbc, attribute, set_attribute ? attr_value : keyword_value);
             EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attribute, input.data(), input_bytes));
             EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
-            SQLDisconnect(dbc);
+            EXPECT_SQL_OK(SQLDisconnect(dbc), SQL_HANDLE_DBC, dbc);
         }
         SQLFreeHandle(SQL_HANDLE_DBC, dbc);
     }
