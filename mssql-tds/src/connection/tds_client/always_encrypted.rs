@@ -49,13 +49,13 @@ impl TdsClient {
         params: &[&mut RpcParameter],
         info: &crate::security::describe_parameter_encryption::ParameterEncryptionInfo,
     ) -> Option<usize> {
-        // Parse the describe name once, so ordinal-named parameters compare as integers.
+        // Parse the describe name once, so numbered names compare as integers.
         let wanted = info.parameter_name.as_str();
-        let wanted_ordinal = ParameterName::parse_ordinal(wanted);
+        let wanted_number = ParameterName::parse_numbered(wanted);
         params
             .iter()
             .position(|p| match &p.name {
-                Some(ParameterName::Ordinal(ordinal)) => wanted_ordinal == Some(*ordinal),
+                Some(ParameterName::Numbered(number)) => wanted_number == Some(*number),
                 Some(ParameterName::Text(text)) => text.eq_ignore_ascii_case(wanted),
                 None => false,
             })
@@ -385,21 +385,21 @@ mod tests {
         }
     }
 
-    /// ODBC names its parameters by ordinal; the describe result names them
-    /// as text, in any case.
+    /// ODBC gives its parameters numbered names; the describe result names
+    /// them as text, in any case.
     #[test]
-    fn describe_entries_match_ordinal_named_parameters_by_text() {
+    fn describe_entries_match_numbered_parameters_by_text() {
         let mut values: Vec<RpcParameter> = (1..=12)
-            .map(|ordinal| {
-                RpcParameter::new_with_name(
-                    Some(ParameterName::positional(ordinal)),
+            .map(|number| {
+                RpcParameter::new(
+                    Some(ParameterName::numbered(number).unwrap()),
                     StatusFlags::NONE,
                     SqlType::Int(None),
                 )
             })
             .collect();
         values.push(RpcParameter::new(
-            Some("@P13".to_string()),
+            Some("@P13".into()),
             StatusFlags::NONE,
             SqlType::Int(None),
         ));

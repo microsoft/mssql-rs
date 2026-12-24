@@ -1260,13 +1260,9 @@ mod tests {
         for route in 0..2 {
             let (mut client, sent) = tds_client_from_tokens_capturing(Vec::new());
             let params = vec![
+                RpcParameter::new(Some("@v".into()), StatusFlags::NONE, SqlType::Int(Some(1))),
                 RpcParameter::new(
-                    Some("@v".to_string()),
-                    StatusFlags::NONE,
-                    SqlType::Int(Some(1)),
-                ),
-                RpcParameter::new(
-                    Some("@w".to_string()),
+                    Some("@w".into()),
                     StatusFlags::BY_REF_VALUE,
                     SqlType::NVarcharMax(None),
                 ),
@@ -1317,7 +1313,7 @@ mod tests {
                             })
                         };
                         let params = vec![RpcParameter::new(
-                            Some("@v".to_string()),
+                            Some("@v".into()),
                             StatusFlags::NONE,
                             SqlType::Vector(value, 1, base_type),
                         )];

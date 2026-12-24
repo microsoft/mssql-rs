@@ -209,7 +209,7 @@ fn check_arg_lengths(stmt: &StmtHandle, args: &[(&Arg, u16, bool)]) -> Result<()
 /// can't accidentally omit it.
 fn named_bit(name: &str, value: bool) -> RpcParameter {
     RpcParameter::new(
-        Some(format!("@{name}")),
+        Some(format!("@{name}").into()),
         StatusFlags::NONE,
         SqlType::Bit(Some(value)),
     )
@@ -221,7 +221,7 @@ fn named_bit(name: &str, value: bool) -> RpcParameter {
 const ODBC_VER_KATMAI: u8 = 3;
 fn odbc_ver_param() -> RpcParameter {
     RpcParameter::new(
-        Some("@ODBCVer".to_string()),
+        Some("@ODBCVer".into()),
         StatusFlags::NONE,
         SqlType::TinyInt(Some(ODBC_VER_KATMAI)),
     )

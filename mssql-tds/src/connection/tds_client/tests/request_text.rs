@@ -22,7 +22,7 @@ fn take_sent(sent: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
 }
 
 fn int_param(name: &str, flags: StatusFlags) -> RpcParameter {
-    RpcParameter::new(Some(name.to_string()), flags, SqlType::Int(Some(7)))
+    RpcParameter::new(Some(name.into()), flags, SqlType::Int(Some(7)))
 }
 
 fn handle_token(handle: i32) -> Tokens {

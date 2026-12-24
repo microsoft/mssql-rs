@@ -478,7 +478,7 @@ async fn send_tvp_rows(
         let position = execution
             .streams
             .iter()
-            .position(|(name, _)| *name == param_name)
+            .position(|(name, _)| param_name == name.as_str())
             .ok_or_else(|| {
                 Error::UsageError("No Python row source for streamed TVP".to_string())
             })?;

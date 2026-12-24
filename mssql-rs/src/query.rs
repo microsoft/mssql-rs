@@ -10,7 +10,7 @@
 
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
-use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
+use mssql_tds::message::parameters::rpc_parameters::{ParameterName, RpcParameter, StatusFlags};
 
 use crate::error::{Error, Result};
 use crate::row::Row;
@@ -769,7 +769,7 @@ pub(crate) fn build_params_with_string_encoding(
         .enumerate()
         .map(|(i, p)| {
             Ok(RpcParameter::new(
-                Some(format!("@P{}", i + 1)),
+                Some(ParameterName::numbered(i + 1)?),
                 StatusFlags::NONE,
                 encode_string_parameters(p.to_sql()?, unicode),
             ))

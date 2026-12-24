@@ -256,7 +256,7 @@ async fn begin_without_data_at_exec_delegates_and_returns_complete() {
         .begin_sp_executesql(
             "INSERT INTO t(id) VALUES (@id)".to_string(),
             vec![RpcParameter::new(
-                Some("@id".to_string()),
+                Some("@id".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(7)),
             )],
@@ -464,7 +464,7 @@ async fn begin_rejects_unnamed_data_at_exec_param() {
 async fn begin_rejects_encoded_byte_limit_on_data_at_exec_param() {
     let mut client = create_test_client_with_tokens(vec![]);
     let bad = RpcParameter::data_at_exec(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::NONE,
         StreamedSqlType::VarcharMax,
     )

@@ -326,6 +326,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-tds`: RPC parameter names are a public, `#[non_exhaustive]` `ParameterName`.
+  `RpcParameter::new`, `RpcParameter::data_at_exec` and
+  `RpcParameter::data_at_exec_table` take `Option<ParameterName>` instead of
+  `Option<String>`, and `StreamedParamStatus::NeedData { param_name }` is a
+  `ParameterName` instead of a `String`. `ParameterName::numbered(n)` names
+  `@Pn` without allocating and returns a usage error for `n` outside
+  `1..=65535`; `From<String>` and `From<&str>` convert other
+  names, so `Some("@id".to_string())` becomes `Some("@id".into())`. Names
+  compare with `str` as text. `mssql-rs` names its generated `@Pn` parameters
+  with `ParameterName::numbered`. This is a breaking public API change
+  (AB#52170).
+
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
   vector v1, as a parameter or by bulk copy, returns the new
   `Error::VectorVersionUnsupported { version, operation }` instead of

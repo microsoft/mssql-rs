@@ -50,12 +50,7 @@ fn rows() -> Vec<Vec<SqlType>> {
 }
 
 fn streamed_table(columns: Vec<TvpColumnDef>) -> RpcParameter {
-    RpcParameter::data_at_exec_table(
-        Some("@t".to_string()),
-        StatusFlags::NONE,
-        type_name(),
-        columns,
-    )
+    RpcParameter::data_at_exec_table(Some("@t".into()), StatusFlags::NONE, type_name(), columns)
 }
 
 fn take_sent(sent: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
@@ -69,7 +64,7 @@ async fn materialized_request(rows: Vec<Vec<SqlType>>) -> Vec<u8> {
         .execute_sp_executesql(
             SQL.to_string(),
             vec![RpcParameter::new(
-                Some("@t".to_string()),
+                Some("@t".into()),
                 StatusFlags::NONE,
                 table,
             )],
@@ -517,7 +512,7 @@ async fn a_send_failure_inside_a_table_aborts_the_stream() {
 async fn a_table_between_streamed_and_materialized_values_keeps_order() {
     let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
     let trailing = RpcParameter::new(
-        Some("@n".to_string()),
+        Some("@n".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(0x5A5A_5A5A)),
     );

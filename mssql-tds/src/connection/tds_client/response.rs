@@ -1905,12 +1905,12 @@ impl TdsClient {
         let database_collation = self.negotiated_settings.database_collation;
 
         let tsql_param = RpcParameter::new(
-            Some("@tsql".to_string()),
+            Some("@tsql".into()),
             StatusFlags::NONE,
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(tsql.to_string()))),
         );
         let params_param = RpcParameter::new(
-            Some("@params".to_string()),
+            Some("@params".into()),
             StatusFlags::NONE,
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(params_decl.to_string()))),
         );

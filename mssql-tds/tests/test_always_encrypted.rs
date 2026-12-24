@@ -226,7 +226,7 @@ mod always_encrypted {
         /// driver calls `sp_describe_parameter_encryption`, learns the column is
         /// encrypted, and encrypts the value before sending it.
         async fn insert_encrypted(&mut self, table: &str, value: SqlType) {
-            let param = RpcParameter::new(Some("@val".to_string()), StatusFlags::NONE, value);
+            let param = RpcParameter::new(Some("@val".into()), StatusFlags::NONE, value);
             self.client
                 .execute_sp_executesql(
                     format!("INSERT INTO {table} (val) VALUES (@val);"),
@@ -833,7 +833,7 @@ mod always_encrypted {
         ae_test!(|h| {
             let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
             let param = RpcParameter::new(
-                Some("@val".to_string()),
+                Some("@val".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(4242)),
             )
@@ -865,7 +865,7 @@ mod always_encrypted {
         ae_test!(|h| {
             let table = h.create_table("val INT NULL").await;
             let param = RpcParameter::new(
-                Some("@val".to_string()),
+                Some("@val".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(1)),
             )
@@ -893,7 +893,7 @@ mod always_encrypted {
     async fn force_column_encryption_without_ae_errors() {
         let mut client = connect_disabled().await;
         let param = RpcParameter::new(
-            Some("@val".to_string()),
+            Some("@val".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         )
@@ -930,7 +930,7 @@ mod always_encrypted {
             .expect("create stored procedure");
 
             let param = RpcParameter::new(
-                Some("@val".to_string()),
+                Some("@val".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(321)),
             );
@@ -976,7 +976,7 @@ mod always_encrypted {
             // is declared `OUTPUT`. The driver encrypts the (NULL) input, then
             // decrypts the ciphertext the server returns.
             let out_param = RpcParameter::new(
-                Some("@out".to_string()),
+                Some("@out".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             );
@@ -1062,11 +1062,8 @@ mod always_encrypted {
 
             // @a supplied positionally, @b by name.
             let positional = RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(11)));
-            let named = RpcParameter::new(
-                Some("@b".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(22)),
-            );
+            let named =
+                RpcParameter::new(Some("@b".into()), StatusFlags::NONE, SqlType::Int(Some(22)));
             h.client
                 .execute_stored_procedure(
                     proc.clone(),
@@ -1164,7 +1161,7 @@ mod always_encrypted {
         ae_test!(|h| {
             let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
             let param = RpcParameter::new(
-                Some("@val".to_string()),
+                Some("@val".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(555)),
             );
@@ -1198,11 +1195,8 @@ mod always_encrypted {
     async fn sp_prepare_execute_encrypts_named_parameters() {
         ae_test!(|h| {
             let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
-            let decl = RpcParameter::new(
-                Some("@val".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(None),
-            );
+            let decl =
+                RpcParameter::new(Some("@val".into()), StatusFlags::NONE, SqlType::Int(None));
             let statement = h
                 .client
                 .execute_sp_prepare_for_test(
@@ -1215,7 +1209,7 @@ mod always_encrypted {
 
             for v in [111, 222] {
                 let param = RpcParameter::new(
-                    Some("@val".to_string()),
+                    Some("@val".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(v)),
                 );
@@ -1255,11 +1249,8 @@ mod always_encrypted {
     async fn sp_execute_encrypts_positional_parameter() {
         ae_test!(|h| {
             let table = h.create_encrypted_table("INT", "DETERMINISTIC").await;
-            let decl = RpcParameter::new(
-                Some("@val".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(None),
-            );
+            let decl =
+                RpcParameter::new(Some("@val".into()), StatusFlags::NONE, SqlType::Int(None));
             let statement = h
                 .client
                 .execute_sp_prepare_for_test(
@@ -1309,16 +1300,8 @@ mod always_encrypted {
                 ))
                 .await;
             let decls = vec![
-                RpcParameter::new(
-                    Some("@a".to_string()),
-                    StatusFlags::NONE,
-                    SqlType::Int(None),
-                ),
-                RpcParameter::new(
-                    Some("@b".to_string()),
-                    StatusFlags::NONE,
-                    SqlType::Int(None),
-                ),
+                RpcParameter::new(Some("@a".into()), StatusFlags::NONE, SqlType::Int(None)),
+                RpcParameter::new(Some("@b".into()), StatusFlags::NONE, SqlType::Int(None)),
             ];
             let statement = h
                 .client
@@ -1337,7 +1320,7 @@ mod always_encrypted {
                 SqlType::Int(Some(11)),
             )];
             let named = vec![RpcParameter::new(
-                Some("@b".to_string()),
+                Some("@b".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(22)),
             )];
@@ -1376,7 +1359,7 @@ mod always_encrypted {
     async fn sp_execute_without_prepared_metadata_errors_under_ae() {
         ae_test!(|h| {
             let param = RpcParameter::new(
-                Some("@val".to_string()),
+                Some("@val".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(1)),
             );
@@ -1407,7 +1390,7 @@ mod always_encrypted {
             let before = h.client.describe_round_trips();
             for v in [1, 2, 3] {
                 let param = RpcParameter::new(
-                    Some("@val".to_string()),
+                    Some("@val".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(v)),
                 );

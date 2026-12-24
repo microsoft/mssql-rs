@@ -686,7 +686,7 @@ mod vector_integration_tests {
         let values = vec![1.0f32, 2.0f32, 3.0f32];
         let vector = SqlVector::try_from_f32(values).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 3, VectorBaseType::Float32),
         );
@@ -732,7 +732,7 @@ mod vector_integration_tests {
 
         // Create NULL vector parameter
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(None, 10, VectorBaseType::Float32),
         );
@@ -800,7 +800,7 @@ mod vector_integration_tests {
         let values = vec![1.0f32, 2.0f32, 3.0f32];
         let vector = SqlVector::try_from_f32(values).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 3, VectorBaseType::Float32),
         );
@@ -853,7 +853,7 @@ mod vector_integration_tests {
         let values: Vec<f32> = (0..100).map(|i| i as f32 * 0.5).collect();
         let vector = SqlVector::try_from_f32(values.clone()).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 100, VectorBaseType::Float32),
         );
@@ -903,12 +903,12 @@ mod vector_integration_tests {
 
         let params = vec![
             RpcParameter::new(
-                Some("@p1".to_string()),
+                Some("@p1".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(vec1), 3, VectorBaseType::Float32),
             ),
             RpcParameter::new(
-                Some("@p2".to_string()),
+                Some("@p2".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(vec2), 3, VectorBaseType::Float32),
             ),
@@ -980,7 +980,7 @@ mod vector_integration_tests {
 
         // Call the procedure with output parameter
         let output_param = RpcParameter::new(
-            Some("@OutputVector".to_string()),
+            Some("@OutputVector".into()),
             StatusFlags::BY_REF_VALUE, // Mark as output parameter
             SqlType::Vector(None, 3, VectorBaseType::Float32),
         );
@@ -1047,12 +1047,12 @@ mod vector_integration_tests {
         let input_vector = SqlVector::try_from_f32(vec![10.5f32, 20.5f32, 30.5f32]).unwrap();
         let params = vec![
             RpcParameter::new(
-                Some("@InputVector".to_string()),
+                Some("@InputVector".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(input_vector), 3, VectorBaseType::Float32),
             ),
             RpcParameter::new(
-                Some("@OutputVector".to_string()),
+                Some("@OutputVector".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Vector(None, 3, VectorBaseType::Float32),
             ),
@@ -1110,7 +1110,7 @@ mod vector_integration_tests {
 
         // Call the procedure with output parameter
         let output_param = RpcParameter::new(
-            Some("@OutputVector".to_string()),
+            Some("@OutputVector".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 5, VectorBaseType::Float32),
         );
@@ -1175,7 +1175,7 @@ mod vector_integration_tests {
 
         // Call the procedure with output parameter
         let output_param = RpcParameter::new(
-            Some("@OutputVector".to_string()),
+            Some("@OutputVector".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 100, VectorBaseType::Float32),
         );
@@ -1225,7 +1225,7 @@ mod vector_integration_tests {
 
         let vector = SqlVector::try_from_f16(vec![1.0f32, 2.0f32, 3.0f32]).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 3, VectorBaseType::Float16),
         );
@@ -1266,7 +1266,7 @@ mod vector_integration_tests {
         };
 
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(None, 10, VectorBaseType::Float16),
         );
@@ -1319,7 +1319,7 @@ mod vector_integration_tests {
 
         let vector = SqlVector::try_from_f16(vec![1.0f32, 2.0f32, 3.0f32]).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 3, VectorBaseType::Float16),
         );
@@ -1362,7 +1362,7 @@ mod vector_integration_tests {
         let values: Vec<f32> = (0..dims).map(|i| (i % 2048) as f32).collect();
         let vector = SqlVector::try_from_f16(values.clone()).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), dims, VectorBaseType::Float16),
         );
@@ -1411,7 +1411,7 @@ mod vector_integration_tests {
 
         let vector = SqlVector::try_from_f16(sent).unwrap();
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(Some(vector), 3, VectorBaseType::Float16),
         );
@@ -1453,12 +1453,12 @@ mod vector_integration_tests {
 
         let params = vec![
             RpcParameter::new(
-                Some("@p1".to_string()),
+                Some("@p1".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(vec32), 3, VectorBaseType::Float32),
             ),
             RpcParameter::new(
-                Some("@p2".to_string()),
+                Some("@p2".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(vec16), 3, VectorBaseType::Float16),
             ),
@@ -1516,7 +1516,7 @@ mod vector_integration_tests {
         while client.advance_to_rows().await.unwrap() {}
 
         let output_param = RpcParameter::new(
-            Some("@OutputVector".to_string()),
+            Some("@OutputVector".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 3, VectorBaseType::Float16),
         );
@@ -1581,12 +1581,12 @@ mod vector_integration_tests {
         let input_vector = SqlVector::try_from_f16(vec![10.5f32, 20.5f32, 30.5f32]).unwrap();
         let params = vec![
             RpcParameter::new(
-                Some("@InputVector".to_string()),
+                Some("@InputVector".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(Some(input_vector), 3, VectorBaseType::Float16),
             ),
             RpcParameter::new(
-                Some("@OutputVector".to_string()),
+                Some("@OutputVector".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Vector(None, 3, VectorBaseType::Float16),
             ),
@@ -1627,7 +1627,7 @@ mod vector_integration_tests {
         let mut params = Vec::new();
         for (index, values) in inputs.iter().enumerate() {
             params.push(RpcParameter::new(
-                Some(format!("@p{}", index + 1)),
+                Some(format!("@p{}", index + 1).into()),
                 StatusFlags::NONE,
                 SqlType::Vector(
                     Some(SqlVector::try_from_f16(values.clone()).unwrap()),
@@ -1685,7 +1685,7 @@ mod vector_integration_tests {
             .unwrap();
         while client.advance_to_rows().await.unwrap() {}
         let param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, dims, VectorBaseType::Float16),
         );
@@ -1725,7 +1725,7 @@ mod vector_integration_tests {
             Some(SqlVector::try_from_f16(vec![1.0, 2.0, 3.0]).unwrap())
         };
         let param = RpcParameter::new(
-            Some("@p1".to_string()),
+            Some("@p1".into()),
             StatusFlags::NONE,
             SqlType::Vector(vector, 3, VectorBaseType::Float16),
         );
@@ -1787,7 +1787,7 @@ mod vector_integration_tests {
             .collect();
         let parameter = |is_null| {
             RpcParameter::new(
-                Some("@v".to_string()),
+                Some("@v".into()),
                 StatusFlags::NONE,
                 SqlType::Vector(
                     if is_null {
@@ -1890,7 +1890,7 @@ mod vector_integration_tests {
         for is_null in [false, true] {
             for route in 0..4 {
                 let params = vec![RpcParameter::new(
-                    Some("@v".to_string()),
+                    Some("@v".into()),
                     StatusFlags::NONE,
                     SqlType::Vector(
                         if is_null {
@@ -1992,7 +1992,7 @@ mod vector_integration_tests {
         while client.advance_to_rows().await.unwrap() {}
 
         let output_param = RpcParameter::new(
-            Some("@OutputVector".to_string()),
+            Some("@OutputVector".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 5, VectorBaseType::Float16),
         );

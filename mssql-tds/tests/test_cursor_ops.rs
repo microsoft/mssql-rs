@@ -80,12 +80,12 @@ fn partially_serializable_cursor_params() -> Vec<RpcParameter> {
 
     vec![
         RpcParameter::new(
-            Some("@big".to_string()),
+            Some("@big".into()),
             StatusFlags::NONE,
             SqlType::VarcharMax(Some(SqlString::from_utf8_string("a".repeat(20_000)))),
         ),
         RpcParameter::new(
-            Some("@bad".to_string()),
+            Some("@bad".into()),
             StatusFlags::NONE,
             SqlType::Varchar(
                 Some(SqlString::from_utf8_string("abcdefghij".to_string())),
@@ -634,7 +634,7 @@ async fn cursor_open_with_params_rejects_auto_fetch() {
             "SELECT @p1",
             vec![
                 mssql_tds::message::parameters::rpc_parameters::RpcParameter::new(
-                    Some("@p1".to_string()),
+                    Some("@p1".into()),
                     mssql_tds::message::parameters::rpc_parameters::StatusFlags::NONE,
                     mssql_tds::datatypes::sqltypes::SqlType::Int(Some(42)),
                 ),
@@ -672,12 +672,12 @@ async fn cursor_open_with_params_success() {
             "SELECT id, name, value FROM #ct WHERE id >= @min_id AND id <= @max_id ORDER BY id",
             vec![
                 RpcParameter::new(
-                    Some("@min_id".to_string()),
+                    Some("@min_id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(10)),
                 ),
                 RpcParameter::new(
-                    Some("@max_id".to_string()),
+                    Some("@max_id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(15)),
                 ),
@@ -1303,12 +1303,12 @@ async fn cursor_prepexec_with_params() {
             "SELECT id, name FROM #ct WHERE id >= @min_id AND id <= @max_id ORDER BY id",
             vec![
                 RpcParameter::new(
-                    Some("@min_id".to_string()),
+                    Some("@min_id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(20)),
                 ),
                 RpcParameter::new(
-                    Some("@max_id".to_string()),
+                    Some("@max_id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(24)),
                 ),
@@ -1385,7 +1385,7 @@ async fn cursor_prepare_execute_with_params() {
         .cursor_execute(
             prep.prepared_handle,
             vec![RpcParameter::new(
-                Some("@target".to_string()),
+                Some("@target".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             )],
@@ -1414,7 +1414,7 @@ async fn cursor_prepare_execute_with_params() {
         .cursor_execute(
             prep.prepared_handle,
             vec![RpcParameter::new(
-                Some("@target".to_string()),
+                Some("@target".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(7)),
             )],
@@ -1589,7 +1589,7 @@ async fn cursor_positioned_update() {
             1,
             "",
             vec![RpcParameter::new(
-                Some("@value".to_string()),
+                Some("@value".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(999)),
             )],

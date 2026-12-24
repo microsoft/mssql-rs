@@ -5439,7 +5439,7 @@ mod tests {
     /// values stay unnamed and in order on `sp_prepexec` and on the reused
     /// `sp_execute`.
     #[test]
-    fn positional_parameter_names_declare_in_order_and_send_values_unnamed() {
+    fn numbered_parameter_names_declare_in_order_and_send_values_unnamed() {
         use mssql_tds::datatypes::column_values::ColumnValues;
         use mssql_tds::query::result::ReturnValue;
         use mssql_tds::test_client_support::{
