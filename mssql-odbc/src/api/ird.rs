@@ -205,6 +205,7 @@ fn ird_record_from_metadata(meta: &ColumnMetadata) -> DescRecord {
         vector_dimension: crate::conversion::vector::metadata_dimensions(meta)
             .and_then(|dimensions| u16::try_from(dimensions).ok())
             .unwrap_or(0),
+        case_sensitive: meta.is_case_sensitive(),
     }
 }
 
@@ -418,6 +419,65 @@ mod tests {
         }
         populate_ird(stmt, &int_columns(1), None).unwrap();
         assert_eq!(ird_records(&h)[0].concise_type, SQL_INTEGER);
+    }
+
+    #[test]
+    fn case_sensitive_agrees_across_column_and_descriptor_entrypoints() {
+        use crate::api::exports::{SQLColAttributeW, SQLGetDescFieldW};
+        use crate::api::odbc_types::{SQL_DESC_CASE_SENSITIVE, SQL_SUCCESS, SqlInteger, SqlLen};
+        use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut metadata = int_columns(2);
+        metadata[0].flags |= 0x02;
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_EXEC_CONTEXT);
+            state.column_metadata = metadata.clone();
+        }
+        populate_ird(stmt, &metadata, None).unwrap();
+
+        for (column, expected) in [(1, true), (2, false)] {
+            let mut from_col_attribute: SqlLen = -99;
+            assert_eq!(
+                unsafe {
+                    SQLColAttributeW(
+                        h.stmt,
+                        column,
+                        SQL_DESC_CASE_SENSITIVE,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut from_col_attribute,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut from_ird: SqlInteger = -99;
+            let mut length: SqlInteger = -99;
+            assert_eq!(
+                unsafe {
+                    SQLGetDescFieldW(
+                        h.ird(),
+                        SqlSmallInt::try_from(column).unwrap(),
+                        SqlSmallInt::try_from(SQL_DESC_CASE_SENSITIVE).unwrap(),
+                        (&raw mut from_ird).cast(),
+                        0,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS,
+                "column {column}"
+            );
+            assert_eq!(
+                from_col_attribute,
+                SqlLen::from(expected),
+                "column {column}"
+            );
+            assert_eq!(from_ird, SqlInteger::from(expected), "column {column}");
+            assert_eq!(length, 4, "column {column}");
+        }
     }
 
     /// Panics while holding the IRD lock, leaving the mutex poisoned.
