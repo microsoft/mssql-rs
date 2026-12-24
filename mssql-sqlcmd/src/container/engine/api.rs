@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 /// What `GET /version` answers.
@@ -158,19 +159,18 @@ impl PullProgress {
     }
 }
 
+/// What is left as it is in a URL's path or query: letters, digits and
+/// `-` `.` `_` `~`, the characters that are safe anywhere in one.
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 /// Escapes `text` for a place in a URL, leaving the characters that are safe
 /// anywhere in it.
 pub fn url_encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(char::from(byte));
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
+    utf8_percent_encode(text, UNRESERVED).to_string()
 }
 
 /// An image reference split as the download request takes it: the repository,
@@ -292,6 +292,46 @@ mod tests {
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(url_encode("mssql-1.2_x~"), "mssql-1.2_x~");
         assert_eq!(url_encode("é"), "%C3%A9");
+    }
+
+    /// What the encoding was before it used `percent-encoding`, byte for byte.
+    fn hand_written_url_encode(text: &str) -> String {
+        let mut encoded = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    encoded.push(char::from(byte));
+                }
+                other => encoded.push_str(&format!("%{other:02X}")),
+            }
+        }
+        encoded
+    }
+
+    #[test]
+    fn url_encoding_is_what_the_hand_written_one_gave_for_everything_it_is_given() {
+        // Every character there is, then what ids, names, images and
+        // platforms look like.
+        let every_character: String = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
+        let corpus = [
+            "",
+            "c0ffee",
+            "a/b c",
+            "my sql",
+            "mcr.microsoft.com/mssql/server",
+            "mcr.microsoft.com%2Fmssql",
+            "alpine@sha256:abc123",
+            "2022-latest",
+            "linux/amd64",
+            "linux/arm64/v8",
+            "50%off & 100% 😀 데이터 密码 Ünï",
+            "~-._",
+            "\u{0}\r\n\t",
+            every_character.as_str(),
+        ];
+        for text in corpus {
+            assert_eq!(url_encode(text), hand_written_url_encode(text));
+        }
     }
 
     #[test]

@@ -37,8 +37,10 @@ workspace = true
 # authentication (-G).
 async-trait = "0.1.89"
 mssql-tds = { path = "../mssql-tds" }
+# The container engine API's URLs escape what they put in a path or a query.
+percent-encoding = "2.3"
 tokio = { version = "1.48.0", features = ["rt", "time", "macros", "sync", "net", "io-util"] }
-tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std", "fmt"] }
 unicode-width = "0.2"
 # The modern commands (create, start, stop, delete): their command line, the
 # sqlconfig file, and the passwords they generate and store.

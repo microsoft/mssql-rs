@@ -4,10 +4,12 @@
 //! `sqlcmd create mssql`: SQL Server in a container, with a login for the
 //! user, and an optional database restored from a backup on the web.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
 use clap::Args;
+use percent_encoding::percent_decode_str;
 use reqwest::Url;
 
 use super::config::{ConfigError, ConfigFile, NewContainerContext, RuntimeDetails};
@@ -586,7 +588,10 @@ fn validate_using_url(using: &str, env: &Environment<'_>) -> Result<Backup, Comm
                 .with_suggestions(vec![tr("modern.create.using_hint_type", &[])]),
         );
     }
-    let file = percent_decode(encoded_file)
+    let file = percent_decode_str(encoded_file)
+        .decode_utf8()
+        .ok()
+        .map(Cow::into_owned)
         .filter(|file| !file.contains(['/', '\\']) && !file.chars().any(char::is_control))
         .ok_or_else(|| invalid(tr("modern.create.using_hint_file_name", &[])))?;
     if !env.web.exists(url_text) {
@@ -623,26 +628,6 @@ fn split_using(using: &str) -> (&str, Option<&str>) {
         ),
         None => (using, None),
     }
-}
-
-/// `text` with its `%XX` escapes undone, or `None` when they do not make UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(escape) = text.get(index + 1..index + 3)
-            && let Ok(byte) = u8::from_str_radix(escape, 16)
-        {
-            decoded.push(byte);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 /// The command that connects this native sqlcmd to the server, which asks for
@@ -1732,6 +1717,64 @@ mod tests {
                 .unwrap()
                 .ends_with("DEFAULT_DATABASE = [My Sales]")
         );
+    }
+
+    /// What the decoding was before it used `percent-encoding`.
+    fn hand_written_percent_decode(text: &str) -> Option<String> {
+        let bytes = text.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%'
+                && let Some(escape) = text.get(index + 1..index + 3)
+                && let Ok(byte) = u8::from_str_radix(escape, 16)
+            {
+                decoded.push(byte);
+                index += 3;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(decoded).ok()
+    }
+
+    fn percent_decoded(text: &str) -> Option<String> {
+        percent_decode_str(text)
+            .decode_utf8()
+            .ok()
+            .map(Cow::into_owned)
+    }
+
+    #[test]
+    fn percent_decoding_is_what_the_hand_written_one_gave() {
+        // Every string of up to four of these: escapes, bad escapes, a
+        // truncated one, text that is not ASCII, and what makes bad UTF-8.
+        let pieces = ["%", "a", "F", "0", "g", "é", "/", ".", "%C3", "%A9", "%FF"];
+        let mut texts = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..4 {
+            layer = layer
+                .iter()
+                .flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}")))
+                .collect();
+            texts.extend(layer.iter().cloned());
+        }
+        for text in &texts {
+            assert_eq!(
+                percent_decoded(text),
+                hand_written_percent_decode(text),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            percent_decoded("My%20Sales%2Ebak").as_deref(),
+            Some("My Sales.bak")
+        );
+        assert_eq!(percent_decoded("a%FFb"), None);
+        // A `+` after the percent is not a number: the hand-written one took
+        // `%+1` for the byte 1, which no escape means.
+        assert_eq!(percent_decoded("a%+1").as_deref(), Some("a%+1"));
     }
 
     #[test]
