@@ -42,6 +42,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
+     - *Omission sentinels:* cross omitted, explicitly empty, and nonempty input on every request
+       where zero length can change the operation's meaning, including public bindings that
+       can pass those forms through.
      - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
        supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
        code-unit count exceeds `max`.
@@ -113,6 +116,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
+   - **Executor / runtime:** a process-wide object (a cache, credential, client or pool) that
+     owns runtime-bound async state (a pooled connection, a spawned task, a timer) is used from
+     every caller's runtime, not only the one that created it. Cross a second consumer on its own
+     `current_thread` runtime while the first runtime is idle, and a drained or dropped first
+     runtime. A queue that tears down many owners serially is the same axis for teardown: cross
+     one owner whose teardown blocks with a later idle owner that must still be reclaimed.
    - **Recovery / generation:** cross the attempt limit with a deadline that prevents the
      first attempt, rules out the next interval or interrupts the final attempt. Compare
      the full diagnostic sequence with actual retry exhaustion. Cross best-effort cleanup

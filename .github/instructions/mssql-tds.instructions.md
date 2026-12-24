@@ -90,6 +90,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Use `thiserror` error types and `TdsResult<T>`. Never `unwrap()`, `expect()`, or `panic!` on
   paths reachable from network bytes or caller input.
 - Avoid blocking work on the Tokio runtime; thread cooperative cancellation through `CancelHandle`.
+- Do not assume one runtime drives everything. A consumer can give each connection its own
+  `current_thread` runtime, which only makes progress inside that connection's `block_on`. A
+  process-wide object (a cache, credential or client) therefore must not keep runtime-bound state
+  between uses: no pooled connections, spawned background tasks or timers that a later caller on
+  a different runtime depends on. Test shape: use the shared object from one `current_thread`
+  runtime, leave that runtime idle, then use it from a second `current_thread` runtime under a
+  timeout.
 - Restore acquired state on every exit. A session, token, lock or admission, spawned task, or
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
@@ -233,6 +240,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- If a zero-length field means an omitted argument, can explicit empty input silently select a
+  different operation? Test both inputs: assert the omitted form's wire bytes and reject the
+  explicit empty form before changing command state or writing bytes. When an active resource
+  could be discarded, seed its identity, assert it survives rejection, then release it normally.
 - For a stream wrapper used during TLS setup, which handshake entry points install it, and
   which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
