@@ -28,6 +28,9 @@ pub enum ConfigError {
     #[error("there is no current context")]
     NoCurrentContext,
 
+    #[error("there is no context called {0:?}")]
+    ContextNotFound(String),
+
     #[error("context {0:?} has no endpoint")]
     ContextWithoutEndpoint(String),
 

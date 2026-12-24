@@ -136,46 +136,73 @@ fn ensure_end_of_line(message: &str) -> String {
     }
 }
 
-/// Hides what a T-SQL `PASSWORD = N'...'` line quotes, which commands print
-/// when they show the statements they run.
+/// Hides the secrets in the text that commands print when they show the
+/// statements they run: what follows `PASSWORD` or `PWD` and `=` or `:`, which is
+/// a quoted literal (`'...'`, `N'...'` or `"..."`, in whole, with a doubled
+/// quote inside it) or, after `=`, a word up to a `;` or a space, as in a
+/// connection string.
 pub fn mask_secrets(text: &str) -> String {
     // ASCII uppercasing keeps every byte offset, so matches map back onto `text`.
     let upper = text.to_ascii_uppercase();
     let mut masked = String::with_capacity(text.len());
     let mut copied = 0;
-    for (found, keyword) in upper.match_indices("PASSWORD") {
-        if found < copied {
-            continue;
-        }
-        let Some(open) = literal_start(text, found + keyword.len()) else {
+    let mut at = 0;
+    while at < upper.len() {
+        let keyword = ["PASSWORD", "PWD"]
+            .into_iter()
+            .find(|keyword| upper[at..].starts_with(keyword));
+        let Some(keyword) = keyword else {
+            at += 1;
             continue;
         };
-        let close = literal_end(text, open);
-        masked.push_str(&text[copied..open]);
+        let Some((start, end)) = secret_span(text, at + keyword.len()) else {
+            at += keyword.len();
+            continue;
+        };
+        masked.push_str(&text[copied..start]);
         masked.push_str("********");
-        copied = close;
+        copied = end;
+        at = end.max(at + keyword.len());
     }
     masked.push_str(&text[copied..]);
     masked
 }
 
-/// The offset just past the opening quote of the literal that follows
-/// `PASSWORD =`, or `None` when no literal does.
-fn literal_start(text: &str, from: usize) -> Option<usize> {
-    let rest = text[from..].trim_start().strip_prefix('=')?.trim_start();
-    let rest = rest.strip_prefix(['N', 'n']).unwrap_or(rest);
-    rest.strip_prefix('\'')?;
-    Some(text.len() - rest.len() + 1)
+/// The start and the end of the secret that follows a keyword that ends at
+/// `from`, or `None` when none does.
+fn secret_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    // A key written in quotes, as in JSON, closes its quote first.
+    let rest = text[from..]
+        .strip_prefix('"')
+        .unwrap_or(&text[from..])
+        .trim_start();
+    let separator = rest.chars().next().filter(|c| matches!(c, '=' | ':'))?;
+    let after = rest[1..].trim_start();
+    let value = text.len() - after.len();
+    let literal = after.strip_prefix(['N', 'n']).unwrap_or(after);
+    if let Some(quote) = literal.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+        let start = text.len() - literal.len() + 1;
+        return Some((start, literal_end(text, start, quote as u8)));
+    }
+    // Without quotes a word is a secret only after `=`: `password: ` is
+    // often what is said about one.
+    if separator != '=' {
+        return None;
+    }
+    let length = after
+        .find(|c: char| c == ';' || c.is_whitespace())
+        .unwrap_or(after.len());
+    (length > 0).then_some((value, value + length))
 }
 
 /// The offset of the quote that closes the literal opened before `from`, or
 /// the end of the text when it is never closed. A doubled quote stays inside.
-fn literal_end(text: &str, from: usize) -> usize {
+fn literal_end(text: &str, from: usize, quote: u8) -> usize {
     let bytes = text.as_bytes();
     let mut index = from;
     while index < bytes.len() {
-        if bytes[index] == b'\'' {
-            if bytes.get(index + 1) == Some(&b'\'') {
+        if bytes[index] == quote {
+            if bytes.get(index + 1) == Some(&quote) {
                 index += 2;
                 continue;
             }
@@ -325,6 +352,35 @@ pub(crate) mod tests {
             mask_secrets("WITH PASSWORD = N'start of\nsecret"),
             "WITH PASSWORD = N'********"
         );
+    }
+
+    #[test]
+    fn other_forms_of_a_password_are_masked_too() {
+        assert_eq!(
+            mask_secrets("Server=s;UID=u;PWD=hunter2;Encrypt=yes"),
+            "Server=s;UID=u;PWD=********;Encrypt=yes"
+        );
+        assert_eq!(
+            mask_secrets("pwd = \"a b\"\"c\" next"),
+            "pwd = \"********\" next"
+        );
+        assert_eq!(
+            mask_secrets("{\"password\": \"hunter2\", \"user\": \"sa\"}"),
+            "{\"password\": \"********\", \"user\": \"sa\"}"
+        );
+        assert_eq!(
+            mask_secrets("ALTER LOGIN x WITH PASSWORD = N'a' OLD_PASSWORD = N'b'"),
+            "ALTER LOGIN x WITH PASSWORD = N'********' OLD_PASSWORD = N'********'"
+        );
+        // Prose about a password, and a word that only contains the keyword.
+        for text in [
+            "password: needed",
+            "PWDCOMPARE(x)",
+            "the PWD is",
+            "PASSWORD =",
+        ] {
+            assert_eq!(mask_secrets(text), text);
+        }
     }
 
     #[test]

@@ -50,10 +50,10 @@ impl std::fmt::Debug for SqlLogin {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SqlError {
-    #[error("unable to start the runtime that talks to SQL Server: {0}")]
+    #[error("{}", runtime_failed(.0))]
     Runtime(#[source] io::Error),
 
-    #[error("unable to connect to {server}: {source}")]
+    #[error("{}", connect_failed(.server, .source))]
     Connect {
         server: String,
         #[source]
@@ -76,6 +76,17 @@ pub enum SqlError {
     /// A row's first column holds a NULL or a type that has no text form here.
     #[error("{}", unsupported_value(.column_type))]
     UnsupportedValue { column_type: String },
+}
+
+fn runtime_failed(error: &io::Error) -> String {
+    tr("modern.sql.runtime_failed", &[("error", error)])
+}
+
+fn connect_failed(server: &str, error: &Error) -> String {
+    tr(
+        "modern.sql.connect_failed",
+        &[("server", &server), ("error", error)],
+    )
 }
 
 fn unsupported_value(column_type: &str) -> String {
@@ -157,23 +168,23 @@ fn connect_tds(
             source,
         })?;
     Ok(Box::new(TdsSession {
-        runtime,
         client,
+        runtime,
         query_timeout,
-        broken: false,
+        broken: None,
     }))
 }
 
 /// How go-sqlcmd connects when it is not asked to encrypt: the login is
 /// encrypted, and so is the rest when the server insists, with whatever
 /// certificate a container's SQL Server made for itself. The provider's own
-/// connect and login deadlines are set to `within`, which the caller enforces
-/// from outside, so they do not end the attempt sooner than that.
+/// connect and login deadlines are set a second past `within`, which the caller
+/// enforces from outside, so that the caller's deadline is always the one that
+/// ends the attempt, and the error says which it was.
 fn client_context(login: &SqlLogin, within: Duration) -> ClientContext {
     let mut context = ClientContext::default();
-    let seconds = u32::try_from(within.as_secs() + u64::from(within.subsec_nanos() > 0))
-        .unwrap_or(u32::MAX)
-        .max(1);
+    let seconds = u32::try_from(within.as_secs() + u64::from(within.subsec_nanos() > 0) + 1)
+        .unwrap_or(u32::MAX);
     context.connect_timeout = seconds;
     context.login_timeout = Some(seconds);
     context.tds_authentication_method = TdsAuthenticationMethod::Password;
@@ -219,12 +230,15 @@ impl Drop for BackgroundRuntime {
     }
 }
 
+/// What a [`SqlSession`] over `mssql-tds` is made of. The fields drop in this
+/// order: the client before the runtime it runs on.
 struct TdsSession {
-    runtime: BackgroundRuntime,
     client: TdsClient,
+    runtime: BackgroundRuntime,
     query_timeout: Duration,
-    /// A batch timed out, so the connection is in the middle of something.
-    broken: bool,
+    /// A batch timed out, so the connection is in the middle of something:
+    /// how long that batch was given.
+    broken: Option<Duration>,
 }
 
 impl TdsSession {
@@ -238,19 +252,17 @@ impl TdsSession {
         match finished {
             Ok(result) => result.map_err(Into::into),
             Err(_) => {
-                self.broken = true;
+                self.broken = Some(within);
                 Err(SqlError::QueryTimedOut { after: within })
             }
         }
     }
 
     fn check_usable(&self) -> Result<(), SqlError> {
-        if self.broken {
-            return Err(SqlError::QueryTimedOut {
-                after: self.query_timeout,
-            });
+        match self.broken {
+            Some(after) => Err(SqlError::QueryTimedOut { after }),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -297,7 +309,7 @@ impl SqlSession for TdsSession {
 
 impl Drop for TdsSession {
     fn drop(&mut self) {
-        if self.broken {
+        if self.broken.is_some() {
             return;
         }
         let _ = self.runtime.block_on(async {
@@ -346,12 +358,41 @@ fn column_text(value: &ColumnValues) -> Result<String, SqlError> {
         ColumnValues::Bit(bit) => u8::from(*bit).to_string(),
         ColumnValues::Uuid(id) => id.to_string().to_uppercase(),
         other => {
-            // Only the type's name: the value itself can be anything.
-            let debug = format!("{other:?}");
-            let column_type = debug.split('(').next().unwrap_or_default().to_string();
-            return Err(SqlError::UnsupportedValue { column_type });
+            return Err(SqlError::UnsupportedValue {
+                column_type: type_name(other).to_string(),
+            });
         }
     })
+}
+
+/// The name of the type of `value`, without the value, which can be large.
+fn type_name(value: &ColumnValues) -> &'static str {
+    match value {
+        ColumnValues::TinyInt(_) => "TinyInt",
+        ColumnValues::SmallInt(_) => "SmallInt",
+        ColumnValues::Int(_) => "Int",
+        ColumnValues::BigInt(_) => "BigInt",
+        ColumnValues::Real(_) => "Real",
+        ColumnValues::Float(_) => "Float",
+        ColumnValues::Decimal(_) => "Decimal",
+        ColumnValues::Numeric(_) => "Numeric",
+        ColumnValues::Bit(_) => "Bit",
+        ColumnValues::String(_) => "String",
+        ColumnValues::DateTime(_) => "DateTime",
+        ColumnValues::Date(_) => "Date",
+        ColumnValues::Time(_) => "Time",
+        ColumnValues::DateTime2(_) => "DateTime2",
+        ColumnValues::DateTimeOffset(_) => "DateTimeOffset",
+        ColumnValues::SmallDateTime(_) => "SmallDateTime",
+        ColumnValues::SmallMoney(_) => "SmallMoney",
+        ColumnValues::Money(_) => "Money",
+        ColumnValues::Bytes(_) => "Bytes",
+        ColumnValues::Xml(_) => "Xml",
+        ColumnValues::Null => "Null",
+        ColumnValues::Uuid(_) => "Uuid",
+        ColumnValues::Json(_) => "Json",
+        ColumnValues::Vector(_) => "Vector",
+    }
 }
 
 /// Runs the batch to its end, printing the messages the server sends after
@@ -685,15 +726,47 @@ mod tests {
     }
 
     #[test]
-    fn the_providers_deadlines_follow_the_time_the_caller_gives() {
-        // The default of 15 seconds would end a 30 second attempt at half.
+    fn the_providers_deadlines_leave_the_callers_deadline_to_end_the_attempt() {
+        // The provider gets a second more than the caller does, so that the
+        // caller's deadline, whose error says it timed out, is the one to
+        // pass first.
         let context = client_context(&login(1433), Duration::from_secs(30));
-        assert_eq!(context.connect_timeout, 30);
-        assert_eq!(context.login_timeout, Some(30));
-        // A part of a second is a whole one, and never none.
+        assert_eq!(context.connect_timeout, 31);
+        assert_eq!(context.login_timeout, Some(31));
         let context = client_context(&login(1433), Duration::from_millis(200));
-        assert_eq!(context.login_timeout, Some(1));
+        assert_eq!(context.login_timeout, Some(2));
         let context = client_context(&login(1433), Duration::from_millis(2500));
-        assert_eq!(context.login_timeout, Some(3));
+        assert_eq!(context.login_timeout, Some(4));
+    }
+
+    #[test]
+    fn a_session_cut_off_says_how_long_the_batch_that_was_cut_off_was_given() {
+        let server = MockServer::start();
+        let mut session = connect_tds(
+            &login(server.port),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let (mut out, _) = output(Verbosity::INFO);
+        session
+            .query_within("SELECT slow", &mut out, Duration::from_millis(150))
+            .unwrap_err();
+        // Not the session's own limit.
+        let error = session.query("PRINT 'second'", &mut out).unwrap_err();
+        assert!(
+            matches!(error, SqlError::QueryTimedOut { after } if after == Duration::from_millis(150)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_as_text_is_named_by_its_type_only() {
+        assert_eq!(type_name(&ColumnValues::Null), "Null");
+        assert_eq!(type_name(&ColumnValues::Bytes(vec![0; 1 << 20])), "Bytes");
+        assert!(matches!(
+            column_text(&ColumnValues::Bytes(vec![1, 2])),
+            Err(SqlError::UnsupportedValue { column_type }) if column_type == "Bytes"
+        ));
     }
 }

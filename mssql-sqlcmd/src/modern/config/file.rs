@@ -101,12 +101,18 @@ impl ConfigFile {
         &self.config
     }
 
-    pub fn config_mut(&mut self) -> &mut SqlConfig {
+    /// For tests, which set up a file without the lock. Changes are made with
+    /// [`update`](Self::update).
+    #[cfg(test)]
+    pub(crate) fn config_mut(&mut self) -> &mut SqlConfig {
         &mut self.config
     }
 
-    /// Writes the file, readable by its owner only: it can hold passwords.
-    pub fn save(&mut self) -> Result<(), ConfigError> {
+    /// Writes the file, readable by its owner only: it can hold passwords. It
+    /// writes what this value holds, whatever the file holds now, so only
+    /// [`update`](Self::update) is for changes: it takes the lock and reads
+    /// first.
+    pub(crate) fn save(&mut self) -> Result<(), ConfigError> {
         if self.config.version.is_empty() {
             self.config.version = CURRENT_VERSION.to_string();
         }
