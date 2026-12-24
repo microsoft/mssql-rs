@@ -9479,7 +9479,8 @@ mod tests {
 
     /// Delivers `value` into row 1 of a binding displaced by one `SqlLen`,
     /// through the writer when `writer` is set and `deliver_bound` otherwise,
-    /// returning the captured buffers and the allocations the delivery made.
+    /// returning the captured buffers and the allocations the delivery made
+    /// (None under Miri, which counts nothing).
     fn deliver_exact_numeric_cell(
         value: &ColumnValues,
         target_type: SqlSmallInt,
@@ -9487,7 +9488,7 @@ mod tests {
         text_output: TextOutput,
         pointers: Pointers,
         writer: bool,
-    ) -> (BoundCell, usize) {
+    ) -> (BoundCell, Option<usize>) {
         let bind_offset = std::mem::size_of::<SqlLen>();
         let stride = element_stride(target_type, buffer_length);
         let mut data = vec![0xA5_u8; bind_offset + 3 * stride + 8];
@@ -9538,6 +9539,7 @@ mod tests {
     /// writer takes the stack path it must not allocate at all, while the
     /// established path must (so a zero count is not the counter failing).
     #[test]
+    #[cfg_attr(miri, ignore = "allocations are not counted under Miri")]
     fn bound_row_writer_exact_numerics_match_established_conversion_path() {
         let encodings = [
             TextOutput::UTF8,
@@ -9583,8 +9585,8 @@ mod tests {
                             if target_type == SQL_C_WCHAR
                                 || text_output.encoding.is_ascii_compatible()
                             {
-                                assert_eq!(writer_allocations, 0, "{case}");
-                                assert!(baseline_allocations > 0, "{case}");
+                                assert_eq!(writer_allocations, Some(0), "{case}");
+                                assert!(baseline_allocations.is_some_and(|n| n > 0), "{case}");
                                 direct += 1;
                             }
                         }
