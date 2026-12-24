@@ -426,6 +426,31 @@ impl GssapiContext {
         Ok(())
     }
 
+    /// Why gss_init_sec_context failed, with both codes: the minor one is the
+    /// mechanism's (Kerberos's) own, which says what failed. With credentials
+    /// bound to a required principal, only the codes: the library's text can
+    /// name that principal and its credential cache file.
+    fn init_failure(&self, major: GssOmUint32, minor: GssOmUint32) -> SecurityError {
+        let message = if self.credential.is_some() {
+            format!(
+                "Kerberos authentication with the required principal's credentials failed \
+                 (major=0x{major:08X}, minor=0x{minor:08X})"
+            )
+        } else if major & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
+            format!(
+                "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
+                get_gssapi_error(major, minor)
+            )
+        } else {
+            get_gssapi_error(major, minor)
+        };
+        SecurityError::GssapiError {
+            major,
+            minor,
+            message,
+        }
+    }
+
     /// Checks if GSSAPI is available on this system.
     ///
     /// # Login Flow
@@ -519,24 +544,7 @@ impl SecurityContext for GssapiContext {
         let continue_needed = major_status == GSS_S_CONTINUE_NEEDED;
 
         if !is_complete && !continue_needed {
-            // Authentication failed - get error message
-            let error_msg = get_gssapi_error(major_status, minor_status);
-
-            // Both codes are kept: the minor one is the mechanism's (Kerberos's)
-            // own, which says what failed.
-            let message = if major_status & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
-                format!(
-                    "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
-                    error_msg
-                )
-            } else {
-                error_msg
-            };
-            return Err(SecurityError::GssapiError {
-                major: major_status,
-                minor: minor_status,
-                message,
-            });
+            return Err(self.init_failure(major_status, minor_status));
         }
 
         if let Some(oid) = gssapi_ffi::oid_to_string(actual_mech) {
@@ -819,9 +827,6 @@ mod tests {
         }
     }
 
-    /// The mechanism gss_init_sec_context reports is named from the OID as
-    /// the library writes it, MIT's braced form or a dotted one; one without
-    /// a name is shown dotted.
     #[test]
     fn a_required_principal_without_credentials_makes_no_context() {
         let identity = IntegratedIdentity::new("nobody-pooled@NO-SUCH-REALM.INVALID".to_string())
@@ -843,6 +848,61 @@ mod tests {
         }
     }
 
+    /// A bound login whose token cannot be generated reports the codes only:
+    /// the library's text for the bound credentials could name the principal
+    /// and its cache file. An unbound login keeps the library's text.
+    #[test]
+    fn a_bound_token_failure_reports_only_the_codes() {
+        if !gssapi_ffi::is_gssapi_available() {
+            return;
+        }
+        let major = gssapi_ffi::GSS_S_NO_CRED;
+        let minor = 0x96C7_3A8D;
+        let mut bound = under_way(ContextPurpose::TdsLogin);
+        // A null handle is the default credential; drop releases nothing.
+        bound.credential = Some(GssCredHandle(GSS_C_NO_CREDENTIAL));
+        let SecurityError::GssapiError {
+            major: reported_major,
+            minor: reported_minor,
+            message,
+        } = bound.init_failure(major, minor)
+        else {
+            panic!("a GSSAPI failure");
+        };
+        assert_eq!((reported_major, reported_minor), (major, minor));
+        assert!(message.contains("required principal"), "{message}");
+        assert!(message.contains("0x96C73A8D"), "{message}");
+        assert!(!message.contains("Major:") && !message.contains("Minor:"));
+        assert!(!message.contains("kinit"), "{message}");
+
+        let unbound = under_way(ContextPurpose::TdsLogin);
+        let SecurityError::GssapiError { message, .. } = unbound.init_failure(major, minor) else {
+            panic!("a GSSAPI failure");
+        };
+        assert!(
+            message.contains(&get_gssapi_error(major, minor)),
+            "{message}"
+        );
+
+        // The same through token generation: the failure path is the bound one.
+        let (imported_name, target_name) =
+            import_name("MSSQLSvc/server.no-such-realm.invalid:1433").unwrap();
+        let mut generating = under_way(ContextPurpose::TdsLogin);
+        generating.imported_name = imported_name;
+        generating.target_name = GssNameHandle(target_name);
+        generating.credential = Some(GssCredHandle(GSS_C_NO_CREDENTIAL));
+        match generating.generate_token(None) {
+            Err(SecurityError::GssapiError { message, .. }) => {
+                assert!(message.contains("required principal"), "{message}");
+                assert!(!message.contains("Major:") && !message.contains("Minor:"));
+            }
+            other => panic!("no ticket for an invalid realm's service: {other:?}"),
+        }
+    }
+
+    /// The mechanism gss_init_sec_context reports is named from the OID as
+    /// the library writes it, MIT's braced form or a dotted one; one without
+    /// a name is shown dotted.
     #[test]
     fn mechanisms_are_named_by_their_oid() {
         let name = |oid: &str| mechanism_name(oid);

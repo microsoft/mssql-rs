@@ -820,10 +820,15 @@ mod e2e {
         let replaced = IntegratedIdentity::new(first.principal().to_string())
             .with_credential_cache(second.credential_cache().to_string());
         on_runtime(async {
-            assert!(
-                bound_login(&replaced).await.is_err(),
-                "a cache holding another principal's ticket must not log in"
-            );
+            match bound_login(&replaced).await {
+                Ok(_) => panic!("a cache holding another principal's ticket must not log in"),
+                Err(error) => {
+                    let rendered = format!("{error:?}");
+                    let cache = replaced.credential_cache();
+                    let file = cache.rsplit(':').next().unwrap_or(cache);
+                    assert!(!rendered.contains(file), "{rendered}");
+                }
+            }
         });
     }
 
