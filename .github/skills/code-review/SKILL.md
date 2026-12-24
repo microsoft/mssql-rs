@@ -358,6 +358,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   itself a different server operation in reference drivers (for example, leaving rather than
   joining), check that the public docs name that meaning and that the empty-case wire test
   states it.
+- **A length bound can come from the prefix width instead of the receiver.** Does the bound
+  match what the server accepts, and can an allowed count equal an in-band flag that the
+  receiver checks at the same position? Test the server limit and limit + 1 against live SQL
+  Server, and assert that every reserved count is rejected before any byte is sent.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
