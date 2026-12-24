@@ -431,6 +431,14 @@ on the `master` branch.
   Read the connection's atomic timeout only after taking the cancellation lock,
   so a waiting publisher cannot overwrite a newer budget with an older snapshot.
   Timeout changes must not restart an already-latched settlement deadline.
+- Deferred teardown that may block (dropping a runtime waits for its
+  `spawn_blocking` work, which a login timeout can abandon inside
+  `getaddrinfo` or Kerberos) must not run serially for many owners: one stuck
+  owner would hold every later one, and its resources, until it finished. Give
+  each owner its own teardown and join them all where the owning handle is
+  freed. Test shape: retire one owner whose teardown is held behind a release
+  signal, then an idle one, and assert the idle one is reclaimed before the
+  release.
 
 ### 7.1. Handle hierarchy and locking
 
@@ -612,7 +620,48 @@ on; these guarantees were verified against msodbcsql's behavior.
   boundary.
 - Never call `std::panic::catch_unwind` directly in this crate; always go
   through `ffi_entry!` so the panic-log message, return-code mapping, and
-  trailing trace are uniform.
+  trailing trace are uniform. Trace work that must not unwind outside a call,
+  such as in a thread-local destructor, goes through `report_guarded`.
+- **Entry points must work on a thread whose thread-locals are destroyed.**
+  Hosts call the driver from `atexit` handlers and C++ static destructors,
+  and `exit` on glibc and macOS destroys the calling thread's thread-locals
+  first.
+  `LocalKey::with` panics there, and a panic while reporting the result
+  escapes `catch_unwind` and aborts the process. Use `LocalKey::try_with`
+  and degrade on `AccessError`. Report every result through
+  `report_guarded`, including on the call whose `init_tracing` installs the
+  sink. Install trace subscribers only through `install_subscriber`, whose
+  `ThreadTeardownGate` stops dependency thread-locals (fmt buffers, registry
+  span stacks, slab thread IDs) from being touched after teardown. A new
+  layer with its own thread-locals needs a sentinel armed right after the
+  call that first registers them. When the gate drops one half of a paired
+  subscriber call, such as a span exit, the other half's per-thread state
+  must still be unwound: `thread_local` crate storage passes, uncleared, to
+  the next thread that reuses the id. Forward that half while the state it
+  unwinds is still alive rather than deferring it: a call forwarded in
+  between, such as the span's close, can turn a deferred exit into a no-op.
+  A sentinel only covers state the gated path registered first: state that
+  other code registered before the thread's first trace is destroyed with no
+  sentinel fired. Trace paths must therefore not read such state; std's
+  thread handle (`std::thread::current`) is the common case, destroyed
+  before `atexit` handlers on macOS and by std's pthread-key cleanup on
+  Linux.
+  Audit question: can this run after the thread's TLS is destroyed, and does
+  every thread-local it reaches — ours or a dependency's — tolerate that?
+  Test shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink and each host cleanup order (every
+  handle closed early; the connection and open cursor left for the handler;
+  the handler freeing them child-first, statement then connection then
+  environment, including each state whose free needs a server round trip
+  through the async runtime: a result not yet fully read, and an executed
+  prepared statement with its cursor closed), including a thread whose first
+  driver call is that one; a
+  thread-local destructor that calls the driver during thread teardown; a
+  pthread-key destructor that runs after std's cleanup key, on a thread that
+  never traced; a span held in a thread-local registered at each position
+  between the sentinels, checked from inside the holder and followed by a
+  fresh thread; and a panicking sink on the call that enables tracing.
+  Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
@@ -768,6 +817,21 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- A delivery fast path that computes its own slot, indicator or octet-length
+  pointers repeats address math the general path's tests already pin, so its
+  tests must pin that math again. Audit question: does any test drive this
+  path with a nonzero `SQL_ATTR_ROW_BIND_OFFSET_PTR`, a row index above 0, and
+  split indicator and octet-length pointers? Test shape: displace all three
+  pointers by one `SqlLen`, write row 1, assert each value in its displaced
+  slot and every other byte untouched, then drop `bind_offset` from each use in
+  turn and confirm the test fails.
+- The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
+  scope each call enters) runs on every API call, so anything added there,
+  including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.
+  Before and after the change, time a trivial entry point such as
+  `SQLGetEnvAttr` through a directly loaded release DLL, with tracing off and
+  with tracing on at the default level, and state both deltas in the PR. The
+  perf-lab pipelines run with tracing off, so they cannot show the traced cost.
 - Treat these as data-path contracts. Preserve them when changing the owning
   path, or update this section and its tests or parity entry in the same change:
   - `SQLExecDirect`, `SQLExecute`, and `SQLMoreResults` wait for the first row,

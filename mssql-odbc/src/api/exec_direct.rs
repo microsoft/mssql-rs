@@ -938,6 +938,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT 1",
                     mssql_tds::connection::tds_client::StatementId::from_raw_for_test(42),
@@ -1197,6 +1198,7 @@ mod tests {
             let mut state = stmt.inner.lock().unwrap();
             state.vendor_attrs.store_param_focus(1);
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT @P1",
                     StatementId::from_raw_for_test(42),

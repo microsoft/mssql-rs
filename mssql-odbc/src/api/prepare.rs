@@ -148,6 +148,7 @@ fn sql_prepare_w_safe(stmt: &StmtHandle, sql: String) -> SqlReturn {
         stmt: PreparedStatement::new(rewritten_sql),
         marker_count,
         original_sql: sql,
+        escape_translation: None,
     });
     stmt_state.parameter_metadata.clear();
     stmt_state.parameter_udt_names.clear();
@@ -254,6 +255,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT 1",
                     mssql_tds::connection::tds_client::StatementId::from_raw_for_test(42),

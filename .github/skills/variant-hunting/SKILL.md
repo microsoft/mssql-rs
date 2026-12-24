@@ -42,6 +42,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
+     - *Omission sentinels:* cross omitted, explicitly empty, and nonempty input on every request
+       where zero length can change the operation's meaning, including public bindings that
+       can pass those forms through.
      - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
        supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
        code-unit count exceeds `max`.
@@ -111,6 +114,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
+   - **Executor / runtime:** a process-wide object (a cache, credential, client or pool) that
+     owns runtime-bound async state (a pooled connection, a spawned task, a timer) is used from
+     every caller's runtime, not only the one that created it. Cross a second consumer on its own
+     `current_thread` runtime while the first runtime is idle, and a drained or dropped first
+     runtime. A queue that tears down many owners serially is the same axis for teardown: cross
+     one owner whose teardown blocks with a later idle owner that must still be reclaimed.
    - **Recovery / generation:** cross the attempt limit with a deadline that prevents the
      first attempt, rules out the next interval or interrupts the final attempt. Compare
      the full diagnostic sequence with actual retry exhaustion. Cross best-effort cleanup
@@ -118,6 +127,23 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      (including unwrapped login errors) and after dispatch. Count logins and commands
      and check which diagnostic and handle survive. Check recovery triggered by the call itself or by a sibling in between,
      and state captured under the old connection generation reused afterwards.
+   - **Mode switch inside the call:** a call that itself flips a process-wide mode, such as lazy
+     initialization installing a sink, runs its remainder under the branch picked before the
+     switch. Test the call that performs the switch, from the off state in a fresh process, not
+     only calls before and after it.
+   - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
+     handler, under each cleanup order a host uses there (explicit child-first frees, handles left
+     for the parent's free, and each state whose release needs a round trip through a dependency's
+     runtime, such as unread results and server-side prepared handles), and a guard or entered
+     span held in a thread-local across teardown.
+     Follow it with a fresh thread: dependency thread-local storage can pass to the next thread
+     that reuses the id. Destructors run in reverse registration order, so register the holder at
+     each position between the teardown sentinels or guards and assert that position from inside
+     the holder: each one decides which state is already gone when it drops. Also cover a thread
+     whose first use comes after teardown, with state other code registered there before it
+     (std's thread handle), and host callbacks that run after the runtime's own cleanup:
+     pthread-key destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys
+     thread-locals first.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. For TLS I/O wrappers, probe installation at both immediate

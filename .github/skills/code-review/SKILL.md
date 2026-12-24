@@ -324,6 +324,17 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Which runtime drives a process-wide object's async state?** When a change gives
+  connections their own runtimes, find every cache, credential or client shared across
+  connections and ask whether it keeps pooled connections, spawned tasks or timers that only
+  the creating runtime polls. Ask the same of any teardown queue: can one blocked owner hold
+  back the rest?
+- **Empty input can collide with an omission sentinel.** Does that change which operation is
+  sent, or can a binding normalize the two inputs into one? Test explicit empty input and the
+  omitted control at the wire and through bindings that expose both forms. If the operation can
+  release an active resource, verify its identity survives rejection before releasing it normally.
+  For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
+  name-sensitive operation and a wrong-name control.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
@@ -410,6 +421,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call
   site, and falsify it by removing the protection from one caller.
+- **A branch picked before a call's own mode switch keeps the old assumptions.** When a call can
+  flip a process-wide mode itself, such as a first call that installs a sink, ask which code
+  after the switch still runs under the branch chosen before it. Require a test whose call
+  performs the switch, starting from the off state in a fresh process.
+- **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
+  skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
+  ran before the guard tripped and the second half after. If the guard defers the second half,
+  ask what runs in between: a close or release it still forwards can remove the state the
+  deferred half needs. Require a test that holds the first half across the trip at every
+  position of the teardown order, then checks the state the next user of that storage sees.
+- **A teardown guard covers only state its own path registered.** When a guard arms after the
+  first use of a thread-local, ask what else on the thread could have registered that state
+  first, such as std's thread handle read by any `std::thread::current` caller. That state is
+  destroyed with no guard armed, so the thread's first guarded use after teardown still reaches
+  it. Require a test whose first guarded call comes after teardown on a thread where other
+  code used that state, and keep the guarded path off state it does not register itself.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure
@@ -506,13 +533,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
-- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver can bypass fairness, and
-  peer EOF at a command-budget boundary can preempt a queued graceful shutdown.**
-  When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
-  whether graceful shutdown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted
-  outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
-  check and charge that same per-poll budget while holding the stream lock, whether the
-  write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
+- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver or inline stream helper
+  can bypass fairness, and peer EOF at a command-budget boundary can preempt a queued graceful
+  shutdown.**
+  When a driver or inline stream-borrowing helper enforces a per-poll frame budget and coalescing
+  byte cap on normal commands, ask whether graceful shutdown fan-out, driver or inline partial
+  `poll_read`/`poll_write` loops (with counters hoisted outside the outer poll loop and incomplete
+  inline reads charged against the shared budget without advancing catch-up state), or repeated
+  `Interrupted` retries check and charge that same per-poll budget while holding the stream lock,
+  whether the write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
   `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when
   `cmd_rx` still holds uninspected commands past the poll budget can abort a queued graceful
   shutdown before it is reached — whether recording deferred EOF also stops inline I/O so an
@@ -520,11 +549,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
   incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
   command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
-  multi-poll teardown tests (> 2× cap), single- and multi-frame partial-read/write + `Interrupted`
-  budget tests (using `#[tokio::test(start_paused = true)]` + `tokio::time::advance` for any
-  synchronous `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`), and a
-  graceful-shutdown past-budget + half-closed-peer EOF test (including an intervening inline read)
-  paired with both a drained non-shutdown control and a continuous-enqueue post-EOF control.
+  multi-poll teardown tests (> 2× cap), driver and inline single- and multi-frame partial-read/write
+  + repeated `Interrupted` budget tests (checking handoff/self-wake, cancellation fairness, and
+  unmodified catch-up state, and using `#[tokio::test(start_paused = true)]` +
+  `tokio::time::advance` for any synchronous `Sleep`/watchdog poll rather than real-clock
+  `Instant::now() - 1ms`), and a graceful-shutdown past-budget + half-closed-peer EOF test
+  (including an intervening inline read) paired with both a drained non-shutdown control and a
+  continuous-enqueue post-EOF control.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
@@ -558,8 +589,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
-  deadline`; require checking expiration before mutating accounting or writing and a regression
-  pinning zero bytes written plus unskipped sequence on the next valid call.
+  deadline` — including when contention on a blocking session/state lock crosses the deadline or
+  cancel/abort/retire/death arrives after an entry check; require checking expiration, cancellation,
+  and liveness both at entry and under the lock before mutating accounting or writing, plus
+  regressions pinning zero bytes written and unskipped sequence.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -586,7 +619,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   total time stays within budget with a timeout error while in-budget rows succeed, plus
   a charge-source × carrying-path (e.g., session kind) × clock-start (before wait, after
   wait, none) matrix asserting the request ends at the one deadline and failing under a
-  double-charge mutant. For retry loops, check that a
+  double-charge mutant. For shared `&mut budget` frame/operation caps split across direct-queued
+  and inline-dispatched paths, ask whether removing the direct charge, overcharging via
+  `saturating_sub(2)`, or dropping the no-double-charge flag still passes every test; require exact
+  post-call remaining-budget assertions on both paths starting from `budget >= 2` (plus `budget = 1`
+  yielding with self-wake on exhaustion) and independent falsification of all three mutants. For
+  retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
@@ -768,6 +806,20 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
   step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
   the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
+- **Catch-up barriers and synchronous reuse predicates that trust a cached epoch, idle flag, or
+  non-empty read buffer can certify unread/incomplete events or dead transports as safe.** When an
+  async barrier waits on the current epoch without minting a fresh generation, a synchronous reuse
+  check short-circuits on `acknowledged == current` / idle state without checking liveness and
+  draining inline, or a read pass acknowledges catch-up / returns `WouldBlock` on `Poll::Pending`
+  while partial inbound frame bytes remain in `rx`, ask whether initial epoch 0, streaming entry,
+  a prior catch-up, a newly arrived frame/EOF on an idle stream, or a split `FIN` header buffered
+  in `rx` lets the check return `true` prematurely; require minting a fresh generation per async
+  wait, synchronous draining + liveness/busy rejection (including `is_connection_dead` on `Pending`
+  for stale `current_thread` EOF), `yield_now` *before* minting the catch-up epoch in async
+  catch-up barriers so an already-runnable driver cannot acknowledge it before `current_thread`
+  `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
+  acknowledgment, and regressions for every case including real loopback `TcpStream` on a
+  `current_thread` runtime with both idle and already-runnable drivers.
 
 ## Reviewing Alongside Other Reviewers
 

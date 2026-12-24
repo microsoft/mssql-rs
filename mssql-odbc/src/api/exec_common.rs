@@ -16,7 +16,9 @@ use std::time::Duration;
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementId, TdsClient};
 use mssql_tds::core::CancelHandle;
 use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
-use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StreamedSqlType};
+use mssql_tds::message::parameters::rpc_parameters::{
+    ParameterName, RpcParameter, StreamedSqlType,
+};
 
 use super::ird::populate_ird;
 use super::sqlstate::*;
@@ -123,9 +125,9 @@ pub(super) fn finish_dae_unwind(
 ) {
     if let Some(mut client) = client {
         // `cancel_streamed_write` writes the request's cancel and drains the
-        // response, so it needs the scheduler's worker to drive the socket.
-        // During `DLL_PROCESS_DETACH` that worker is already terminated and
-        // `block_on` would park this thread forever (AB#47510) — reachable
+        // response through `block_on`. During `DLL_PROCESS_DETACH` a thread the
+        // OS terminated inside `block_on` may still own the runtime's core, so
+        // this thread would park forever (AB#47510) — reachable
         // because `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE
         // sequence before freeing. The half-written request dies with the
         // connection the exiting process is about to drop, so only the client
@@ -1558,17 +1560,24 @@ pub(super) unsafe fn build_named_params_for_row(
                 // A collected table keeps a placeholder until
                 // `rebuild_deferred_params` materializes it.
                 let param = match streamed {
-                    Some((type_name, definitions)) => {
-                        RpcParameter::data_at_exec_table(name, status, type_name, definitions)
-                    }
-                    None => RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax),
+                    Some((type_name, definitions)) => RpcParameter::data_at_exec_table(
+                        name.map(ParameterName::into_string),
+                        status,
+                        type_name,
+                        definitions,
+                    ),
+                    None => RpcParameter::data_at_exec(
+                        name.map(ParameterName::into_string),
+                        status,
+                        StreamedSqlType::VarBinaryMax,
+                    ),
                 };
                 params.push(param.with_odbc_ordinal(ordinal));
             } else {
                 let rpc = unsafe {
                     // The parent binding already includes the outer bind offset.
                     crate::conversion::param_convert::build_tvp_param(
-                        name,
+                        name.map(ParameterName::into_string),
                         &tvp_binding,
                         snapshot.udt_names.as_deref(),
                         columns,
@@ -1647,7 +1656,11 @@ pub(super) unsafe fn build_named_params_for_row(
             };
             let rpc = match plan {
                 DaePlan::Stream(streamed) => {
-                    let param = RpcParameter::data_at_exec(name, status, streamed);
+                    let param = RpcParameter::data_at_exec(
+                        name.map(ParameterName::into_string),
+                        status,
+                        streamed,
+                    );
                     // The body is PLP whatever `ColumnSize` says, but the
                     // variable it lands in is declared from `ParameterType`,
                     // matching the materialized path and msodbcsql (AB#47590).
@@ -1687,9 +1700,11 @@ pub(super) unsafe fn build_named_params_for_row(
                         }
                     }
                 }
-                DaePlan::Buffer => {
-                    RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax)
-                }
+                DaePlan::Buffer => RpcParameter::data_at_exec(
+                    name.map(ParameterName::into_string),
+                    status,
+                    StreamedSqlType::VarBinaryMax,
+                ),
             };
             params.push(rpc);
             let mut dae_param = DaeParam::new(
@@ -1937,24 +1952,10 @@ pub(super) fn build_tvp_dae_params(
     Ok(staged)
 }
 
-/// Built without `core::fmt`: execution names every bound parameter, and the
-/// formatter dominated profiles of wide parameter lists.
-pub(super) fn parameter_name(index: usize) -> String {
-    let mut ordinal = index + 1;
-    let mut digits = [0u8; 20];
-    let mut start = digits.len();
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (ordinal % 10) as u8;
-        ordinal /= 10;
-        if ordinal == 0 {
-            break;
-        }
-    }
-    let mut name = String::with_capacity(2 + digits.len() - start);
-    name.push_str("@P");
-    name.extend(digits[start..].iter().copied().map(char::from));
-    name
+/// Every execute names every bound parameter. The name stays a number until
+/// it is written, so building it allocates nothing (see [`ParameterName`]).
+pub(super) fn parameter_name(index: usize) -> ParameterName {
+    ParameterName::positional(index.saturating_add(1))
 }
 
 pub(super) fn finish_execute_with_param_warning(
@@ -2029,7 +2030,7 @@ pub(super) fn rebuild_deferred_params(
         };
         let name = parameter_name(*index);
         match crate::conversion::param_convert::buffered_dae_to_rpc_encoded(
-            name,
+            Some(name),
             &dae.binding,
             dae.udt_names.as_deref(),
             bytes,
@@ -2106,7 +2107,7 @@ pub(super) fn rebuild_deferred_params(
             return Err(SQL_ERROR);
         };
         match crate::conversion::param_convert::build_tvp_param_from_dae(
-            Some(name),
+            Some(name.into_string()),
             dae.udt_names.as_deref(),
             &columns,
             tvp_index,
@@ -2458,8 +2459,14 @@ mod tests {
 
     #[test]
     fn parameter_name_matches_decimal_ordinal() {
-        for index in [0, 8, 9, 98, 99, 2099, usize::MAX - 1] {
-            assert_eq!(parameter_name(index), format!("@P{}", index + 1));
+        for index in (0..2100).chain([2100, 9_999, 65_534, 65_535, usize::MAX - 1]) {
+            let name = parameter_name(index);
+            assert_eq!(
+                matches!(name, ParameterName::Ordinal(_)),
+                index < usize::from(u16::MAX),
+                "index {index} must stay a number whenever it fits"
+            );
+            assert_eq!(name.into_string(), format!("@P{}", index + 1));
         }
     }
 
@@ -6327,7 +6334,8 @@ mod tests {
     /// State consistency for the AB#47510 guard on the data-at-execution
     /// unwind. `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE sequence
     /// before freeing, so a host freeing handles from an `onexit` handler
-    /// reaches it after the loader has terminated the runtime's worker.
+    /// reaches it after the loader has terminated the process's other threads,
+    /// one of which may still own the runtime's core.
     ///
     /// This pins what the skip arm still owes: the sequence is unwound, the
     /// client is handed back, and the connection is released — without which

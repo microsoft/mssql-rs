@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use bitflags::bitflags;
 
-use crate::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
+use crate::datatypes::column_values::DEFAULT_VARTIME_SCALE;
 use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::sql_string::{EncodingType, SqlString};
 use crate::datatypes::sql_tvp::{
@@ -17,6 +17,7 @@ use crate::datatypes::sql_udt::UdtTypeName;
 use crate::datatypes::sqldatatypes::VectorBaseType;
 use crate::datatypes::sqltypes::{RpcInlineValue, SqlType};
 use crate::datatypes::tds_value_serializer::{PLP_TERMINATOR, PLP_UNKNOWN_LEN, TdsValueSerializer};
+pub use crate::message::parameters::parameter_name::ParameterName;
 use crate::{
     core::TdsResult,
     datatypes::sqldatatypes::TdsDataType,
@@ -320,7 +321,7 @@ struct NumericDeclaration {
 pub struct RpcParameter {
     /// The name of the parameter, if applicable. For positional
     /// parameters, this will be `None`.
-    pub(crate) name: Option<String>,
+    pub(crate) name: Option<ParameterName>,
 
     /// Options for the parameter. This is a bitmask
     /// represents whether the parameter is input, output, or both, as well as the encryption setting.
@@ -368,6 +369,17 @@ pub struct RpcParameter {
 impl RpcParameter {
     /// Creates a new RPC parameter.
     pub fn new(name: Option<String>, options: StatusFlags, value: SqlType) -> Self {
+        Self::new_with_name(name.map(ParameterName::Text), options, value)
+    }
+
+    /// [`Self::new`] taking a [`ParameterName`], so a driver's generated
+    /// `@Pn` names need no allocation.
+    #[doc(hidden)]
+    pub fn new_with_name(
+        name: Option<ParameterName>,
+        options: StatusFlags,
+        value: SqlType,
+    ) -> Self {
         Self {
             name,
             options,
@@ -416,7 +428,7 @@ impl RpcParameter {
 
     fn with_value(name: Option<String>, options: StatusFlags, value: RpcValue) -> Self {
         Self {
-            name,
+            name: name.map(ParameterName::Text),
             options,
             value,
             type_metadata: None,
@@ -465,7 +477,11 @@ impl RpcParameter {
     pub(crate) fn tvp_parameter_ref(&self, fallback: TvpParameterRef) -> TvpParameterRef {
         self.odbc_ordinal()
             .map(TvpParameterRef::OdbcOrdinal)
-            .or_else(|| self.name.clone().map(TvpParameterRef::Name))
+            .or_else(|| {
+                self.name
+                    .as_ref()
+                    .map(|name| TvpParameterRef::Name(name.to_string()))
+            })
             .unwrap_or(fallback)
     }
 
@@ -521,7 +537,13 @@ impl RpcParameter {
         // Streamed parameters are validated as named before they open.
         let parameter = ordinal
             .map(TvpParameterRef::OdbcOrdinal)
-            .unwrap_or_else(|| TvpParameterRef::Name(self.name.unwrap_or_default()));
+            .unwrap_or_else(|| {
+                TvpParameterRef::Name(
+                    self.name
+                        .map(ParameterName::into_string)
+                        .unwrap_or_default(),
+                )
+            });
         Some((table.columns, parameter))
     }
 
@@ -957,7 +979,9 @@ impl RpcParameter {
     /// would reject a positional parameter whose unused name happens to be
     /// overlong.
     pub(crate) fn validate_named_before_send(&self, db_collation: &SqlCollation) -> TdsResult<()> {
-        if let Some(name) = &self.name {
+        // `@P65535` is the longest ordinal name; rendering one per parameter per
+        // execute just to measure it would cost more than the check.
+        if let Some(ParameterName::Text(name)) = &self.name {
             Self::validate_name_length(name)?;
         }
         self.validate_before_send(db_collation)
@@ -1038,11 +1062,12 @@ impl RpcParameter {
         } else {
             match self.name {
                 Some(ref name) => {
-                    Self::validate_name_length(name)?;
+                    let name = name.render();
+                    Self::validate_name_length(&name)?;
                     let name_length = name.len() as u8;
                     // We can only send byte length.
                     packet_writer.write_byte_async(name_length).await?;
-                    packet_writer.write_string_unicode_async(name).await?;
+                    packet_writer.write_string_unicode_async(&name).await?;
                 }
                 None => {
                     // Since this is not a positional parameter,
@@ -1175,32 +1200,19 @@ impl RpcParameter {
         db_collation: &SqlCollation,
     ) -> TdsResult<(Cow<'_, SqlType>, bool)> {
         let value = self.value()?;
-        if !matches!(
-            value,
-            SqlType::Char(_, _)
-                | SqlType::Varchar(_, _)
-                | SqlType::VarcharMax(_)
-                | SqlType::Text(_)
-        ) {
-            return Ok((Cow::Borrowed(value), false));
-        }
-        let (column_value, context) = value.to_column_value_and_context(db_collation);
-        let Some((bytes, had_loss)) = TdsValueSerializer::narrow_string_bytes(
-            &column_value,
-            &context,
-            self.narrow_string_byte_limit,
-        )?
-        else {
+        let Some((Some(original), context)) = value.narrow_string_parts(db_collation) else {
             return Ok((Cow::Borrowed(value), false));
         };
+        let (bytes, had_loss) = TdsValueSerializer::narrow_string_bytes(
+            original,
+            &context,
+            self.narrow_string_byte_limit,
+        )?;
 
+        // Every borrow is a prefix of the value's own bytes, so an unchanged
+        // length means the value already is its plaintext.
         let bytes = match bytes {
-            Cow::Borrowed(bytes)
-                if matches!(
-                    &column_value,
-                    ColumnValues::String(original) if bytes.len() == original.bytes.len()
-                ) =>
-            {
+            Cow::Borrowed(bytes) if bytes.len() == original.bytes.len() => {
                 return Ok((Cow::Borrowed(value), had_loss));
             }
             Cow::Borrowed(bytes) => bytes.to_vec(),
@@ -1400,7 +1412,7 @@ fn build_parameter_list_string_impl<'p>(
             } else {
                 params_list.push(',');
             }
-            param.write_declaration_entry(param_name, params_list)?;
+            param.write_declaration_entry(&param_name.render(), params_list)?;
         }
     }
     Ok(())
@@ -1551,6 +1563,74 @@ mod tests {
 
         let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
         assert!(matches!(value, Cow::Borrowed(_)));
+        assert!(!had_loss);
+    }
+
+    /// ASCII text is its own code-page plaintext, so it is encrypted from the
+    /// application's bytes without a copy (AB#47576); fitting still copies.
+    #[test]
+    fn encrypted_ascii_utf8_value_stays_borrowed_unless_fitted() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        let utf8 = |text: &str| {
+            SqlType::Varchar(
+                Some(SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8)),
+                3,
+            )
+        };
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("abc"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Borrowed(SqlType::Varchar(Some(borrowed), 3)) = value else {
+            panic!("expected the value itself");
+        };
+        assert_eq!(borrowed.bytes, b"abc");
+        assert!(!had_loss);
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, utf8("ab  "));
+        let (value, _) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Owned(SqlType::Varchar(Some(fitted), 3)) = value else {
+            panic!("expected a fitted copy");
+        };
+        assert_eq!(fitted.bytes, b"ab ");
+    }
+
+    /// An unbounded `varchar(max)` has no limit to fit, so its plaintext is
+    /// the whole encoded value: borrowed for ASCII, re-encoded otherwise.
+    #[test]
+    fn encrypted_unbounded_varchar_max_keeps_the_whole_value() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        let max = |text: &str| {
+            SqlType::VarcharMax(Some(SqlString::new(
+                text.as_bytes().to_vec(),
+                EncodingType::Utf8,
+            )))
+        };
+
+        let parameter = RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("abcd"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Borrowed(SqlType::VarcharMax(Some(borrowed))) = value else {
+            panic!("expected the value itself");
+        };
+        assert_eq!(borrowed.bytes, b"abcd");
+        assert!(!had_loss);
+
+        let parameter =
+            RpcParameter::new(Some("@p".to_string()), StatusFlags::NONE, max("caf\u{e9}"));
+        let (value, had_loss) = parameter.value_for_encryption(&collation).unwrap();
+        let Cow::Owned(SqlType::VarcharMax(Some(encoded))) = value else {
+            panic!("expected the cp1252 encoding");
+        };
+        assert_eq!(encoded.bytes, b"caf\xe9");
         assert!(!had_loss);
     }
 
