@@ -231,7 +231,7 @@ impl TdsClient {
                     .cloned()
                     .enumerate()
                     .map(|(index, mut parameter)| {
-                        parameter.name = Some(format!("@P{}", index + 1));
+                        parameter.name = Some(ParameterName::positional(index + 1));
                         parameter
                     })
                     .collect();
@@ -895,10 +895,12 @@ impl TdsClient {
         statement_id
     }
 
+    /// Applies `collation` as a database-collation `ENVCHANGE` would,
+    /// including the sticky case-sensitivity flag.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn set_database_collation_for_test(&mut self, collation: SqlCollation) {
-        self.negotiated_settings.database_collation = collation;
+        self.negotiated_settings.apply_database_collation(collation);
     }
 
     #[cfg(any(test, feature = "test-util"))]
