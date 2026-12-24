@@ -34,6 +34,12 @@ const SHORT_VARTYPE_MAX_BYTES: usize = 8000;
 /// exceed [`SHORT_VARTYPE_MAX_BYTES`]. Mirrors JDBC `DataTypes.SQL_USHORTVARMAXLEN`.
 const SQL_USHORTVARMAXLEN: u16 = 0xFFFF;
 
+/// Longest RPC parameter name, in UTF-16 units. SQL Server rejects longer
+/// names with error 8005, and the B_VARCHAR counts 0xFE/0xFF would read as
+/// NoExecFlag/BatchFlag ([MS-TDS] 2.2.6.6). See the "RPC ParamName length"
+/// entry in docs/protocols/spec-ambiguities.md.
+const MAX_PARAM_NAME_UTF16_UNITS: u8 = 128;
+
 bitflags! {
     /// TDS RPC parameter status flags.
     ///
@@ -910,11 +916,14 @@ impl RpcParameter {
     /// [`Self::validate_named_before_send`] and the write path in `serialize`,
     /// so the bound and the emitted count cannot drift.
     fn name_char_count(name: &str) -> TdsResult<u8> {
-        u8::try_from(name.encode_utf16().count()).map_err(|_| {
-            Error::UsageError(
-                "Parameter name is too long. Maximum length is 255 UTF-16 code units.".to_string(),
-            )
-        })
+        u8::try_from(name.encode_utf16().count())
+            .ok()
+            .filter(|&count| count <= MAX_PARAM_NAME_UTF16_UNITS)
+            .ok_or_else(|| {
+                Error::UsageError(format!(
+                    "Parameter name is too long. Maximum length is {MAX_PARAM_NAME_UTF16_UNITS} UTF-16 code units."
+                ))
+            })
     }
 
     /// Validates whatever must be correct before *any* byte of this parameter
@@ -2456,26 +2465,31 @@ mod tests {
         }
     }
 
-    /// 255 UTF-16 units is the largest B_VARCHAR count, whatever the UTF-8
-    /// length; 256 is rejected by both preflight and serialize, before any
-    /// byte is written.
+    /// 128 UTF-16 units is the longest name, whatever the UTF-8 length; 129,
+    /// and the counts 0xFE/0xFF that would read as NoExecFlag/BatchFlag, are
+    /// rejected by both preflight and serialize, before any byte is written.
     #[test]
-    fn named_parameter_name_bound_is_255_utf16_units() {
-        let bmp_max = format!("@{}", "é".repeat(254));
-        let supplementary_max = format!("@{}", "😀".repeat(127));
+    fn named_parameter_name_bound_is_128_utf16_units() {
+        let bmp_max = format!("@{}", "名".repeat(127));
+        let supplementary_max = format!("@a{}", "😀".repeat(63));
         for name in [&bmp_max, &supplementary_max] {
-            assert_eq!(name.encode_utf16().count(), 255);
-            assert!(name.len() > 255);
+            assert_eq!(name.encode_utf16().count(), 128);
             validate_named(name).unwrap();
             let bytes = serialize_named(name).unwrap();
-            assert_eq!(bytes[0], 0xFF);
-            assert_eq!(bytes.len(), 1 + 255 * 2 + 8);
+            assert_eq!(bytes[0], 0x80);
+            assert_eq!(bytes.len(), 1 + 128 * 2 + 8);
         }
+        assert!(bmp_max.len() > 255);
 
-        let bmp_over = format!("@{}", "é".repeat(255));
-        let supplementary_over = format!("@a{}", "😀".repeat(127));
-        for name in [&bmp_over, &supplementary_over] {
-            assert_eq!(name.encode_utf16().count(), 256);
+        let rejected = [
+            (format!("@{}", "名".repeat(128)), 129),
+            (format!("@{}", "😀".repeat(64)), 129),
+            (format!("@{}", "n".repeat(253)), 0xFE),
+            (format!("@{}", "n".repeat(254)), 0xFF),
+            (format!("@{}", "é".repeat(255)), 256),
+        ];
+        for (name, units) in &rejected {
+            assert_eq!(name.encode_utf16().count(), *units);
             for result in [validate_named(name), serialize_named(name).map(|_| ())] {
                 assert!(
                     matches!(&result, Err(Error::UsageError(m)) if m.contains("too long")),

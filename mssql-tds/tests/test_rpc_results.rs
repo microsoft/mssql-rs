@@ -194,6 +194,82 @@ mod rpc_results {
         assert_eq!(returned[0].status, ReturnValueStatus::OutputParam);
     }
 
+    /// The parameter-name bound is 128 UTF-16 units, not 255 UTF-8 bytes
+    /// (issue #1175): a 128-unit name of 382 UTF-8 bytes reaches the server,
+    /// and a 129-unit name, which SQL Server rejects with error 8005, fails
+    /// locally and leaves the connection usable.
+    #[tokio::test]
+    async fn test_stored_proc_parameter_name_length_bound() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let max_name = format!("@{}", "名".repeat(127));
+        assert_eq!(max_name.encode_utf16().count(), 128);
+        assert!(max_name.len() > 255);
+
+        execute_non_query(
+            &mut connection,
+            format!(
+                "CREATE PROCEDURE #MaxParamName
+                    {max_name} INT,
+                    @r INT OUTPUT
+                AS
+                BEGIN
+                    SET @r = {max_name} + 1;
+                END;"
+            ),
+        )
+        .await
+        .unwrap();
+
+        let params = vec![
+            RpcParameter::new(
+                Some(max_name.clone()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(41)),
+            ),
+            RpcParameter::new(
+                Some("@r".to_string()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(None),
+            ),
+        ];
+        connection
+            .execute_stored_procedure("#MaxParamName".to_string(), None, Some(params), ())
+            .await
+            .unwrap();
+        connection.advance_to_rows().await.unwrap();
+        let returned = connection.get_return_values();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].value, ColumnValues::Int(42));
+
+        let over_name = format!("@{}", "名".repeat(128));
+        let result = connection
+            .execute_stored_procedure(
+                "#MaxParamName".to_string(),
+                None,
+                Some(vec![RpcParameter::new(
+                    Some(over_name),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(41)),
+                )]),
+                (),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(Error::UsageError(m)) if m.contains("too long")),
+            "{:?}",
+            result.err()
+        );
+
+        connection
+            .execute("SELECT 7".to_string(), ())
+            .await
+            .unwrap();
+        assert_eq!(
+            get_scalar_value(&mut connection).await.unwrap(),
+            Some(ColumnValues::Int(7))
+        );
+    }
+
     #[tokio::test]
     async fn test_sp_execute_sql_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
