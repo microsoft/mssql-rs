@@ -96,14 +96,15 @@ fn return_on_thread(guard: SlotGuard<Client>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || drop(guard))
 }
 
-/// Leaves three settled generations of one family behind a rotation whose guard
-/// is returned to the caller, so that one admission queues all three.
-async fn queue_three_generations(
+/// Leaves `count` settled generations of one family behind a rotation whose
+/// guard is returned to the caller, so that one admission queues all of them.
+async fn queue_generations(
     manager: &Arc<TestManager>,
+    count: u8,
     make: impl Fn(usize) -> Client,
 ) -> SlotGuard<Client> {
     let mut held = Vec::new();
-    for id in 1..=3 {
+    for id in 1..=count {
         let mut guard = manager
             .reserve(exact_key(id), control())
             .await
@@ -117,12 +118,19 @@ async fn queue_three_generations(
     }
     assert_eq!(manager.retired.len(), 0);
     let rotated = manager
-        .reserve(exact_key(4), control())
+        .reserve(exact_key(count + 1), control())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manager.retired.len(), 3);
+    assert_eq!(manager.retired.len(), usize::from(count));
     rotated
+}
+
+async fn queue_three_generations(
+    manager: &Arc<TestManager>,
+    make: impl Fn(usize) -> Client,
+) -> SlotGuard<Client> {
+    queue_generations(manager, 3, make).await
 }
 
 fn queued_ids(manager: &TestManager) -> Vec<usize> {
@@ -133,7 +141,7 @@ fn queued_ids(manager: &TestManager) -> Vec<usize> {
         .unwrap()
         .iter()
         .map(|entry| {
-            (1..=3)
+            (1..u8::MAX)
                 .find(|id| entry.key == exact_key(*id))
                 .map(usize::from)
                 .unwrap()
@@ -1305,6 +1313,121 @@ async fn exact_token_waiter_destroys_its_own_queued_generation() {
     assert_eq!(seen.peak, 3);
     drop(seen);
     assert_eq!(manager.retired.len(), 0);
+}
+
+#[test]
+fn retirement_fifo_removes_one_owner_without_touching_others() {
+    let mut fifo = Fifo::new();
+    for owner in 0..1000_usize {
+        fifo.push(owner, owner).unwrap();
+    }
+    // Barrier waiters arriving in reverse retirement order each remove only
+    // their own entry; the old scan-and-rebuild touched every queued entry.
+    for owner in (500..1000).rev() {
+        let before = fifo.touched;
+        assert_eq!(fifo.take(owner), [owner]);
+        assert_eq!(fifo.touched - before, 1);
+    }
+    assert!(fifo.take(7_000).is_empty());
+    assert_eq!(fifo.touched, 500);
+    assert!(fifo.iter().copied().eq(0..500));
+    assert_eq!(fifo.pop_front(2), [0, 1]);
+    assert_eq!(fifo.len(), 498);
+
+    let mut shared = Fifo::new();
+    for (owner, value) in [(1, 'a'), (2, 'b'), (1, 'c'), (3, 'd')] {
+        shared.push(owner, value).unwrap();
+    }
+    assert_eq!(shared.take(1), ['a', 'c']);
+    assert!(shared.iter().copied().eq(['b', 'd']));
+    assert_eq!(shared.pop_front(usize::MAX), ['b', 'd']);
+    assert_eq!(shared.len(), 0);
+}
+
+#[tokio::test]
+async fn waiter_removes_its_own_generation_from_many_without_reordering_the_rest() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_generations(&manager, 20, |id| Client::new(id, &observations)).await;
+    let order = queued_ids(&manager);
+    let target = order[10];
+    let touched = manager.retired.queue.lock().unwrap().touched;
+
+    // Admission drains the oldest entry, then the barrier-blocked waiter removes
+    // its own entry from the middle of the queue.
+    let reacquired = tokio::time::timeout(
+        RENDEZVOUS,
+        manager.reserve(exact_key(target.try_into().unwrap()), control()),
+    )
+    .await
+    .expect("a waiter must settle its own queued retirement barrier")
+    .unwrap()
+    .unwrap();
+    assert_eq!(observations.lock().unwrap().destroyed, [order[0], target]);
+    assert_eq!(manager.retired.queue.lock().unwrap().touched - touched, 2);
+    let rest: Vec<_> = order[1..]
+        .iter()
+        .copied()
+        .filter(|id| *id != target)
+        .collect();
+    assert_eq!(queued_ids(&manager), rest);
+
+    drop(reacquired);
+    drop(rotated);
+    manager.disable();
+    assert_eq!(observations.lock().unwrap().live, 0);
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unrelated_retirement_failure_is_logged_and_does_not_fail_admission() {
+    let logs = LogCapture::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_three_generations(&manager, |id| Client::new(id, &observations)).await;
+    let failing = queued_ids(&manager)[0];
+    manager
+        .retired
+        .queue
+        .lock()
+        .unwrap()
+        .entries
+        .first_entry()
+        .unwrap()
+        .get_mut()
+        .1
+        .retirement
+        .fail_for_test();
+
+    let unrelated = manager.reserve(key(9), control()).await.unwrap().unwrap();
+    assert_eq!(observations.lock().unwrap().destroyed, [failing]);
+    assert_eq!(manager.retired.len(), 2);
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("queued pool retirement failed") && logged.contains("PoolKey([REDACTED])"),
+        "failure must be logged against its key: {logged}"
+    );
+    drop(unrelated);
+    drop(rotated);
 }
 
 #[tokio::test(start_paused = true)]
