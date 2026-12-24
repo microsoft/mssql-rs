@@ -1112,6 +1112,77 @@ async fn exact_token_rotation_admission_queues_retirement_without_destroying() {
     );
 }
 
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn retirement_publication_wakes_a_waiter_that_found_the_queue_empty() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(Client::new(1, &observations)).unwrap();
+    cached.return_quiescent().unwrap();
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let waiter: Arc<Mutex<Option<Request>>> = Arc::default();
+    {
+        let hooked = manager.clone();
+        let waiter = waiter.clone();
+        let waker = waker.clone();
+        *manager.before_publish.lock().unwrap() = Some(Box::new(move || {
+            assert!(exact_pool(&hooked, 1).counts().1 > 0, "barrier is armed");
+            assert_eq!(hooked.retired.len(), 0, "entry is not yet published");
+            let mut request: Request =
+                Box::pin(async move { hooked.reserve(exact_key(1), control()).await });
+            assert!(
+                request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            *waiter.lock().unwrap() = Some(request);
+        }));
+    }
+
+    let rotated = manager
+        .reserve(exact_key(2), control())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut waiter = waiter.lock().unwrap().take().expect("hook polled a waiter");
+    assert_eq!(manager.retired.len(), 1);
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "publication must wake a waiter that found nothing to drain"
+    );
+    assert!(observations.lock().unwrap().destroyed.is_empty());
+
+    // Woken, the waiter drains its own generation with no other caller's help.
+    let reacquired = (0..4)
+        .find_map(
+            |_| match waiter.as_mut().poll(&mut Context::from_waker(&waker)) {
+                Poll::Ready(result) => Some(result.unwrap().unwrap()),
+                Poll::Pending => None,
+            },
+        )
+        .expect("woken waiter must settle its own queued barrier");
+    assert_eq!(observations.lock().unwrap().destroyed, [1]);
+    assert_eq!(manager.retired.len(), 0);
+    drop(reacquired);
+    drop(rotated);
+}
+
 #[tokio::test]
 async fn queued_retirements_drain_one_generation_per_caller_operation() {
     let manager = manager(config(1, None, 600));
