@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 //! Internal Python adapter; scheduling and physical ownership stay in the Rust pool.
+//! Exact-token preparation is intentionally crate-private until each public
+//! authentication mode supplies its own validated boundary.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,17 +25,19 @@ use crate::async_entra_token_factory::{AsyncPythonEntraIdTokenFactory, ConnectCa
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
 use crate::connection_key::PendingIntegrated;
+use crate::connection_key::PreparedSqlConnection;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
 use crate::pool::connection::{
     ConnectSpec, ConnectionFactory, PoolKey, SqlConnectionFactory, TokenValidity,
 };
 use crate::pool::control::AcquireControl;
-use crate::pool::error::AcquireStage;
+use crate::pool::error::{AcquireStage, OpenError};
 use crate::pool::error::{PoolError, PoolResult};
 use crate::pool::integrated::{IntegratedConnectionFactory, resolve_identity};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
+use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
 
 pub(crate) fn isolation(value: Option<&str>) -> PyResult<Isolation> {
@@ -383,6 +387,36 @@ impl Drop for ConnectDelivery {
             }
         }
     }
+}
+
+/// Resolves on the adapter's captured caller loop, then freezes that one token
+/// into both the Rust key and the only physical-open spec for this acquisition.
+#[allow(
+    dead_code,
+    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+)]
+pub(crate) async fn resolve_exact_token_connection(
+    context: ClientContext,
+    factory: &AsyncPythonEntraIdTokenFactory,
+    spn: &str,
+    sts_url: &str,
+    control: &AcquireControl,
+    margin: Duration,
+) -> PyResult<PreparedSqlConnection> {
+    let token = control
+        .run(AcquireStage::ResolveToken, async {
+            factory
+                .acquire_exact_token(spn, sts_url)
+                .await
+                .map_err(|error| PoolError::Open(OpenError::Provider(Box::new(error))))
+        })
+        .await
+        .map_err(map_pool_error)?;
+    let prepared = crate::connection_key::prepare_exact_token_connection(context, token, margin)?;
+    control
+        .check(AcquireStage::ResolveToken)
+        .map_err(map_pool_error)?;
+    Ok(prepared)
 }
 
 #[allow(clippy::too_many_arguments)]

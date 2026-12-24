@@ -11,6 +11,7 @@ pub(crate) type PoolResult<T> = Result<T, PoolError>;
 /// Timeout diagnostic labels, not independent stage budgets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AcquireStage {
+    ResolveToken,
     Admission,
     /// Reading the caller's integrated-authentication identity before lookup.
     ResolveIdentity,
@@ -173,6 +174,7 @@ mod tests {
             assert_eq!(format!("{error:?}"), error.to_string());
         }
         for stage in [
+            AcquireStage::ResolveToken,
             AcquireStage::Admission,
             AcquireStage::ResolveIdentity,
             AcquireStage::Wait,
