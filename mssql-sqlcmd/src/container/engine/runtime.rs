@@ -18,6 +18,7 @@ use super::super::error::{ContainerError, OutputFault};
 use super::super::provider::Identity;
 use super::super::runtime::{
     ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait, Platform, RunSpec,
+    SqlEndpoint,
 };
 use super::api::{
     CreateBody, Created, Empty, ExecBody, ExecInspected, ExecStartBody, HostConfig, Inspected,
@@ -127,7 +128,7 @@ impl EngineRuntime {
                 });
             }
             for line in complete {
-                report_progress(&line, on_progress)?;
+                report_progress(&line, ended, on_progress)?;
             }
             if ended {
                 return Ok(());
@@ -404,11 +405,24 @@ fn environment(env: &[EnvVar]) -> Vec<String> {
 
 /// Shows a line of a download's progress, and fails on one that reports an
 /// error. A line that is not JSON is not progress and is skipped.
-fn report_progress(line: &str, on_progress: &mut dyn FnMut(&str)) -> Result<(), ContainerError> {
+/// `unterminated` is whether the line is the last, which the connection ended
+/// in the middle of: one that is not a whole record may have been the one that
+/// reported a failure, so it is not a success.
+fn report_progress(
+    line: &str,
+    unterminated: bool,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(), ContainerError> {
     if line.trim().is_empty() {
         return Ok(());
     }
     let Ok(progress) = serde_json::from_str::<PullProgress>(line) else {
+        if unterminated {
+            return Err(ContainerError::IncompleteOutput {
+                operation: "pull",
+                fault: OutputFault::EndedInRecord,
+            });
+        }
         tracing::trace!("skipped a line of the download that is not JSON");
         return Ok(());
     };
@@ -446,6 +460,25 @@ impl ContainerRuntime for EngineRuntime {
             .chain(std::iter::once(endpoint))
             .chain(args.iter().map(|arg| (*arg).to_string()))
             .collect())
+    }
+
+    fn sql_endpoint(
+        &self,
+        id: &ContainerId,
+        published_port: u16,
+    ) -> Result<SqlEndpoint, ContainerError> {
+        // The port was published on the address the container was made with,
+        // which is not always the IPv4 loopback one, and a saved runtime
+        // cannot remember it: the engine is asked.
+        let address = self
+            .runtime
+            .block_on(self.inspect_async(id))?
+            .and_then(|inspected| inspected.published_address(published_port))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        Ok(SqlEndpoint {
+            address,
+            port: published_port,
+        })
     }
 
     fn pull(
@@ -1219,6 +1252,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_that_ends_inside_a_record_is_an_error_not_a_success() {
+        let (runtime, _) = engine(vec![Script::stream(
+            200,
+            b"{\"status\":\"Pulling from x\"}\n{\"error\":\"manifest unknown",
+        )]);
+        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "pull",
+                    fault: OutputFault::EndedInRecord
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_last_record_without_a_line_ending_is_read_when_it_is_whole() {
+        let (runtime, _) = engine(vec![Script::stream(
+            200,
+            b"{\"status\":\"Pulling from x\"}\n{\"status\":\"Downloaded\"}",
+        )]);
+        let mut shown = Vec::new();
+        runtime
+            .pull("x:1", &platform(), &mut |line| shown.push(line.to_string()))
+            .unwrap();
+        assert_eq!(shown, ["Pulling from x", "Downloaded"]);
+    }
+
+    #[test]
     fn exec_in_a_container_that_is_not_running_says_why() {
         let (runtime, _) = engine(vec![Script::json(
             409,
@@ -1315,8 +1380,112 @@ mod tests {
     }
 
     #[test]
-    fn the_default_sql_endpoint_is_the_published_port_on_this_computer() {
-        let (runtime, _) = engine(Vec::new());
+    fn a_container_left_behind_is_removed_through_the_engine_it_is_on() {
+        let spec = || RunSpec {
+            image: "i".into(),
+            name: None,
+            hostname: None,
+            platform: platform(),
+            env: Vec::new(),
+            ports: Vec::new(),
+            tty: true,
+            command: Vec::new(),
+        };
+        let failing = || {
+            [
+                Script::json(201, r#"{"Id":"c0ffee"}"#),
+                Script::json(500, r#"{"message":"port is already allocated"}"#),
+                Script::json(500, r#"{"message":"device busy"}"#),
+            ]
+        };
+
+        // An engine that is not the tool's default is named in the command.
+        let (runtime, _) = engine(failing().to_vec());
+        let error = runtime.run(&spec()).unwrap_err().to_string();
+        assert!(
+            error.ends_with("remove it with `docker --host scripted://engine rm --force c0ffee`"),
+            "{error}"
+        );
+
+        // Podman's pipe has no command, so the engine's address is given.
+        let transport = ScriptedTransport::new(
+            std::iter::once(version(
+                "Libpod/5.8.11 (linux)",
+                r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+            ))
+            .chain(failing()),
+        )
+        .described("npipe:////./pipe/podman-machine-default");
+        let tokio = runtime_on(tokio::runtime::Builder::new_current_thread());
+        let (client, info) = tokio.block_on(connect(Box::new(transport))).unwrap();
+        let podman = EngineRuntime::new(client, tokio, &info.identity);
+        let error = podman.run(&spec()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "remove it from the container runtime at npipe:////./pipe/podman-machine-default"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("podman rm"), "{error}");
+    }
+
+    #[test]
+    fn the_sql_endpoint_is_where_the_engine_published_the_port() {
+        let inspected = |ports: &str, bindings: &str| {
+            Script::json(
+                200,
+                &format!(
+                    r#"{{"State":{{"Running":true}},"Config":{{"Tty":true}},"NetworkSettings":{{"Ports":{ports}}},"HostConfig":{{"PortBindings":{bindings}}}}}"#
+                ),
+            )
+        };
+        let (runtime, transport) = engine(vec![
+            // Published on the IPv6 loopback address only.
+            inspected(r#"{"1433/tcp":[{"HostIp":"::1","HostPort":"1434"}]}"#, "{}"),
+            // Every interface of both families: reached over IPv4.
+            inspected(
+                r#"{"1433/tcp":[{"HostIp":"::","HostPort":"1434"},{"HostIp":"0.0.0.0","HostPort":"1434"}]}"#,
+                "{}",
+            ),
+            // Only IPv6 on every interface.
+            inspected(r#"{"1433/tcp":[{"HostIp":"::","HostPort":"1434"}]}"#, "{}"),
+            // What the engine reports of a port that is not published is null,
+            // and the request made at creation is read instead.
+            inspected(
+                r#"{"1433/tcp":null}"#,
+                r#"{"1433/tcp":[{"HostIp":"::1","HostPort":"1434"}]}"#,
+            ),
+            // A specific address, and a binding of another port beside it.
+            inspected(
+                r#"{"1433/tcp":[{"HostIp":"192.168.1.5","HostPort":"1434"}],"80/tcp":[{"HostIp":"::1","HostPort":"8080"}]}"#,
+                "{}",
+            ),
+            // Nothing says where: the loopback address.
+            inspected("{}", "{}"),
+        ]);
+        let address = |runtime: &EngineRuntime| {
+            let endpoint = runtime.sql_endpoint(&id(), 1434).unwrap();
+            assert_eq!(endpoint.port, 1434);
+            endpoint.address
+        };
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "127.0.0.1");
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "192.168.1.5");
+        assert_eq!(address(&runtime), "127.0.0.1");
+        assert_eq!(
+            request(&transport, 1).0,
+            "GET /v1.45/containers/c0ffee/json HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn the_sql_endpoint_of_a_container_the_engine_does_not_have_is_the_loopback_one() {
+        let (runtime, _) = engine(vec![Script::json(
+            404,
+            r#"{"message":"No such container"}"#,
+        )]);
         let endpoint = runtime.sql_endpoint(&id(), 1434).unwrap();
         assert_eq!(
             (endpoint.address.as_str(), endpoint.port),
