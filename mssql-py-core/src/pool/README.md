@@ -246,7 +246,12 @@ macOS, which has no live coverage.
 which validates them like any other pooled options and ignores a supplied UID
 and PWD, as ODBC does. The key waits for the caller's identity, which
 `mssql_tds::security::current_integrated_identity` reads off the event loop
-(`ResolveIdentity` stage) because reading a Kerberos credential cache can block:
+(`ResolveIdentity` stage) because reading a Kerberos credential cache can block.
+At most eight reads run at once, process-wide, and each holds its slot until it
+returns, even after its caller times out or is cancelled. Waiting for a slot
+counts against the acquisition deadline, and a caller that gives up while
+waiting starts no read, so a stuck credential cache cannot accumulate blocking
+threads ahead of pool admission:
 
 | Platform | Identity in the key and binding | How each login is held to it |
 |----------|---------------------------------|------------------------------|

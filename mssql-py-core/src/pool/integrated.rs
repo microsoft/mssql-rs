@@ -5,8 +5,8 @@
 //! caller's identity, read before lookup; every physical login is bound to that
 //! identity, so a session never serves a caller who would log in as someone else.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -16,23 +16,51 @@ use mssql_tds::security::{
     IntegratedAuthConfig, IntegratedIdentity, SecurityContext, SecurityContextProvider,
     SecurityError, create_security_context, current_integrated_identity,
 };
+use tokio::sync::Semaphore;
 
 use super::connection::{
     AuthBinding, AuthMetadata, ConnectSpec, ConnectionFactory, OpenedConnection, TokenExpiry,
 };
 use super::error::{OpenError, PoolError, PoolResult};
 
+/// At most this many identity reads run at once, process-wide. A read that
+/// blocks on a stuck credential cache (KCM, keyring, LSA) keeps its blocking
+/// thread after its caller gives up, and resolution precedes pool admission,
+/// so nothing else bounds the replacements. Eight stuck reads leave the rest of
+/// Tokio's blocking pool (512 threads by default) to other work, while healthy
+/// reads finish in well under a millisecond and rarely queue.
+const MAX_IDENTITY_RESOLUTIONS: usize = 8;
+
+/// Process-wide because the blocking pool and the credential cache backend are,
+/// and resolution runs before any one pool's manager is involved.
+static IDENTITY_RESOLUTIONS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_IDENTITY_RESOLUTIONS)));
+
 /// Reads the identity off the async runtime: a Kerberos credential cache read can block.
 pub(crate) async fn resolve_identity() -> PoolResult<IntegratedIdentity> {
-    resolve_with(current_integrated_identity).await
+    resolve_with(&IDENTITY_RESOLUTIONS, current_integrated_identity).await
 }
 
-/// A failed worker is an operational failure, like one that fails a login.
-async fn resolve_with(resolve: Resolve) -> PoolResult<IntegratedIdentity> {
-    tokio::task::spawn_blocking(resolve)
+/// Waits for a slot before starting the read, so a caller that times out or is
+/// cancelled while waiting starts nothing. The read owns its slot and frees it
+/// only when it returns, not when its caller stops waiting. A failed worker is
+/// an operational failure, like one that fails a login.
+async fn resolve_with<F>(slots: &Arc<Semaphore>, resolve: F) -> PoolResult<IntegratedIdentity>
+where
+    F: FnOnce() -> Result<IntegratedIdentity, SecurityError> + Send + 'static,
+{
+    let slot = slots
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(|error| PoolError::Open(OpenError::Provider(Box::new(error))))?
-        .map_err(|error| PoolError::Open(OpenError::Tds(Box::new(TdsError::from(error)))))
+        .map_err(|error| PoolError::Open(OpenError::Provider(Box::new(error))))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        resolve()
+    })
+    .await
+    .map_err(|error| PoolError::Open(OpenError::Provider(Box::new(error))))?
+    .map_err(|error| PoolError::Open(OpenError::Tds(Box::new(TdsError::from(error)))))
 }
 
 /// How a login is held to the prepared identity.
@@ -173,10 +201,19 @@ fn unbound() -> AuthBinding {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+    use std::task::{Context, Waker};
+    use std::time::Duration;
 
     use mssql_tds::connection::client_context::{ClientContext, TdsAuthenticationMethod};
     use mssql_tds::security::mock::MockSecurityContext;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
 
+    use super::super::control::AcquireControl;
+    use super::super::error::AcquireStage;
     use super::*;
 
     thread_local! {
@@ -285,10 +322,146 @@ mod tests {
         fn crashes() -> Result<IntegratedIdentity, SecurityError> {
             panic!("worker-secret")
         }
-        let error = resolve_with(crashes).await.unwrap_err();
+        let slots = Arc::new(Semaphore::new(1));
+        let error = resolve_with(&slots, crashes).await.unwrap_err();
         assert!(matches!(&error, PoolError::Open(OpenError::Provider(_))));
         assert!(!format!("{error} {error:?}").contains("worker-secret"));
-        assert_eq!(resolve_with(alice).await.unwrap(), keyed());
+        // The panicking read still returned its slot.
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(resolve_with(&slots, alice).await.unwrap(), keyed());
+    }
+
+    /// Holds identity reads until opened, counting how many ever started.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+        started: AtomicUsize,
+    }
+
+    impl Gate {
+        fn reader(
+            self: &Arc<Self>,
+        ) -> impl FnOnce() -> Result<IntegratedIdentity, SecurityError> + Send + 'static {
+            let gate = self.clone();
+            move || {
+                gate.started.fetch_add(1, Ordering::SeqCst);
+                let mut open = gate.open.lock().unwrap();
+                while !*open {
+                    open = gate.opened.wait(open).unwrap();
+                }
+                alice()
+            }
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Opens the gate however the test ends, so a failed assertion cannot
+    /// leave reads blocking the runtime's shutdown.
+    struct OpenOnDrop(Arc<Gate>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    fn control(timeout: Duration, cancel: CancellationToken) -> AcquireControl {
+        AcquireControl::from_timeout(Instant::now(), timeout, cancel).unwrap()
+    }
+
+    async fn eventually(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the condition holds eventually");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_timeouts_cannot_start_more_identity_reads_than_the_bound() {
+        const BOUND: usize = 2;
+        let slots = Arc::new(Semaphore::new(BOUND));
+        let gate = Arc::new(Gate::default());
+        let _release = OpenOnDrop(gate.clone());
+        for _ in 0..4 * BOUND {
+            let control = control(Duration::from_millis(20), CancellationToken::new());
+            assert!(matches!(
+                control
+                    .run(
+                        AcquireStage::ResolveIdentity,
+                        resolve_with(&slots, gate.reader()),
+                    )
+                    .await,
+                Err(PoolError::AcquireTimeout {
+                    stage: AcquireStage::ResolveIdentity
+                })
+            ));
+        }
+        eventually(|| gate.started() >= BOUND).await;
+        // The callers gave up, but their reads are stuck and still hold every slot.
+        assert_eq!(gate.started(), BOUND);
+        assert_eq!(slots.available_permits(), 0);
+
+        gate.open();
+        eventually(|| slots.available_permits() == BOUND).await;
+        // Callers that timed out waiting for a slot never started a read later.
+        assert_eq!(gate.started(), BOUND);
+        assert_eq!(resolve_with(&slots, gate.reader()).await.unwrap(), keyed());
+        assert_eq!(gate.started(), BOUND + 1);
+        assert_eq!(slots.available_permits(), BOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_waiting_for_a_slot_times_out_or_cancels_without_starting_a_read() {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = slots.clone().acquire_owned().await.unwrap();
+        let gate = Arc::new(Gate::default());
+        gate.open();
+
+        let timed = control(Duration::from_secs(1), CancellationToken::new());
+        assert!(matches!(
+            timed
+                .run(
+                    AcquireStage::ResolveIdentity,
+                    resolve_with(&slots, gate.reader()),
+                )
+                .await,
+            Err(PoolError::AcquireTimeout {
+                stage: AcquireStage::ResolveIdentity
+            })
+        ));
+        assert_eq!(Instant::now(), timed.deadline());
+
+        let token = CancellationToken::new();
+        let cancelled = control(Duration::from_secs(10), token.clone());
+        let mut waiting = Box::pin(cancelled.run(
+            AcquireStage::ResolveIdentity,
+            resolve_with(&slots, gate.reader()),
+        ));
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        token.cancel();
+        assert!(matches!(waiting.await, Err(PoolError::Cancelled)));
+        assert_eq!(gate.started(), 0);
+
+        drop(held);
+        assert_eq!(resolve_with(&slots, gate.reader()).await.unwrap(), keyed());
+        assert_eq!(gate.started(), 1);
     }
 
     #[test]
