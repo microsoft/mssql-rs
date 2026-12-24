@@ -25,9 +25,9 @@ Manager; the harness never links to the Rust driver.
 | `ODBC_BENCH_ENCRYPT` | `Mandatory` | `Encrypt` value |
 | `ODBC_BENCH_PACKET_SIZE` | `16192` | Cross-platform encrypted-lab value honored exactly by Microsoft ODBC 18.6.2.1 and both Rust builds; set through both ODBC attribute and connection keyword, then read back |
 | `ODBC_BENCH_PACKET_SIZE_KEYWORD` | `PacketSize` | `PacketSize` or Microsoft driver spelling `Packet Size` |
-| `ODBC_BENCH_SCENARIO` | all | Run only `narrow`, `wide`, `rowset`, `varwidth`, `lobfetch`, `getdata`, `write`, `pywrite`, `latency`, `params`, `lobwrite`, `cursorfetch`, `orm`, or `connect` |
+| `ODBC_BENCH_SCENARIO` | all | Run only `narrow`, `wide`, `rowset`, `varwidth`, `lobfetch`, `getdata`, `write`, `pywrite`, `latency`, `params`, `escape`, `lobwrite`, `cursorfetch`, `orm`, or `connect` |
 | `ODBC_BENCH_WRITE_MODE` | `parameter_array` | Use one parameter-array execute, or `sequential` for a driver without array support. Applies to `write` only; `pywrite` always uses one parameter-array execute |
-| `ODBC_BENCH_CALLS` | catalog size | Override calls/operations per `latency`, `params`, `lobwrite`, `cursorfetch`, `orm`, and `connect` sample (1-1000000) for short local runs; the perf lab leaves it unset |
+| `ODBC_BENCH_CALLS` | catalog size | Override calls/operations per `latency`, `params`, `escape`, `lobwrite`, `cursorfetch`, `orm`, and `connect` sample (1-1000000) for short local runs; the perf lab leaves it unset |
 
 Missing required values, connection errors, absent/invalid tables, ODBC
 warnings during retrieval, and correctness failures make the process fail.
@@ -110,11 +110,11 @@ After both legs:
 
 ## Workloads
 
-Thirty measurements, all of them C++ calls into the driver: seventeen over
+Thirty-three measurements, all of them C++ calls into the driver: seventeen over
 twelve tables, two `latency` ones that need no table, eight `params`/
 `lobwrite`/`cursorfetch` ones, three of them on temporary tables of the
-measuring connection, two `orm` ones (one on a temporary table), and one
-`connect` one.
+measuring connection, three `escape` ones, two of them on temporary procedures,
+two `orm` ones (one on a temporary table), and one `connect` one.
 Every id encodes the data shape, the row and column counts, and the access shape,
 and is identical on all three driver legs. The shapes are drawn from what
 `mssql-python` asks a driver to do; nothing here runs Python.
@@ -379,6 +379,25 @@ in `mssql-python` but make no driver call. The `SQLGetDiagFieldW` record count
 that `mssql-python` reads on `SQL_NO_DATA` is replayed, and any record found
 fails the run.
 
+### `escape` — ODBC escape sequences in a re-executed statement
+
+The same cursor model as `params`: the statement is prepared on the first
+operation only, and every operation is the full `execute` + `fetchone` cycle
+listed there (cursor close, rebinding, `SQLExecute` of the retained plan,
+row-count and column metadata, fetch and check). No `mssql-python` suite
+workload uses escapes; these measure the per-execute cost of statement text
+that contains `{`, which a driver may translate once at prepare or again on
+every execute.
+
+| Benchmark | One operation |
+|---|---|
+| `param/call_proc_{10,100}_int_{40b,400b}/execute_fetchone` | `{call #proc(?, ...)}` with 10/100 `int` markers; the temporary procedure returns their sum, `fetchone` |
+| `param/escape_fn_d_ts_10_int_40b/execute_fetchone` | `SELECT SUM(v) FROM (VALUES ({fn ABS(?)}), ...)` with 10 markers and a `{d ...} < {ts ...}` predicate, `fetchone` |
+
+The procedures are created on the measuring connection before preflight,
+outside the timer. Every operation checks the fetched sum. Input markers only:
+`mssql-python` binds no output parameters.
+
 ### `orm`, `connect` — SQLAlchemy and Django on `mssql-python`
 
 Each benchmark replays one SQLAlchemy or Django operation as the ODBC calls
@@ -433,7 +452,7 @@ dialect initialization queries.
 
 Each Google Benchmark sample is one full result-set retrieval
 (`Iterations(1)`), or one fixed batch of calls or operations for `latency` and
-the `params`, `lobwrite`, `cursorfetch`, `orm`, and `connect` scenarios.
+the `params`, `escape`, `lobwrite`, `cursorfetch`, `orm`, and `connect` scenarios.
 `--benchmark_repetitions` controls the sample count.
 Steady-clock timing starts immediately before `SQLExecDirect` and ends after the
 result is exhausted and the row count is checked. What is inside depends on the

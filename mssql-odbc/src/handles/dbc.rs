@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use mssql_tds::token::data_classification::DataClassificationVersion;
 use tracing::error;
 
-use super::env::SharedRuntime;
+use super::runtime::ConnectionRuntime;
 use super::wire::{ConnectionWire, LeaseReturn, WireLease};
 use super::{HandleType, HasObjectType, OdbcVersion};
 use crate::api::odbc_types::{
@@ -45,8 +45,8 @@ pub(crate) struct DbcHandle {
     /// Back-pointer to the parent ENV handle. Stored as opaque pointer because
     /// the ENV owns the DBC's lifetime, not the other way around.
     pub(crate) parent_env: *mut c_void,
-    /// Shared Tokio runtime from the parent ENV.
-    pub(crate) runtime: Arc<SharedRuntime>,
+    /// This connection's own `current_thread` runtime.
+    pub(crate) runtime: ConnectionRuntime,
     /// `SQL_ATTR_CONNECTION_TIMEOUT`, shared by internal metadata queries and
     /// cancellation. Zero means unlimited for queries and 120 seconds for cancel.
     /// Native: GetNetIOTimeOut/GetCancelTimeoutValue (sqlcprot.h:1605,1625);
@@ -323,6 +323,14 @@ pub(crate) struct DbcState {
     pub(crate) server_version: Option<mssql_tds::core::Version>,
     /// Effective idle connection resiliency settings, cleared with the session.
     pub(crate) connect_retry: Option<ConnectRetrySettings>,
+    /// Whether this connection has reported a case-sensitive database
+    /// collation. Seeded from the login collation when the client is installed
+    /// at connect, then OR-ed from each lease as it returns or parks, so
+    /// `SQL_IDENTIFIER_CASE` can answer while a statement holds the client.
+    /// Sticky like msodbcsql's `SERVCAP_ANSICASESENSITIVE`
+    /// (`sqlctokn.cpp:2994-2998`): a reset or a recovered session leaves it
+    /// set. Cleared on disconnect.
+    pub(crate) case_sensitive_collation_seen: bool,
 }
 
 impl DbcState {
@@ -525,7 +533,7 @@ impl DbcHandle {
 
     pub(crate) fn new(
         parent_env: *mut c_void,
-        runtime: Arc<SharedRuntime>,
+        runtime: ConnectionRuntime,
         client_encoding: ClientEncoding,
         odbc_version: OdbcVersion,
     ) -> Self {
@@ -575,6 +583,7 @@ impl DbcHandle {
                 last_char_set: None,
                 server_version: None,
                 connect_retry: None,
+                case_sensitive_collation_seen: false,
             }),
         }
     }
@@ -615,8 +624,9 @@ impl DbcHandle {
     }
 
     /// Returns `lease` to the wire. Every hand-back goes through here so the
-    /// Data Classification and vector versions the driver reports, and the server version
-    /// `SQL_DBMS_VER` falls back to, follow a session that recovery replaced
+    /// Data Classification and vector versions the driver reports, the server
+    /// version `SQL_DBMS_VER` falls back to, and the case sensitivity
+    /// `SQL_IDENTIFIER_CASE` reports follow a session that recovery replaced
     /// while the lease was out.
     pub(crate) fn restore_lease(
         &self,
@@ -627,12 +637,14 @@ impl DbcHandle {
         let version = lease.negotiated_data_classification_version();
         let vector_version = lease.negotiated_vector_version();
         let server_version = lease.server_version();
+        let case_sensitive = lease.case_sensitive_collation_seen();
         if !state.wire.restore(lease, how) {
             return false;
         }
         self.publish_data_classification_version(version);
         self.publish_vector_version(vector_version);
         state.server_version = server_version;
+        state.case_sensitive_collation_seen |= case_sensitive;
         true
     }
 
@@ -654,6 +666,7 @@ impl DbcHandle {
             );
             self.publish_vector_version(lease.negotiated_vector_version());
             state.server_version = lease.server_version();
+            state.case_sensitive_collation_seen |= lease.case_sensitive_collation_seen();
         }
         true
     }
@@ -753,6 +766,39 @@ mod tests {
 
         assert!(!dbc.publish_parked_lease(&lease));
         dbc.inner.clear_poison();
+        assert!(dbc.return_lease(lease, LeaseReturn::Release));
+    }
+
+    /// A data-at-execution sequence keeps the client on the statement, so the
+    /// DBC answers `SQL_IDENTIFIER_CASE` from what parking published.
+    #[test]
+    fn publish_parked_lease_records_a_case_sensitive_collation() {
+        use super::super::wire::{ClaimPolicy, WireOwner};
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut lease = {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+        assert!(dbc.publish_parked_lease(&lease));
+        assert!(!dbc.inner.lock().unwrap().case_sensitive_collation_seen);
+
+        // Latin1_General_CS_AS: fIgnoreCase clear.
+        lease.set_database_collation_for_test(
+            SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
+        );
+        assert!(dbc.publish_parked_lease(&lease));
+        assert!(dbc.inner.lock().unwrap().case_sensitive_collation_seen);
         assert!(dbc.return_lease(lease, LeaseReturn::Release));
     }
 
