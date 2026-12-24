@@ -1822,8 +1822,10 @@ pub extern "C" fn mssql_sqlcmd_diagnostics_cancel() -> i32 {
 }
 
 /// Whether `argument`, the first on sqlcmd's command line, names one of the
-/// modern commands (`create`, `start`, `stop`, `delete` and their aliases) or
-/// is `--help`, which lists them; [`mssql_sqlcmd_modern_run`] runs them. Returns
+/// modern commands (`create`, `start`, `stop`, `delete` and their aliases), is
+/// `--help`, which lists them, or is `--sqlconfig` or `--verbosity` (alone or
+/// as `--name=value`), which may come before the command; [`mssql_sqlcmd_modern_run`]
+/// runs them. Classic sqlcmd has none of these. Returns
 /// 1 when it does and 0 when it does not; 32-bit builds have no modern commands
 /// and return 0.
 ///
@@ -1918,7 +1920,10 @@ mod tests {
             ("create", 1),
             ("drop", 1),
             ("--help", 1),
+            ("--sqlconfig", 1),
+            ("--verbosity=4", 1),
             ("-S", 0),
+            ("-h", 0),
             ("query", 0),
             ("", 0),
         ] {

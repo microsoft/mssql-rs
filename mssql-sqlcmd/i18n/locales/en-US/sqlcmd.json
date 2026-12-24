@@ -7275,8 +7275,8 @@
     },
     {
       "id": "modern.runtime.unknown_name",
-      "message": "{name} is not a container runtime sqlcmd knows ({known})",
-      "translation": "{name} is not a container runtime sqlcmd knows ({known})",
+      "message": "{name} is not a container runtime sqlcmd knows ({known}, auto, or an address)",
+      "translation": "{name} is not a container runtime sqlcmd knows ({known}, auto, or an address)",
       "placeholders": [
         {
           "id": "name",
@@ -7297,16 +7297,24 @@
       ]
     },
     {
-      "id": "modern.runtime.hint_address",
-      "message": "Give the address of a Docker-compatible runtime instead, for example {example}",
-      "translation": "Give the address of a Docker-compatible runtime instead, for example {example}",
+      "id": "modern.runtime.hint_choose",
+      "message": "Use {names}, --runtime auto (the default), or the address of a Docker-compatible runtime, for example {example}",
+      "translation": "Use {names}, --runtime auto (the default), or the address of a Docker-compatible runtime, for example {example}",
       "placeholders": [
         {
-          "id": "example",
+          "id": "names",
           "string": "%[1]s",
           "type": "string",
           "underlyingType": "string",
           "argNum": 1,
+          "expr": "names"
+        },
+        {
+          "id": "example",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
           "expr": "example"
         }
       ]

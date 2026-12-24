@@ -145,8 +145,12 @@ runs the commands against fakes, and a wait takes no time in a test.
 - **A download that fails inside the container** (`wget`) is reported as such,
   where go-sqlcmd goes on and fails in the restore.
 - **`sqlcmd create mssql --help` and errors** use `clap`: the wording of usage
-  and parse errors is `clap`'s, and in English. `sqlcmd --help` lists the modern
-  commands and points to `sqlcmd -?` for the classic options.
+  and parse errors is `clap`'s, and in English. `sqlcmd --help` (the long flag
+  only: `-h` is the classic headers option, and there is no `help` command)
+  lists the modern commands and points to `sqlcmd -?` for the classic options.
+  `--sqlconfig` and `--verbosity` work before the command as well as after it:
+  the first argument being one of them is enough for native sqlcmd to hand the
+  line over, as classic sqlcmd has neither.
 - **Not here yet:** the `open ads` hint of `create`, and `config`, `query`,
   `open` and `completion`.
 
