@@ -14,7 +14,7 @@ use super::client;
 use super::endpoint::Endpoint;
 use super::info::EngineInfo;
 use super::locate::{Host, SystemHost, configured, well_known};
-use super::runtime::EngineRuntime;
+use super::runtime::{BackgroundRuntime, EngineRuntime};
 
 /// The adapter's name in sqlconfig.
 pub const PROVIDER_ID: &str = "engine";
@@ -25,7 +25,7 @@ const NAMES: &[&str] = &["docker", "podman"];
 
 pub struct EngineProvider<H: Host = SystemHost> {
     host: H,
-    runtime: RefCell<Option<Rc<tokio::runtime::Runtime>>>,
+    runtime: RefCell<Option<Rc<BackgroundRuntime>>>,
 }
 
 impl EngineProvider {
@@ -50,7 +50,7 @@ impl<H: Host> EngineProvider<H> {
 
     /// The runtime that drives the requests, made when first needed and then
     /// shared by every engine this adapter opens.
-    fn runtime(&self) -> Result<Rc<tokio::runtime::Runtime>, ContainerError> {
+    fn runtime(&self) -> Result<Rc<BackgroundRuntime>, ContainerError> {
         let mut slot = self.runtime.borrow_mut();
         if let Some(runtime) = slot.as_ref() {
             return Ok(Rc::clone(runtime));
@@ -62,7 +62,7 @@ impl<H: Host> EngineProvider<H> {
                 endpoint: "the engine API client".to_string(),
                 source,
             })?;
-        let runtime = Rc::new(runtime);
+        let runtime = Rc::new(BackgroundRuntime::new(runtime));
         *slot = Some(Rc::clone(&runtime));
         Ok(runtime)
     }
