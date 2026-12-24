@@ -158,6 +158,10 @@ runs the commands against fakes, and a wait takes no time in a test.
   `--sqlconfig` and `--verbosity` work before the command as well as after it:
   the first argument being one of them is enough for native sqlcmd to hand the
   line over, as classic sqlcmd has neither.
+- **`--verbosity 3` and `4`** print this crate's debug and trace events as
+  `DEBUG: ...` and `TRACE: ...` lines, with secrets masked. The TDS driver's own
+  events are not printed at any level: at debug level it dumps every packet,
+  and the login packet carries the password only obfuscated.
 - **Not here yet:** the `open ads` hint of `create`, and `config`, `query`,
   `open` and `completion`.
 
