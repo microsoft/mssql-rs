@@ -90,6 +90,57 @@ fn paused_client(
 
 const RENDEZVOUS: Duration = Duration::from_secs(10);
 
+/// A later caller's return on its own thread drives the next queued drain, so a
+/// gated destructor can block that caller while the test keeps polling.
+fn return_on_thread(guard: SlotGuard<Client>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || drop(guard))
+}
+
+/// Leaves three settled generations of one family behind a rotation whose guard
+/// is returned to the caller, so that one admission queues all three.
+async fn queue_three_generations(
+    manager: &Arc<TestManager>,
+    make: impl Fn(usize) -> Client,
+) -> SlotGuard<Client> {
+    let mut held = Vec::new();
+    for id in 1..=3 {
+        let mut guard = manager
+            .reserve(exact_key(id), control())
+            .await
+            .unwrap()
+            .unwrap();
+        guard.install(make(id.into())).unwrap();
+        held.push(guard);
+    }
+    for guard in held {
+        guard.return_quiescent().unwrap();
+    }
+    assert_eq!(manager.retired.len(), 0);
+    let rotated = manager
+        .reserve(exact_key(4), control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manager.retired.len(), 3);
+    rotated
+}
+
+fn queued_ids(manager: &TestManager) -> Vec<usize> {
+    manager
+        .retired
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (1..=3)
+                .find(|id| entry.key == exact_key(*id))
+                .map(usize::from)
+                .unwrap()
+        })
+        .collect()
+}
+
 async fn destruction_began(started: tokio::sync::oneshot::Receiver<()>) {
     tokio::time::timeout(RENDEZVOUS, started)
         .await
@@ -629,11 +680,8 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
             .unwrap()
             .unwrap(),
     );
-    eventually("background retirement of the settled generation", || {
-        manager.state.lock().unwrap().pools.len() == 1
-    })
-    .await;
     let state = manager.state.lock().unwrap();
+    assert_eq!(state.pools.len(), 1);
     assert!(state.pools.contains_key(&exact_key(3)));
     assert_eq!(state.exact_families[&[255][..]].len(), 1);
     drop(state);
@@ -663,16 +711,9 @@ async fn exact_token_rotation_beats_wider_sweep_for_young_client() {
             .unwrap()
             .unwrap(),
     );
-    eventually("background retirement of the young generation", || {
-        !manager
-            .state
-            .lock()
-            .unwrap()
-            .pools
-            .contains_key(&exact_key(1))
-    })
-    .await;
+    assert!(manager.retired.is_empty().unwrap());
     let state = manager.state.lock().unwrap();
+    assert!(!state.pools.contains_key(&exact_key(1)));
     assert!(state.pools.contains_key(&exact_key(2)));
     drop(state);
     let seen = observations.lock().unwrap();
@@ -680,17 +721,16 @@ async fn exact_token_rotation_beats_wider_sweep_for_young_client() {
     assert_eq!(seen.destroyed, [1]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
     let manager = manager(config(1, None, 10));
     let observations: Arc<Mutex<Observations>> = Arc::default();
-    let (blocking, destruction_started, release) = paused_client(2, &observations);
     let mut other_family = manager
         .reserve(exact_key_in_family(10, 2), control())
         .await
         .unwrap()
         .unwrap();
-    other_family.install(blocking).unwrap();
+    other_family.install(Client::new(2, &observations)).unwrap();
     other_family.return_quiescent().unwrap();
     let mut young = manager
         .reserve(exact_key_in_family(1, 1), control())
@@ -702,49 +742,46 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
     manager.state.lock().unwrap().last_sweep =
         Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
 
-    let sweeping = manager.clone();
-    let rotation = tokio::spawn(async move {
-        sweeping
-            .reserve(exact_key_in_family(11, 2), control())
-            .await
-    });
-    destruction_began(destruction_started).await;
-    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+    let rotated = manager
+        .reserve(exact_key_in_family(11, 2), control())
         .await
-        .expect("rotation must not wait for the old generation's destruction")
-        .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(manager.retired.len(), 1);
+    assert_eq!(observations.lock().unwrap().live, 2);
     let sweep = exact_pool_in_family(&manager, 1, 1)
         .maintain(Instant::now(), false)
         .unwrap();
     assert!(!sweep.destroys());
 
+    // Admission drains the other family's generation, then queues the young one
+    // even though the unarmed sweep still owns a reference to its pool.
     let current = manager
         .reserve(exact_key_in_family(2, 1), control())
         .await
         .unwrap()
         .unwrap();
-    eventually(
-        "young generation retirement during blocked destruction",
-        || {
-            let seen = observations.lock().unwrap();
-            seen.live == 1 && seen.destroyed.contains(&1)
-        },
-    )
-    .await;
-    let young = Arc::downgrade(&exact_pool_in_family(&manager, 1, 1));
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 1);
+        assert_eq!(seen.destroyed, [2]);
+    }
+    assert_eq!(manager.retired.len(), 1);
     assert!(
-        exact_pool_in_family(&manager, 10, 2).counts().1 > 0,
-        "blocked generation must keep its retirement barrier"
+        exact_pool_in_family(&manager, 1, 1).counts().1 > 0,
+        "queued generation must keep its retirement barrier"
     );
-    drop(sweep);
-    eventually("young generation retirement to release its pool", || {
-        young.strong_count() <= 1
-    })
-    .await;
 
     drop(current);
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 0);
+        assert_eq!(seen.destroyed, [2, 1]);
+    }
+    let young = Arc::downgrade(&exact_pool_in_family(&manager, 1, 1));
+    drop(sweep);
+    assert_eq!(young.strong_count(), 1);
+
     let current = manager
         .reserve(exact_key_in_family(2, 1), control())
         .await
@@ -758,8 +795,6 @@ async fn exact_token_rotation_ignores_unarmed_sweep_ownership() {
             .pools
             .contains_key(&exact_key_in_family(1, 1))
     );
-
-    release.release();
     drop(rotated);
     drop(current);
 }
@@ -842,15 +877,14 @@ async fn exact_token_reacquisition_waits_for_same_key_destruction() {
     cached.install(client).unwrap();
     cached.return_quiescent().unwrap();
 
-    let rotating = manager.clone();
-    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_began(destruction_started).await;
-    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+    let rotated = manager
+        .reserve(exact_key(2), control())
         .await
-        .expect("rotation must not wait for the old generation's destruction")
-        .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(manager.retired.len(), 1);
+    let returning = return_on_thread(rotated);
+    destruction_began(destruction_started).await;
 
     let mut reacquire = Box::pin(manager.reserve(exact_key(1), control()));
     assert!(poll(reacquire.as_mut()).is_pending());
@@ -864,6 +898,7 @@ async fn exact_token_reacquisition_waits_for_same_key_destruction() {
 
     release.release();
     let mut replacement = reacquire.await.unwrap().unwrap();
+    returning.join().unwrap();
     {
         let seen = observations.lock().unwrap();
         assert_eq!(seen.live, 0);
@@ -872,7 +907,6 @@ async fn exact_token_reacquisition_waits_for_same_key_destruction() {
     replacement.install(Client::new(2, &observations)).unwrap();
     assert_eq!(observations.lock().unwrap().peak, 1);
     drop(replacement);
-    drop(rotated);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -888,15 +922,13 @@ async fn exact_token_retirement_preserves_fifo_and_max_waiting() {
     cached.install(client).unwrap();
     cached.return_quiescent().unwrap();
 
-    let rotating = manager.clone();
-    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_began(destruction_started).await;
-    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+    let rotated = manager
+        .reserve(exact_key(2), control())
         .await
-        .expect("rotation must not wait for the old generation's destruction")
-        .unwrap()
         .unwrap()
         .unwrap();
+    let returning = return_on_thread(rotated);
+    destruction_began(destruction_started).await;
 
     let mut older = Box::pin(manager.reserve(exact_key(1), control()));
     let mut newer = Box::pin(manager.reserve(exact_key(1), control()));
@@ -910,11 +942,8 @@ async fn exact_token_retirement_preserves_fifo_and_max_waiting() {
     assert_eq!(exact_pool(&manager, 1).counts(), (2, 1, 2));
 
     release.release();
-    let retired = exact_pool(&manager, 1);
-    eventually("background destruction to finish", || {
-        retired.counts().1 == 0
-    })
-    .await;
+    returning.join().unwrap();
+    assert_eq!(exact_pool(&manager, 1).counts().1, 0);
     assert!(poll(newer.as_mut()).is_pending());
     let older = match poll(older.as_mut()) {
         Poll::Ready(Ok(Some(older))) => older,
@@ -926,7 +955,6 @@ async fn exact_token_retirement_preserves_fifo_and_max_waiting() {
         _ => panic!("next retirement waiter must receive returned capacity"),
     };
     drop(newer);
-    drop(rotated);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -943,15 +971,13 @@ async fn exact_token_retirement_wait_honors_cancellation_and_disable() {
     cached.install(client).unwrap();
     cached.return_quiescent().unwrap();
 
-    let rotating = manager.clone();
-    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_began(destruction_started).await;
-    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+    let rotated = manager
+        .reserve(exact_key(2), control())
         .await
-        .expect("rotation must not wait for the old generation's destruction")
-        .unwrap()
         .unwrap()
         .unwrap();
+    let returning = return_on_thread(rotated);
+    destruction_began(destruction_started).await;
 
     let cancellation = CancellationToken::new();
     let mut cancelled = Box::pin(
@@ -986,7 +1012,7 @@ async fn exact_token_retirement_wait_honors_cancellation_and_disable() {
     assert!(poll(next_generation.as_mut()).is_pending());
     release.release();
     drop(next_generation.await.unwrap().unwrap());
-    drop(rotated);
+    returning.join().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1002,16 +1028,13 @@ async fn shutdown_waits_for_exact_token_keyed_retirement() {
     cached.install(client).unwrap();
     cached.return_quiescent().unwrap();
 
-    let rotating = manager.clone();
-    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
-    destruction_began(destruction_started).await;
-    let rotated = tokio::time::timeout(RENDEZVOUS, rotation)
+    let rotated = manager
+        .reserve(exact_key(2), control())
         .await
-        .expect("rotation must not wait for the old generation's destruction")
-        .unwrap()
         .unwrap()
         .unwrap();
-    drop(rotated);
+    let returning = return_on_thread(rotated);
+    destruction_began(destruction_started).await;
     let closing = manager.clone();
     let shutdown = tokio::spawn(async move { closing.shutdown().await });
     eventually("shutdown to begin", || {
@@ -1021,7 +1044,7 @@ async fn shutdown_waits_for_exact_token_keyed_retirement() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !shutdown.is_finished(),
-        "shutdown must wait for background destruction"
+        "shutdown must wait for in-progress caller-driven destruction"
     );
     assert!(!exact_pool(&manager, 1).settled().unwrap());
     assert_eq!(observations.lock().unwrap().live, 1);
@@ -1029,17 +1052,194 @@ async fn shutdown_waits_for_exact_token_keyed_retirement() {
     release.release();
     tokio::time::timeout(RENDEZVOUS, shutdown)
         .await
-        .expect("shutdown must settle once background destruction finishes")
+        .expect("shutdown must settle once caller-driven destruction finishes")
         .unwrap()
         .unwrap();
+    returning.join().unwrap();
     assert_eq!(observations.lock().unwrap().live, 0);
     let state = manager.state.lock().unwrap();
     assert_eq!(state.lifecycle, Lifecycle::Closed);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn exact_token_retirement_destruction_does_not_stall_a_current_thread_runtime() {
+async fn exact_token_rotation_admission_queues_retirement_without_destroying() {
     let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(Client::new(1, &observations)).unwrap();
+    cached.return_quiescent().unwrap();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let tasks = metrics.num_alive_tasks();
+
+    let rotated = manager
+        .reserve(exact_key(2), control())
+        .await
+        .unwrap()
+        .unwrap();
+    let unchanged = |what: &str| {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 1, "{what}");
+        assert!(seen.destroyed.is_empty(), "{what}");
+    };
+    unchanged("admission must not destroy the retired generation");
+    assert_eq!(manager.retired.len(), 1);
+    assert!(exact_pool(&manager, 1).counts().1 > 0);
+    assert_eq!(metrics.num_alive_tasks(), tasks);
+
+    // Nothing detached finishes the retirement while callers are idle.
+    std::thread::sleep(Duration::from_millis(100));
+    tokio::task::yield_now().await;
+    unchanged("no detached work may destroy the retired generation");
+    assert_eq!(manager.retired.len(), 1);
+
+    drop(rotated);
+    let seen = observations.lock().unwrap();
+    assert_eq!(seen.live, 0);
+    assert_eq!(seen.destroyed, [1]);
+    drop(seen);
+    assert_eq!(manager.retired.len(), 0);
+    assert!(
+        !manager
+            .state
+            .lock()
+            .unwrap()
+            .pools
+            .contains_key(&exact_key(1))
+    );
+}
+
+#[tokio::test]
+async fn queued_retirements_drain_one_generation_per_caller_operation() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_three_generations(&manager, |id| Client::new(id, &observations)).await;
+    let destroyed = || observations.lock().unwrap().destroyed.len();
+    assert_eq!(destroyed(), 0);
+
+    drop(rotated);
+    assert_eq!(destroyed(), 1, "a return drains one generation");
+    assert_eq!(manager.retired.len(), 2);
+
+    let other = manager.reserve(key(9), control()).await.unwrap().unwrap();
+    assert_eq!(destroyed(), 2, "an admission drains one generation");
+    assert_eq!(manager.retired.len(), 1);
+
+    drop(other);
+    assert_eq!(destroyed(), 3);
+    assert_eq!(manager.retired.len(), 0);
+    assert_eq!(observations.lock().unwrap().live, 0);
+    let state = manager.state.lock().unwrap();
+    assert_eq!(state.pools.len(), 2);
+    assert!(state.pools.contains_key(&exact_key(4)));
+    assert!(state.pools.contains_key(&key(9)));
+}
+
+#[tokio::test]
+async fn exact_token_waiter_destroys_its_own_queued_generation() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_three_generations(&manager, |id| Client::new(id, &observations)).await;
+    let order = queued_ids(&manager);
+    let last = order[2];
+
+    // Admission drains the oldest entry; the barrier-blocked waiter then drains
+    // its own key's entry instead of waiting for an unrelated caller.
+    let reacquired = tokio::time::timeout(
+        RENDEZVOUS,
+        manager.reserve(exact_key(last.try_into().unwrap()), control()),
+    )
+    .await
+    .expect("a waiter must settle its own queued retirement barrier")
+    .unwrap()
+    .unwrap();
+    assert_eq!(observations.lock().unwrap().destroyed, [order[0], last]);
+    assert_eq!(queued_ids(&manager), [order[1]]);
+
+    drop(reacquired);
+    drop(rotated);
+    let seen = observations.lock().unwrap();
+    assert_eq!(seen.live, 0);
+    assert_eq!(seen.peak, 3);
+    drop(seen);
+    assert_eq!(manager.retired.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_queued_retirements_before_reporting_success() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_three_generations(&manager, |id| Client::new(id, &observations)).await;
+    drop(rotated);
+    assert_eq!(manager.retired.len(), 2);
+    assert_eq!(observations.lock().unwrap().live, 2);
+
+    manager.shutdown().await.unwrap();
+    assert_eq!(manager.retired.len(), 0);
+    assert_eq!(observations.lock().unwrap().live, 0);
+    assert_eq!(manager.state.lock().unwrap().lifecycle, Lifecycle::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_reports_queued_retirement_that_overruns_its_budget() {
+    let cfg = PoolConfig::new(
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_max_size(1)
+    .unwrap();
+    let manager = manager(cfg);
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rotated = queue_three_generations(&manager, |id| {
+        let mut client = Client::new(id, &observations);
+        let slow = slow.clone();
+        client.on_drop = Some(Box::new(move || {
+            if slow.load(Ordering::SeqCst) {
+                // advance moves the paused clock before its first yield.
+                let mut advance = Box::pin(tokio::time::advance(Duration::from_secs(1)));
+                let _ = advance
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+            }
+        }));
+        client
+    })
+    .await;
+    drop(rotated);
+    assert_eq!(manager.retired.len(), 2);
+
+    slow.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        manager.shutdown().await,
+        Err(PoolError::ShutdownTimeout)
+    ));
+    assert_eq!(manager.retired.len(), 0);
+    assert_eq!(observations.lock().unwrap().live, 0);
+    assert_eq!(
+        manager.state.lock().unwrap().lifecycle,
+        Lifecycle::ShuttingDown
+    );
+    manager.shutdown().await.unwrap();
+    assert_eq!(manager.state.lock().unwrap().lifecycle, Lifecycle::Closed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_times_out_while_caller_driven_destruction_cannot_finish() {
+    let cfg = PoolConfig::new(
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        Duration::from_millis(200),
+    )
+    .unwrap()
+    .with_max_size(1)
+    .unwrap();
+    let manager = manager(cfg);
     let observations: Arc<Mutex<Observations>> = Arc::default();
     let (client, destruction_started, release) = paused_client(1, &observations);
     let mut cached = manager
@@ -1049,55 +1249,26 @@ async fn exact_token_retirement_destruction_does_not_stall_a_current_thread_runt
         .unwrap();
     cached.install(client).unwrap();
     cached.return_quiescent().unwrap();
-
-    // If destruction ran on the only worker, nothing below could make progress;
-    // the watchdog then unblocks it so the test fails instead of hanging.
-    let watchdog_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (disarm, disarmed) = std::sync::mpsc::channel::<()>();
-    let watchdog = {
-        let gate = release.0.clone();
-        let fired = watchdog_fired.clone();
-        std::thread::spawn(move || {
-            if disarmed.recv_timeout(RENDEZVOUS).is_err() {
-                fired.store(true, Ordering::SeqCst);
-                DestructionRelease(gate).release();
-            }
-        })
-    };
-
     let rotated = manager
         .reserve(exact_key(2), control())
         .await
         .unwrap()
         .unwrap();
+    let returning = return_on_thread(rotated);
     destruction_began(destruction_started).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let other = manager.reserve(key(3), control()).await.unwrap().unwrap();
-    let mut reacquire = Box::pin(manager.reserve(exact_key(1), control()));
-    assert!(poll(reacquire.as_mut()).is_pending());
+
+    assert!(matches!(
+        manager.shutdown().await,
+        Err(PoolError::ShutdownTimeout)
+    ));
     assert_eq!(observations.lock().unwrap().live, 1);
-    assert!(
-        !watchdog_fired.load(Ordering::SeqCst),
-        "retirement destruction blocked the current-thread runtime"
-    );
+    assert_ne!(manager.state.lock().unwrap().lifecycle, Lifecycle::Closed);
 
     release.release();
-    let replacement = tokio::time::timeout(RENDEZVOUS, reacquire)
-        .await
-        .expect("reacquisition must proceed once destruction finishes")
-        .unwrap()
-        .unwrap();
-    {
-        let seen = observations.lock().unwrap();
-        assert_eq!(seen.live, 0);
-        assert_eq!(seen.destroyed, [1]);
-    }
-    disarm.send(()).unwrap();
-    watchdog.join().unwrap();
-    assert!(!watchdog_fired.load(Ordering::SeqCst));
-    drop(replacement);
-    drop(other);
-    drop(rotated);
+    returning.join().unwrap();
+    manager.shutdown().await.unwrap();
+    assert_eq!(observations.lock().unwrap().live, 0);
+    assert_eq!(manager.state.lock().unwrap().lifecycle, Lifecycle::Closed);
 }
 
 #[tokio::test]

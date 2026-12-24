@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 use std::task::Poll;
@@ -108,10 +108,102 @@ fn remove_retired<C: Send + 'static>(
     }
 }
 
+/// Most queued retired generations one caller operation destroys. One generation
+/// holds at most one key's idle clients, the same synchronous disposal that the
+/// selected-key prune already performs at every admission. Admission and return
+/// each drain one, so a checkout settles two generations while a rotation
+/// normally retires one; disable and shutdown drain any remainder.
+pub(super) const RETIRED_DRAIN_BOUND: usize = 1;
+
+struct Queued<C: Send + 'static> {
+    key: PoolKey,
+    pool: Arc<PerKeyPool<C>>,
+    retirement: Retirement<C>,
+}
+
+/// Manager-owned queue of retired exact-token generations. Each entry keeps its
+/// armed retirement, and therefore the key's barrier and shutdown accounting,
+/// until a caller-driven operation destroys it. Nothing is spawned. The queue
+/// lock is a leaf: it is never held while taking manager or pool locks.
+pub(super) struct Retired<C: Send + 'static> {
+    queue: Mutex<VecDeque<Queued<C>>>,
+    state: Weak<Mutex<State<C>>>,
+}
+
+impl<C: Send + 'static> Retired<C> {
+    fn push(&self, entries: Vec<Queued<C>>) -> PoolResult<()> {
+        if !entries.is_empty() {
+            lock(&self.queue)?.extend(entries);
+        }
+        Ok(())
+    }
+
+    /// Destroys up to `limit` queued generations in retirement order.
+    pub(super) fn drain(&self, limit: usize) -> PoolResult<()> {
+        let batch: Vec<_> = {
+            let mut queue = lock(&self.queue)?;
+            let count = limit.min(queue.len());
+            queue.drain(..count).collect()
+        };
+        self.settle(batch)
+    }
+
+    fn drain_all(&self) -> PoolResult<()> {
+        self.drain(usize::MAX)
+    }
+
+    /// Destroys `pool`'s queued generations for a caller blocked on its barrier.
+    pub(super) fn drain_pool(&self, pool: &Arc<PerKeyPool<C>>) -> PoolResult<()> {
+        let batch: Vec<_> = {
+            let mut queue = lock(&self.queue)?;
+            let (own, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut *queue)
+                .into_iter()
+                .partition(|entry| Arc::ptr_eq(&entry.pool, pool));
+            *queue = rest;
+            own.into()
+        };
+        self.settle(batch)
+    }
+
+    fn is_empty(&self) -> PoolResult<bool> {
+        Ok(lock(&self.queue)?.is_empty())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    fn settle(&self, batch: Vec<Queued<C>>) -> PoolResult<()> {
+        let mut error = None;
+        for Queued {
+            key,
+            pool,
+            retirement,
+        } in batch
+        {
+            if let Err(failure) = retirement.finish() {
+                error = Some(failure);
+            }
+            if let Some(state) = self.state.upgrade() {
+                match remove_retired(&state, &key, &pool) {
+                    Ok(removed) => drop(removed),
+                    Err(failure) => error = Some(failure),
+                }
+            }
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Pure Rust lifecycle manager. The default payload owns a TDS client by value;
 /// generic payloads let tests instrument destruction without protocol I/O.
 pub(crate) struct AsyncPoolManager<C: Send + 'static = OpenedConnection> {
     state: Arc<Mutex<State<C>>>,
+    retired: Arc<Retired<C>>,
     activity: Arc<Activity>,
     runtime: Handle,
 }
@@ -122,15 +214,20 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             field: "runtime",
             reason: "construction requires the owning Tokio runtime",
         })?;
+        let state = Arc::new(Mutex::new(State {
+            lifecycle: Lifecycle::Disabled,
+            generation: 0,
+            config,
+            pools: HashMap::new(),
+            exact_families: HashMap::new(),
+            last_sweep: Instant::now(),
+        }));
         Ok(Self {
-            state: Arc::new(Mutex::new(State {
-                lifecycle: Lifecycle::Disabled,
-                generation: 0,
-                config,
-                pools: HashMap::new(),
-                exact_families: HashMap::new(),
-                last_sweep: Instant::now(),
-            })),
+            retired: Arc::new(Retired {
+                queue: Mutex::default(),
+                state: Arc::downgrade(&state),
+            }),
+            state,
             activity: Arc::default(),
             runtime,
         })
@@ -211,6 +308,9 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 error = Some(failure);
             }
         }
+        if let Err(failure) = self.retired.drain_all() {
+            error = Some(failure);
+        }
         match error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -253,6 +353,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
     ) -> PoolResult<Option<SlotGuard<C>>> {
         self.check_runtime()?;
         control.check(AcquireStage::Admission)?;
+        self.retired.drain(RETIRED_DRAIN_BOUND)?;
         let Some((request, admission)) = self.admit(key, control, eligible)? else {
             return Ok(None);
         };
@@ -328,6 +429,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                     state.generation,
                     self.activity.clone(),
                     self.runtime.id(),
+                    Arc::downgrade(&self.retired),
                 )?;
                 state.insert_pool(key.clone(), pool.clone());
                 pool
@@ -352,16 +454,26 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }
         drop(state);
         let mut error = preparation_error;
+        let mut queued = Vec::new();
         let mut emptied = Vec::new();
         for (key, pool, retirement) in keyed_retirements {
             if retirement.destroys() {
-                self.retire_in_background(key, pool, retirement);
+                queued.push(Queued {
+                    key,
+                    pool,
+                    retirement,
+                });
             } else {
                 if let Err(failure) = retirement.finish() {
                     error = Some(failure);
                 }
                 emptied.push((key, pool));
             }
+        }
+        // Retired generations wait for later caller-driven operations, so this
+        // admission does not wait for old-token clients to close.
+        if let Err(failure) = self.retired.push(queued) {
+            error = Some(failure);
         }
         for retirement in retirements {
             if let Err(failure) = retirement.finish() {
@@ -381,31 +493,6 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         Ok(Some((request, admission)))
     }
 
-    /// Destroys a retired exact-token generation off the admission path. The
-    /// armed retirement keeps the key's barrier and shutdown accounting until
-    /// destruction finishes; the empty key is then removed unless reclaimed.
-    /// Destruction is synchronous, so it runs on the blocking pool rather than
-    /// occupying an async worker.
-    fn retire_in_background(
-        &self,
-        key: PoolKey,
-        pool: Arc<PerKeyPool<C>>,
-        retirement: Retirement<C>,
-    ) {
-        let state = self.state.clone();
-        drop(self.runtime.spawn_blocking(move || {
-            if let Err(error) = retirement.finish() {
-                tracing::error!(%error, "exact-token retirement failed");
-            }
-            match remove_retired(&state, &key, &pool) {
-                Ok(removed) => drop(removed),
-                Err(error) => {
-                    tracing::error!(%error, "retired exact-token key could not be removed");
-                }
-            }
-        }));
-    }
-
     pub(crate) async fn shutdown(&self) -> PoolResult<()> {
         self.check_runtime()?;
         let timeout = lock(&self.state)?.config.shutdown_timeout();
@@ -420,9 +507,12 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             let settled = self.activity.settled.notified();
             tokio::pin!(settled);
             settled.as_mut().enable();
+            // An admission that raced closure may still have queued a generation.
+            self.retired.drain_all()?;
             let complete = {
                 let mut state = lock(&self.state)?;
-                let mut complete = self.activity.in_flight.load(Ordering::SeqCst) == 0;
+                let mut complete = self.activity.in_flight.load(Ordering::SeqCst) == 0
+                    && self.retired.is_empty()?;
                 for pool in state.pools.values() {
                     complete &= pool.settled()?;
                 }

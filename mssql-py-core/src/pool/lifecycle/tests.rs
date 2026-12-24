@@ -22,6 +22,7 @@ fn pool() -> Arc<PerKeyPool<()>> {
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap()
 }
@@ -115,6 +116,7 @@ async fn assigned_reclamation_preserves_idle_age_or_destroys_ineligible_payloads
             1,
             Arc::default(),
             tokio::runtime::Handle::current().id(),
+            Weak::new(),
         )
         .unwrap();
         let make_control = || {
@@ -403,6 +405,7 @@ async fn dropping_an_assigned_request_reclaims_stale_clients_without_cancelling_
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let parent = CancellationToken::new();
@@ -457,6 +460,7 @@ async fn claim_checks_idle_expiry_even_without_an_admission_sweep() {
             1,
             Arc::default(),
             tokio::runtime::Handle::current().id(),
+            Weak::new(),
         )
         .unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
@@ -498,6 +502,7 @@ async fn claim_time_discard_consumes_the_original_acquisition_budget() {
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -617,6 +622,7 @@ async fn closing_retirement_rejects_claimed_work_before_delivering_cancellation(
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let dropped = Arc::new(AtomicUsize::new(0));
