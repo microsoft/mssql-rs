@@ -1554,6 +1554,22 @@ async fn rejected_transaction_names_leave_connection_usable() {
 }
 
 #[tokio::test]
+async fn oversized_propagation_cookie_is_rejected_before_command_starts() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    client.last_rows_affected = 7;
+    let error = client
+        .execute_transaction_request(
+            TransactionManagementType::Propagate(vec![0; u16::MAX as usize + 1]),
+            ().into(),
+            None,
+        )
+        .await;
+    assert!(matches!(error, Err(UsageError(message)) if message.contains("65535 bytes")));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(client.last_rows_affected, 7);
+}
+
+#[tokio::test]
 async fn empty_rollback_name_preserves_active_transaction() {
     use crate::token::tokens::{EnvChangeToken, EnvChangeTokenSubType};
 
