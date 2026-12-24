@@ -234,6 +234,11 @@ edits overlapping a synchronous execution. Equivalent definitions and
 application-buffer-only changes retain cached plans. During Need Data, complete
 or cancel the data-at-execution sequence before changing bindings.
 
+The IRD answers `SQL_DESC_CASE_SENSITIVE` as a four-byte `SQLINTEGER` that
+matches `SQLColAttribute` for the same column. Other descriptive column fields,
+such as `SQL_DESC_LABEL` and `SQL_DESC_UPDATABLE`, are available through
+`SQLColAttribute` only. The IPD does not answer `SQL_DESC_CASE_SENSITIVE`.
+
 ## Vectors
 
 Native vector negotiation is disabled by default. Set
