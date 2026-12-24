@@ -1378,6 +1378,58 @@ async fn waiter_removes_its_own_generation_from_many_without_reordering_the_rest
     assert_eq!(observations.lock().unwrap().live, 0);
 }
 
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn unrelated_retirement_failure_is_logged_and_does_not_fail_admission() {
+    let logs = LogCapture::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let rotated = queue_three_generations(&manager, |id| Client::new(id, &observations)).await;
+    let failing = queued_ids(&manager)[0];
+    manager
+        .retired
+        .queue
+        .lock()
+        .unwrap()
+        .entries
+        .first_entry()
+        .unwrap()
+        .get_mut()
+        .1
+        .retirement
+        .fail_for_test();
+
+    let unrelated = manager.reserve(key(9), control()).await.unwrap().unwrap();
+    assert_eq!(observations.lock().unwrap().destroyed, [failing]);
+    assert_eq!(manager.retired.len(), 2);
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("queued pool retirement failed") && logged.contains("PoolKey([REDACTED])"),
+        "failure must be logged against its key: {logged}"
+    );
+    drop(unrelated);
+    drop(rotated);
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_drains_queued_retirements_before_reporting_success() {
     let manager = manager(config(1, None, 600));

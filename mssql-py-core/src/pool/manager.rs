@@ -219,9 +219,15 @@ pub(super) struct Retired<C: Send + 'static> {
 }
 
 impl<C: Send + 'static> Retired<C> {
+    fn queue(&self) -> PoolResult<std::sync::MutexGuard<'_, Fifo<Queued<C>>>> {
+        lock(&self.queue).inspect_err(|error| {
+            tracing::error!(%error, "pool retirement queue failed");
+        })
+    }
+
     fn push(&self, entries: Vec<Queued<C>>) -> PoolResult<()> {
         if !entries.is_empty() {
-            let mut queue = lock(&self.queue)?;
+            let mut queue = self.queue()?;
             for entry in entries {
                 queue.push(identity(&entry.pool), entry)?;
             }
@@ -231,7 +237,7 @@ impl<C: Send + 'static> Retired<C> {
 
     /// Destroys up to `limit` queued generations in retirement order.
     pub(super) fn drain(&self, limit: usize) -> PoolResult<()> {
-        let batch = lock(&self.queue)?.pop_front(limit);
+        let batch = self.queue()?.pop_front(limit);
         self.settle(batch)
     }
 
@@ -241,12 +247,12 @@ impl<C: Send + 'static> Retired<C> {
 
     /// Destroys `pool`'s queued generations for a caller blocked on its barrier.
     pub(super) fn drain_pool(&self, pool: &Arc<PerKeyPool<C>>) -> PoolResult<()> {
-        let batch = lock(&self.queue)?.take(identity(pool));
+        let batch = self.queue()?.take(identity(pool));
         self.settle(batch)
     }
 
     fn is_empty(&self) -> PoolResult<bool> {
-        Ok(lock(&self.queue)?.len() == 0)
+        Ok(self.queue()?.len() == 0)
     }
 
     #[cfg(test)]
@@ -254,6 +260,8 @@ impl<C: Send + 'static> Retired<C> {
         self.queue.lock().unwrap().len()
     }
 
+    /// Logs each failure against its key, so callers that proceed after a drain
+    /// lose no diagnostics; the last failure is still returned for closure.
     fn settle(&self, batch: Vec<Queued<C>>) -> PoolResult<()> {
         let mut error = None;
         for Queued {
@@ -263,12 +271,16 @@ impl<C: Send + 'static> Retired<C> {
         } in batch
         {
             if let Err(failure) = retirement.finish() {
+                tracing::error!(%failure, ?key, "queued pool retirement failed");
                 error = Some(failure);
             }
             if let Some(state) = self.state.upgrade() {
                 match remove_retired(&state, &key, &pool) {
                     Ok(removed) => drop(removed),
-                    Err(failure) => error = Some(failure),
+                    Err(failure) => {
+                        tracing::error!(%failure, ?key, "retired pool key could not be removed");
+                        error = Some(failure);
+                    }
                 }
             }
         }
@@ -438,7 +450,9 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
     ) -> PoolResult<Option<SlotGuard<C>>> {
         self.check_runtime()?;
         control.check(AcquireStage::Admission)?;
-        self.retired.drain(RETIRED_DRAIN_BOUND)?;
+        // Another key's failed retirement is already logged against that key and
+        // must not fail this caller, matching the return path.
+        let _ = self.retired.drain(RETIRED_DRAIN_BOUND);
         let Some((request, admission)) = self.admit(key, control, eligible)? else {
             return Ok(None);
         };
