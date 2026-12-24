@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::{
     Arc, Mutex, Weak,
@@ -123,30 +123,121 @@ struct Queued<C: Send + 'static> {
     retirement: Retirement<C>,
 }
 
+/// Retirement order indexed by owner identity. Ordered draining and removing
+/// one owner's entries touch only those entries; nothing is scanned or rebuilt.
+struct Fifo<T> {
+    next: u64,
+    entries: BTreeMap<u64, (usize, T)>,
+    owners: BTreeSet<(usize, u64)>,
+    /// Entries removed so far, so tests can bound the work without timing.
+    #[cfg(test)]
+    touched: usize,
+}
+
+impl<T> Fifo<T> {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            entries: BTreeMap::new(),
+            owners: BTreeSet::new(),
+            #[cfg(test)]
+            touched: 0,
+        }
+    }
+
+    fn push(&mut self, owner: usize, value: T) -> PoolResult<()> {
+        let sequence = self.next;
+        self.next = sequence.checked_add(1).ok_or(PoolError::Internal {
+            reason: "retirement sequence overflow",
+        })?;
+        self.entries.insert(sequence, (owner, value));
+        self.owners.insert((owner, sequence));
+        Ok(())
+    }
+
+    fn pop_front(&mut self, limit: usize) -> Vec<T> {
+        let mut batch = Vec::new();
+        while batch.len() < limit {
+            let Some((sequence, (owner, value))) = self.entries.pop_first() else {
+                break;
+            };
+            self.owners.remove(&(owner, sequence));
+            #[cfg(test)]
+            {
+                self.touched += 1;
+            }
+            batch.push(value);
+        }
+        batch
+    }
+
+    /// Removes `owner`'s entries in retirement order, leaving others in place.
+    fn take(&mut self, owner: usize) -> Vec<T> {
+        let sequences: Vec<_> = self
+            .owners
+            .range((owner, 0)..=(owner, u64::MAX))
+            .map(|&(_, sequence)| sequence)
+            .collect();
+        let mut batch = Vec::with_capacity(sequences.len());
+        for sequence in sequences {
+            self.owners.remove(&(owner, sequence));
+            if let Some((_, value)) = self.entries.remove(&sequence) {
+                #[cfg(test)]
+                {
+                    self.touched += 1;
+                }
+                batch.push(value);
+            }
+        }
+        batch
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.entries.values().map(|(_, value)| value)
+    }
+}
+
+/// A queued entry's `Arc` keeps its pool alive, so the address cannot be reused
+/// while the pool still has an entry.
+fn identity<C: Send + 'static>(pool: &Arc<PerKeyPool<C>>) -> usize {
+    Arc::as_ptr(pool).addr()
+}
+
 /// Manager-owned queue of retired exact-token generations. Each entry keeps its
 /// armed retirement, and therefore the key's barrier and shutdown accounting,
 /// until a caller-driven operation destroys it. Nothing is spawned. The queue
-/// lock is a leaf: it is never held while taking manager or pool locks.
+/// lock is a leaf: it is never held while taking manager or pool locks, and
+/// destruction runs after it is released.
 pub(super) struct Retired<C: Send + 'static> {
-    queue: Mutex<VecDeque<Queued<C>>>,
+    queue: Mutex<Fifo<Queued<C>>>,
     state: Weak<Mutex<State<C>>>,
 }
 
 impl<C: Send + 'static> Retired<C> {
+    fn queue(&self) -> PoolResult<std::sync::MutexGuard<'_, Fifo<Queued<C>>>> {
+        lock(&self.queue).inspect_err(|error| {
+            tracing::error!(%error, "pool retirement queue failed");
+        })
+    }
+
     fn push(&self, entries: Vec<Queued<C>>) -> PoolResult<()> {
         if !entries.is_empty() {
-            lock(&self.queue)?.extend(entries);
+            let mut queue = self.queue()?;
+            for entry in entries {
+                queue.push(identity(&entry.pool), entry)?;
+            }
         }
         Ok(())
     }
 
     /// Destroys up to `limit` queued generations in retirement order.
     pub(super) fn drain(&self, limit: usize) -> PoolResult<()> {
-        let batch: Vec<_> = {
-            let mut queue = lock(&self.queue)?;
-            let count = limit.min(queue.len());
-            queue.drain(..count).collect()
-        };
+        let batch = self.queue()?.pop_front(limit);
         self.settle(batch)
     }
 
@@ -156,19 +247,12 @@ impl<C: Send + 'static> Retired<C> {
 
     /// Destroys `pool`'s queued generations for a caller blocked on its barrier.
     pub(super) fn drain_pool(&self, pool: &Arc<PerKeyPool<C>>) -> PoolResult<()> {
-        let batch: Vec<_> = {
-            let mut queue = lock(&self.queue)?;
-            let (own, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut *queue)
-                .into_iter()
-                .partition(|entry| Arc::ptr_eq(&entry.pool, pool));
-            *queue = rest;
-            own.into()
-        };
+        let batch = self.queue()?.take(identity(pool));
         self.settle(batch)
     }
 
     fn is_empty(&self) -> PoolResult<bool> {
-        Ok(lock(&self.queue)?.is_empty())
+        Ok(self.queue()?.len() == 0)
     }
 
     #[cfg(test)]
@@ -176,6 +260,8 @@ impl<C: Send + 'static> Retired<C> {
         self.queue.lock().unwrap().len()
     }
 
+    /// Logs each failure against its key, so callers that proceed after a drain
+    /// lose no diagnostics; the last failure is still returned for closure.
     fn settle(&self, batch: Vec<Queued<C>>) -> PoolResult<()> {
         let mut error = None;
         for Queued {
@@ -185,12 +271,16 @@ impl<C: Send + 'static> Retired<C> {
         } in batch
         {
             if let Err(failure) = retirement.finish() {
+                tracing::error!(%failure, ?key, "queued pool retirement failed");
                 error = Some(failure);
             }
             if let Some(state) = self.state.upgrade() {
                 match remove_retired(&state, &key, &pool) {
                     Ok(removed) => drop(removed),
-                    Err(failure) => error = Some(failure),
+                    Err(failure) => {
+                        tracing::error!(%failure, ?key, "retired pool key could not be removed");
+                        error = Some(failure);
+                    }
                 }
             }
         }
@@ -229,7 +319,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }));
         Ok(Self {
             retired: Arc::new(Retired {
-                queue: Mutex::default(),
+                queue: Mutex::new(Fifo::new()),
                 state: Arc::downgrade(&state),
             }),
             state,
@@ -360,7 +450,9 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
     ) -> PoolResult<Option<SlotGuard<C>>> {
         self.check_runtime()?;
         control.check(AcquireStage::Admission)?;
-        self.retired.drain(RETIRED_DRAIN_BOUND)?;
+        // Another key's failed retirement is already logged against that key and
+        // must not fail this caller, matching the return path.
+        let _ = self.retired.drain(RETIRED_DRAIN_BOUND);
         let Some((request, admission)) = self.admit(key, control, eligible)? else {
             return Ok(None);
         };

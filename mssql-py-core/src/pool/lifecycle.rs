@@ -184,19 +184,16 @@ impl<C: Send + 'static> PerKeyPool<C> {
     }
 
     /// Caller-driven share of the manager's queued retirements. The caller's own
-    /// operation already succeeded, so failures are logged rather than returned.
+    /// operation already succeeded; the queue logs each failure against its key.
     fn drain_retired(self: &Arc<Self>, own: bool) {
         let Some(retired) = self.retired.upgrade() else {
             return;
         };
-        let result = if own {
+        let _ = if own {
             retired.drain_pool(self)
         } else {
             retired.drain(RETIRED_DRAIN_BOUND)
         };
-        if let Err(error) = result {
-            tracing::error!(%error, "queued pool retirement failed");
-        }
     }
 
     fn check_runtime(&self) -> PoolResult<()> {
@@ -477,6 +474,11 @@ impl<C: Send + 'static> Retirement<C> {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_for_test(&mut self) {
+        self.failed = true;
     }
 
     /// Whether finishing this retirement destroys clients or returns slots.
