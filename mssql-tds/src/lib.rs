@@ -130,6 +130,9 @@ pub mod fuzz_support;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_client_support;
 
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_bulk_support;
+
 // Test-only plumbing for feeding hand-built TDS packets to a real
 // `NetworkTransport`. Spans `io` and `connection::transport`, so it belongs to
 // neither.
