@@ -99,7 +99,11 @@ fn query_timed_out(after: &Duration) -> String {
 /// A connection that runs batches, one after another.
 pub trait SqlSession {
     /// Runs `text` as one batch and prints what the server says about it, as
-    /// sqlcmd does. The batches the modern commands run return no rows.
+    /// sqlcmd does. The batches the modern commands run return no rows. The
+    /// messages are printed as each result of the batch is finished, and the
+    /// rest when the batch ends or fails: the TDS client hands them over only
+    /// when one of its calls returns, so a message the server sends while a
+    /// statement runs, such as a restore's progress, is shown after it.
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError>;
 
     /// Like [`query`](Self::query), for a batch that takes longer than the
@@ -350,8 +354,9 @@ fn column_text(value: &ColumnValues) -> Result<String, SqlError> {
     })
 }
 
-/// Runs the batch to its end, printing the messages the server sends and
-/// discarding any rows.
+/// Runs the batch to its end, printing the messages the server sends after
+/// each result and discarding any rows. A message that arrives while a call is
+/// pending waits for it: see [`SqlSession::query`].
 async fn run_batch(client: &mut TdsClient, text: &str, out: &mut Output) -> Result<(), Error> {
     let mut result = client.execute(text.to_string(), ()).await?;
     loop {
@@ -514,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_the_server_sends_are_printed_as_they_arrive() {
+    fn messages_the_server_sends_are_printed_when_the_batch_ends() {
         let server = MockServer::start();
         let mut session = TdsConnector
             .connect(&login(server.port), CONNECT_TIMEOUT)
