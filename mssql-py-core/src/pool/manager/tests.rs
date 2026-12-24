@@ -1242,6 +1242,20 @@ async fn disable_during_retirement_publication_settles_on_the_closed_path() {
 }
 
 #[tokio::test]
+async fn disable_and_reenable_during_retirement_publication_settles_the_old_generation() {
+    let reenabled = Arc::new(Mutex::new(None));
+    let captured = reenabled.clone();
+    closure_during_publication(move |manager| {
+        manager.disable();
+        manager.enable(config(1, None, 600)).unwrap();
+        *captured.lock().unwrap() = Some(manager);
+    })
+    .await;
+    let manager = reenabled.lock().unwrap().take().unwrap();
+    assert!(manager.is_enabled());
+}
+
+#[tokio::test]
 async fn shutdown_during_retirement_publication_settles_on_the_closed_path() {
     type Shutdown = Pin<Box<dyn Future<Output = PoolResult<()>> + Send>>;
     let pending: Arc<Mutex<Option<Shutdown>>> = Arc::default();
