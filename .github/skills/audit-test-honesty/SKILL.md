@@ -2,7 +2,8 @@
 name: audit-test-honesty
 description: Catch cheating or vacuous tests — self-referential oracles, unanchored round-trips,
   vacuous asserts, swallowed failures, vacuously-satisfied loops, diverted paths, aggregate-keyed
-  oracles, setup inside timing windows, self-counted reuse, and single-point coverage — and
+  oracles, setup inside timing windows, timed holds behind "not yet" asserts, self-counted reuse,
+  and single-point coverage — and
   falsify load-bearing guards via targeted mutations. Use when writing or reviewing tests across
   mssql-rs crates, during periodic test sweeps, or after a weak test lets a bug slip through.
 ---
@@ -32,7 +33,7 @@ Do not flag legitimate patterns: explicit negative-case rejection checks (`is_er
 error-variant/SQLSTATE assertions), clearly commented smoke tests, or intentional opt-in
 integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in `mssql-tds/tests/`).
 
-## The fourteen cheating-smell patterns
+## The cheating-smell patterns
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
    function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
@@ -223,6 +224,19 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     without testing multi-line or boundary inputs that shift physical offsets.
     *Fix:* dereference every emitted index or offset against the written artifact, including
     inputs with embedded line breaks or variable-width items.
+15. **Timed hold behind a "not yet" assertion.** A test asserts that something has *not* happened
+    yet (a release did not wait, a teardown left work running), and the work it watches ends after
+    a fixed sleep rather than on a signal the test sends. A slow or descheduled test thread lets
+    the sleep expire first, so a correct implementation fails; and when the work does finish,
+    nothing bounds how long a wrong one that waits for it blocks.
+    *Audit question:* does every "still running" assertion hold the watched work behind an explicit
+    release the test sends after asserting, with a bounded fallback so a wrong wait fails rather
+    than hangs?
+    *Fix:* park the work on a release signal with a timeout well above the suite's assertions, send
+    the release only after the negative assertion, then let the work run a short fixed tail so the
+    following "it waited" assertion still separates a join from no join.
+    *Falsify:* a mutant that waits where the test expects no wait must fail within the release
+    timeout, and one that skips a required wait must fail the positive assertion.
 
 ## Falsification protocol
 

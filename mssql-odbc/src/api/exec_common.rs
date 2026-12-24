@@ -125,9 +125,9 @@ pub(super) fn finish_dae_unwind(
 ) {
     if let Some(mut client) = client {
         // `cancel_streamed_write` writes the request's cancel and drains the
-        // response, so it needs the scheduler's worker to drive the socket.
-        // During `DLL_PROCESS_DETACH` that worker is already terminated and
-        // `block_on` would park this thread forever (AB#47510) — reachable
+        // response through `block_on`. During `DLL_PROCESS_DETACH` a thread the
+        // OS terminated inside `block_on` may still own the runtime's core, so
+        // this thread would park forever (AB#47510) — reachable
         // because `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE
         // sequence before freeing. The half-written request dies with the
         // connection the exiting process is about to drop, so only the client
@@ -6134,7 +6134,8 @@ mod tests {
     /// State consistency for the AB#47510 guard on the data-at-execution
     /// unwind. `SQLFreeHandle(SQL_HANDLE_STMT)` unwinds a parked DAE sequence
     /// before freeing, so a host freeing handles from an `onexit` handler
-    /// reaches it after the loader has terminated the runtime's worker.
+    /// reaches it after the loader has terminated the process's other threads,
+    /// one of which may still own the runtime's core.
     ///
     /// This pins what the skip arm still owes: the sequence is unwound, the
     /// client is handed back, and the connection is released — without which
