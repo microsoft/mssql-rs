@@ -203,6 +203,17 @@ impl<C: Send + 'static> PerKeyPool<C> {
         check_runtime(self.runtime)
     }
 
+    /// Wakes every registered waiter after state locks are released.
+    pub(super) fn wake_waiters(&self) -> PoolResult<()> {
+        let state = lock(&self.state)?;
+        for record in state.pending.values() {
+            self.wakes.push(record.waker.clone());
+        }
+        drop(state);
+        self.wakes.flush();
+        Ok(())
+    }
+
     pub(super) fn enable(&self, generation: u64) -> PoolResult<()> {
         let mut state = lock(&self.state)?;
         state.generation = generation;
