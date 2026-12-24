@@ -685,6 +685,71 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    /// What the printed events were written to.
+    #[derive(Clone, Default)]
+    struct Printed(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Printed {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Connects and runs a batch with the events printed as `verbosity` asks,
+    /// with a password and a login name that can be looked for in them.
+    fn events_of_a_login(verbosity: Verbosity) -> String {
+        let server = MockServer::start();
+        let mut login = login(server.port);
+        login.username = "login_name_x".to_string();
+        login.password = "S3cr3t!Pwd".to_string();
+        let printed = Printed::default();
+        super::super::trace::printing_events_to(verbosity, printed.clone(), || {
+            let mut session = TdsConnector.connect(&login, CONNECT_TIMEOUT).unwrap();
+            let (mut out, _) = output(Verbosity::INFO);
+            session.query("PRINT 'second'", &mut out).unwrap();
+        });
+        let text = String::from_utf8(printed.0.lock().unwrap().clone()).unwrap();
+        // Whatever is printed, the password is not in it.
+        assert!(!text.contains("S3cr3t!Pwd"), "{text}");
+        text
+    }
+
+    #[test]
+    fn verbosity_four_prints_nothing_of_the_driver_and_never_the_password() {
+        let text = events_of_a_login(Verbosity::TRACE);
+        // Our own lines, and none of the driver's: it dumps the login packet,
+        // whose password is only obfuscated.
+        assert!(text.contains("TRACE: Connecting to server"), "{text}");
+        for driver in [
+            "Packet content",
+            "Sending packet",
+            "Received token",
+            "Login Server name",
+        ] {
+            assert!(!text.contains(driver), "{text}");
+        }
+        // Nor the obfuscated form of the password, as the login packet writes
+        // it: each character with its nibbles swapped, xor 0xA5, then 0xA5.
+        assert!(!text.to_lowercase().contains("90 a5 96 a5"), "{text}");
+        assert!(
+            text.lines()
+                .all(|line| line.starts_with("DEBUG: ") || line.starts_with("TRACE: ")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn verbosity_three_prints_nothing_of_the_driver() {
+        let text = events_of_a_login(Verbosity::DEBUG);
+        assert!(!text.contains("Starting connection attempt"), "{text}");
+        assert!(!text.contains("Connecting to server"), "{text}");
+    }
+
     #[test]
     fn a_batch_given_longer_than_the_default_is_not_cut_off_at_the_default() {
         let server = MockServer::start();
