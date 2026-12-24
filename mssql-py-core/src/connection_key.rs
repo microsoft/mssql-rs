@@ -592,6 +592,9 @@ fn fingerprint_exact_token(
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
+    // The family is the physical settings, not the token source, and keeps one
+    // settled key. Identities sharing a pool with identical settings retire each
+    // other's idle clients; use a pool per identity until a bounded family exists.
     let mut family_descriptor = connection_descriptor(
         &context,
         family_mode,
