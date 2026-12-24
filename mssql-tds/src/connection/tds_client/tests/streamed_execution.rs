@@ -1426,35 +1426,48 @@ mod value_binding {
         assert_eq!(values[0].param_name, "@P2");
     }
 
-    /// `NeedData` returns an ordinal name as given, and it is declared as
-    /// `@P2` on the wire.
+    /// `NeedData` returns each ordinal name as given, both when the first
+    /// streamed parameter opens and when closing one opens the next, and
+    /// each is declared as `@P{n}` on the wire.
     #[tokio::test]
     async fn streamed_ordinal_name_is_reported_unrendered() {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
-        let streamed = RpcParameter::data_at_exec(
-            Some(ParameterName::ordinal(2).unwrap()),
-            StatusFlags::NONE,
-            StreamedSqlType::VarBinaryMax,
-        );
-        let status = client
+        let streamed = |ordinal| {
+            RpcParameter::data_at_exec(
+                Some(ParameterName::ordinal(ordinal).unwrap()),
+                StatusFlags::NONE,
+                StreamedSqlType::VarBinaryMax,
+            )
+        };
+        let mut status = client
             .begin_sp_executesql(
-                "SELECT @P1, @P2".to_string(),
-                vec![int_param("@P1", Some(7), StatusFlags::NONE), streamed],
+                "SELECT @P1, @P2, @P3".to_string(),
+                vec![
+                    int_param("@P1", Some(7), StatusFlags::NONE),
+                    streamed(2),
+                    streamed(3),
+                ],
                 (),
             )
             .await
             .unwrap();
-        let StreamedParamStatus::NeedData { param_name } = status else {
-            panic!("expected NeedData, got {status:?}");
-        };
-        assert!(matches!(param_name, ParameterName::Ordinal(n) if n.get() == 2));
-        assert_eq!(param_name, "@P2");
-        client.write_streamed_null().unwrap();
-        assert!(matches!(
-            client.end_streamed_param().await.unwrap(),
-            StreamedParamStatus::Complete(_)
-        ));
-        assert!(contains(&take_sent(&sent), &utf16le("@P2 varbinary(max)")));
+        for expected in [2, 3] {
+            let StreamedParamStatus::NeedData { param_name } = status else {
+                panic!("expected NeedData for @P{expected}, got {status:?}");
+            };
+            assert!(
+                matches!(param_name, ParameterName::Ordinal(n) if n.get() == expected),
+                "{param_name:?}"
+            );
+            assert_eq!(param_name, format!("@P{expected}").as_str());
+            client.write_streamed_null().unwrap();
+            status = client.end_streamed_param().await.unwrap();
+        }
+        assert!(matches!(status, StreamedParamStatus::Complete(_)));
+        let sent = take_sent(&sent);
+        for declared in ["@P2 varbinary(max)", "@P3 varbinary(max)"] {
+            assert!(contains(&sent, &utf16le(declared)), "{declared}");
+        }
     }
 
     /// UTF-16LE `@params` declaration of `params`, in the given order.
