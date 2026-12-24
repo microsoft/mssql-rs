@@ -36,8 +36,8 @@ const SQL_USHORTVARMAXLEN: u16 = 0xFFFF;
 
 /// Longest RPC parameter name, in UTF-16 units. SQL Server rejects longer
 /// names with error 8005, and the B_VARCHAR counts 0xFE/0xFF would read as
-/// NoExecFlag/BatchFlag ([MS-TDS] 2.2.6.6). See the "RPC ParamName length"
-/// entry in docs/protocols/spec-ambiguities.md.
+/// NoExecFlag/BatchFlag ([MS-TDS] 2.2.6.6). See the "MS-TDS 2.2.6.6 — RPC
+/// parameter name length" entry in docs/protocols/spec-ambiguities.md.
 const MAX_PARAM_NAME_UTF16_UNITS: u8 = 128;
 
 bitflags! {
