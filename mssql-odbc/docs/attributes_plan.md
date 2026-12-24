@@ -71,7 +71,7 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
 | `SQL_COPT_SS_SERVER_SPN` | ✅ | ✅ | pre-connect; overrides `ServerSPN`; read to the NUL terminator regardless of `StringLength` (as native); max 260 UTF-16 code units, `HY090` if exceeded |
-| `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; negative `StringLength` other than `SQL_NTS` is `HY090` and keeps the old value; invalid value clears the override and returns `HY024` |
+| `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; a null value selects `READWRITE`; for non-null input, a negative `StringLength` other than `SQL_NTS` (and, in the non-Windows wide setter, `SQL_NTS * 2`) is `HY090` and keeps the old value; the Unix ANSI `SQLSetConnectAttr` entry rejects `SQL_NTS * 2` too; invalid value clears the override and returns `HY024` |
 | `SQL_COPT_SS_AUTHENTICATION` | ✅ | ✅ | pre-connect; overrides `Authentication`; `SQL_AU_NONE` suppresses the keyword and `SQL_AU_RESET` restores keyword precedence without immediately changing readback |
 | `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
 | `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
