@@ -766,6 +766,44 @@ fn client_connection_id_tracks_physical_sessions_not_pool_resets() {
     assert_eq!(trace.client_connection_id(), Some(second));
 }
 
+#[tokio::test]
+async fn server_spid_snapshot_tracks_the_recovered_transport() {
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+    use crate::io::packet_reader::TdsPacketReader;
+
+    async fn transport_with_spid(spid: u16) -> AnyTransport {
+        let [hi, lo] = spid.to_be_bytes();
+        let mut transport =
+            create_network_transport_with_data(&[0x04, 0x01, 0, 9, hi, lo, 1, 0, 0xAB]);
+        assert_eq!(transport.read_byte().await.unwrap(), 0xAB);
+        AnyTransport::network(transport)
+    }
+
+    let first = transport_with_spid(0x1234).await;
+    let recovered = transport_with_spid(0xABCD).await;
+    let mut client = TdsClient::new(
+        first,
+        create_test_negotiated_settings_internal(),
+        ExecutionContext::new(),
+        ClientContext::default(),
+        Vec::new(),
+    );
+    let spid = client.share_server_spid();
+    assert_eq!(spid.get(), 0x1234);
+
+    client
+        .adopt_recovered_session(
+            recovered,
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(client.server_spid(), 0xABCD);
+    assert_eq!(spid.get(), 0xABCD);
+}
+
 #[test]
 fn json_negotiation_is_replaced_on_session_recovery() {
     use crate::message::features::jsonfeature::JsonFeature;

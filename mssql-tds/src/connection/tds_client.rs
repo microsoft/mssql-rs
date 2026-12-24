@@ -56,6 +56,7 @@ use crate::{
     query::metadata::ColumnMetadata,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 mod always_encrypted;
@@ -679,6 +680,21 @@ impl ResultSetDescription {
     }
 }
 
+/// A read-only view of the current TDS session ID for a logical client.
+#[derive(Clone, Debug, Default)]
+pub struct ServerSpid(Arc<AtomicU16>);
+
+impl ServerSpid {
+    /// Reads the last packet header's SPID without borrowing the client or doing I/O.
+    pub fn get(&self) -> u16 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn update(&self, spid: u16) {
+        self.0.store(spid, Ordering::Relaxed);
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -686,6 +702,7 @@ impl ResultSetDescription {
 #[derive(Debug)]
 pub struct TdsClient {
     pub(crate) transport: AnyTransport,
+    shared_server_spid: Option<ServerSpid>,
     pub(crate) negotiated_settings: NegotiatedSettings,
     pub(crate) execution_context: ExecutionContext,
     pub(crate) recovery_context: Box<RecoveryContext>,
@@ -1050,6 +1067,7 @@ impl TdsClient {
 
         let mut client = Self {
             transport,
+            shared_server_spid: None,
             negotiated_settings,
             execution_context,
             recovery_context: Box::new(recovery_context),
@@ -1184,12 +1202,15 @@ impl TdsClient {
     /// session must satisfy can be asserted without a live server.
     fn adopt_recovered_session(
         &mut self,
-        transport: AnyTransport,
+        mut transport: AnyTransport,
         settings: NegotiatedSettings,
         execution_context: ExecutionContext,
         info_messages: Vec<SqlInfoMessage>,
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
+        if let Some(spid) = &self.shared_server_spid {
+            transport.publish_session_spid(spid);
+        }
         self.transport = transport;
         self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
@@ -1593,6 +1614,24 @@ impl TdsClient {
     /// Changes after transparent recovery, but not after a pool reset.
     pub fn client_connection_id(&self) -> uuid::Uuid {
         self.negotiated_settings.client_connection_id
+    }
+
+    /// Returns the server session ID from the last received TDS packet header
+    /// on the current transport, without network I/O.
+    pub fn server_spid(&self) -> u16 {
+        self.transport.server_spid()
+    }
+
+    /// Shares the cached SPID so it can be read while another operation owns
+    /// the client. A successful transparent reconnect updates the same view.
+    pub fn share_server_spid(&mut self) -> ServerSpid {
+        self.shared_server_spid
+            .get_or_insert_with(|| {
+                let spid = ServerSpid::default();
+                self.transport.publish_session_spid(&spid);
+                spid
+            })
+            .clone()
     }
 
     /// Returns the character-set name the server sent in the login
