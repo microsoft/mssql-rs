@@ -6454,6 +6454,21 @@
       "message": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
       "translation": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.skip.blocked_by_no_browser_port",
+      "message": "blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port",
+      "translation": "blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port",
+      "placeholders": [
+        {
+          "id": "check",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "check"
+        }
+      ]
     }
   ]
 }
