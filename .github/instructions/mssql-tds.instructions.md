@@ -290,7 +290,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
   *Required test shape:* drive the path with a distinctive token value, capture warn logs and the
-  returned error, assert the variant name appears and the value does not.
+  returned error, assert the returned error's full message (exact equality, not a prefix match)
+  and that the log names the variant without the value.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

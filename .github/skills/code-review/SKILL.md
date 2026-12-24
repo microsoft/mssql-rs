@@ -344,7 +344,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
   fixture for each DONE kind.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
-  RETURNVALUE or RETURNSTATUS values. Require the variant name and a log capture that omits a
+  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
+  returned error (a prefix match accepts an appended value) and a log capture that omits a
   distinctive value.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;

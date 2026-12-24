@@ -348,7 +348,7 @@ async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
 
     let error = client.save_transaction("point".into()).await.unwrap_err();
     assert!(
-        matches!(&error, Error::ProtocolError(message) if message.starts_with(expected)),
+        matches!(&error, Error::ProtocolError(message) if message == expected),
         "{error:?}"
     );
     assert!(client.is_connection_dead(), "{expected}");
