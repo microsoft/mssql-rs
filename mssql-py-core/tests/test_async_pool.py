@@ -700,17 +700,29 @@ def test_live_integrated_reuses_sessions_only_for_the_callers_identity(
                 assert await scalar(
                     second, "SELECT OBJECT_ID('tempdb..#integrated_boundary')"
                 ) is None
-
-                # A SQL login to the same server has its own key and session.
-                sql = await core.PyAsyncConnection.connect(
-                    sql_context, pool=manager, autocommit=True
-                )
-                try:
-                    assert await scalar(sql, "SELECT @@SPID") != spid
-                    assert await scalar(sql, "SELECT SUSER_SNAME()") != login
-                finally:
-                    await sql.close()
             finally:
                 await stale.close()
                 await second.close()
+
+            async def checkout(context):
+                connection = await core.PyAsyncConnection.connect(
+                    context, pool=manager, autocommit=True
+                )
+                try:
+                    return (
+                        await scalar(connection, "SELECT @@SPID"),
+                        await scalar(connection, "SELECT SUSER_SNAME()"),
+                    )
+                finally:
+                    await connection.close()
+
+            # With the integrated session idle, a SQL login to the same server
+            # gets a session of its own, and alternating checkouts each reuse
+            # only their own mode's idle session.
+            sql_session = await checkout(sql_context)
+            assert sql_session[0] != spid
+            assert sql_session[1] != login
+            for _ in range(2):
+                assert await checkout(integrated_context) == (spid, login)
+                assert await checkout(sql_context) == sql_session
     asyncio.run(run())
