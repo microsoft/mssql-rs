@@ -5,6 +5,9 @@
 #include <iostream>
 #include <iomanip>
 #include <cstdlib>
+#include <sstream>
+#include <string>
+#include <utility>
 
 // ---------------------------------------------------------------------------
 // SetUp / TearDown
@@ -141,14 +144,52 @@ void ODBCTest::ExecDirectIgnoreError(const std::string& sql) {
 
 bool ODBCTest::ServerSupportsNativeJson() {
     SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT CAST(N'{}' AS JSON)");
-    const bool ok =
-        SQL_SUCCEEDED(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
+    const SQLRETURN rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+    const bool ok = SQL_SUCCEEDED(rc);
     if (!ok) {
         SQLINTEGER native = 0;
-        SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, nullptr, &native, nullptr, 0, nullptr);
+        const SQLRETURN diagRc =
+            SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, nullptr, &native, nullptr, 0, nullptr);
         if (native != 243) {
-            ADD_FAILURE() << "json probe: "
-                          << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            // Captured before the context queries below, which reset the diagnostics.
+            std::ostringstream detail;
+            detail << "json probe: rc=" << rc << " diag_rc=" << diagRc << " native=" << native
+                   << " stmt_diag=" << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            if (dbc_ != SQL_NULL_HDBC) {
+                detail << " dbc_diag=" << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc_);
+                for (const auto& [name, info] :
+                     {std::pair{"SQL_DRIVER_VER", SQL_DRIVER_VER},
+                      std::pair{"SQL_DBMS_VER", SQL_DBMS_VER}}) {
+                    SQLCHAR value[128] = {};
+                    const SQLRETURN infoRc =
+                        SQLGetInfoA(dbc_, info, value, sizeof(value), nullptr);
+                    detail << " " << name << "="
+                           << (SQL_SUCCEEDED(infoRc) ? reinterpret_cast<const char*>(value)
+                                                     : "rc=" + std::to_string(infoRc));
+                }
+            }
+            SQLCloseCursor(stmt_);
+            SqlTString typeIdSql = ODBCTestUtils::ToSqlTStr("SELECT TYPE_ID(N'json')");
+            SQLINTEGER typeId = 0;
+            SQLLEN typeIdInd = 0;
+            SQLRETURN typeRc =
+                SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(typeIdSql.c_str()), SQL_NTS);
+            if (SQL_SUCCEEDED(typeRc)) {
+                typeRc = SQLFetch(stmt_);
+            }
+            if (SQL_SUCCEEDED(typeRc)) {
+                typeRc = SQLGetData(stmt_, 1, SQL_C_SLONG, &typeId, sizeof(typeId), &typeIdInd);
+            }
+            detail << " TYPE_ID(json)=";
+            if (!SQL_SUCCEEDED(typeRc)) {
+                detail << "rc=" << typeRc << " "
+                       << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            } else if (typeIdInd == SQL_NULL_DATA) {
+                detail << "NULL";
+            } else {
+                detail << typeId;
+            }
+            ADD_FAILURE() << detail.str();
         }
     }
     SQLCloseCursor(stmt_);
