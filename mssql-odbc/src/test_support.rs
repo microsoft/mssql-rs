@@ -410,10 +410,10 @@ impl Drop for OtherConnection {
 ///
 /// The server runs on its own dedicated Tokio runtime/thread — never the
 /// DBC's own runtime — matching how a real SQL Server is a separate process
-/// that never competes with the driver for the runtime's worker thread. This
-/// is what lets a query-timeout regression test tell "the timeout bounded the
-/// wait" from "the server just answered quickly": the server can independently
-/// delay a response for seconds while the DBC-side call is timed.
+/// that never shares the driver's runtime. This is what lets a query-timeout
+/// regression test tell "the timeout bounded the wait" from "the server just
+/// answered quickly": the server can independently delay a response for
+/// seconds while the DBC-side call is timed.
 pub(crate) struct MockServer {
     address: std::net::SocketAddr,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -438,6 +438,19 @@ impl MockServer {
     pub(crate) fn register_query(&self, query: &str, response: mssql_mock_tds::QueryResponse) {
         self.server_runtime.block_on(async {
             self.query_registry.lock().await.register(query, response);
+        });
+    }
+
+    pub(crate) fn register_result_sets(
+        &self,
+        query: &str,
+        result_sets: Vec<mssql_mock_tds::ResultSetResponse>,
+    ) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .register_result_sets(query, result_sets);
         });
     }
 

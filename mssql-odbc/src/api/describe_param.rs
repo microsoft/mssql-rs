@@ -1294,6 +1294,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 original_sql: "SELECT ?".to_string(),
                 marker_count: 1,
@@ -1353,6 +1354,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 original_sql: "SELECT ?".to_string(),
                 marker_count: 1,
@@ -1416,6 +1418,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 original_sql: "SELECT ?".to_string(),
                 marker_count: 1,
@@ -1468,6 +1471,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
@@ -1498,6 +1502,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
@@ -1532,6 +1537,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
@@ -1601,6 +1607,7 @@ mod tests {
             {
                 let mut state = stmt.inner.lock().unwrap();
                 state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                    escape_translation: None,
                     stmt: PreparedStatement::new("SELECT @P1".to_string()),
                     marker_count: 1,
                     original_sql: String::new(),
@@ -1719,6 +1726,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
@@ -1786,6 +1794,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
@@ -2738,6 +2747,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(crate::handles::stmt::PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::new("SELECT @P1".to_string()),
                 marker_count: 1,
                 original_sql: String::new(),
