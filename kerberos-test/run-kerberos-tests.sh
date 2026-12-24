@@ -235,6 +235,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(feature, v
 OUTER_EOF
 }
 
+# Each test step records its exit status and still copies its JUnit report;
+# the script fails after every report is copied, so failing tests publish.
+archive_status=0
+unit_status=0
+e2e_status=0
+pool_status=0
+
 if [ "$ARCHIVE_MODE" = true ]; then
     # ============================================================
     # ARCHIVE MODE: Use pre-built nextest archive (fastest)
@@ -292,7 +299,7 @@ if [ "$ARCHIVE_MODE" = true ]; then
             --run-ignored all \\
             --profile ci \\
             --no-fail-fast
-    "
+    " || archive_status=$?
     
     echo ""
     echo "Step 6: Copy JUnit XML results from container..."
@@ -349,7 +356,11 @@ else
         docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(test_gssapi)" --profile ci --no-fail-fast
-        '
+        ' || unit_status=$?
+        # The E2E run below rewrites junit.xml, so keep this step's report separately.
+        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE"
+        docker cp "$CONTAINER_NAME:/workspace/target/nextest/ci/junit.xml" "$SCRIPT_DIR/test-results/$PROFILE/junit-gssapi.xml" 2>/dev/null || \
+            echo "Warning: Could not copy the GSSAPI unit test junit.xml"
     else
         # Local mode: use cargo test
         docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
@@ -368,7 +379,7 @@ else
         docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(kerberos)" --run-ignored ignored-only --profile ci --no-fail-fast
-        '
+        ' || e2e_status=$?
         
         echo ""
         echo "Step 7: Copy JUnit XML results from container..."
@@ -420,20 +431,29 @@ run_pool_tests() {
         cargo build --features pyo3/extension-module
         mkdir -p target/pytest-lib
         cp target/debug/libmssql_py_core.so target/pytest-lib/mssql_py_core.so
-    '
+    ' || return $?
     # --noconftest: these tests need only their own fixtures, not the SQL ones.
+    local status=0
     docker exec "${KERBEROS_ENV[@]}" "$CONTAINER_NAME" bash -c '
         cd /workspace/mssql-py-core
         PYTHONPATH=target/pytest-lib python3 -m pytest -p no:cacheprovider --noconftest \
             -rA --junitxml=target/pytest-kerberos-pool.xml tests/test_async_pool_kerberos.py
-    '
+    ' || status=$?
     if [ "$CI_MODE" = true ]; then
         mkdir -p "$SCRIPT_DIR/test-results/$PROFILE"
         docker cp "$CONTAINER_NAME:/workspace/mssql-py-core/target/pytest-kerberos-pool.xml" \
-            "$SCRIPT_DIR/test-results/$PROFILE/pytest-kerberos-pool.xml"
+            "$SCRIPT_DIR/test-results/$PROFILE/pytest-kerberos-pool.xml" || \
+            echo "Warning: Could not copy pytest-kerberos-pool.xml"
     fi
+    return "$status"
 }
-run_pool_tests
+run_pool_tests || pool_status=$?
+
+if [ "$archive_status" -ne 0 ] || [ "$unit_status" -ne 0 ] || [ "$e2e_status" -ne 0 ] || [ "$pool_status" -ne 0 ]; then
+    echo ""
+    echo "❌ Kerberos tests failed on $PROFILE (archive=$archive_status gssapi=$unit_status e2e=$e2e_status pool=$pool_status)"
+    exit 1
+fi
 
 echo ""
 echo "=============================================="
