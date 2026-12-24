@@ -68,6 +68,26 @@ case "$PROFILE" in
     *)       MUSL_RUSTFLAGS='' ;;
 esac
 
+# Credential caches the tests use, defined once for every mode: testuser's
+# default cache, pooluser's own cache, and a DIR: collection holding testuser's
+# ticket in two caches (tkt1, tkt2).
+DEFAULT_CCACHE="FILE:/tmp/krb5cc_0"
+SECOND_CCACHE="FILE:/tmp/krb5cc_pool"
+COLLECTION_DIR="/tmp/krb5tickets"
+# In CI a test whose fixture is missing fails instead of skipping its body.
+REQUIRE_FIXTURES=""
+if [ "$CI_MODE" = true ] || [ -n "${CI:-}" ] || [ -n "${TF_BUILD:-}" ]; then
+    REQUIRE_FIXTURES=1
+fi
+# Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility.
+KERBEROS_ENV=(
+    -e KERBEROS_TEST=1
+    -e KERBEROS_REQUIRE_FIXTURES="$REQUIRE_FIXTURES"
+    -e KRB5CCNAME="$DEFAULT_CCACHE"
+    -e KERBEROS_SECOND_CCACHE="$SECOND_CCACHE"
+    -e KERBEROS_COLLECTION="DIR:$COLLECTION_DIR"
+)
+
 # Map profile to container name
 case "$PROFILE" in
     alpine318) CONTAINER_NAME="kerberos-client-alpine318" ;;
@@ -144,14 +164,14 @@ echo ""
 echo "Step 2: Acquire Kerberos ticket..."
 echo "----------------------------------------------"
 
-docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit testuser@EXAMPLE.LOCAL"
-docker exec "$CONTAINER_NAME" klist
+docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c $DEFAULT_CCACHE testuser@EXAMPLE.LOCAL"
+docker exec "$CONTAINER_NAME" klist -c "$DEFAULT_CCACHE"
 # A second principal's ticket in its own cache, for the pooled-binding tests.
-docker exec -e KRB5CCNAME=FILE:/tmp/krb5cc_pool "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit pooluser@EXAMPLE.LOCAL"
+docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c $SECOND_CCACHE pooluser@EXAMPLE.LOCAL"
 # The first principal in two caches of one collection: two credential contexts.
-docker exec "$CONTAINER_NAME" mkdir -p -m 700 /tmp/krb5tickets
+docker exec "$CONTAINER_NAME" mkdir -p -m 700 "$COLLECTION_DIR"
 for cache in tkt1 tkt2; do
-    docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c DIR::/tmp/krb5tickets/$cache testuser@EXAMPLE.LOCAL"
+    docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c DIR::$COLLECTION_DIR/$cache testuser@EXAMPLE.LOCAL"
 done
 
 echo "✓ Kerberos ticket acquired"
@@ -253,9 +273,8 @@ if [ "$ARCHIVE_MODE" = true ]; then
     echo "----------------------------------------------"
     
     # Run GSSAPI unit tests and Kerberos E2E tests from archive
-    # Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility
     # Note: For musl, RUSTFLAGS is already baked into the archive - see archive build step
-    docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e KERBEROS_SECOND_CCACHE=FILE:/tmp/krb5cc_pool -e KERBEROS_COLLECTION=DIR:/tmp/krb5tickets "$CONTAINER_NAME" bash -c "
+    docker exec "${KERBEROS_ENV[@]}" "$CONTAINER_NAME" bash -c "
         cd /workspace
         cargo nextest run \\
             --workspace-remap /workspace \\
@@ -315,18 +334,16 @@ else
     echo "Step 5: Run GSSAPI unit tests..."
     echo "----------------------------------------------"
     
-    # Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility
-    # This ensures test processes can find the credential cache
     # Set RUSTFLAGS for musl targets to enable dynamic linking for GSSAPI dlopen
     if [ "$CI_MODE" = true ]; then
         # CI mode: use nextest with JUnit output
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e KERBEROS_SECOND_CCACHE=FILE:/tmp/krb5cc_pool -e KERBEROS_COLLECTION=DIR:/tmp/krb5tickets -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(test_gssapi)" --profile ci --no-fail-fast
         '
     else
         # Local mode: use cargo test
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e KERBEROS_SECOND_CCACHE=FILE:/tmp/krb5cc_pool -e KERBEROS_COLLECTION=DIR:/tmp/krb5tickets -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo test -p mssql-tds --features gssapi test_gssapi -- --nocapture
         '
@@ -339,7 +356,7 @@ else
     if [ "$CI_MODE" = true ]; then
         # CI mode: use nextest with JUnit output
         # Run ignored tests that require Kerberos environment
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e KERBEROS_SECOND_CCACHE=FILE:/tmp/krb5cc_pool -e KERBEROS_COLLECTION=DIR:/tmp/krb5tickets -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(kerberos)" --run-ignored ignored-only --profile ci --no-fail-fast
         '
@@ -357,7 +374,7 @@ else
         fi
     else
         # Local mode: use cargo test
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e KERBEROS_SECOND_CCACHE=FILE:/tmp/krb5cc_pool -e KERBEROS_COLLECTION=DIR:/tmp/krb5tickets -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo test -p mssql-tds --features gssapi kerberos -- --nocapture --ignored
         '

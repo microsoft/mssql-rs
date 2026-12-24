@@ -875,12 +875,16 @@ mod e2e {
     }
 
     /// The variable, for a test that changes `KRB5CCNAME` and so needs
-    /// nextest's process per test. CI must supply both.
+    /// nextest's process per test. Without either the test skips its body,
+    /// unless `KERBEROS_REQUIRE_FIXTURES` is set, as run-kerberos-tests.sh does
+    /// in CI: then it fails.
     fn own_process_variable(name: &str) -> Option<String> {
-        let value = env::var(name).ok();
+        let value = env::var(name).ok().filter(|value| !value.is_empty());
         if env::var("NEXTEST").is_ok() && value.is_some() {
             return value;
         }
+        let required = env::var("KERBEROS_REQUIRE_FIXTURES").is_ok_and(|value| !value.is_empty());
+        assert!(!required, "run with nextest and set {name}");
         println!("Skipping - run with nextest and set {name}");
         None
     }
