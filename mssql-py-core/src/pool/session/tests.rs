@@ -138,6 +138,521 @@ fn token_connection(client: TdsClient, seconds: i64) -> OpenedConnection {
     )
 }
 
+fn opaque_token(id: u8) -> String {
+    String::from_utf8(vec![b'k' + id; 32]).unwrap()
+}
+
+fn exact_prepared(id: u8) -> (PoolKey, ConnectSpec) {
+    exact_prepared_at(id, None)
+}
+
+fn exact_prepared_at(
+    id: u8,
+    expires_on: Option<chrono::DateTime<chrono::Utc>>,
+) -> (PoolKey, ConnectSpec) {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.tds_authentication_method =
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::AccessToken;
+    context.access_token = Some(opaque_token(id));
+    let binding = AuthBinding::new(vec![id].into_boxed_slice()).unwrap();
+    let expiry = expires_on.map_or(TokenExpiry::UnknownRawToken, |expires_on| {
+        TokenExpiry::Known(TokenValidity::new(expires_on, Duration::ZERO).unwrap())
+    });
+    (
+        PoolKey::exact_token(vec![id].into_boxed_slice(), vec![255].into_boxed_slice()).unwrap(),
+        ConnectSpec::exact_token(context, binding, expiry),
+    )
+}
+
+fn exact_known_prepared(id: u8, valid_for: chrono::Duration) -> (PoolKey, ConnectSpec) {
+    exact_prepared_at(id, Some(chrono::Utc::now() + valid_for))
+}
+
+fn exact_connection(client: TdsClient, spec: &ConnectSpec) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec.expected_auth().clone(),
+            expiry: spec.exact_token_expiry().unwrap().clone(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn exact_token_identity_reuses_same_token_and_separates_rotation() {
+    let manager = manager(1);
+    let (key, spec) = exact_prepared(1);
+    let first_factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ]),
+        &spec,
+    )]);
+    manager
+        .acquire(
+            key,
+            &spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    let (same_key, same_spec) = exact_prepared(1);
+    let hit_factory = Factory::new(vec![]);
+    manager
+        .acquire(
+            same_key,
+            &same_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+
+    let (rotated_key, rotated_spec) = exact_prepared(2);
+    let rotated_factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        &rotated_spec,
+    )]);
+    manager
+        .acquire(
+            rotated_key,
+            &rotated_spec,
+            &rotated_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rotated_factory.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn exact_token_binding_mismatch_fails_before_publication() {
+    let manager = manager(1);
+    let (key, spec) = exact_prepared(3);
+    let (_, other) = exact_prepared(4);
+    let factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![]),
+        &other,
+    )]);
+    assert!(matches!(
+        manager
+            .acquire(
+                key,
+                &spec,
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await,
+        Err(PoolError::IdentityMismatch)
+    ));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_exact_token_expiry_fails_before_factory_open() {
+    let manager = manager(1);
+    let (key, spec) = exact_known_prepared(5, chrono::Duration::seconds(301));
+    let held = manager
+        .reserve(key.clone(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let factory = Factory::new(vec![]);
+    let mut acquire = Box::pin(manager.acquire(
+        key,
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(held);
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_exact_token_expiry_preserves_valid_cached_client() {
+    let manager = manager(1);
+    let (key, valid_spec) = exact_known_prepared(9, chrono::Duration::hours(1));
+    let (same_key, expiring_spec) = exact_known_prepared(9, chrono::Duration::seconds(301));
+    assert_eq!(same_key, key);
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        Arc::new(Semaphore::new(10)),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &valid_spec)]);
+    let held = manager
+        .acquire(
+            key.clone(),
+            &valid_spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let expiring_factory = Factory::new(vec![]);
+    let mut acquire = Box::pin(manager.acquire(
+        same_key,
+        &expiring_spec,
+        &expiring_factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    held.return_quiescent().unwrap();
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(expiring_factory.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+    let hit_factory = Factory::new(vec![]);
+    manager
+        .acquire(
+            key,
+            &valid_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_expiry_exact_token_fresh_and_reused_checkout_keeps_conservative_bound() {
+    let manager = manager(1);
+    let first_expiry = chrono::Utc::now() + chrono::Duration::seconds(900);
+    let (key, spec) = exact_prepared_at(6, Some(first_expiry));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        Arc::new(Semaphore::new(10)),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &spec)]);
+    let mut fresh = manager
+        .acquire(
+            key.clone(),
+            &spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.token_validity().unwrap().utc, first_expiry);
+    fresh.return_quiescent().unwrap();
+
+    let later_expiry = first_expiry + chrono::Duration::seconds(300);
+    let (same_key, later_spec) = exact_prepared_at(6, Some(later_expiry));
+    assert_eq!(same_key, key);
+    let hit_factory = Factory::new(vec![]);
+    let mut reused = manager
+        .acquire(
+            same_key,
+            &later_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused.token_validity().unwrap().utc, first_expiry);
+    reused.return_quiescent().unwrap();
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_expiry_exact_token_crossing_margin_during_reset_is_replaced() {
+    let manager = manager(1);
+    let first_expiry = chrono::Utc::now() + chrono::Duration::seconds(302);
+    let (key, spec) = exact_prepared_at(7, Some(first_expiry));
+    let gate = Arc::new(Semaphore::new(1));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        gate.clone(),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &spec)]);
+    manager
+        .acquire(
+            key.clone(),
+            &spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    let current_expiry = first_expiry + chrono::Duration::hours(1);
+    let (same_key, current_spec) = exact_prepared_at(7, Some(current_expiry));
+    assert_eq!(same_key, key);
+    let current = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        &current_spec,
+    )]);
+    let mut acquire = Box::pin(manager.acquire(
+        same_key,
+        &current_spec,
+        &current,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(3);
+    let mut lease = acquire.await.unwrap().unwrap();
+    assert_eq!(lease.token_validity().unwrap().utc, current_expiry);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(current.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_exact_token_admission_keeps_the_family_generation() {
+    let manager = manager(1);
+    let (valid_key, valid_spec) = exact_known_prepared(11, chrono::Duration::hours(1));
+    let (expired_key, expired_spec) = exact_known_prepared(12, chrono::Duration::seconds(301));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        Arc::new(Semaphore::new(10)),
+        destroyed.clone(),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &valid_spec)]);
+    manager
+        .acquire(
+            valid_key.clone(),
+            &valid_spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let expired_factory = Factory::new(vec![]);
+    assert!(matches!(
+        manager
+            .acquire(
+                expired_key,
+                &expired_spec,
+                &expired_factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await,
+        Err(PoolError::TokenExpired)
+    ));
+    assert_eq!(expired_factory.calls.load(Ordering::SeqCst), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+    let hit_factory = Factory::new(vec![]);
+    manager
+        .acquire(
+            valid_key,
+            &valid_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_exact_token_admission_does_not_queue_on_a_saturated_key() {
+    let budget = Duration::from_secs(10);
+    let config = PoolConfig::new(budget, budget, budget)
+        .unwrap()
+        .with_max_size(1)
+        .unwrap()
+        .with_max_waiting(Some(1))
+        .unwrap();
+    let manager = AsyncPoolManager::new(config.clone()).unwrap();
+    manager.enable(config).unwrap();
+    let (key, spec) = exact_known_prepared(13, chrono::Duration::seconds(301));
+    let held = manager
+        .reserve(key.clone(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut queued = Box::pin(manager.reserve(key.clone(), control(CancellationToken::new())));
+    assert!(poll(queued.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let factory = Factory::new(vec![]);
+    let mut acquire = Box::pin(manager.acquire(
+        key,
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(matches!(
+        poll(acquire.as_mut()),
+        Poll::Ready(Err(PoolError::TokenExpired))
+    ));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+    drop(queued);
+    drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_crossing_margin_during_reset_fails_before_factory_open() {
+    let manager = manager(1);
+    let (key, valid_spec) = exact_known_prepared(10, chrono::Duration::hours(1));
+    let (same_key, expiring_spec) = exact_known_prepared(10, chrono::Duration::seconds(302));
+    assert_eq!(same_key, key);
+    let gate = Arc::new(Semaphore::new(1));
+    let client = tds_client_from_tokens_gated(
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        gate.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let first_factory = Factory::new(vec![exact_connection(client, &valid_spec)]);
+    manager
+        .acquire(
+            key,
+            &valid_spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    let expiring_factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        &expiring_spec,
+    )]);
+    let mut acquire = Box::pin(manager.acquire(
+        same_key,
+        &expiring_spec,
+        &expiring_factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(3);
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(expiring_factory.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_expiry_exact_token_crossing_margin_during_initialization_is_rejected() {
+    let manager = manager(1);
+    let expiry = chrono::Utc::now() + chrono::Duration::seconds(302);
+    let (key, spec) = exact_prepared_at(8, Some(expiry));
+    let gate = Arc::new(Semaphore::new(0));
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens_gated(vec![done_no_more()], gate.clone(), destroyed.clone()),
+        &spec,
+    )]);
+    let mut acquire = Box::pin(manager.acquire(
+        key.clone(),
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    gate.add_permits(1);
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    assert!(
+        manager
+            .reserve(key, control(CancellationToken::new()))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn managed_identity_hit_is_token_free_and_expiry_replaces_with_the_current_factory() {
     let manager = manager(1);

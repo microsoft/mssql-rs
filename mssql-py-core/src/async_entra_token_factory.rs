@@ -4,7 +4,7 @@
 //! Loop-bound adapter for asynchronous Entra credentials.
 //!
 //! The provider's `get_token(scope)` returns an awaitable whose result exposes
-//! a non-empty JWT string in `token`. Acquisition runs on the captured asyncio
+//! a non-empty opaque string in `token`. Acquisition runs on the captured asyncio
 //! loop; dropping the Rust operation schedules cancellation there, and a done
 //! callback observes the outcome even after the caller has stopped waiting.
 //! Successful tokens check the connect future's cancellation state on that loop
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use mssql_tds::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::Error;
@@ -31,12 +31,40 @@ use tokio::sync::oneshot;
 
 use crate::async_entra_credentials::{BuiltInEntraCredential, validate_public_target};
 use crate::async_errors::InterfaceError;
+use crate::pool::connection::ResolvedAccessToken;
 
 const CREDENTIAL_CLOSE_TIMEOUT_SECS: f64 = 5.0;
 
-pub(crate) struct AcquiredToken {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) expires_on: Option<DateTime<Utc>>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExpiryPolicy {
+    Ignore,
+    #[allow(
+        dead_code,
+        reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+    )]
+    Optional,
+    Require,
+}
+
+enum AcquiredToken {
+    Encoded(Vec<u8>),
+    Resolved(ResolvedAccessToken),
+}
+
+impl AcquiredToken {
+    fn into_encoded(self) -> Result<Vec<u8>, TokenAcquisitionError> {
+        match self {
+            Self::Encoded(bytes) => Ok(bytes),
+            Self::Resolved(_) => Err(TokenAcquisitionError::InvalidToken),
+        }
+    }
+
+    fn into_resolved(self) -> Result<ResolvedAccessToken, TokenAcquisitionError> {
+        match self {
+            Self::Resolved(token) => Ok(token),
+            Self::Encoded(_) => Err(TokenAcquisitionError::InvalidToken),
+        }
+    }
 }
 
 type TokenResult = Result<AcquiredToken, TokenAcquisitionError>;
@@ -184,7 +212,7 @@ impl AsyncPythonEntraIdTokenFactory {
         spn: &str,
         sts_url: &str,
         tenant: &str,
-    ) -> PyResult<AcquiredToken> {
+    ) -> PyResult<ResolvedAccessToken> {
         let scope = token_scope(spn)?;
         Python::attach(|py| {
             if !validate_public_target(py, &scope, sts_url)?.eq_ignore_ascii_case(tenant) {
@@ -192,12 +220,34 @@ impl AsyncPythonEntraIdTokenFactory {
             }
             Ok(())
         })?;
-        self.acquire_token(spn, sts_url, true)
+        self.acquire_token(spn, sts_url, ExpiryPolicy::Require)
             .await
+            .and_then(AcquiredToken::into_resolved)
             .map_err(TokenAcquisitionError::into_login_error)
     }
 
-    async fn acquire_token(&self, spn: &str, sts_url: &str, require_expiry: bool) -> TokenResult {
+    /// Resolves once for exact-token keying and captures expiry when the provider supplies it.
+    #[allow(
+        dead_code,
+        reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+    )]
+    pub(crate) async fn acquire_exact_token(
+        &self,
+        spn: &str,
+        sts_url: &str,
+    ) -> PyResult<ResolvedAccessToken> {
+        self.acquire_token(spn, sts_url, ExpiryPolicy::Optional)
+            .await
+            .and_then(AcquiredToken::into_resolved)
+            .map_err(TokenAcquisitionError::into_login_error)
+    }
+
+    async fn acquire_token(
+        &self,
+        spn: &str,
+        sts_url: &str,
+        expiry_policy: ExpiryPolicy,
+    ) -> TokenResult {
         let scope = token_scope(spn)?;
         let cleanup_guard = match (&self.cleanup_guard, &self.cleanup_registrar) {
             (Some(guard), _) => Some(guard.clone()),
@@ -214,7 +264,7 @@ impl AsyncPythonEntraIdTokenFactory {
                     task: None,
                     dispatch: self.dispatch.clone(),
                     connect_cancellation: self.connect_cancellation.clone(),
-                    require_expiry,
+                    expiry_policy,
                     cleanup_guard,
                 },
             )?;
@@ -259,7 +309,9 @@ impl EntraIdTokenFactory for AsyncPythonEntraIdTokenFactory {
         sts_url: String,
         _auth_method: TdsAuthenticationMethod,
     ) -> TdsResult<Vec<u8>> {
-        let result = self.acquire_token(&spn, &sts_url, false).await;
+        let result = self
+            .acquire_token(&spn, &sts_url, ExpiryPolicy::Ignore)
+            .await;
         // The caller loop can observe cancellation before Tokio drops this future.
         if self.connect_cancellation.cancelled.load(Ordering::Acquire) {
             return Err(Error::OperationCancelledError(
@@ -267,7 +319,7 @@ impl EntraIdTokenFactory for AsyncPythonEntraIdTokenFactory {
             ));
         }
         result
-            .map(|token| token.bytes)
+            .and_then(AcquiredToken::into_encoded)
             .map_err(|error| token_error(error.into()))
     }
 }
@@ -475,7 +527,7 @@ struct TokenCompletion {
     task: Option<Py<PyAny>>,
     dispatch: tracing::Dispatch,
     connect_cancellation: Arc<ConnectCancellationState>,
-    require_expiry: bool,
+    expiry_policy: ExpiryPolicy,
     cleanup_guard: Option<CleanupGuard>,
 }
 
@@ -568,31 +620,41 @@ impl TokenCompletion {
             if token.trim().is_empty() {
                 return Err(TokenAcquisitionError::EmptyToken);
             }
-            let expires_on = if self.require_expiry {
-                let expiry = value.getattr("expires_on").map_err(|error| {
-                    if error.is_instance_of::<PyAttributeError>(py) {
-                        TokenAcquisitionError::InvalidExpiryType
-                    } else {
-                        error.into()
-                    }
-                })?;
-                if expiry.is_instance_of::<PyBool>() || !expiry.is_instance_of::<PyInt>() {
+            if self.expiry_policy == ExpiryPolicy::Ignore {
+                return Ok(AcquiredToken::Encoded(
+                    token.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ));
+            }
+            let policy = self.expiry_policy;
+            let expires_on = match value.getattr("expires_on") {
+                Err(error)
+                    if matches!(policy, ExpiryPolicy::Optional)
+                        && error.is_instance_of::<PyAttributeError>(py) =>
+                {
+                    None
+                }
+                Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
                     return Err(TokenAcquisitionError::InvalidExpiryType);
                 }
-                let expiry = expiry
-                    .extract::<i64>()
-                    .map_err(|_| TokenAcquisitionError::InvalidExpiryValue)?;
-                Some(
-                    DateTime::from_timestamp(expiry, 0)
-                        .ok_or(TokenAcquisitionError::InvalidExpiryValue)?,
-                )
-            } else {
-                None
+                Err(error) => return Err(error.into()),
+                // A provider may report unknown expiry as None instead of omitting it.
+                Ok(expiry) if matches!(policy, ExpiryPolicy::Optional) && expiry.is_none() => None,
+                Ok(expiry) => {
+                    if expiry.is_instance_of::<PyBool>() || !expiry.is_instance_of::<PyInt>() {
+                        return Err(TokenAcquisitionError::InvalidExpiryType);
+                    }
+                    let expiry = expiry
+                        .extract::<i64>()
+                        .map_err(|_| TokenAcquisitionError::InvalidExpiryValue)?;
+                    Some(
+                        DateTime::from_timestamp(expiry, 0)
+                            .ok_or(TokenAcquisitionError::InvalidExpiryValue)?,
+                    )
+                }
             };
-            Ok(AcquiredToken {
-                bytes: token.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-                expires_on,
-            })
+            ResolvedAccessToken::new(token, expires_on)
+                .map(AcquiredToken::Resolved)
+                .map_err(|_| TokenAcquisitionError::EmptyToken)
         });
         if result.is_err() {
             tracing::debug!("Async Entra token acquisition failed or was cancelled");
@@ -709,7 +771,10 @@ pub(crate) fn _invoke_async_entra_id_token_factory<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let factory = AsyncPythonEntraIdTokenFactory::new(py, provider)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
-        let token = factory.acquire_token(&spn, "", false).await?;
-        Python::attach(|py| Ok(PyBytes::new(py, &token.bytes).unbind()))
+        let token = factory
+            .acquire_token(&spn, "", ExpiryPolicy::Ignore)
+            .await?
+            .into_encoded()?;
+        Python::attach(|py| Ok(PyBytes::new(py, &token).unbind()))
     })
 }

@@ -434,7 +434,7 @@ async fn initialize(
     reuse: bool,
     margin: Duration,
 ) -> PoolResult<OpenedConnection> {
-    connection.verify_auth(spec, margin)?;
+    connection.prepare_auth(spec, margin)?;
     let client = connection.client_mut();
     if !quiescent(client) {
         return Err(PoolError::InvalidSession);
@@ -459,12 +459,23 @@ impl AsyncPoolManager {
         control: AcquireControl,
     ) -> PoolResult<Option<PoolLease>> {
         spec.validate_pool()?;
-        let Some(mut slot) = self.reserve(key, control).await? else {
+        let Some(mut slot) = self
+            .reserve_checked(key, control, |margin| spec.verify_open_auth(margin))
+            .await?
+        else {
             return Ok(None);
         };
         let mut remaining = slot.candidate_limit()?;
         let margin = slot.token_refresh_margin();
-        while let Some(connection) = slot.take_value() {
+        loop {
+            // Equal token bytes share a key, so this request may expire before a cached client.
+            if let Err(error) = spec.verify_open_auth(margin) {
+                slot.restore()?;
+                return Err(error);
+            }
+            let Some(connection) = slot.take_value() else {
+                break;
+            };
             let result = slot
                 .run(
                     AcquireStage::Reset,
@@ -490,6 +501,7 @@ impl AsyncPoolManager {
                     tracing::debug!(%error, "discarding invalid pool candidate");
                     // An expired candidate may still be installed after the final check.
                     drop(slot.take_value());
+                    spec.verify_open_auth(margin)?;
                 }
                 Err(error) => return Err(error),
             }

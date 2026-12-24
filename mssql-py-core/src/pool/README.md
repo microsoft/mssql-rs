@@ -5,6 +5,9 @@ implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
 managed identity and client-secret service principal pooling. It exposes no Deadpool
 objects or caller-supplied keys.
+The same private boundary can resolve an opaque token once and freeze it into a
+key/open specification, but raw token, custom provider and default credential
+pooling remain gated.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
@@ -40,14 +43,15 @@ management is separate.
 | `PoolConfig` in [config.rs](config.rs) | Validated per-key capacity and queue limits, idle policy and separate acquisition/cleanup/shutdown budgets. Builders return updated settings; they do not reconfigure a running manager. |
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
-| `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. The Rust preparation adapter must supply a fingerprint, never a raw connection string or token; this type only rejects empty input, not noncanonical keys. |
-| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, system- or user-assigned managed identity, and client-secret service principals. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
+| `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. Exact-token keys also carry a private non-token family fingerprint indexed separately by the manager, so stable-key admission does no rotation scan and exact admission examines only its family. Raw connection strings and tokens never enter this type. |
+| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, system- or user-assigned managed identity, trusted-tenant client-secret service principal and already-resolved exact tokens. It freezes native endpoint policy and pairs a process-private HMAC key/authentication binding with the same immutable `ConnectSpec`. Consumed internally, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
-| `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector, or a client-secret service principal with a trusted tenant, client UUID and secret. Other authentication and Always Encrypted are rejected. Recovery uses the effective retry settings for every admitted mode. |
+| `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; public exact-token admission remains separately gated. Recovery uses the effective retry settings for every stable-binding mode; an exact token requires `connect_retry_count=0`, so its sessions are never recovered under another token. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
+| `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
 | `Isolation` in [session.rs](session.rs) | Selects one concrete transaction isolation SET; rejects `NoChange` before checkout. |
 | `AsyncPoolManager::acquire` in [session.rs](session.rs) | Validates pooled options, reserves a Deadpool slot, initializes a fresh connection or resets a cached candidate, and publishes only after authentication checks and fully drained, quiescent initialization. |
@@ -93,7 +97,7 @@ Rust's [key authority](../connection_key.rs) owns SQL-auth key construction; the
 defines parser/adaptation compatibility, logical connection/cursor ownership and
 result delivery.
 
-## SQL-auth key preparation
+## Pooled key preparation
 
 The private entry point accepts only the 21 canonical context fields currently
 produced by Python's connection-string adaptation and login-timeout argument.
@@ -128,6 +132,40 @@ retention. See [pooled session recovery](#pooled-session-recovery). Managed iden
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
 and other authentication modes remain separate work.
+
+The exact-token foundation accepts one already-resolved opaque token,
+fingerprints it with a process-keyed domain-separated HMAC, and installs that
+same token in the miss specification. It never parses token contents. Provider
+expiry is kept as known metadata; an absent or `None` expiry remains explicitly
+unknown. Known and unknown forms use separate keys. Equal token bytes with
+different known expiry share a key, so checkout verifies the request's own
+expiry at admission, before retiring family generations or queueing, and again
+before taking each cached client; an expired request fails without consuming
+idle clients. Rotation admits at most one settled generation per effective
+connection family; busy generations remain tracked until they settle and are
+pruned on a later family admission or normal idle maintenance. Unsupported
+nondefault login features fail preparation unless their effective values are
+part of the canonical descriptor. Admission detaches a retired generation's
+idle clients into a manager-owned retirement queue instead of destroying them,
+so the rotating acquisition does not wait for old-token clients to close. No
+task or blocking-pool work is spawned: later callers destroy queued generations
+synchronously, off-lock, through the same retirement path as idle pruning. Each
+admission and each slot return drains at most one queued generation (one key's
+idle clients, the work a selected-key prune already does); a waiter blocked on a
+queued generation's barrier destroys that generation itself; `disable()` and
+`shutdown()` drain the rest, and shutdown reports `ShutdownTimeout` rather than
+success if that disposal overruns its budget. Until destroyed, the candidate
+stays in its per-key scheduler with an armed retirement, so same-key callers
+retain that generation's close signal, bounded FIFO and queue limit, and
+shutdown waits for it through the same per-key retirement count. The draining
+caller then removes the empty key only when no waiter claimed it.
+
+A rotation family groups exact tokens by physical settings, not by credential
+source, and keeps one settled key. Callers that share one pool across several
+token identities with identical settings retire each other's idle clients, so
+sequential checkouts miss even when no token rotated. Tokens are never reused
+across keys. Use a separate pool per identity; a bounded multi-key family may
+follow if shared pools need it.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -245,6 +283,10 @@ identity, and client-secret service principal authentication in Azure Public.
 Certificate credentials and other Entra, trusted and raw-token modes stay
 gated.
 
+Exact-token resolution is an internal integration seam only. It runs through the
+captured caller loop/context and the original acquisition deadline, then returns
+a frozen specification whose physical-open factory has no resolver.
+
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
 managed-identity-only compatibility alias, and supplying both is rejected. An
@@ -331,6 +373,7 @@ handles, so a later prepared execute prepares again.
 | No replay | A request that may have reached the server is never resent. Its failure surfaces, and the known-dead client retires the logical connection. |
 | Failed, refused or interrupted recovery | `OperationAccess` marks the client dead and the logical connection broken: later operations raise `InterfaceError`, and close discards the lease and releases its slot. Cancellation still surfaces as `CancelledError`. |
 | Entra credentials | Execute, executemany and cursor close build the operation's scope only after claiming the operation, so a call refused as busy cannot retire a lease another cursor holds; a scope that then fails to build releases the claim and retires the connection. A missing caller loop is reported before the claim and keeps the connection. `lock_operation_with_auth` activates the lease's retained callback under a scope built for this operation and refuses a changed binding. Releasing the access completes the scope: a recovery login's expiry is recorded, a token inside the refresh margin forbids reuse without failing completed work, and a binding or metadata failure retires the connection. Without an active scope (fetch, transaction completion, finalizers or a disabled-at-admission direct open) recovery fails closed. Managed identity and service principal bindings are immutable configuration, so they are checked at activation and completion rather than on every poll. |
+| Exact tokens | Preparation rejects a nonzero `connect_retry_count` and the exact-token factory retains no recovery callback, so an exact-token session is never recovered, under its own token or another. A lost exact-token session fails like any unrecoverable one; its lease is discarded, and a later checkout opens only with the token frozen into that checkout's own specification. |
 
 Native Rust and Python mock tests cover these rules; live SQL Server tests use
 `KILL` from a second session.
