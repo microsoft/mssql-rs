@@ -5625,6 +5625,36 @@ mod tests {
         );
     }
 
+    /// AB#52278: narrow json TVP text in a legacy client code page keeps the
+    /// character after an undefined byte, bound or at execution.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn json_tvp_narrow_text_keeps_the_character_after_an_invalid_byte() {
+        let encoding = ClientEncoding::for_code_page(1253).unwrap();
+        let narrow = b"{\"k\":\"\xd2x\"}";
+        let expected: Vec<u8> = "{\"k\":\"?x\"}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let mut length = SqlLen::try_from(narrow.len()).unwrap();
+        let mut column = param(SQL_C_CHAR, narrow.as_ptr().cast_mut().cast(), &mut length);
+        column.sql_type = SQL_SS_JSON;
+        column.buffer_length = length;
+        let bound = unsafe { bound_tvp_cell_to_value(&column, encoding) }.unwrap();
+        let SqlType::NVarcharMax(Some(bound)) = bound else {
+            panic!("expected a json cell sent as nvarchar(max)");
+        };
+        assert_eq!(bound.bytes, expected);
+
+        let (streamed, _) =
+            buffered_dae_to_value(&column, &mut narrow.to_vec(), false, encoding).unwrap();
+        let SqlType::NVarcharMax(Some(streamed)) = streamed else {
+            panic!("expected a json DAE cell sent as nvarchar(max)");
+        };
+        assert_eq!(streamed.bytes, expected);
+    }
+
     #[test]
     fn json_tvp_rejects_invalid_binary_but_uses_ordinary_text_conversion() {
         for bytes in [
