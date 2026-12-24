@@ -869,37 +869,40 @@ mod tests {
     /// two rather than validating names it will never write.
     #[test]
     fn an_overlong_name_on_a_later_named_parameter_sends_nothing() {
-        let filler = SqlString::from_utf8_string("x".repeat(600));
-        let parameters = vec![
-            RpcParameter::new(
-                Some("@ok".to_string()),
-                StatusFlags::NONE,
-                SqlType::NVarchar(Some(filler), 4000),
-            ),
-            RpcParameter::new(
-                Some(format!("@{}", "n".repeat(0xFF))),
-                StatusFlags::NONE,
-                SqlType::Int(Some(1)),
-            ),
-        ];
+        // 129 units is one past the name bound; 255 is the BatchFlag value.
+        for name_len in [128, 0xFE] {
+            let filler = SqlString::from_utf8_string("x".repeat(600));
+            let parameters = vec![
+                RpcParameter::new(
+                    Some("@ok".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::NVarchar(Some(filler), 4000),
+                ),
+                RpcParameter::new(
+                    Some(format!("@{}", "n".repeat(name_len))),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(1)),
+                ),
+            ];
 
-        let mut mock = MockNetworkWriter::new(512);
-        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
-        let collation = SqlCollation::default();
-        let rpc = SqlRpc::new(
-            RpcType::ProcId(RpcProcs::ExecuteSql),
-            None,
-            Some(parameters),
-            &collation,
-            &ExecutionContext::new(),
-        );
+            let mut mock = MockNetworkWriter::new(512);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            let collation = SqlCollation::default();
+            let rpc = SqlRpc::new(
+                RpcType::ProcId(RpcProcs::ExecuteSql),
+                None,
+                Some(parameters),
+                &collation,
+                &ExecutionContext::new(),
+            );
 
-        let result = block_on(rpc.serialize_prefix(&mut writer));
-        assert!(matches!(result, Err(crate::error::Error::UsageError(_))));
-        assert!(
-            mock.data.is_empty(),
-            "no packet may reach the network before every parameter is validated"
-        );
+            let result = block_on(rpc.serialize_prefix(&mut writer));
+            assert!(matches!(result, Err(crate::error::Error::UsageError(_))));
+            assert!(
+                mock.data.is_empty(),
+                "no packet may reach the network before every parameter is validated"
+            );
+        }
     }
 
     #[test]
