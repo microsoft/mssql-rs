@@ -486,6 +486,7 @@ pub const SQL_CN_ANY: u16 = 2;
 pub const SQL_DI_CREATE_INDEX: u32 = 0x0000_0001;
 pub const SQL_DI_DROP_INDEX: u32 = 0x0000_0002;
 pub const SQL_GB_GROUP_BY_CONTAINS_SELECT: u16 = 2;
+pub const SQL_IC_SENSITIVE: u16 = 3;
 pub const SQL_IC_MIXED: u16 = 4;
 pub const SQL_CU_DML_STATEMENTS: u32 = 0x0000_0001;
 pub const SQL_CU_PROCEDURE_INVOCATION: u32 = 0x0000_0002;
