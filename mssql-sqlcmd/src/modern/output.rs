@@ -196,11 +196,17 @@ fn secret_span(text: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 /// The offset of the quote that closes the literal opened before `from`, or
-/// the end of the text when it is never closed. A doubled quote stays inside.
+/// the end of the text when it is never closed. A doubled quote stays inside,
+/// and so does any byte that follows a backslash in a `"` literal (as in JSON,
+/// where `\"` is a quote in the value); a `'` literal is SQL and has no escapes.
 fn literal_end(text: &str, from: usize, quote: u8) -> usize {
     let bytes = text.as_bytes();
     let mut index = from;
     while index < bytes.len() {
+        if quote == b'"' && bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
         if bytes[index] == quote {
             if bytes.get(index + 1) == Some(&quote) {
                 index += 2;
@@ -351,6 +357,32 @@ pub(crate) mod tests {
         assert_eq!(
             mask_secrets("WITH PASSWORD = N'start of\nsecret"),
             "WITH PASSWORD = N'********"
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_the_next_byte_in_a_double_quoted_literal() {
+        assert_eq!(
+            mask_secrets(r#"{"password":"ab\"cd","user":"sa"}"#),
+            r#"{"password":"********","user":"sa"}"#
+        );
+        assert_eq!(
+            mask_secrets(r#"{"password": "a\\", "user": "sa"}"#),
+            r#"{"password": "********", "user": "sa"}"#
+        );
+        assert_eq!(
+            mask_secrets(r#"{"password":"é\é\"x","k":1}"#),
+            r#"{"password":"********","k":1}"#
+        );
+        // An escape with nothing after it leaves the literal unclosed.
+        assert_eq!(mask_secrets(r#"pwd="abc\"#), r#"pwd="********"#);
+    }
+
+    #[test]
+    fn a_backslash_in_a_single_quoted_literal_is_plain() {
+        assert_eq!(
+            mask_secrets(r"WITH PASSWORD = N'a\', DEFAULT_LANGUAGE = N'us_english'"),
+            r"WITH PASSWORD = N'********', DEFAULT_LANGUAGE = N'us_english'"
         );
     }
 

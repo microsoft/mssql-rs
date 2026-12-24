@@ -40,13 +40,17 @@ pub enum ContainerError {
 
     /// A container that failed to start could not be removed either.
     #[error(
-        "container {id} could not be started ({start}) and could not be removed ({cleanup}); remove it with `{program} rm --force {id}`"
+        "container {id} could not be started ({start}) and could not be removed ({cleanup}); {}",
+        removal_hint(.removal)
     )]
     LeftBehind {
-        program: String,
         id: String,
         start: String,
         cleanup: String,
+        /// How to remove it by hand, as `ContainerRuntime::manual_command`
+        /// says: the words of the command, or, when no command reaches the
+        /// runtime's engine, the engine's address.
+        removal: Result<Vec<String>, String>,
     },
 
     /// A command did not finish within the time it was given.
@@ -115,6 +119,9 @@ pub enum OutputFault {
     #[error("the runtime's answer ended in the middle of a frame")]
     EndedInFrame,
 
+    /// The runtime's answer ended in the middle of a record.
+    #[error("the runtime's answer ended in the middle of a record")]
+    EndedInRecord,
     /// More came than the {limit} bytes that are kept of each stream.
     #[error("it is longer than the {limit} bytes that are kept")]
     TooLong { limit: usize },
@@ -123,6 +130,28 @@ pub enum OutputFault {
 fn exit_suffix(code: Option<i32>) -> String {
     code.map(|code| format!(" (exit code {code})"))
         .unwrap_or_default()
+}
+
+/// What tells the user to remove a container by hand.
+fn removal_hint(removal: &Result<Vec<String>, String>) -> String {
+    match removal {
+        Ok(words) => {
+            let words: Vec<String> = words
+                .iter()
+                .map(|word| {
+                    if word.is_empty() || word.contains(char::is_whitespace) {
+                        format!("\"{word}\"")
+                    } else {
+                        word.clone()
+                    }
+                })
+                .collect();
+            format!("remove it with `{}`", words.join(" "))
+        }
+        Err(address) => format!(
+            "remove it from the container runtime at {address}, which no command line reaches except through its own tooling"
+        ),
+    }
 }
 
 #[cfg(test)]

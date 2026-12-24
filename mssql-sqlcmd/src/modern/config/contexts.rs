@@ -16,7 +16,7 @@ const FIRST_TDS_PORT: u16 = 1433;
 const LAST_TDS_PORT: u16 = 5000;
 
 /// A context for a SQL Server container that was just created.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewContainerContext<'a> {
     pub context_name: &'a str,
     pub image: &'a str,
@@ -30,6 +30,22 @@ pub struct NewContainerContext<'a> {
     pub username: &'a str,
     pub password: &'a str,
     pub password_encryption: PasswordEncryption,
+}
+
+impl std::fmt::Debug for NewContainerContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewContainerContext")
+            .field("context_name", &self.context_name)
+            .field("image", &self.image)
+            .field("sql_address", &self.sql_address)
+            .field("port", &self.port)
+            .field("container_id", &self.container_id)
+            .field("runtime", &self.runtime)
+            .field("username", &self.username)
+            .field("password", &"********")
+            .field("password_encryption", &self.password_encryption)
+            .finish()
+    }
 }
 
 /// The current context, with what it refers to.
@@ -292,6 +308,15 @@ mod tests {
             password: "p@ss",
             password_encryption: PasswordEncryption::None,
         }
+    }
+
+    #[test]
+    fn debug_output_of_a_new_container_context_hides_the_password() {
+        let mut context = container_context("mssql", 1433);
+        context.password = "Sup3r-S3cret!";
+        let shown = format!("{context:?}");
+        assert!(!shown.contains("Sup3r-S3cret!"));
+        assert!(shown.contains("alice"));
     }
 
     #[test]

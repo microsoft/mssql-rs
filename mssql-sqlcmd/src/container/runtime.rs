@@ -231,10 +231,10 @@ pub trait ContainerRuntime {
         if let Err(error) = self.start(&id) {
             if let Err(cleanup) = self.remove(&id) {
                 return Err(ContainerError::LeftBehind {
-                    program: self.tool().to_string(),
                     id: id.to_string(),
                     start: error.to_string(),
                     cleanup: cleanup.to_string(),
+                    removal: self.manual_command(&["rm", "--force", id.as_str()]),
                 });
             }
             return Err(error);
