@@ -826,14 +826,21 @@ mod tests {
         // whole string and NUL (`sqlcmisc.cpp`); other negative lengths have
         // no room, and a null buffer is a length query.
         for (value, capacity, expected, text) in [
-            (out.as_mut_ptr(), SQL_NO_TOTAL as SqlInteger, SQL_SUCCESS, "rEaDoNlY"),
+            (
+                out.as_mut_ptr(),
+                SQL_NO_TOTAL as SqlInteger,
+                SQL_SUCCESS,
+                "rEaDoNlY",
+            ),
             (out.as_mut_ptr(), -2, SQL_SUCCESS_WITH_INFO, ""),
             (std::ptr::null_mut(), 0, SQL_SUCCESS, ""),
         ] {
             out = [0; 9];
             bytes = -1;
             assert_eq!(
-                unsafe { sql_get_connect_attr_w(h.dbc, attribute, value.cast(), capacity, &mut bytes) },
+                unsafe {
+                    sql_get_connect_attr_w(h.dbc, attribute, value.cast(), capacity, &mut bytes)
+                },
                 expected
             );
             assert_eq!(bytes, 16);

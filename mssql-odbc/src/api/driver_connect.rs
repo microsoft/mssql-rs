@@ -1083,7 +1083,9 @@ mod tests {
                 let mut value: Vec<u16> = value.encode_utf16().chain([0]).collect();
                 let bytes = ((value.len() - 1) * size_of::<u16>()) as SqlInteger;
                 let attr = SQL_COPT_SS_APPLICATION_INTENT;
-                let set = unsafe { SQLSetConnectAttrW(handles.dbc, attr, value.as_mut_ptr().cast(), bytes) };
+                let set = unsafe {
+                    SQLSetConnectAttrW(handles.dbc, attr, value.as_mut_ptr().cast(), bytes)
+                };
                 assert_eq!(set, SQL_SUCCESS);
             }
             let input: Vec<u16> = cs(&format!(
