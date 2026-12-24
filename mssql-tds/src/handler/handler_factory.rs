@@ -1105,6 +1105,8 @@ mod tests {
         for cs in [
             [0x09, 0x04, 0xC0, 0x00, 0x00], // Latin1_General_CS_AS
             [0x09, 0x04, 0xE0, 0x00, 0x00], // Latin1_General_CS_AI
+            [0x09, 0x04, 0x00, 0x02, 0x00], // Latin1_General_BIN2
+            [0x09, 0x04, 0xC0, 0x00, 0x33], // SQL_Latin1_General_CP1_CS_AS
         ] {
             assert!(settings(cs).case_sensitive_collation_seen, "{cs:02x?}");
         }

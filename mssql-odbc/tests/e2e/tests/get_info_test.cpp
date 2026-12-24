@@ -263,6 +263,15 @@ constexpr const char* kIgnoresCaseQuery =
     "SELECT CONVERT(int, COLLATIONPROPERTY(CONVERT(sysname, "
     "DATABASEPROPERTYEX(DB_NAME(), 'Collation')), 'ComparisonStyle')) & 1";
 
+// Whether the current database's collation ignores case. Any answer other than
+// "0" or "1" fails the test, so an unexpected oracle result is never read as a
+// case-sensitive database.
+bool CurrentDatabaseIgnoresCase(SQLHSTMT stmt) {
+    const std::string answer = QueryScalarString(stmt, kIgnoresCaseQuery);
+    EXPECT_TRUE(answer == "0" || answer == "1") << "unexpected oracle result: " << answer;
+    return answer == "1";
+}
+
 // A database with |collation| under a name unique to this process (see
 // UniqueSuffix), dropped on scope exit. When CREATE DATABASE fails, `created`
 // is false with the server's reason in `error`, and `denied` says whether the
@@ -299,7 +308,12 @@ struct CollatedDatabase {
         ExecIgnore(stmt, "USE [master]");
         // Safe to force only because the name is unique to this process.
         ExecIgnore(stmt, "ALTER DATABASE [" + name + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
-        ExecIgnore(stmt, "DROP DATABASE IF EXISTS [" + name + "]");
+        SqlTString drop = ODBCTestUtils::ToSqlTStr("DROP DATABASE IF EXISTS [" + name + "]");
+        if (!SQL_SUCCEEDED(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(drop.c_str()), SQL_NTS))) {
+            ADD_FAILURE() << "could not drop test database " << name << ": "
+                          << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+        }
+        SQLFreeStmt(stmt, SQL_CLOSE);
     }
 };
 
@@ -1314,9 +1328,14 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
 // suite may run against a case-sensitive ODBC_TEST_DATABASE.
 ODBC_TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
     const SQLUSMALLINT expected =
-        QueryScalarString(stmt_, kIgnoresCaseQuery) == "1" ? SQL_IC_MIXED : SQL_IC_SENSITIVE;
+        CurrentDatabaseIgnoresCase(stmt_) ? SQL_IC_MIXED : SQL_IC_SENSITIVE;
     ExpectIdentifierCase(dbc_, expected, "login database");
 }
+
+// The identifier-case tests below stay plain TEST_F: they set the connection's
+// sticky flag, which nothing short of a new connection clears, so a rerun on
+// the same DBC would start case-sensitive. Some also open their own connections
+// or reset the pooled session (mssql-odbc.instructions.md, ODBC_TEST_F).
 
 // AB#49812: both drivers answer SQL_IC_SENSITIVE once the connection has used a
 // database whose collation compares case-sensitively, and keep answering it
@@ -1324,7 +1343,7 @@ ODBC_TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
 // never clears it (sqlcinfo.cpp:1082-1094, sqlctokn.cpp:2994-2998). The flag
 // belongs to the connection, so a fresh one starts case-insensitive again.
 TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
-    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+    if (!CurrentDatabaseIgnoresCase(stmt_)) {
         GTEST_SKIP() << "the login database is case-sensitive, so every connection starts "
                         "at SQL_IC_SENSITIVE; IdentifierCaseMatchesTheLoginDatabase covers it";
     }
@@ -1372,7 +1391,7 @@ TEST_F(GetInfoLiveTest, IdentifierCaseIsSensitiveOnLoginToABinaryDatabase) {
 // msodbcsql sets the flag while reading the batch's tokens, so the USE ahead of
 // an open result already counts before the cursor is read or closed.
 TEST_F(GetInfoLiveTest, IdentifierCaseCountsAUseAheadOfAnOpenResult) {
-    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+    if (!CurrentDatabaseIgnoresCase(stmt_)) {
         GTEST_SKIP() << "the login database is case-sensitive";
     }
     CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
@@ -1389,7 +1408,7 @@ TEST_F(GetInfoLiveTest, IdentifierCaseCountsAUseAheadOfAnOpenResult) {
     EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
     ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "on the first row");
     EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_)) << "cursor must survive SQLGetInfo";
-    SQLCloseCursor(stmt_);
+    ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
     ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after closing the cursor");
 }
 
@@ -1397,7 +1416,7 @@ TEST_F(GetInfoLiveTest, IdentifierCaseCountsAUseAheadOfAnOpenResult) {
 // flag is the connection's: msodbcsql never clears it, so the next borrower
 // still sees SQL_IC_SENSITIVE.
 TEST_F(GetInfoLiveTest, IdentifierCaseSurvivesAPooledConnectionReset) {
-    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+    if (!CurrentDatabaseIgnoresCase(stmt_)) {
         GTEST_SKIP() << "the login database is case-sensitive";
     }
     const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
@@ -1420,7 +1439,7 @@ TEST_F(GetInfoLiveTest, IdentifierCaseSurvivesAPooledConnectionReset) {
 // the connection's case-sensitivity flag rather than the column's collation
 // (sqlctokn.cpp:1019-1040); nchar and nvarchar keep the column's own bit.
 TEST_F(GetInfoLiveTest, VarcharColumnCaseSensitivityFollowsTheConnection) {
-    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+    if (!CurrentDatabaseIgnoresCase(stmt_)) {
         GTEST_SKIP() << "the login database is case-sensitive";
     }
     const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");

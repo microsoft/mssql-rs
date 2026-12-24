@@ -1787,12 +1787,16 @@ mod tests {
     }
 
     /// AB#49812: the mock server sends every column with its case bit clear,
-    /// so `varchar(max)` reporting 1 can only come from the connection.
+    /// so `varchar(max)` reporting 1 can only come from the connection. Each
+    /// result's value is taken when its COLMETADATA is read, as msodbcsql does
+    /// (`sqlctokn.cpp:1019-1040`): a collation change while the first result is
+    /// open reaches only the result read after it.
     #[test]
     fn varchar_columns_report_the_connections_case_sensitivity_after_execute_and_more_results() {
         use crate::api::exports::{SQLExecDirectW, SQLFreeStmt, SQLMoreResults};
         use crate::api::odbc_types::{SQL_CLOSE, SQL_NTS};
         use crate::handles::dbc::DbcHandle;
+        use crate::handles::wire::{ClaimPolicy, WireOwner};
         use mssql_mock_tds::{ColumnDefinition, QueryResponse, ResultSetResponse, SqlDataType};
         use mssql_tds::token::tokens::SqlCollation;
 
@@ -1830,23 +1834,31 @@ mod tests {
             )
         };
 
+        let case_sensitive_collation =
+            || SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap();
+
         execute();
         assert_eq!(case_sensitive(), (0, 0), "case-insensitive login");
-        assert_eq!(unsafe { SQLFreeStmt(h.stmt, SQL_CLOSE) }, SQL_SUCCESS);
-
         dbc.inner
             .lock()
             .unwrap()
             .wire
-            .client_mut_for_test()
-            .expect("closing the cursor leaves the client idle")
-            .set_database_collation_for_test(
-                SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
-            );
-        execute();
-        assert_eq!(case_sensitive(), (1, 0), "first result set");
+            .parked_client_mut(WireOwner::Statement(h.stmt), ClaimPolicy::IdleOrOwn)
+            .expect("the open result keeps the client parked for this statement")
+            .set_database_collation_for_test(case_sensitive_collation());
+        assert_eq!(
+            case_sensitive(),
+            (0, 0),
+            "the first result keeps the value read with its metadata"
+        );
         assert_eq!(unsafe { SQLMoreResults(h.stmt) }, SQL_SUCCESS);
-        assert_eq!(case_sensitive(), (1, 0), "second result set");
+        assert_eq!(case_sensitive(), (1, 0), "a result read after the change");
+        assert_eq!(unsafe { SQLFreeStmt(h.stmt, SQL_CLOSE) }, SQL_SUCCESS);
+
+        execute();
+        assert_eq!(case_sensitive(), (1, 0), "first result after the change");
+        assert_eq!(unsafe { SQLMoreResults(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(case_sensitive(), (1, 0), "second result after the change");
     }
 
     #[test]
