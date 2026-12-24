@@ -17,6 +17,7 @@ use crate::datatypes::sql_udt::UdtTypeName;
 use crate::datatypes::sqldatatypes::VectorBaseType;
 use crate::datatypes::sqltypes::{RpcInlineValue, SqlType};
 use crate::datatypes::tds_value_serializer::{PLP_TERMINATOR, PLP_UNKNOWN_LEN, TdsValueSerializer};
+pub use crate::message::parameters::parameter_name::ParameterName;
 use crate::{
     core::TdsResult,
     datatypes::sqldatatypes::TdsDataType,
@@ -320,7 +321,7 @@ struct NumericDeclaration {
 pub struct RpcParameter {
     /// The name of the parameter, if applicable. For positional
     /// parameters, this will be `None`.
-    pub(crate) name: Option<String>,
+    pub(crate) name: Option<ParameterName>,
 
     /// Options for the parameter. This is a bitmask
     /// represents whether the parameter is input, output, or both, as well as the encryption setting.
@@ -368,6 +369,17 @@ pub struct RpcParameter {
 impl RpcParameter {
     /// Creates a new RPC parameter.
     pub fn new(name: Option<String>, options: StatusFlags, value: SqlType) -> Self {
+        Self::new_with_name(name.map(ParameterName::Text), options, value)
+    }
+
+    /// [`Self::new`] taking a [`ParameterName`], so a driver's generated
+    /// `@Pn` names need no allocation.
+    #[doc(hidden)]
+    pub fn new_with_name(
+        name: Option<ParameterName>,
+        options: StatusFlags,
+        value: SqlType,
+    ) -> Self {
         Self {
             name,
             options,
@@ -416,7 +428,7 @@ impl RpcParameter {
 
     fn with_value(name: Option<String>, options: StatusFlags, value: RpcValue) -> Self {
         Self {
-            name,
+            name: name.map(ParameterName::Text),
             options,
             value,
             type_metadata: None,
@@ -465,7 +477,11 @@ impl RpcParameter {
     pub(crate) fn tvp_parameter_ref(&self, fallback: TvpParameterRef) -> TvpParameterRef {
         self.odbc_ordinal()
             .map(TvpParameterRef::OdbcOrdinal)
-            .or_else(|| self.name.clone().map(TvpParameterRef::Name))
+            .or_else(|| {
+                self.name
+                    .as_ref()
+                    .map(|name| TvpParameterRef::Name(name.to_string()))
+            })
             .unwrap_or(fallback)
     }
 
@@ -521,7 +537,13 @@ impl RpcParameter {
         // Streamed parameters are validated as named before they open.
         let parameter = ordinal
             .map(TvpParameterRef::OdbcOrdinal)
-            .unwrap_or_else(|| TvpParameterRef::Name(self.name.unwrap_or_default()));
+            .unwrap_or_else(|| {
+                TvpParameterRef::Name(
+                    self.name
+                        .map(ParameterName::into_string)
+                        .unwrap_or_default(),
+                )
+            });
         Some((table.columns, parameter))
     }
 
@@ -957,7 +979,9 @@ impl RpcParameter {
     /// would reject a positional parameter whose unused name happens to be
     /// overlong.
     pub(crate) fn validate_named_before_send(&self, db_collation: &SqlCollation) -> TdsResult<()> {
-        if let Some(name) = &self.name {
+        // `@P65535` is the longest ordinal name; rendering one per parameter per
+        // execute just to measure it would cost more than the check.
+        if let Some(ParameterName::Text(name)) = &self.name {
             Self::validate_name_length(name)?;
         }
         self.validate_before_send(db_collation)
@@ -1038,11 +1062,12 @@ impl RpcParameter {
         } else {
             match self.name {
                 Some(ref name) => {
-                    Self::validate_name_length(name)?;
+                    let name = name.render();
+                    Self::validate_name_length(&name)?;
                     let name_length = name.len() as u8;
                     // We can only send byte length.
                     packet_writer.write_byte_async(name_length).await?;
-                    packet_writer.write_string_unicode_async(name).await?;
+                    packet_writer.write_string_unicode_async(&name).await?;
                 }
                 None => {
                     // Since this is not a positional parameter,
@@ -1400,7 +1425,7 @@ fn build_parameter_list_string_impl<'p>(
             } else {
                 params_list.push(',');
             }
-            param.write_declaration_entry(param_name, params_list)?;
+            param.write_declaration_entry(&param_name.render(), params_list)?;
         }
     }
     Ok(())

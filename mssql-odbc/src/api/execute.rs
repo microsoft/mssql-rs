@@ -2120,7 +2120,7 @@ mod tests {
                             let dae = &execution.dae_params[0];
                             let template = unsafe {
                                 crate::conversion::param_convert::buffered_dae_template(
-                                    "@P1".to_string(),
+                                    Some(super::super::exec_common::parameter_name(0)),
                                     &dae.binding,
                                     dae.udt_names.as_deref(),
                                     dae.long_as_max,
@@ -5235,6 +5235,82 @@ mod tests {
                 "proc {proc_id}"
             );
             assert!(contains(&bytes, &UNNAMED_INT_7), "proc {proc_id}");
+            assert!(!contains(&bytes, &NAMED_P), "proc {proc_id}");
+        }
+    }
+
+    /// Generated `@Pn` names reach the `@params` declaration verbatim, and the
+    /// values stay unnamed and in order on `sp_prepexec` and on the reused
+    /// `sp_execute`.
+    #[test]
+    fn positional_parameter_names_declare_in_order_and_send_values_unnamed() {
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            done_no_more, int_columns, return_value, tds_client_from_tokens_capturing,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let contains =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+        let declaration: Vec<u8> = "@P1 int,@P2 int,@P3 int"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        const NAMED_P: [u8; 5] = [0x03, b'@', 0, b'P', 0];
+        let unnamed_values: Vec<u8> = [7u8, 8, 9]
+            .into_iter()
+            .flat_map(|value| [0x00, 0x00, 0x26, 0x04, 0x04, value, 0, 0, 0])
+            .collect();
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let (client, sent) = tds_client_from_tokens_capturing(vec![
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: String::new(),
+                value: ColumnValues::Int(55),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_no_more(),
+            done_no_more(),
+        ]);
+        let dbc = unsafe { handle_from_raw::<StmtHandle>(h.stmt) }.parent_dbc();
+        dbc.inner.lock().unwrap().wire.put_client_for_test(client);
+        set_prepared(h.stmt, "SELECT ?, ?, ?");
+        let mut values = [7i32, 8, 9];
+        for (ordinal, value) in (1..).zip(values.iter_mut()) {
+            let rc = unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    ordinal,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SLONG,
+                    SQL_INTEGER,
+                    10,
+                    0,
+                    std::ptr::from_mut(value).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+        }
+
+        for (proc_id, declares) in [(13u8, true), (12, false)] {
+            assert_eq!(
+                unsafe { sql_execute(h.stmt) },
+                SQL_SUCCESS,
+                "proc {proc_id}"
+            );
+            let bytes = std::mem::take(&mut *sent.lock().unwrap());
+            assert!(
+                contains(&bytes, &[0xFF, 0xFF, proc_id, 0]),
+                "proc {proc_id}"
+            );
+            assert_eq!(contains(&bytes, &declaration), declares, "proc {proc_id}");
+            assert!(contains(&bytes, &unnamed_values), "proc {proc_id}");
             assert!(!contains(&bytes, &NAMED_P), "proc {proc_id}");
         }
     }

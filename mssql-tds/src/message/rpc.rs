@@ -17,7 +17,7 @@ use crate::{
 use super::{
     headers::{TdsHeaders, TransactionDescriptorHeader},
     messages::Request,
-    parameters::rpc_parameters::RpcParameter,
+    parameters::rpc_parameters::{ParameterName, RpcParameter},
 };
 use crate::message::headers::write_headers;
 
@@ -75,7 +75,7 @@ pub(crate) enum ValueBinding {
 pub(crate) fn output_names_by_ordinal<'p>(
     first_ordinal: usize,
     values: impl IntoIterator<Item = &'p RpcParameter>,
-) -> Vec<(u16, String)> {
+) -> Vec<(u16, ParameterName)> {
     values
         .into_iter()
         .enumerate()
@@ -108,9 +108,14 @@ pub(crate) async fn write_rpc_value(
         )
         .await
         .map_err(|error| {
-            error.with_tvp_parameter_context(parameter.tvp_parameter_ref(TvpParameterRef::Name(
-                parameter.name.as_deref().unwrap_or("unnamed").to_string(),
-            )))
+            error.with_tvp_parameter_context(
+                parameter.tvp_parameter_ref(TvpParameterRef::Name(
+                    parameter
+                        .name
+                        .as_ref()
+                        .map_or_else(|| "unnamed".to_string(), ToString::to_string),
+                )),
+            )
         })
 }
 
@@ -149,7 +154,7 @@ impl<'a> SqlRpc<'a> {
     pub(crate) fn output_names_by_ordinal<'p>(
         &'p self,
         trailing: impl IntoIterator<Item = &'p RpcParameter>,
-    ) -> Vec<(u16, String)> {
+    ) -> Vec<(u16, ParameterName)> {
         if self.value_binding == ValueBinding::ByName {
             return Vec::new();
         }
@@ -750,7 +755,10 @@ mod tests {
         );
         assert_eq!(
             build(ValueBinding::ByOrdinal).output_names_by_ordinal(&trailing),
-            vec![(2, "@P2".to_string()), (3, "@P3".to_string())]
+            vec![
+                (2, ParameterName::Text("@P2".into())),
+                (3, ParameterName::Text("@P3".into()))
+            ]
         );
     }
 
@@ -1740,7 +1748,11 @@ mod tests {
             }
             21 => {
                 let mut parameter = encrypted_param();
-                parameter.name = Some(format!("@P{index}"));
+                parameter.name = Some(
+                    crate::message::parameters::rpc_parameters::ParameterName::Text(format!(
+                        "@P{index}"
+                    )),
+                );
                 return parameter;
             }
             22 => {
