@@ -139,12 +139,15 @@ pub trait ContainerRuntime {
 
     /// The words that run the runtime's own command with `args` against the
     /// engine this runtime is connected to, which is not always the one the
-    /// command reaches on its own. The program comes first.
-    fn manual_command(&self, args: &[&str]) -> Vec<String> {
-        std::iter::once(self.tool())
+    /// command reaches on its own. The program comes first. `Err` holds the
+    /// engine's address when no command line reaches that engine and no
+    /// other: a command would act on whatever the tool is set to use, so none
+    /// is given.
+    fn manual_command(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        Ok(std::iter::once(self.tool())
             .chain(args.iter().copied())
             .map(str::to_string)
-            .collect()
+            .collect())
     }
 
     /// Where SQL Server in the container is reached, given the port the
