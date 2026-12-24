@@ -1707,9 +1707,13 @@ impl TdsClient {
         params: impl IntoIterator<Item = &'p RpcParameter>,
     ) -> TdsResult<()> {
         let vector_version = self.negotiated_settings.vector_version();
+        // Hoisted: the setting is per command, and this loop runs per parameter.
+        let encrypting = self.should_encrypt_parameters();
         for param in params {
             param.ensure_vector_version_supported(vector_version)?;
-            self.ensure_force_column_encryption_supported([param])?;
+            if !encrypting && param.force_column_encryption() {
+                return Err(force_column_encryption_unavailable());
+            }
         }
         Ok(())
     }
@@ -1726,11 +1730,7 @@ impl TdsClient {
         if !self.should_encrypt_parameters()
             && params.into_iter().any(|p| p.force_column_encryption())
         {
-            return Err(crate::error::Error::UsageError(
-                "A parameter has ForceColumnEncryption set, but Always Encrypted is not enabled \
-                 for this command; enable column encryption on the connection, or clear the flag."
-                    .to_string(),
-            ));
+            return Err(force_column_encryption_unavailable());
         }
         Ok(())
     }
@@ -2068,4 +2068,12 @@ impl TdsClient {
         }
         Ok(describe)
     }
+}
+
+fn force_column_encryption_unavailable() -> crate::error::Error {
+    crate::error::Error::UsageError(
+        "A parameter has ForceColumnEncryption set, but Always Encrypted is not enabled \
+         for this command; enable column encryption on the connection, or clear the flag."
+            .to_string(),
+    )
 }
