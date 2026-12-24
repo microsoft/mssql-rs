@@ -125,10 +125,23 @@ pub fn configured(host: &dyn Host) -> Option<Configured> {
             endpoint: Ok(endpoint),
         });
     }
-    let config = docker_config_folder(host)?;
-    let context = host
+    let explicit = host
         .var("DOCKER_CONTEXT")
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(config) = docker_config_folder(host) else {
+        // An explicit context is the user's choice even when its store cannot
+        // be located, so it is a configured engine that is not there rather
+        // than no setting at all.
+        return explicit.map(|context| Configured {
+            source: format!("the Docker context {context}"),
+            endpoint: Err(format!(
+                "the Docker context {context} cannot be looked up, as none of DOCKER_CONFIG, \
+                 HOME and USERPROFILE says where Docker's settings are"
+            )),
+        });
+    };
+    let context = explicit
         .or_else(|| current_context(host, &config))
         .filter(|name| name != "default")?;
     Some(Configured {
@@ -495,6 +508,14 @@ pub(crate) mod tests {
             .var("HOME", "/h")
             .file("/h/.docker/config.json", r#"{"currentContext":""}"#);
         assert_eq!(configured(&empty), None);
+    }
+
+    #[test]
+    fn an_explicit_context_without_a_settings_folder_is_a_configured_engine_that_is_missing() {
+        let host = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "desktop-linux");
+        let configured = configured(&host).unwrap();
+        assert_eq!(configured.source, "the Docker context desktop-linux");
+        assert!(configured.endpoint.unwrap_err().contains("DOCKER_CONFIG"));
     }
 
     #[test]

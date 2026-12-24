@@ -5,10 +5,10 @@
 //!
 //! Field names are the API's, which writes them in Pascal case.
 
-use std::collections::BTreeMap;
-
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// What `GET /version` answers.
 #[derive(Debug, Default, Deserialize)]
@@ -78,7 +78,8 @@ pub struct Created {
     pub id: String,
 }
 
-/// What `GET /containers/{id}/json` answers, of which sqlcmd reads two things.
+/// What `GET /containers/{id}/json` answers, of which sqlcmd reads what the
+/// container is for, whether it runs, and where its ports are published.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Inspected {
@@ -86,6 +87,71 @@ pub struct Inspected {
     pub state: InspectedState,
     #[serde(rename = "Config")]
     pub config: InspectedConfig,
+    #[serde(rename = "NetworkSettings")]
+    pub network: InspectedNetwork,
+    #[serde(rename = "HostConfig")]
+    pub host_config: InspectedHostConfig,
+}
+
+impl Inspected {
+    /// Where the container's port published as `host_port` is reached from
+    /// this computer: the address it was published on, with the address that
+    /// means every interface read as the loopback one. What the engine says it
+    /// published is read first, and what was asked for when the container was
+    /// made when it says nothing, as it does for one that is not running. A
+    /// port published on both address families is reached over IPv4.
+    pub fn published_address(&self, host_port: u16) -> Option<String> {
+        let wanted = host_port.to_string();
+        [&self.network.ports, &self.host_config.port_bindings]
+            .into_iter()
+            .find_map(|published| {
+                let mut reached: Vec<IpAddr> = published
+                    .values()
+                    .flatten()
+                    .flatten()
+                    .filter(|binding| binding.host_port == wanted)
+                    .map(|binding| reachable(&binding.host_ip))
+                    .collect();
+                // A stable sort keeps the engine's order within a family.
+                reached.sort_by_key(|address| address.is_ipv6());
+                reached.first().map(IpAddr::to_string)
+            })
+    }
+}
+
+/// The address to connect to for a port published on `host_ip`, which is empty
+/// when the engine was not told one.
+fn reachable(host_ip: &str) -> IpAddr {
+    match host_ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) if !address.is_unspecified() => IpAddr::V4(address),
+        Ok(IpAddr::V6(address)) if !address.is_unspecified() => IpAddr::V6(address),
+        Ok(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedNetwork {
+    /// By `port/protocol`; `null` for a port that is exposed and not published.
+    #[serde(rename = "Ports")]
+    pub ports: BTreeMap<String, Option<Vec<InspectedBinding>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedHostConfig {
+    #[serde(rename = "PortBindings")]
+    pub port_bindings: BTreeMap<String, Option<Vec<InspectedBinding>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedBinding {
+    #[serde(rename = "HostIp")]
+    pub host_ip: String,
+    #[serde(rename = "HostPort")]
+    pub host_port: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
