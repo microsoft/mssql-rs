@@ -76,11 +76,14 @@ impl CreateTxnParams {
 pub enum TransactionManagementType {
     /// Retrieve the address of the Distributed Transaction Coordinator.
     GetDtcAddress = 0,
-    /// Propagate a distributed transaction to another server.
+    /// Enlist the connection in a distributed transaction, or unenlist it.
     ///
     /// The payload is the opaque DTC propagation cookie, sent unchanged. It
     /// must not exceed 65,535 bytes; longer cookies are rejected with a
     /// [`UsageError`] before sending the request.
+    ///
+    /// An empty payload is not an enlistment: reference drivers send it to
+    /// unenlist the connection from its distributed transaction.
     Propagate(Vec<u8>) = 1,
     /// Begin a new local transaction.
     Begin(CreateTxnParams) = 5,
@@ -246,6 +249,8 @@ impl Request for TransactionManagementRequest {
                 packet_writer.write_u16_async(0).await?;
             }
             TransactionManagementType::Propagate(payload) => {
+                // MS-TDS 2.2.6.9 US_VARBYTE; a zero length unenlists
+                // (docs/protocols/spec-ambiguities.md).
                 packet_writer.write_u16_async(lengths.cookie).await?;
                 packet_writer.write_async(payload).await?;
             }
@@ -326,6 +331,7 @@ mod tests {
             ])),
             [1, 0, 5, 0, 0x00, 0xff, 0x80, 0x41, 0x00]
         );
+        // Unenlist request: zero-length cookie, as SqlClient's EnlistNull sends.
         assert_eq!(
             request_body(TransactionManagementType::Propagate(Vec::new())),
             [1, 0, 0, 0]

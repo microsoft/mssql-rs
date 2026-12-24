@@ -323,7 +323,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   count, as MS-TDS 2.2.6.9 defines (`US_VARBYTE`). Before, it took a `String`,
   sent UTF-16LE text, and derived the length from the UTF-8 byte count.
   Cookies over 65,535 bytes return `Error::UsageError` before any request
-  bytes are written. Code that constructs or matches `Propagate` must change;
+  bytes are written. An empty cookie still sends a zero length, which reference
+  drivers use to unenlist. Code that constructs or matches `Propagate` must change;
   this is a breaking public API change (#1174).
 
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only

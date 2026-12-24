@@ -329,7 +329,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   omitted control at the wire and through bindings that expose both forms. If the operation can
   release an active resource, verify its identity survives rejection before releasing it normally.
   For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
-  name-sensitive operation and a wrong-name control.
+  name-sensitive operation and a wrong-name control. When a zero-length opaque payload is
+  itself a different server operation in reference drivers (for example, leaving rather than
+  joining), check that the public docs name that meaning and that the empty-case wire test
+  states it.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
