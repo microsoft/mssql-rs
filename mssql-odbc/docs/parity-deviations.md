@@ -1912,18 +1912,28 @@ msodbcsql build is measured.
     server-side close (KILL, failover, restart) within 1 s of a response
     fails the next request, where msodbcsql usually polls and recovers
     transparently. Back-to-back requests here never poll, where msodbcsql
-    polls about once every 5 ms. The connection-dead attributes behave as in
-    msodbcsql: `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict, and the
-    forced probe, `SQL_COPT_SS_CONNECTION_DEAD` (`CheckConnection(true)`,
-    `odbc/sqlcmisc.cpp:3133-3175`), polls the socket regardless of the window.
-    A probe that finds the socket closed makes the next request recover even
-    inside the window, and, as in msodbcsql, leaves `SQL_ATTR_CONNECTION_DEAD`
+    polls about once every 5 ms. The connection-dead attributes follow
+    msodbcsql's split: `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict,
+    and the forced probe, `SQL_COPT_SS_CONNECTION_DEAD`
+    (`CheckConnection(true)`, `odbc/sqlcmisc.cpp:3133-3175`), polls the
+    socket regardless of the window when the client is parked on the
+    connection. A dead verdict already recorded is returned without polling
+    again; a client leased to an in-flight request, or a stream with no
+    non-consuming check, reads `SQL_CD_FALSE`, which means "not known dead",
+    not "alive". A probe that finds the socket closed makes the next request
+    recover even inside the window, and leaves `SQL_ATTR_CONNECTION_DEAD`
     reading alive until a request fails. An application that needs a close
     inside the window seen before its next request can read
     `SQL_COPT_SS_CONNECTION_DEAD` first
-    ([AB#52138](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52138);
-    the `ForcedProbe*` tests in `session_recovery_test.cpp` pass on both
-    drivers, measured against msodbcsql `SQL_DRIVER_VER` 18.07.0001).
+    ([AB#52138](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52138)).
+    Parity was measured only for an idle connection the server killed: the
+    `ForcedProbe*` tests in `session_recovery_test.cpp` pass on both drivers
+    over TCP on Windows, against msodbcsql `SQL_DRIVER_VER` 18.07.0001. The
+    TCP probe peeks the receive queue, as msodbcsql's Unix SNI path does, so
+    a close queued behind unread bytes reads alive until those bytes are
+    read. msodbcsql on Windows instead checks `WSAPoll(POLLWRNORM)` for
+    `POLLERR`/`POLLHUP`/`POLLNVAL` (`sni_tcpwsaprovider.cpp`); that case was
+    not measured.
     The window counts from when the client frames the final
     packet, not when it arrived, so a close that occurs while a response's
     tail sits unread in client buffers is also missed if the next request

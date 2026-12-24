@@ -132,7 +132,9 @@ pub const SQL_ATTR_ANSI_APP: SqlInteger = 115;
 pub const SQL_ATTR_RESET_CONNECTION: SqlInteger = 116;
 pub const SQL_ATTR_CONNECTION_DEAD: SqlInteger = 1209;
 // msodbcsql's forced liveness probe: unlike `SQL_ATTR_CONNECTION_DEAD`, it
-// polls the socket on every read. Same `SQL_CD_*` values.
+// polls the socket regardless of the liveness window when a probe-capable
+// client is parked. A dead verdict may be cached, and `SQL_CD_FALSE` can mean
+// the connection could not be checked. Same `SQL_CD_*` values.
 pub const SQL_COPT_SS_CONNECTION_DEAD: SqlInteger = 1244;
 // Callers reaching us through the Windows Driver Manager must use the msodbcsql
 // spelling: the DM reserves SQL_ATTR_RESET_CONNECTION for its own pooling

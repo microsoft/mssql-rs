@@ -388,10 +388,7 @@ fn sql_get_connect_attr_w_safe(
             // `ValuePtr` here still probes, reports only the length, and
             // succeeds.
             let dead = match state.connection_state {
-                ConnectionState::Connected => state
-                    .wire
-                    .client_mut()
-                    .is_some_and(|client| client.probe_connection_dead()),
+                ConnectionState::Connected => state.wire.probe_parked_client().unwrap_or(false),
                 _ => true,
             };
             let value = if dead { SQL_CD_TRUE } else { SQL_CD_FALSE };
@@ -1449,6 +1446,7 @@ mod tests {
         const SELECT_MANY: &str = "SELECT MANY";
         const RESPONSE_ROWS: i32 = 5000;
         const KILL: &str = "KILL ME";
+        const SELECT_THEN_CLOSE: &str = "SELECT 1 THEN CLOSE";
 
         fn connect(dbc: SqlHandle, session_recovery: bool) -> MockServer {
             let server = MockServer::start(|registry| {
@@ -1465,6 +1463,8 @@ mod tests {
                 );
                 registry.register(KILL, QueryResponse::select_one());
                 registry.close_connection_after(KILL);
+                registry.register(SELECT_THEN_CLOSE, QueryResponse::select_one());
+                registry.close_connection_after(SELECT_THEN_CLOSE);
             });
             let mut context = ClientContext::default();
             // Keep the post-KILL pre-send poll suppressed even on a slow runner.
@@ -1598,6 +1598,32 @@ mod tests {
                 }
             }
             assert_eq!(unsafe { crate::api::SQLFetch(stmt) }, SQL_NO_DATA);
+        }
+
+        /// The probe runs, rather than reading alive, while a statement holds
+        /// the wire for unread results, and leaves those results readable.
+        #[test]
+        fn a_close_behind_reserved_results_reads_dead() {
+            let mut h = TestHandles::with_env_dbc();
+            let _server = connect(h.dbc, true);
+            let stmt = h.alloc_extra_stmt();
+            assert_eq!(exec(stmt, SELECT_THEN_CLOSE), SQL_SUCCESS);
+            let reserved_by = || {
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.inner.lock().unwrap().wire.statement_owner()
+            };
+            assert_eq!(reserved_by(), Some(stmt));
+
+            let start = Instant::now();
+            while probe(h.dbc) == SQL_CD_FALSE {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "the probe never saw the server close the socket"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(reserved_by(), Some(stmt), "the probe kept the reservation");
+            assert_eq!(unsafe { crate::api::SQLFetch(stmt) }, SQL_SUCCESS);
         }
 
         #[test]

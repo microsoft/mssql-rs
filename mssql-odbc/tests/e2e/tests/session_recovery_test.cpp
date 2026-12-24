@@ -412,10 +412,10 @@ ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
     }
 }
 
-// SQL_COPT_SS_CONNECTION_DEAD probes the socket on every call, so it sees the
-// KILL right away, while SQL_ATTR_CONNECTION_DEAD keeps its cached FALSE. The
-// probe's verdict sends the next request through recovery, which then clears
-// it (AB#52138).
+// SQL_COPT_SS_CONNECTION_DEAD probes the socket regardless of the liveness
+// window, so it sees the KILL right away, while SQL_ATTR_CONNECTION_DEAD keeps
+// its cached FALSE. The probe's verdict sends the next request through
+// recovery, which then clears it (AB#52138).
 ODBC_TEST_F(SessionRecoveryLiveTest, ForcedProbeSeesKilledSessionAndRecoveryClearsIt) {
     Victim victim;
     ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, "ConnectRetryCount=1;"));

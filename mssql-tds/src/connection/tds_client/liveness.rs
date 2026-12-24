@@ -39,6 +39,10 @@ impl TdsClient {
     /// Backs msodbcsql's `SQL_COPT_SS_CONNECTION_DEAD`, which calls
     /// `CheckConnection(force = true)`.
     ///
+    /// `true` means the connection is known dead. `false` means only that it
+    /// is not known dead: the connection is alive, or the transport could not
+    /// tell, as for a stream without a non-consuming check.
+    ///
     /// The poll peeks and never consumes response bytes, so it is safe while a
     /// result set is still pending on the wire.
     ///

@@ -1146,22 +1146,30 @@ impl Stream for TcpStream {
     }
 
     /// Non-blocking `MSG_PEEK`, safe even with unread results: pending data
-    /// stays available for the next read. Unlike msodbcsql's Windows
-    /// `WSAPoll`, this follows its Unix behavior and cannot see a close
-    /// behind unread bytes.
+    /// stays available for the next read. Like msodbcsql's Unix SNI path, it
+    /// reads the receive queue, so a close behind unread bytes reads alive
+    /// until they are drained. msodbcsql on Windows checks
+    /// `WSAPoll(POLLWRNORM)` error flags instead; that case is unmeasured.
     fn is_connection_dead(&self) -> bool {
-        match peek_one_byte(self) {
-            Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                false
-            }
-            Ok(0) => true,
-            Err(_) => true,
-            Ok(_) => false,
-        }
+        peek_reports_dead(|| peek_one_byte(self))
     }
 
     fn delimits_writes(&self) -> bool {
         false
+    }
+}
+
+/// Classifies a one-byte peek: EOF or a hard error is dead; data or
+/// `WouldBlock` is alive. An interrupted peek is retried rather than read
+/// as either, since a signal says nothing about the socket. (msodbcsql's Unix
+/// path treats `EINTR` as dead, but a non-blocking peek rarely sees it.)
+fn peek_reports_dead(mut peek: impl FnMut() -> std::io::Result<usize>) -> bool {
+    loop {
+        match peek() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return e.kind() != ErrorKind::WouldBlock,
+            Ok(read) => return read == 0,
+        }
     }
 }
 
@@ -6339,6 +6347,22 @@ pub(crate) mod tests {
             drop(server);
             let_peer_act();
             assert!(client.is_connection_dead(), "RST");
+        }
+
+        #[test]
+        fn an_interrupted_peek_is_retried_for_a_verdict() {
+            for (after_interrupt, dead) in [
+                (Ok(0), true),
+                (Ok(1), false),
+                (Err(ErrorKind::WouldBlock.into()), false),
+                (Err(ErrorKind::ConnectionReset.into()), true),
+            ] {
+                let label = format!("{after_interrupt:?}");
+                let mut outcomes = vec![after_interrupt, Err(ErrorKind::Interrupted.into())];
+                let verdict = peek_reports_dead(|| outcomes.pop().unwrap());
+                assert_eq!(verdict, dead, "{label}");
+                assert!(outcomes.is_empty(), "{label}: the peek was retried");
+            }
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
