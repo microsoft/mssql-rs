@@ -124,6 +124,15 @@ pub(crate) unsafe fn write_back_output_params(
     result
 }
 
+/// Outputs to stage once a batch ends: `None` when it returned no values and
+/// no status (a plain SELECT or DML), so no reader snapshots the bindings.
+pub(crate) fn staged_outputs(
+    values: Vec<ReturnValue>,
+    status: Option<i32>,
+) -> Option<(Vec<ReturnValue>, Option<i32>)> {
+    (!values.is_empty() || status.is_some()).then_some((values, status))
+}
+
 /// Writes back the outputs a read past the batch's final DONE parked on the
 /// statement, from the call that msodbcsql reports them on: it reads them when
 /// it reads that DONE (measured on 18.07.0001), which is the fetch that read
@@ -139,17 +148,6 @@ pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> Result<SqlRetu
             if stmt_state.pending_output_params.is_none()
                 || stmt_state.outputs_await_more_results =>
         {
-            return Ok(SQL_SUCCESS);
-        }
-        // A batch without return values or status, such as a plain SELECT,
-        // has nothing to write, so it needs no binding snapshot.
-        Ok(mut stmt_state)
-            if matches!(
-                &stmt_state.pending_output_params,
-                Some((values, None)) if values.is_empty()
-            ) =>
-        {
-            stmt_state.pending_output_params = None;
             return Ok(SQL_SUCCESS);
         }
         Ok(_) => {}
@@ -424,59 +422,45 @@ mod tests {
 
     #[test]
     fn pending_output_snapshot_failure_reports_internal_error_without_writing() {
-        // A batch that returned nothing to write (a plain SELECT) does not read
-        // the bindings, so an unreadable binding cannot fail it.
-        for returned_values in [true, false] {
-            let h = TestHandles::with_env_dbc_stmt();
-            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-            let mut output = -1_i32;
-            let mut indicator = -1;
-            bind(
-                &h,
-                output_param(
-                    SQL_C_SLONG,
-                    SQL_INTEGER,
-                    (&raw mut output).cast(),
-                    4,
-                    &raw mut indicator,
-                ),
-            );
-            let values = if returned_values {
-                vec![returned("@P1", 0, ColumnValues::Int(73))]
-            } else {
-                Vec::new()
-            };
-            stmt.inner.lock().unwrap().pending_output_params = Some((values, None));
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut output = -1_i32;
+        let mut indicator = -1;
+        bind(
+            &h,
+            output_param(
+                SQL_C_SLONG,
+                SQL_INTEGER,
+                (&raw mut output).cast(),
+                4,
+                &raw mut indicator,
+            ),
+        );
+        stmt.inner.lock().unwrap().pending_output_params =
+            Some((vec![returned("@P1", 0, ColumnValues::Int(73))], None));
 
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _guard = dbc.inner.lock().unwrap();
-                    panic!("poison the dbc lock");
-                }))
-                .is_err()
-            );
-            let rc = deliver_pending_output_params(stmt);
-            dbc.inner.clear_poison();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = dbc.inner.lock().unwrap();
+                panic!("poison the dbc lock");
+            }))
+            .is_err()
+        );
+        assert_eq!(deliver_pending_output_params(stmt), Err(()));
+        dbc.inner.clear_poison();
 
-            assert_eq!(output, -1);
-            assert_eq!(indicator, -1);
-            let state = stmt.inner.lock().unwrap();
-            assert!(state.pending_output_params.is_none());
-            if !returned_values {
-                assert_eq!(rc, Ok(SQL_SUCCESS));
-                assert!(state.diag_records.is_empty());
-                continue;
-            }
-            assert_eq!(rc, Err(()));
-            assert_eq!(state.diag_records.len(), 1);
-            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
-            assert!(
-                state.diag_records[0]
-                    .message
-                    .ends_with("Internal error snapshotting output parameter bindings")
-            );
-        }
+        assert_eq!(output, -1);
+        assert_eq!(indicator, -1);
+        let state = stmt.inner.lock().unwrap();
+        assert!(state.pending_output_params.is_none());
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+        assert!(
+            state.diag_records[0]
+                .message
+                .ends_with("Internal error snapshotting output parameter bindings")
+        );
     }
 
     #[test]

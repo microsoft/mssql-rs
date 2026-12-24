@@ -258,8 +258,14 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             let row_count = client.last_rows_affected();
             let info_messages = client.take_info_messages();
             let batch_done = settled == Some(true);
-            let pending_output_params =
-                batch_done.then(|| (client.get_return_values(), client.get_return_status()));
+            let pending_output_params = batch_done
+                .then(|| {
+                    super::output_params::staged_outputs(
+                        client.get_return_values(),
+                        client.get_return_status(),
+                    )
+                })
+                .flatten();
             let lease_return = if batch_done {
                 LeaseReturn::Release
             } else {

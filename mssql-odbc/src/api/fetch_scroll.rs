@@ -7167,7 +7167,14 @@ mod tests {
         for row_count in 0..=2 {
             for poison_ipd in [false, true] {
                 for stale_binding in [false, true] {
-                    assert_unbound_fetch_output_failure(row_count, poison_ipd, stale_binding);
+                    for returned in [true, false] {
+                        assert_unbound_fetch_output_failure(
+                            row_count,
+                            poison_ipd,
+                            stale_binding,
+                            returned,
+                        );
+                    }
                 }
             }
         }
@@ -7175,10 +7182,13 @@ mod tests {
 
     /// `stale_binding` binds column 2 of this one-column result, as left over
     /// from a wider one: the fill loop skips it, so the rowset is still unbound.
+    /// Without a `returned` value the batch has nothing to write, so even an
+    /// unreadable IPD leaves the fetch clean.
     fn assert_unbound_fetch_output_failure(
         row_count: usize,
         poison_ipd: bool,
         stale_binding: bool,
+        returned: bool,
     ) {
         use crate::api::bind_param::sql_bind_parameter;
         use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
@@ -7234,7 +7244,7 @@ mod tests {
         }
         h.mark_dbc_connected();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        let tail = vec![
+        let mut tail = vec![
             done_in_proc_more(),
             return_value(ReturnValue {
                 param_ordinal: 0,
@@ -7248,6 +7258,9 @@ mod tests {
             }),
             done_proc_no_more(),
         ];
+        if !returned {
+            tail.remove(1);
+        }
         let mut client = if has_rows {
             tds_client_from_int_rows_with_trailing_tokens(vec![vec![1]; row_count], tail)
         } else {
@@ -7272,7 +7285,7 @@ mod tests {
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.rows_returned, 2);
             assert!(state.result_set_exhausted);
-            assert!(state.pending_output_params.is_some());
+            assert_eq!(state.pending_output_params.is_some(), returned);
             assert!(state.diag_records.is_empty());
         }
         let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(stmt.ipd) };
@@ -7288,6 +7301,21 @@ mod tests {
         let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
         if poison_ipd {
             ipd.inner.clear_poison();
+        }
+        if !returned {
+            assert_eq!(
+                rc,
+                if row_count == 1 {
+                    SQL_SUCCESS
+                } else {
+                    SQL_NO_DATA
+                }
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert!(state.diag_records.is_empty());
+            assert!(state.pending_output_params.is_none());
+            return;
         }
         assert_eq!(
             rc,

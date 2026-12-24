@@ -683,7 +683,10 @@ pub(super) fn release_busy_if_row_exhausted(
     // never calls `SQLMoreResults` at all.
     let drained_info = client.take_info_messages();
     let pending_output_params = if release && !cancelled {
-        Some((client.get_return_values(), client.get_return_status()))
+        crate::api::output_params::staged_outputs(
+            client.get_return_values(),
+            client.get_return_status(),
+        )
     } else {
         None
     };
@@ -2245,7 +2248,8 @@ pub(super) fn finish_execute(
         stmt_state.clear_exhaustion_state();
         let output_rc = if has_dml_counts {
             stmt_state.batch_exhausted = true;
-            stmt_state.pending_output_params = Some((return_values, return_status));
+            stmt_state.pending_output_params =
+                crate::api::output_params::staged_outputs(return_values, return_status);
             SQL_SUCCESS
         } else if let Ok(bound_params) = bound_params {
             // Fresh descriptor snapshot; execute-time input pointers may have
@@ -2323,8 +2327,14 @@ pub(super) fn finish_execute(
     // window, and taking the messages first would leave them for a later fetch.
     let info_messages = client.take_info_messages();
     let warn_cp_loss = take_code_page_conversion_loss(dbc, &mut client);
-    let pending_output_params =
-        batch_exhausted.then(|| (client.get_return_values(), client.get_return_status()));
+    let pending_output_params = batch_exhausted
+        .then(|| {
+            crate::api::output_params::staged_outputs(
+                client.get_return_values(),
+                client.get_return_status(),
+            )
+        })
+        .flatten();
     let lease_return = if batch_exhausted {
         LeaseReturn::Release
     } else {
@@ -3230,7 +3240,7 @@ mod tests {
                 }
                 let state = stmt.inner.lock().unwrap();
                 assert_eq!(state.row_count, i64::try_from(*count).unwrap());
-                assert!(state.pending_output_params.is_some());
+                assert!(state.pending_output_params.is_none());
                 assert!(state.batch_exhausted);
             }
             assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
