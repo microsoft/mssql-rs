@@ -1031,72 +1031,94 @@ async fn frames_on<R: AsyncRead + Unpin>(
     seen
 }
 
+/// The final DONE is held until ATTENTION or the stall's end. An answer that
+/// is only its final DONE sends nothing early: that DONE is packet 1.
 #[tokio::test]
-async fn stalled_final_done_is_withheld_for_registered_and_unregistered_batches() {
+async fn stalled_final_done_is_withheld_for_registered_and_done_only_batches() {
     const COLMETADATA: u8 = 0x81;
     const DONE_ATTN: u16 = 0x0020;
 
     for (case, query, first_token) in [
         ("registered", "SELECT 1", Some(COLMETADATA)),
         ("unregistered", "SELECT unregistered", None),
+        ("update count", "UPDATE t SET v = 1", None),
     ] {
-        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
-        registry
-            .lock()
-            .await
-            .stall_before_final_done(query, Duration::from_secs(30));
-        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
-        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        let batch = build_sql_batch_packet(query);
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(0, batch.len(), 1, 4),
-            &batch,
-        )
-        .await;
+        for attention in [true, false] {
+            let case = format!("{case}, attention={attention}");
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let stall = if attention {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(100)
+            };
+            registry.lock().await.stall_before_final_done(query, stall);
+            if query.starts_with("UPDATE") {
+                registry.lock().await.set_update_count(query, 3);
+            }
+            let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            let batch = build_sql_batch_packet(query);
+            write_frame(
+                &mut client_io,
+                SmpHeader::data(0, batch.len(), 1, 4),
+                &batch,
+            )
+            .await;
 
-        let (running_header, running) = read_frame_within(&mut client_io).await;
-        assert_eq!(
-            (running_header.flags, running_header.sid),
-            (SmpFlags::Data, 0),
-            "{case}"
-        );
-        assert_eq!(
-            (running[1] & 0x01, running[6]),
-            (0, 1),
-            "{case}: running packet"
-        );
-        assert_eq!(
-            running.get(PACKET_HEADER_SIZE).copied(),
-            first_token,
-            "{case}: tokens before final DONE"
-        );
+            let running = if first_token.is_some() {
+                let (running_header, running) = read_frame_within(&mut client_io).await;
+                assert_eq!(
+                    (running_header.flags, running_header.sid),
+                    (SmpFlags::Data, 0),
+                    "{case}"
+                );
+                assert_eq!(
+                    (running[1] & 0x01, running[6]),
+                    (0, 1),
+                    "{case}: running packet"
+                );
+                assert_eq!(
+                    running.get(PACKET_HEADER_SIZE).copied(),
+                    first_token,
+                    "{case}: tokens before final DONE"
+                );
+                running
+            } else {
+                Vec::new()
+            };
 
-        let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(0, attention.len(), 2, 4),
-            &attention,
-        )
-        .await;
-        let (final_header, final_packet) = read_frame_within(&mut client_io).await;
-        assert_eq!(
-            (final_header.flags, final_header.sid),
-            (SmpFlags::Data, 0),
-            "{case}"
-        );
-        assert_eq!(
-            (final_packet[1] & 0x01, final_packet[6]),
-            (1, 2),
-            "{case}: final packet"
-        );
-        let payload = message_payload(&[running, final_packet].concat());
-        let done = &payload[payload.len() - 13..];
-        assert_eq!(u16::from_le_bytes([done[1], done[2]]), DONE_ATTN, "{case}");
+            if attention {
+                let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+                write_frame(
+                    &mut client_io,
+                    SmpHeader::data(0, attention.len(), 2, 4),
+                    &attention,
+                )
+                .await;
+            }
+            let (final_header, final_packet) = read_frame_within(&mut client_io).await;
+            assert_eq!(
+                (final_header.flags, final_header.sid),
+                (SmpFlags::Data, 0),
+                "{case}"
+            );
+            assert_eq!(
+                (final_packet[1] & 0x01, final_packet[6]),
+                (1, if first_token.is_some() { 2 } else { 1 }),
+                "{case}: final packet"
+            );
+            let payload = message_payload(&[running, final_packet].concat());
+            let done = &payload[payload.len() - 13..];
+            assert_eq!(
+                u16::from_le_bytes([done[1], done[2]]) & DONE_ATTN,
+                if attention { DONE_ATTN } else { 0 },
+                "{case}"
+            );
 
-        drop(client_io);
-        let (result, _) = server_task.await.unwrap();
-        result.unwrap();
+            drop(client_io);
+            let (result, _) = server_task.await.unwrap();
+            result.unwrap();
+        }
     }
 }
 

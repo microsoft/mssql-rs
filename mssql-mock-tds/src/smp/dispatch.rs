@@ -497,7 +497,9 @@ fn dispatch_response(
 }
 
 /// Sends response tokens before their final DONE without EOM, then sends the
-/// DONE after `completion_delay`.
+/// DONE after `completion_delay`. A response that is only its final DONE sends
+/// nothing early, since a client rejects a payload-free packet that does not
+/// end the message: the DONE (or an ATTENTION's `DONE_ATTN`) is packet 1.
 fn dispatch_before_final_done(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
@@ -515,7 +517,12 @@ fn dispatch_before_final_done(
         tokens
     };
     let split = tokens.len() - build_done_token(0).len();
-    let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
+    let (begun, next_id) = if split == 0 {
+        (None, 1)
+    } else {
+        let (begun, next_id) = frame_packets(PacketType::TabularResult, &tokens[..split], 1, false);
+        (Some(begun), next_id)
+    };
     let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
     let sid = session.sid;
@@ -523,15 +530,17 @@ fn dispatch_before_final_done(
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let _ = tx.send(CompletedResponse {
-            sid,
-            request,
-            response: begun,
-            after: AfterResponse::Nothing,
-            partial: true,
-            next_packet_id: next_id,
-            continues_held_eom: false,
-        });
+        if let Some(begun) = begun {
+            let _ = tx.send(CompletedResponse {
+                sid,
+                request,
+                response: begun,
+                after: AfterResponse::Nothing,
+                partial: true,
+                next_packet_id: next_id,
+                continues_held_eom: false,
+            });
+        }
         tokio::time::sleep(completion_delay).await;
         let _ = tx.send(CompletedResponse {
             sid,

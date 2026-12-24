@@ -391,6 +391,10 @@ impl ConnectionProcessor {
     /// (see [`QueryRegistry::stall_before_final_done`]). Returns the packets
     /// that finish the message. `close_after` applies only when the original
     /// response completes: an `Attention` cancels the batch, not the connection.
+    ///
+    /// An answer that is only its final DONE sends nothing early, since a
+    /// client rejects a payload-free packet that does not end the message: the
+    /// DONE or `DONE_ATTN` goes out alone as packet 1.
     async fn send_with_stalled_final_done<S>(
         &mut self,
         socket: &mut S,
@@ -402,9 +406,14 @@ impl ConnectionProcessor {
         S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
         let running = tokens.split_to(tokens.len() - build_done_token(0).len());
-        let (packets, next_id) = frame_packets(PacketType::TabularResult, &running, 1, false);
-        socket.write_all(&packets).await?;
-        socket.flush().await?;
+        let next_id = if running.is_empty() {
+            1
+        } else {
+            let (packets, next_id) = frame_packets(PacketType::TabularResult, &running, 1, false);
+            socket.write_all(&packets).await?;
+            socket.flush().await?;
+            next_id
+        };
         Ok(
             match self
                 .wait_out_delay_or_attention(socket, Some(stall), next_id)
@@ -2103,6 +2112,12 @@ mod tests {
                 None,
                 build_done_token(0).to_vec(),
             ),
+            (
+                "update count",
+                "UPDATE t SET v = 1",
+                None,
+                message_payload(&build_update_count_response(3)),
+            ),
         ];
         for (case, query, first_token, unstalled) in cases {
             for (attention, closes) in [(true, false), (true, true), (false, false), (false, true)]
@@ -2114,6 +2129,9 @@ mod tests {
                     Duration::from_millis(1)
                 };
                 registry.lock().await.stall_before_final_done(query, stall);
+                if case == "update count" {
+                    registry.lock().await.set_update_count(query, 3);
+                }
                 if closes {
                     registry.lock().await.close_connection_after(query);
                 }
@@ -2126,15 +2144,20 @@ mod tests {
                     &batch_body(query),
                 ));
                 let (mut server_io, mut client_io) = tokio::io::duplex(16_384);
+                // An answer that is only its final DONE sends nothing early.
+                let has_early = first_token.is_some();
                 let client_task = tokio::spawn(async move {
-                    let mut early = vec![0; PACKET_HEADER_SIZE];
-                    client_io.read_exact(&mut early).await.unwrap();
-                    let length = usize::from(u16::from_be_bytes([early[2], early[3]]));
-                    early.resize(length, 0);
-                    client_io
-                        .read_exact(&mut early[PACKET_HEADER_SIZE..])
-                        .await
-                        .unwrap();
+                    let mut early = Vec::new();
+                    if has_early {
+                        early.resize(PACKET_HEADER_SIZE, 0);
+                        client_io.read_exact(&mut early).await.unwrap();
+                        let length = usize::from(u16::from_be_bytes([early[2], early[3]]));
+                        early.resize(length, 0);
+                        client_io
+                            .read_exact(&mut early[PACKET_HEADER_SIZE..])
+                            .await
+                            .unwrap();
+                    }
                     if attention {
                         client_io
                             .write_all(&packet(PacketType::Attention, 0x01, &[]))
@@ -2154,17 +2177,23 @@ mod tests {
                 .unwrap();
                 let (early, _client_io) = client_task.await.unwrap();
 
+                if has_early {
+                    assert_eq!(
+                        (early[1] & 0x01, early[6]),
+                        (0, 1),
+                        "{case}: running packet"
+                    );
+                    assert_eq!(
+                        early.get(PACKET_HEADER_SIZE).copied(),
+                        first_token,
+                        "{case}: tokens before final DONE"
+                    );
+                }
                 assert_eq!(
-                    (early[1] & 0x01, early[6]),
-                    (0, 1),
-                    "{case}: running packet"
+                    (reply[1] & 0x01, reply[6]),
+                    (1, if has_early { 2 } else { 1 }),
+                    "{case}: final packet"
                 );
-                assert_eq!(
-                    early.get(PACKET_HEADER_SIZE).copied(),
-                    first_token,
-                    "{case}: tokens before final DONE"
-                );
-                assert_eq!((reply[1] & 0x01, reply[6]), (1, 2), "{case}: final packet");
                 let payload = message_payload(&[&early[..], &reply[..]].concat());
                 if attention {
                     let done = &payload[payload.len() - 13..];

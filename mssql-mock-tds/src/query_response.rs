@@ -561,7 +561,8 @@ impl QueryRegistry {
 
     /// Sends the answer to the SQL batch `query` up to its final DONE, then
     /// holds that DONE back for `duration`, as a batch still running on the
-    /// server does. An `Attention` arriving meanwhile ends the batch with
+    /// server does. An answer that is only its final DONE sends nothing before
+    /// it. An `Attention` arriving meanwhile ends the batch with
     /// `DONE_ATTN` instead, and a query also given
     /// [`close_connection_after`](Self::close_connection_after) then leaves the
     /// connection open. Applies to unencrypted SQL batches.
