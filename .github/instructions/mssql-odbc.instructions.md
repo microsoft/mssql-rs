@@ -91,6 +91,14 @@ on the `master` branch.
 - Do not register an unimplemented behavior as a deliberate deviation. Track
   it as an implementation gap instead. The registry explains the exact
   boundary between these categories.
+- A conversion or delivery helper is usually shared: bound fetch, the
+  column-at-a-time cursor path, `SQLGetData` and procedure output parameters
+  can all reach it. When a change alters what such a helper returns, list
+  every API that reaches it before stating the change's scope. For each one,
+  measure msodbcsql and pin the result in a test, or state that it is
+  unchanged and why. Describe the application-visible result (values,
+  SQLSTATEs, indicators) in [`docs/driver-guide.md`](../../mssql-odbc/docs/driver-guide.md)
+  in the same change.
 
 ### 2.2. ODBC version handling
 
@@ -747,6 +755,18 @@ on; these guarantees were verified against msodbcsql's behavior.
   conversion will materialize (see deviation 7 in the
   [parity decision registry](../../mssql-odbc/docs/parity-deviations.md)).
 - Use `cargo nextest` (via `cargo btest`), not `cargo test`.
+- Anything process-wide in the lib test binary also runs under the Miri jobs
+  (nextest profile `miri-odbc`, on both the Linux and the Windows targets):
+  a `#[global_allocator]`, a panic hook, a global subscriber. On Windows,
+  std's `System` allocator reads a header before each pointer, and Miri
+  rejects that read once a wrapper allocator sits in between. Audit question:
+  does a test-only global change alter what every Miri test executes? Gate it
+  with `#[cfg(not(miri))]` and give its API a defined result under Miri (for
+  example `None` instead of a count). Before pushing, run one `memory_safety`
+  test with the CI toolchain for the Windows target. This works from Linux or
+  WSL: `cargo +nightly-2026-09-06 miri test -p mssqlodbc --lib --target
+  x86_64-pc-windows-msvc -- memory_safety` (`miriToolchain` in
+  `.pipeline/templates/validation-stages.yml`).
 - Small-stack regressions must connect on the constrained application thread,
   not just execute on it after connecting elsewhere. Include the real Driver
   Manager and cold TLS initialization: a direct Rust call omits their stack cost.

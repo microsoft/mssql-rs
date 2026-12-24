@@ -42,6 +42,7 @@ use crate::conversion::fetch_convert::{
     datetime2_parts, datetimeoffset_parts, extract_datetime_parts, format_datetime_parts,
     is_float_c_target, is_integer_c_target, is_typed_c_target, money_scaled, time_parts,
 };
+use crate::conversion::numeric_text::ExactNumeric;
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 use mssql_tds::datatypes::sql_string::{
@@ -774,21 +775,12 @@ unsafe fn try_write_complete_buffered_decimal(
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> bool {
     let parts = match value {
-        ColumnValues::Decimal(parts) | ColumnValues::Numeric(parts) => parts,
+        ColumnValues::Decimal(parts) | ColumnValues::Numeric(parts) => *parts,
         _ => return false,
     };
     let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let rendered = parts.format_into(&mut formatted).as_bytes();
-    let (prefix, rest): (&[u8], &[u8]) = if let Some(rest) = rendered.strip_prefix(b"0.") {
-        (b".", rest)
-    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
-        (b"-.", rest)
-    } else {
-        (b"", rendered)
-    };
-    let Some(rendered_len) = prefix.len().checked_add(rest.len()) else {
-        return false;
-    };
+    let rendered = ExactNumeric::Decimal(parts).render(&mut formatted);
+    let rendered_len = rendered.len();
     if (buffer_length as usize) <= rendered_len {
         return false;
     }
@@ -803,8 +795,7 @@ unsafe fn try_write_complete_buffered_decimal(
         );
         if !target_value_ptr.is_null() {
             let target = target_value_ptr.cast::<u8>();
-            std::ptr::copy_nonoverlapping(prefix.as_ptr(), target, prefix.len());
-            std::ptr::copy_nonoverlapping(rest.as_ptr(), target.add(prefix.len()), rest.len());
+            std::ptr::copy_nonoverlapping(rendered.as_ptr(), target, rendered_len);
             target.add(rendered_len).write_unaligned(0);
         }
     }
@@ -1544,6 +1535,8 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
+    // Exact numerics still truncate plainly here; bound fetch applies
+    // msodbcsql's rules (`fit_text`), which this path adopts in AB#52304.
     let as_text = match column_value_to_text(value) {
         Ok(t) => t,
         Err(TextError::Malformed) => {
@@ -9909,6 +9902,101 @@ mod tests {
         // 0.5 in money's fixed 4-digit scale is 5000.
         let m = ColumnValues::Money(mssql_tds::datatypes::column_values::SqlMoney::from(5000i32));
         assert_eq!(column_value_to_text(&m).ok().unwrap(), ".5000");
+    }
+
+    /// The stack rendering bound fetch uses must equal this established text.
+    mod exact_numeric_render {
+        use super::*;
+        use crate::conversion::numeric_text::ExactNumeric;
+        use mssql_tds::datatypes::column_values::{SqlMoney, SqlSmallMoney};
+        use mssql_tds::datatypes::decoder::DecimalParts;
+
+        fn rendered(value: &ColumnValues) -> String {
+            let number = ExactNumeric::from_value(value).expect("exact numeric");
+            let mut buf = [0xA5; DECIMAL_STR_LEN];
+            String::from_utf8(number.render(&mut buf).to_vec()).unwrap()
+        }
+
+        fn established(value: &ColumnValues) -> String {
+            column_value_to_text(value).ok().unwrap()
+        }
+
+        #[test]
+        fn decimal_text_matches_established_rendering_across_scales_and_signs() {
+            let mut magnitudes = vec![0_u128, 1, 5, 9, 10, 99_999, 10_u128.pow(38) - 1];
+            for k in 1..=38 {
+                magnitudes.extend([10_u128.pow(k) - 1, 10_u128.pow(k), 10_u128.pow(k) + 7]);
+            }
+            let mut checked = 0;
+            // 39 and 45 exceed SQL Server's maximum; 45 is where `format_into`
+            // clamps, and 255 is the widest a wire byte can claim.
+            for scale in (0..=38).chain([39, 45, 46, 255]) {
+                for &magnitude in &magnitudes {
+                    for is_positive in [true, false] {
+                        let parts = DecimalParts::new(is_positive, 38, scale, magnitude);
+                        for value in [ColumnValues::Decimal(parts), ColumnValues::Numeric(parts)] {
+                            assert_eq!(
+                                rendered(&value),
+                                established(&value),
+                                "scale {scale}, magnitude {magnitude}, positive {is_positive}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 20_000);
+        }
+
+        #[test]
+        fn money_text_matches_established_rendering() {
+            let mut scaled: Vec<i64> = vec![
+                0,
+                1,
+                -1,
+                9_999,
+                -9_999,
+                10_000,
+                -10_000,
+                5_000,
+                -5_000,
+                123_456,
+                i64::MAX,
+                i64::MIN,
+                i64::MIN + 1,
+            ];
+            let mut x: i64 = 1;
+            while let Some(next) = x.checked_mul(7) {
+                scaled.extend([x, -x, x - 1, -(x - 1), x + 9_999]);
+                x = next;
+            }
+            for (index, value) in scaled.iter().copied().enumerate() {
+                let money = ColumnValues::Money(SqlMoney {
+                    lsb_part: value as i32,
+                    msb_part: (value >> 32) as i32,
+                });
+                assert_eq!(
+                    rendered(&money),
+                    established(&money),
+                    "money {value}, #{index}"
+                );
+                if let Ok(int_val) = i32::try_from(value) {
+                    let small = ColumnValues::SmallMoney(SqlSmallMoney { int_val });
+                    assert_eq!(rendered(&small), established(&small), "smallmoney {value}");
+                }
+            }
+            for int_val in [i32::MIN, i32::MAX] {
+                let small = ColumnValues::SmallMoney(SqlSmallMoney { int_val });
+                assert_eq!(rendered(&small), established(&small));
+            }
+            assert_eq!(
+                rendered(&ColumnValues::Money(SqlMoney {
+                    lsb_part: 0,
+                    msb_part: i32::MIN,
+                })),
+                "-922337203685477.5808"
+            );
+        }
     }
 
     /// Float is the deliberate exception: msodbcsql's `DoubleToChar` writes the
