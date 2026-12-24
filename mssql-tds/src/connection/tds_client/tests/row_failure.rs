@@ -1749,7 +1749,7 @@ async fn client_before_rpc_tail(
     client.current_result_set_has_been_read_till_end = true;
     client.current_result_ended_with_done_in_proc = true;
     client.pending_capture = pending_capture;
-    client.output_names_by_ordinal = vec![(1, "@named".to_owned())];
+    client.output_names_by_ordinal = vec![(1, ParameterName::Text("@named".to_owned()))];
     client
 }
 

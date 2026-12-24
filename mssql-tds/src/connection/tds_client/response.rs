@@ -1783,8 +1783,11 @@ impl TdsClient {
                 .iter()
                 .find(|(ordinal, _)| *ordinal == token.param_ordinal)
         {
-            token.param_name.clone_from(name);
-            token.column_metadata.column_name.clone_from(name);
+            token.param_name = name.to_string();
+            token
+                .column_metadata
+                .column_name
+                .clone_from(&token.param_name);
         }
     }
 
