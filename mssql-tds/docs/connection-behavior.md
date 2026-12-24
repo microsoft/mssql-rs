@@ -298,6 +298,10 @@ it recovers if the session is still recoverable, so set an interval only when
 the caller keeps using a connection after such a failure instead of discarding
 it. A session already known to be dead is always recovered or rejected.
 
+Call `TdsClient::probe_connection_dead` to check immediately, even inside the
+interval. If the probe finds the connection dead, the next request can recover
+before sending if the session is still recoverable.
+
 The dead local transport is synchronously aborted before opening a replacement.
 Failed recovery logins also abort their replacement transport without awaiting
 graceful shutdown, so cleanup cannot consume the budget and replace a terminal
