@@ -121,6 +121,10 @@ transaction after a statement error; report a rollback failure separately so it
 doesn't replace the original error. If an in-flight call is dropped,
 discard the connection; SQL Server may already have acted on the request.
 
+`save_transaction(name)` creates a savepoint in the current transaction. Names
+must be nonempty and at most 32 UTF-16 code units.
+See the [savepoint notes](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#savepoints).
+
 ### Pooling behavior change
 
 `TdsManager::new` and `TdsManager::create_pool` now reset reused sessions using

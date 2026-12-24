@@ -56,9 +56,9 @@ separate from the data API scenarios above. The four matching methods take
 | [`Client::begin_transaction_with_isolation(level)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L794-L811) | Same method; takes `mssql_rs::IsolationLevel`, a separate, non-exhaustive enum with the same [six named variants](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/tds/codec/transaction_manager.rs#L27-L45). |
 | [`Client::commit_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L813-L825) | Same method; commits using SQL Server's semantics without opening another transaction. |
 | [`Client::rollback_transaction()`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L827-L839) | Same method; rolls back without opening another transaction. |
-| [`Client::save_transaction(name)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L841-L857) | Not part of this explicit begin/commit/rollback API. |
+| [`Client::save_transaction(name)`](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L841-L857) | Same call shape (`impl Into<Cow<str>>`); rejects an empty name or one over 32 UTF-16 code units before any I/O. |
 
-All four methods drain unread results before sending the transaction request,
+All five methods drain unread results before sending the transaction request,
 matching [Tiberius's `flush_stream` call](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client.rs#L859-L868).
 The error behavior differs: [Tiberius discards unread packet payloads](https://github.com/prisma/tiberius/blob/35605c90adb38cc107d35c3432fd2643d9d6e1e6/src/client/connection.rs#L471-L512)
 without interpreting their SQL diagnostics. `mssql-rs` returns an unread SQL
@@ -76,6 +76,14 @@ retires the connection without retrying; the transaction outcome may be unknown.
 The API does not add transaction guards or nesting abstractions:
 a second begin increments SQL Server's `@@TRANCOUNT`. Each commit decrements
 it, committing the work only when it reaches zero; one rollback undoes all levels.
+
+### Savepoints
+
+Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
+need no escaping. SQL Server compares names using the current database's
+collation, so a case-insensitive database matches `sp` and `SP`; reuse the
+exact name to stay portable. Reusing a name creates another savepoint. Outside
+a transaction, SQL Server returns error 628 and the connection remains usable.
 
 ## Conversions and rows
 
