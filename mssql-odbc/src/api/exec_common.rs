@@ -1123,15 +1123,8 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
             &ipd_state,
             odbc_version,
             long_as_max,
-        )
-        .into_iter()
-        .map(|snapshot| {
-            snapshot.map(|mut snapshot| {
-                snapshot.client_encoding = client_encoding;
-                snapshot
-            })
-        })
-        .collect(),
+            client_encoding,
+        ),
         header: ParamArrayHeader::from_headers(&apd_state.header, &ipd_state.header),
     })
 }
