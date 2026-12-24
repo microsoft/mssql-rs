@@ -582,19 +582,23 @@ async fn prepared_batch_rejects_forced_encryption_before_writing() {
     assert!(sent.lock().unwrap().is_empty());
 }
 
-/// `@P65536` has no `ParameterName::Numbered`; reject it before connecting
-/// rather than send a request SQL Server cannot accept.
+/// `@P65536` has no `ParameterName::Numbered`; reject it before writing
+/// anything, including the `sp_unprepare` of a pending orphan, which stays
+/// with the caller.
 #[tokio::test]
 async fn prepared_batch_rejects_out_of_range_numbered_name_before_writing() {
-    let (mut client, sent) = create_capturing_client(Vec::new());
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    let orphan_id = client.register_prepared_handle_for_test(77);
+    let mut orphan = Some(orphan_id);
     let params = vec![RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(1))); 65_536];
     let mut statement = PreparedStatement::new("SELECT 1".to_string());
 
     let error = client
-        .execute_prepared_batch(&mut statement, vec![Ok((0, params))], &mut None, ())
+        .execute_prepared_batch(&mut statement, vec![Ok((0, params))], &mut orphan, ())
         .await
         .expect_err("@P65536 cannot be named");
     assert!(matches!(&error, UsageError(message) if message.contains("65536")));
+    assert_eq!(orphan, Some(orphan_id));
     assert!(sent.lock().unwrap().is_empty());
 }
 
