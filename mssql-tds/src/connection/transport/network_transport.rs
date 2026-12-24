@@ -5,6 +5,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
+use crate::connection::tds_client::ServerSpid;
 use crate::connection::transport::buffers::TdsReadBuffer;
 use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
@@ -1479,6 +1480,8 @@ pub(crate) struct NetworkTransport {
     ssl_handler: SslHandler,
     encryption_setting: EncryptionSetting,
     tds_read_buffer: TdsReadBuffer,
+    server_spid: u16,
+    shared_server_spid: Option<ServerSpid>,
     use_tds74_tls_wrapping: bool,
     /// Handle to extract the underlying stream when disabling TLS.
     /// This is set during enable_ssl and used during disable_ssl for "Login Only" mode.
@@ -1616,6 +1619,8 @@ impl NetworkTransport {
             packet_size,
             encryption_setting,
             tds_read_buffer: TdsReadBuffer::new(packet_size as usize),
+            server_spid: 0,
+            shared_server_spid: None,
             use_tds74_tls_wrapping,
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
@@ -2109,6 +2114,15 @@ impl NetworkTransport {
         Ok(bytes_available)
     }
 
+    pub(crate) fn server_spid(&self) -> u16 {
+        self.server_spid
+    }
+
+    pub(crate) fn publish_session_spid(&mut self, spid: &ServerSpid) {
+        spid.update(self.server_spid);
+        self.shared_server_spid = Some(spid.clone());
+    }
+
     /// Finalizes the packet at `base_offset` once `bytes_available` covers the full size
     /// declared by its length header.
     ///
@@ -2164,6 +2178,17 @@ impl NetworkTransport {
             ));
         }
         self.set_end_of_message(is_end_of_message);
+
+        // [MS-TDS] 2.2.3.1.3: SPID is the server session ID in the packet header.
+        let spid = BigEndian::read_u16(
+            &self.tds_read_buffer.working_buffer[base_offset + 4..base_offset + 6],
+        );
+        if self.server_spid != spid {
+            self.server_spid = spid;
+            if let Some(shared_spid) = &self.shared_server_spid {
+                shared_spid.update(spid);
+            }
+        }
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -5362,6 +5387,38 @@ pub(crate) mod tests {
         BigEndian::write_u16(&mut packet[2..4], u16::try_from(packet_len).unwrap());
         packet[PacketWriter::PACKET_HEADER_SIZE..].copy_from_slice(payload);
         packet
+    }
+
+    #[tokio::test]
+    async fn server_spid_is_updated_only_when_the_packet_is_complete() {
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        let shared_spid = ServerSpid::default();
+
+        let mut first = tabular_packet(b"first", false);
+        first[4..6].copy_from_slice(&0xABCD_u16.to_be_bytes());
+        server.write_all(&first).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(transport.server_spid(), 0xABCD);
+        assert_eq!(shared_spid.get(), 0);
+        transport.publish_session_spid(&shared_spid);
+        assert_eq!(shared_spid.get(), 0xABCD);
+
+        let mut second = tabular_packet(b"second", true);
+        second[4..6].copy_from_slice(&0x1234_u16.to_be_bytes());
+        let (header, payload) = second.split_at(PacketWriter::PACKET_HEADER_SIZE);
+        server.write_all(header).await.unwrap();
+        assert!(!transport.try_read_tds_packet().unwrap());
+        assert_eq!(transport.server_spid(), 0xABCD);
+        assert_eq!(shared_spid.get(), 0xABCD);
+
+        server.write_all(payload).await.unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert_eq!(transport.server_spid(), 0x1234);
+        assert_eq!(shared_spid.get(), 0x1234);
     }
 
     #[tokio::test]

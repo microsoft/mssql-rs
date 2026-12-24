@@ -604,7 +604,7 @@ pub(crate) fn connect_mock_server_with_trailing_info(
     response: mssql_mock_tds::QueryResponse,
     trailing_info: Vec<mssql_mock_tds::InfoMessage>,
 ) -> MockServer {
-    connect_mock_server_configured(dbc, query, response, trailing_info, None, false)
+    connect_mock_server_configured(dbc, query, response, trailing_info, None, None)
 }
 
 pub(crate) fn connect_mock_server_with_json_ack(
@@ -613,7 +613,7 @@ pub(crate) fn connect_mock_server_with_json_ack(
     response: mssql_mock_tds::QueryResponse,
     json_ack: Option<Vec<u8>>,
 ) -> MockServer {
-    connect_mock_server_configured(dbc, query, response, Vec::new(), json_ack, false)
+    connect_mock_server_configured(dbc, query, response, Vec::new(), json_ack, None)
 }
 
 /// [`connect_mock_server`] through a relay that splits every server packet into
@@ -631,7 +631,35 @@ pub(crate) fn connect_mock_server_in_packets(
         packet_len <= usize::from(u16::MAX),
         "a {packet_len}-byte mock response cannot be framed as one TDS packet"
     );
-    connect_mock_server_configured(dbc, query, response, Vec::new(), None, true)
+    connect_mock_server_configured(
+        dbc,
+        query,
+        response,
+        Vec::new(),
+        None,
+        Some(PacketRelay::Split),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PacketRelay {
+    Split,
+    SetSpid(u16),
+}
+
+/// Connects to the mock through a relay that stamps each server packet with `spid`.
+pub(crate) fn connect_mock_server_with_spid(
+    dbc: &crate::handles::dbc::DbcHandle,
+    spid: u16,
+) -> MockServer {
+    connect_mock_server_configured(
+        dbc,
+        "select 1",
+        mssql_mock_tds::QueryResponse::new(Vec::new(), Vec::new()),
+        Vec::new(),
+        None,
+        Some(PacketRelay::SetSpid(spid)),
+    )
 }
 
 /// Listens for clients and connects each to `server_addr` through
@@ -639,6 +667,7 @@ pub(crate) fn connect_mock_server_in_packets(
 fn start_packet_relay(
     runtime: &tokio::runtime::Runtime,
     server_addr: std::net::SocketAddr,
+    relay: PacketRelay,
 ) -> std::net::SocketAddr {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -659,6 +688,7 @@ fn start_packet_relay(
                     server_read,
                     client_write,
                     mssql_mock_tds::protocol::MAX_PACKET_SIZE,
+                    relay,
                 ));
             }
         });
@@ -673,6 +703,7 @@ async fn relay_in_packets(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     max_packet_size: usize,
+    relay: PacketRelay,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut header = [0_u8; 8];
@@ -681,6 +712,9 @@ async fn relay_in_packets(
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         let mut body = vec![0; length.saturating_sub(header.len())];
         from.read_exact(&mut body).await?;
+        if let PacketRelay::SetSpid(spid) = relay {
+            header[4..6].copy_from_slice(&spid.to_be_bytes());
+        }
         if body.len() + header.len() <= max_packet_size {
             to.write_all(&header).await?;
             to.write_all(&body).await?;
@@ -707,7 +741,7 @@ fn connect_mock_server_configured(
     response: mssql_mock_tds::QueryResponse,
     trailing_info: Vec<mssql_mock_tds::InfoMessage>,
     json_ack: Option<Vec<u8>>,
-    relay: bool,
+    packet_relay: Option<PacketRelay>,
 ) -> MockServer {
     use crate::handles::dbc::ConnectionState;
     use mssql_mock_tds::MockTdsServer;
@@ -739,8 +773,8 @@ fn connect_mock_server_configured(
             (addr, tx, handle, registry, connections)
         });
 
-    let client_addr = if relay {
-        start_packet_relay(&server_runtime, server_addr)
+    let client_addr = if let Some(relay) = packet_relay {
+        start_packet_relay(&server_runtime, server_addr, relay)
     } else {
         server_addr
     };

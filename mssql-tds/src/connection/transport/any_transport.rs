@@ -8,6 +8,7 @@ use tokio::io::ReadBuf;
 #[cfg(any(test, feature = "test-util", fuzzing))]
 use futures::future::Either;
 
+use crate::connection::tds_client::ServerSpid;
 use crate::connection::transport::network_transport::NetworkTransport;
 use crate::connection::transport::tds_transport::TdsTransport;
 use crate::core::{CancelHandle, TdsResult};
@@ -62,6 +63,22 @@ impl AnyTransport {
         T: TdsTransport + 'static,
     {
         Self::Dynamic(Box::new(transport))
+    }
+
+    pub(crate) fn server_spid(&self) -> u16 {
+        match self {
+            Self::Network(transport) => transport.server_spid(),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => 0,
+        }
+    }
+
+    pub(crate) fn publish_session_spid(&mut self, spid: &ServerSpid) {
+        match self {
+            Self::Network(transport) => transport.publish_session_spid(spid),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => spid.update(0),
+        }
     }
 
     pub(crate) async fn receive_token(
