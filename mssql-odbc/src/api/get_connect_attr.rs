@@ -21,12 +21,13 @@ use crate::api::odbc_types::{
     SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, SQL_ATTR_LOGIN_TIMEOUT,
     SQL_ATTR_PACKET_SIZE, SQL_ATTR_TXN_ISOLATION, SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON,
     SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CLIENT_CONNECTION_ID, SQL_COPT_SS_CONNECT_RETRY_COUNT,
-    SQL_COPT_SS_CONNECT_RETRY_INTERVAL, SQL_COPT_SS_DATACLASSIFICATION_VERSION,
-    SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY, SQL_COPT_SS_LONGASMAX,
-    SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
-    SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_USER_DATA, SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
-    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS,
-    SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn, SqlSmallInt,
+    SQL_COPT_SS_CONNECT_RETRY_INTERVAL, SQL_COPT_SS_CONNECTION_DEAD,
+    SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR,
+    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION, SQL_COPT_SS_USER_DATA,
+    SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_ON, SQL_ERROR,
+    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer,
+    SqlReturn, SqlSmallInt,
 };
 use crate::api::util::write_if_some;
 use crate::error::{free_errors, post_sql_error};
@@ -371,6 +372,33 @@ fn sql_get_connect_attr_w_safe(
             debug!(value, "SQLGetConnectAttrW: connection-dead returned");
             SQL_SUCCESS
         }
+        SQL_COPT_SS_CONNECTION_DEAD => {
+            // Forced probe, msodbcsql's `CheckConnection(true)`
+            // (`sqlcmisc.cpp`, `TdsParser.h`): the cached verdict, else a
+            // non-blocking socket peek that ignores the liveness-check window.
+            // The peek consumes nothing, so it runs even while a statement
+            // has unread results reserved on the wire, as msodbcsql's does.
+            //
+            // A client leased to another thread for I/O, or mid-recovery
+            // (which happens under a lease), reads alive, as msodbcsql reports
+            // `SQL_CD_FALSE` during recovery. Disconnected/never-connected
+            // reads dead, as for `SQL_ATTR_CONNECTION_DEAD`.
+            //
+            // msodbcsql writes `*pvParam` without a NULL check; a NULL
+            // `ValuePtr` here still probes, reports only the length, and
+            // succeeds.
+            let dead = match state.connection_state {
+                ConnectionState::Connected => state.wire.probe_parked_client().unwrap_or(false),
+                _ => true,
+            };
+            let value = if dead { SQL_CD_TRUE } else { SQL_CD_FALSE };
+            unsafe { write_u32_attr(value_ptr, string_length_ptr, value) };
+            debug!(
+                value,
+                "SQLGetConnectAttrW: forced connection-dead probe returned"
+            );
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_CONNECT_RETRY_COUNT | SQL_COPT_SS_CONNECT_RETRY_INTERVAL => {
             // The retry cases in msodbcsql's `sqlcmisc.cpp` (`SQLGetConnectAttrW`)
             // return 08003 without a live connection. Otherwise
@@ -409,10 +437,7 @@ fn sql_get_connect_attr_w_safe(
         // symmetric. `SQL_ATTR_ANSI_APP` lands here deliberately (the Driver
         // Manager sets it and ODBC defines no way to read it back), and so does
         // `SQL_ATTR_QUERY_TIMEOUT`, which msodbcsql accepts on a connection but
-        // refuses to report back; both stay `HY092`. The recognized
-        // `SQL_COPT_SS_CONNECTION_DEAD` is an unimplemented round-trip liveness
-        // probe. If implemented, note that msodbcsql dereferences `pvParam`
-        // without a NULL check there. See `attributes.rs`.
+        // refuses to report back; both stay `HY092`. See `attributes.rs`.
         _ => {
             post_diag(
                 &mut state,
@@ -828,24 +853,35 @@ mod tests {
         assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HYC00);
     }
 
+    /// Reads one of the two connection-dead attributes.
+    fn dead_attr(dbc: SqlHandle, attribute: SqlInteger) -> u32 {
+        let mut out: u32 = 12345;
+        let mut length: SqlInteger = -1;
+        let get = unsafe {
+            sql_get_connect_attr_w(
+                dbc,
+                attribute,
+                &mut out as *mut u32 as SqlPointer,
+                0,
+                &mut length,
+            )
+        };
+        assert_eq!(get, SQL_SUCCESS, "attribute {attribute}");
+        assert_eq!(length, 4, "attribute {attribute}");
+        out
+    }
+
+    const DEAD_ATTRS: [SqlInteger; 2] = [SQL_ATTR_CONNECTION_DEAD, SQL_COPT_SS_CONNECTION_DEAD];
+
     #[test]
     fn connection_dead_reports_true_when_never_connected() {
         // D1: msodbcsql defaults the attribute to DEAD until a token read
         // succeeds; a freshly allocated DBC has no client, so a pool must
-        // discard it.
+        // discard it. The forced probe has no socket to poll and agrees.
         let h = TestHandles::with_env_dbc();
-        let mut out: u32 = 12345;
-        let get = unsafe {
-            sql_get_connect_attr_w(
-                h.dbc,
-                SQL_ATTR_CONNECTION_DEAD,
-                &mut out as *mut u32 as SqlPointer,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(get, SQL_SUCCESS);
-        assert_eq!(out, SQL_CD_TRUE);
+        for attribute in DEAD_ATTRS {
+            assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_TRUE, "{attribute}");
+        }
     }
 
     #[test]
@@ -854,20 +890,13 @@ mod tests {
         // owns it for I/O (`claim_dbc_client`). That is a busy-but-healthy
         // connection, so it must read "not known dead" — reporting DEAD would
         // let a concurrent pool liveness check discard an in-flight connection.
+        // The forced probe cannot reach the socket either, and session
+        // recovery runs under such a claim, where msodbcsql also reads FALSE.
         let h = TestHandles::with_env_dbc();
         h.mark_dbc_connected();
-        let mut out: u32 = 0;
-        let get = unsafe {
-            sql_get_connect_attr_w(
-                h.dbc,
-                SQL_ATTR_CONNECTION_DEAD,
-                &mut out as *mut u32 as SqlPointer,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(get, SQL_SUCCESS);
-        assert_eq!(out, SQL_CD_FALSE);
+        for attribute in DEAD_ATTRS {
+            assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_FALSE, "{attribute}");
+        }
     }
 
     #[test]
@@ -880,25 +909,15 @@ mod tests {
         h.mark_dbc_connected();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         // A replay-transport client has not been observed dead, so the cached
-        // liveness read reports ALIVE.
+        // liveness read reports ALIVE. (It has no socket, so the forced probe
+        // is covered over a real one in `forced_probe`.)
         dbc.inner
             .lock()
             .unwrap()
             .wire
             .put_client_for_test(tds_client_from_tokens(vec![]));
 
-        let mut out: u32 = 12345;
-        let get = unsafe {
-            sql_get_connect_attr_w(
-                h.dbc,
-                SQL_ATTR_CONNECTION_DEAD,
-                &mut out as *mut u32 as SqlPointer,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(get, SQL_SUCCESS);
-        assert_eq!(out, SQL_CD_FALSE);
+        assert_eq!(dead_attr(h.dbc, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
 
         // Clear the client so TestHandles drop does not try to disconnect it.
         dbc.inner.lock().unwrap().wire.clear_client_for_test();
@@ -923,20 +942,30 @@ mod tests {
             state.wire.put_client_for_test(client);
         }
 
-        let mut out: u32 = 12345;
+        for attribute in DEAD_ATTRS {
+            assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_TRUE, "{attribute}");
+        }
+
+        dbc.inner.lock().unwrap().wire.clear_client_for_test();
+    }
+
+    #[test]
+    fn forced_connection_dead_probe_accepts_a_null_value_pointer() {
+        // msodbcsql writes through `pvParam` unchecked; this driver still
+        // probes and reports the width.
+        let h = TestHandles::with_env_dbc();
+        let mut length: SqlInteger = -1;
         let get = unsafe {
             sql_get_connect_attr_w(
                 h.dbc,
-                SQL_ATTR_CONNECTION_DEAD,
-                &mut out as *mut u32 as SqlPointer,
-                0,
+                SQL_COPT_SS_CONNECTION_DEAD,
                 std::ptr::null_mut(),
+                0,
+                &mut length,
             )
         };
         assert_eq!(get, SQL_SUCCESS);
-        assert_eq!(out, SQL_CD_TRUE);
-
-        dbc.inner.lock().unwrap().wire.clear_client_for_test();
+        assert_eq!(length, 4);
     }
 
     #[test]
@@ -1393,6 +1422,217 @@ mod tests {
         };
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(length, 4);
+    }
+
+    /// `SQL_COPT_SS_CONNECTION_DEAD` against a mock server over a real socket.
+    mod forced_probe {
+        use std::time::{Duration, Instant};
+
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        use mssql_tds::connection::client_context::ClientContext;
+
+        use super::{DEAD_ATTRS, dead_attr};
+        use crate::api::close_cursor::sql_close_cursor;
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::exec_direct::sql_exec_direct_w;
+        use crate::api::odbc_types::{
+            SQL_ATTR_CONNECTION_DEAD, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COPT_SS_CONNECTION_DEAD,
+            SQL_ERROR, SQL_HANDLE_STMT, SQL_NO_DATA, SQL_SUCCESS, SqlHandle, SqlInteger, SqlReturn,
+        };
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::{MockServer, TestHandles, connect_mock_client};
+
+        const SELECT: &str = "SELECT 1";
+        const SELECT_MANY: &str = "SELECT MANY";
+        const RESPONSE_ROWS: i32 = 5000;
+        const KILL: &str = "KILL ME";
+        const SELECT_THEN_CLOSE: &str = "SELECT 1 THEN CLOSE";
+
+        fn connect(dbc: SqlHandle, session_recovery: bool) -> MockServer {
+            let server = MockServer::start(|registry| {
+                registry.set_session_recovery(session_recovery);
+                registry.register(SELECT, QueryResponse::select_one());
+                registry.register(
+                    SELECT_MANY,
+                    QueryResponse::new(
+                        vec![ColumnDefinition::new("value", SqlDataType::Int)],
+                        (0..RESPONSE_ROWS)
+                            .map(|value| Row::new(vec![ColumnValue::Int(value)]))
+                            .collect(),
+                    ),
+                );
+                registry.register(KILL, QueryResponse::select_one());
+                registry.close_connection_after(KILL);
+                registry.register(SELECT_THEN_CLOSE, QueryResponse::select_one());
+                registry.close_connection_after(SELECT_THEN_CLOSE);
+            });
+            let mut context = ClientContext::default();
+            // Keep the post-KILL pre-send poll suppressed even on a slow runner.
+            context.liveness_check_interval = Duration::MAX;
+            connect_mock_client(
+                unsafe { handle_from_raw::<DbcHandle>(dbc) },
+                server.local_addr(),
+                context,
+            );
+            server
+        }
+
+        fn exec(stmt: SqlHandle, sql: &str) -> SqlReturn {
+            let text: Vec<u16> = sql.encode_utf16().collect();
+            unsafe {
+                sql_exec_direct_w(
+                    stmt,
+                    text.as_ptr(),
+                    SqlInteger::try_from(text.len()).unwrap(),
+                )
+            }
+        }
+
+        fn exec_and_close(stmt: SqlHandle, sql: &str) {
+            assert_eq!(exec(stmt, sql), SQL_SUCCESS);
+            assert_eq!(unsafe { sql_close_cursor(stmt) }, SQL_SUCCESS);
+        }
+
+        fn probe(dbc: SqlHandle) -> u32 {
+            dead_attr(dbc, SQL_COPT_SS_CONNECTION_DEAD)
+        }
+
+        /// Runs `KILL`, after which the server closes the socket, and returns
+        /// once the forced probe sees the close, while the normal pre-send
+        /// socket poll remains suppressed.
+        fn kill_and_await_probe(h: &mut TestHandles) -> SqlHandle {
+            let stmt = h.alloc_extra_stmt();
+            exec_and_close(stmt, KILL);
+            let start = Instant::now();
+            while probe(h.dbc) == SQL_CD_FALSE {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "the probe never saw the server close the socket"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stmt
+        }
+
+        #[test]
+        fn an_open_connection_reads_alive() {
+            let mut h = TestHandles::with_env_dbc();
+            let _server = connect(h.dbc, true);
+            assert_eq!(probe(h.dbc), SQL_CD_FALSE);
+            let stmt = h.alloc_extra_stmt();
+            exec_and_close(stmt, SELECT);
+            assert_eq!(probe(h.dbc), SQL_CD_FALSE);
+        }
+
+        /// msodbcsql's probe sets the TDS-level dead flag, not the cached
+        /// `SQL_ATTR_CONNECTION_DEAD`; the next request recovers.
+        #[test]
+        fn a_closed_socket_reads_dead_and_the_next_request_recovers() {
+            let mut h = TestHandles::with_env_dbc();
+            let server = connect(h.dbc, true);
+            let stmt = kill_and_await_probe(&mut h);
+            assert_eq!(probe(h.dbc), SQL_CD_TRUE, "the verdict is kept");
+            assert_eq!(dead_attr(h.dbc, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
+
+            exec_and_close(stmt, SELECT);
+            assert_eq!(
+                server.connection_count(),
+                2,
+                "the request recovered the session"
+            );
+            for attribute in DEAD_ATTRS {
+                assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_FALSE, "{attribute}");
+            }
+        }
+
+        /// Without recovery the request is sent and fails, as in msodbcsql,
+        /// and only then does the cached attribute read dead.
+        #[test]
+        fn without_recovery_the_next_request_fails() {
+            let mut h = TestHandles::with_env_dbc();
+            let server = connect(h.dbc, false);
+            let stmt = kill_and_await_probe(&mut h);
+            assert_eq!(dead_attr(h.dbc, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
+
+            assert_eq!(exec(stmt, SELECT), SQL_ERROR);
+            let mut state = [0; 6];
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLGetDiagRecW(
+                        SQL_HANDLE_STMT,
+                        stmt,
+                        1,
+                        state.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS,
+            );
+            assert_eq!(String::from_utf16(&state[..5]).unwrap(), "08S01");
+            assert_eq!(server.connection_count(), 1);
+            for attribute in DEAD_ATTRS {
+                assert_eq!(dead_attr(h.dbc, attribute), SQL_CD_TRUE, "{attribute}");
+            }
+        }
+
+        /// Probe throughout a multi-packet response, not just while rows
+        /// already buffered by the driver remain unread.
+        #[test]
+        fn probing_under_unread_results_leaves_them_readable() {
+            let mut h = TestHandles::with_env_dbc();
+            let _server = connect(h.dbc, true);
+            let stmt = h.alloc_extra_stmt();
+            assert_eq!(exec(stmt, SELECT_MANY), SQL_SUCCESS);
+            assert_eq!(probe(h.dbc), SQL_CD_FALSE);
+            for row in 1..=RESPONSE_ROWS {
+                assert_eq!(
+                    unsafe { crate::api::SQLFetch(stmt) },
+                    SQL_SUCCESS,
+                    "row {row}"
+                );
+                if row % 500 == 0 {
+                    assert_eq!(probe(h.dbc), SQL_CD_FALSE);
+                }
+            }
+            assert_eq!(unsafe { crate::api::SQLFetch(stmt) }, SQL_NO_DATA);
+        }
+
+        /// The probe runs, rather than reading alive, while a statement holds
+        /// the wire for unread results, and leaves those results readable.
+        #[test]
+        fn a_close_behind_reserved_results_reads_dead() {
+            let mut h = TestHandles::with_env_dbc();
+            let _server = connect(h.dbc, true);
+            let stmt = h.alloc_extra_stmt();
+            assert_eq!(exec(stmt, SELECT_THEN_CLOSE), SQL_SUCCESS);
+            let reserved_by = || {
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.inner.lock().unwrap().wire.statement_owner()
+            };
+            assert_eq!(reserved_by(), Some(stmt));
+
+            let start = Instant::now();
+            while probe(h.dbc) == SQL_CD_FALSE {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "the probe never saw the server close the socket"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(reserved_by(), Some(stmt), "the probe kept the reservation");
+            assert_eq!(unsafe { crate::api::SQLFetch(stmt) }, SQL_SUCCESS);
+        }
+
+        #[test]
+        fn a_disconnected_handle_reads_dead() {
+            let h = TestHandles::with_env_dbc();
+            let _server = connect(h.dbc, true);
+            assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+            assert_eq!(probe(h.dbc), SQL_CD_TRUE);
+        }
     }
 
     /// Marks the DBC connected with the given effective retry settings, as a
