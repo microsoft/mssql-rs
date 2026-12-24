@@ -218,6 +218,9 @@ jobs:
         workingDirectory: '$(Build.SourcesDirectory)'
 
       - script: |
+          # Without -e the trailing echo hides a failed setup, and every
+          # profile then fails later with a misleading kinit error.
+          set -e
           echo "=============================================="
           echo "Configuring Kerberos authentication (once)"
           echo "=============================================="

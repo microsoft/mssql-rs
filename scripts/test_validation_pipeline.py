@@ -925,6 +925,88 @@ def test_e2e_ctest_registration_protects_shared_resources(tmp_path):
         assert props.get("RUN_SERIAL", False) == (base == "col_attribute_test")
 
 
+def _run_e2e_functions(tmp_path, names, body):
+    command = r"""
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in $env:FUNCTIONS -split ',') {
+    $function = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$script:IsCI = $true
+$ScriptDir = $env:FIXTURE
+""" + body
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        env={**os.environ, "RUNNER": str(_WINDOWS_E2E), "FIXTURE": str(tmp_path),
+             "FUNCTIONS": ",".join(names)},
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+
+
+# Defined after the script's functions, so it shadows the cmdlet the way the
+# broken Windows ARM session did (PR build 203547).
+_BROKEN_GET_CONTENT = r"""
+function Get-Content { throw [System.NullReferenceException]::new('Object reference not set to an instance of an object.') }
+"""
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+def test_e2e_junit_read_survives_a_failing_get_content(tmp_path):
+    (tmp_path / "junit.xml").write_text(
+        '<testsuite><testcase name="a"/><testcase name="b"><failure/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    result = _run_e2e_functions(
+        tmp_path, ["Write-FailureDiagnostics", "Read-JunitXml", "Assert-TestsExecuted",
+                   "Get-JunitResults"],
+        _BROKEN_GET_CONTENT + r"""
+Assert-TestsExecuted (Join-Path $ScriptDir 'junit.xml') 'mssql-odbc'
+$map = Get-JunitResults (Join-Path $ScriptDir 'junit.xml')
+Write-Host "a=$($map['a']) b=$($map['b'])"
+""",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mssql-odbc leg executed 2 test(s)." in result.stdout
+    assert "a=PASS b=FAIL" in result.stdout
+    assert "System.NullReferenceException" in result.stdout
+    assert "reading it directly" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+@pytest.mark.parametrize("junit", [None, "", "<testsuite/>", "<testsuite><testcase name='REPORT_BODY'/>"])
+def test_e2e_empty_or_unreadable_junit_still_fails_with_its_cause(tmp_path, junit):
+    if junit is not None:
+        (tmp_path / "junit.xml").write_text(junit, encoding="utf-8")
+    last_test = tmp_path / "build" / "Testing" / "Temporary"
+    last_test.mkdir(parents=True)
+    (last_test / "LastTest.log").write_text("last test output", encoding="utf-8")
+    result = _run_e2e_functions(
+        tmp_path, ["Write-FailureDiagnostics", "Read-JunitXml", "Assert-TestsExecuted"],
+        _BROKEN_GET_CONTENT + r"""
+try {
+    Assert-TestsExecuted (Join-Path $ScriptDir 'junit.xml') 'mssql-odbc'
+} catch {
+    Write-Host "THROWN: $($_.Exception.Message)"
+}
+""",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "THROWN: No tests were executed for 'mssql-odbc'" in result.stdout
+    assert "could not read" in result.stdout
+    cause = {
+        None: "JUnit file not found",
+        "": "JUnit file is empty",
+        "<testsuite/>": None,
+        "<testsuite><testcase name='REPORT_BODY'/>": "is not valid XML",
+    }[junit]
+    if cause:
+        assert cause in result.stdout
+    assert "REPORT_BODY" not in result.stdout + result.stderr
+
+
 @pytest.mark.skipif(
     any(shutil.which(tool) is None for tool in ("pwsh", "ctest")),
     reason="needs PowerShell and CTest",
@@ -973,7 +1055,7 @@ def test_windows_ctest_workers_preserve_isolation_retries_and_results(
     command = r"""
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
-foreach ($name in @('Invoke-CtestRun', 'Assert-TestsExecuted')) {
+foreach ($name in @('Invoke-CtestRun', 'Read-JunitXml', 'Assert-TestsExecuted')) {
     $function = $ast.Find({ param($n)
         $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
         $n.Name -eq $name
@@ -1513,6 +1595,50 @@ def test_pipeline_tests_run_in_shared_validation(selector):
     assert selector in command.split()
     assert step.get("condition", "succeeded()") == "succeeded()"
     assert not step.get("continueOnError", False)
+
+
+def test_pipeline_diagnostics_run_with_bash_in_shared_validation():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    step = next(s for s in linux["steps"] if s.get("displayName") == "Unit test Bash pipeline scripts")
+    command = next(line for line in step["bash"].splitlines() if "-m pytest" in line)
+    assert "scripts/test_pipeline_diagnostics.py" in command.split()
+    windows = next(job for job in build["jobs"] if job.get("job") == "Build_Windows")
+    step = next(s for s in windows["steps"] if s.get("displayName") == "Unit test packaging scripts and pipeline configuration")
+    assert "scripts/test_pipeline_diagnostics.py" not in step["pwsh"].split()
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+@pytest.mark.parametrize("script_exit", [0, 1])
+def test_node_install_step_exits_before_task_lastexitcode_check(tmp_path, script_exit):
+    stages = load_template("validation-stages.yml")["stages"]
+    steps = [
+        step
+        for stage in stages
+        for job in stage.get("jobs", [])
+        for step in job.get("steps", [])
+        if step.get("displayName") == "Install Node.js to agent externals folder"
+    ]
+    assert steps
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "install-nodejs-to-agent.ps1").write_text(
+        f"Write-Host installed\nexit {script_exit}\n", encoding="utf-8"
+    )
+    for step in steps:
+        # The PowerShell task appends its LASTEXITCODE check to the inline
+        # script and dot-sources the result.
+        inline = tmp_path / "inline.ps1"
+        inline.write_text(
+            step["pwsh"] + "\nWrite-Host 'task check reached'\nexit 7\n", encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f". '{inline}'"],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert "installed" in result.stdout
+        assert "task check reached" not in result.stdout
+        assert result.returncode == script_exit, result.stdout + result.stderr
 
 
 def test_windows_validation_has_room_for_driver_test_suite():

@@ -41,7 +41,7 @@ def _powershell() -> str | None:
 # The wrapper mirrors the PowerShell@2 filePath epilogue.
 PROBE = r"""
 $ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$null)
-$ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-DiskSectorReport', 'Invoke-SqlStartupDiagnostics' }}, $true) |
+$ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-DiskSectorReport', 'Invoke-SqlStartupDiagnostics', 'Get-LargeSectorCause', 'Write-LargeSectorCause' }}, $true) |
     ForEach-Object {{ . ([scriptblock]::Create($_.Extent.Text)) }}
 function Get-SqlInstanceIds {{ @{{ MSSQLSERVER = 'MSSQL17.MSSQLSERVER' }} }}
 function Get-SqlServiceName($n) {{ $n }}
@@ -96,6 +96,48 @@ class BestEffortDiagnosticsExitCodeTests(unittest.TestCase):
                     self.assertIn(native, result.stdout)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+
+CAUSE = r"""
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$null)
+$ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-LargeSectorCause' }}, $true) |
+    ForEach-Object {{ . ([scriptblock]::Create($_.Extent.Text)) }}
+$disks = @({disks})
+$forced = {forced}
+$cause = Get-LargeSectorCause $disks $forced
+if ($cause) {{ Write-Output $cause }} else {{ Write-Output '<none>' }}
+"""
+
+
+class LargeSectorCauseTests(unittest.TestCase):
+    def test_names_disks_above_4k_only_without_the_override(self) -> None:
+        shell = _powershell()
+        if shell is None:
+            self.skipTest("PowerShell is required")
+        disk = "[pscustomobject]@{{ FriendlyName = '{0}'; PhysicalSectorSize = {1} }}"
+        nvme8k = disk.format("NVMe 8K", 8192)
+        os4k = disk.format("OS 4K", 4096)
+        for disks, forced, expected in (
+            (f"{os4k}, {nvme8k}", "$null", "NVMe 8K (8192 bytes) with stornvme"),
+            (os4k, "$null", "<none>"),
+            (nvme8k, "@('* 4095')", "<none>"),
+        ):
+            with self.subTest(disks=disks, forced=forced), tempfile.TemporaryDirectory() as tmp:
+                probe = Path(tmp) / "cause.ps1"
+                probe.write_text(CAUSE.format(script=SCRIPT, disks=disks, forced=forced), encoding="utf-8")
+                result = subprocess.run(
+                    [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                lines = result.stdout.strip().splitlines()
+                self.assertEqual(len(lines), 1, result.stdout)
+                if expected == "<none>":
+                    self.assertEqual(lines[0], expected)
+                else:
+                    self.assertIn(f"Likely cause: physical sector size above 4 KB on {expected}", lines[0])
+                    self.assertNotIn("OS 4K", lines[0])
 
 if __name__ == "__main__":
     unittest.main()

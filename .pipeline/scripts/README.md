@@ -255,8 +255,11 @@ ODBC replacement use the full commit SHA in
 Non-PR pipeline runs fetch the latest upstream `main` instead. The shared script
 uses Azure Pipelines' `BUILD_REASON`: `PullRequest` (or unset for local use) selects
 the pin; other reasons, including manual and scheduled CI, select `main`.
-Both modes check out detached and log HEAD. Invalid or unavailable PR pins fail
-without falling back to main; an unavailable CI main fails without using the pin.
+Both modes check out detached and log HEAD. A failed fetch is retried twice on
+the same ref (15 s apart; set `MSSQL_PYTHON_FETCH_RETRY_DELAY` to change the
+delay) to ride out network blips such as DNS failures. Invalid or unavailable
+PR pins still fail without falling back to main; an unavailable CI main fails
+without using the pin.
 PR-description overrides are not supported.
 
 From the repository root, with Bash and Git installed, reproduce the checkout:
@@ -360,8 +363,11 @@ Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
 sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
 the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
 start on disks that report sectors larger than 4 KB. The image normally reports
-4 KB, so this report shows whether any agent deployment differs when SQL Server
-crashes at boot (#1133).
+4 KB, but some agent VMs report 8 KB physical sectors, and SQL Server crashed at
+boot on them (PR builds 202458 and 202459; #1133). When SQL Server crashed or
+fails to restart on such a disk with no `ForcedPhysicalSectorSizeInBytes`
+override, the step prints a `Likely cause` warning. A job cannot fix it: the
+override takes effect only after a reboot, so the agent image must set it.
 
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a

@@ -168,7 +168,12 @@ function Write-FailureDiagnostics([string]$Context) {
         if (Test-Path $log) {
             Write-Host ""
             Write-Host "--- tail of $log ---"
-            Get-Content -Path $log -Tail 100 | ForEach-Object { Write-Host $_ }
+            # A failed read must not replace the error these diagnostics explain.
+            try {
+                Get-Content -Path $log -Tail 100 | ForEach-Object { Write-Host $_ }
+            } catch {
+                Write-Host "(could not read ${log}: $($_.Exception.GetType().FullName): $($_.Exception.Message))"
+            }
         }
     }
     if (Test-Path $buildDir) {
@@ -514,18 +519,51 @@ function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName
     }
 }
 
+# On a Windows ARM agent Get-Content threw NullReferenceException in this script
+# after all 140 tests passed (PR build 203547), and the swallowed error failed
+# the leg as "no tests executed". Say why a read failed, and retry it without
+# the PowerShell provider. Returns $null when the file cannot be parsed.
+function Read-JunitXml([string]$Path) {
+    $full = [System.IO.Path]::Combine($PWD.ProviderPath, $Path)
+    try {
+        $text = Get-Content -Raw -Path $Path
+    } catch {
+        $e = $_.Exception
+        Write-Host "Get-Content failed on $full under PowerShell $($PSVersionTable.PSVersion): $($e.GetType().FullName): $($e.Message); reading it directly"
+        try {
+            $text = [System.IO.File]::ReadAllText($full)
+        } catch {
+            Write-Host "Direct read of $full failed: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+            return $null
+        }
+    }
+    if (-not $text) {
+        Write-Host "JUnit file is empty: $full"
+        return $null
+    }
+    # LoadXml, unlike an [xml] cast, keeps the file's contents out of the error.
+    $doc = [System.Xml.XmlDocument]::new()
+    try {
+        $doc.LoadXml($text)
+    } catch {
+        Write-Host "JUnit file is not valid XML ($($text.Length) chars): ${full}: $($_.Exception.InnerException.Message)"
+        return $null
+    }
+    return $doc
+}
+
 # A ctest run that executed nothing still exits 0 and prints "No tests were
 # found!!!" — historically that turned a broken CMake configure into a green
 # build. Treat an empty JUnit as a hard failure.
 function Assert-TestsExecuted([string]$JunitPath, [string]$Label) {
     $count = 0
     if (Test-Path $JunitPath) {
-        try {
-            [xml]$doc = Get-Content -Raw -Path $JunitPath
+        $doc = Read-JunitXml $JunitPath
+        if ($doc) {
             $count = @($doc.SelectNodes("//testcase")).Count
-        } catch {
-            $count = 0
         }
+    } else {
+        Write-Host "JUnit file not found: $JunitPath"
     }
     if ($count -eq 0) {
         Write-FailureDiagnostics "no tests executed for '$Label'"
@@ -538,11 +576,8 @@ function Assert-TestsExecuted([string]$JunitPath, [string]$Label) {
 function Get-JunitResults([string]$Path) {
     $map = @{}
     if (-not (Test-Path $Path)) { return $map }
-    try {
-        [xml]$doc = Get-Content -Raw -Path $Path
-    } catch {
-        return $map
-    }
+    $doc = Read-JunitXml $Path
+    if (-not $doc) { return $map }
     foreach ($tc in $doc.SelectNodes("//testcase")) {
         $name = $tc.GetAttribute("name")
         if (-not $name) { $name = "<unnamed>" }

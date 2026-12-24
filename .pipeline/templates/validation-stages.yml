@@ -346,7 +346,12 @@ stages:
         displayName: 'Add Node.js to PATH for ADO tasks'
 
       # Create Node.js in the agent's externals folder where ADO tasks expect it
-      - pwsh: ./scripts/install-nodejs-to-agent.ps1
+      # Exit here so the task's appended LASTEXITCODE check never runs: on this
+      # pool it threw "Value cannot be null" after a successful install (PR
+      # builds 201998 and 202917). The script's own failures still exit 1.
+      - pwsh: |
+          ./scripts/install-nodejs-to-agent.ps1
+          exit $LASTEXITCODE
         displayName: 'Install Node.js to agent externals folder'
 
       - template: cargo-authenticate-template.yml
@@ -420,7 +425,7 @@ stages:
           python3 -m venv "$AGENT_TEMPDIRECTORY/pipeline-script-tests"
           TEST_PYTHON="$AGENT_TEMPDIRECTORY/pipeline-script-tests/bin/python"
           "$TEST_PYTHON" -m pip install --quiet pytest pyyaml
-          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py -q
+          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py scripts/test_pipeline_diagnostics.py -q
         displayName: Unit test Bash pipeline scripts
       - bash: |
           set -euo pipefail

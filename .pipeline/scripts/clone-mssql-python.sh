@@ -34,10 +34,20 @@ fi
 mkdir "$CLONE_DIR"
 git init --quiet "$CLONE_DIR"
 git -C "$CLONE_DIR" remote add origin https://github.com/microsoft/mssql-python.git
-if ! git -C "$CLONE_DIR" fetch --depth 1 origin "$FETCH_REF"; then
-  echo "##[error]Cannot fetch mssql-python pin $REVISION; no branch fallback is allowed" >&2
-  exit 1
-fi
+# Retry the same ref only: PR build 202906 lost the fetch to a one-off
+# "Could not resolve host: github.com".
+FETCH_ATTEMPTS=3
+FETCH_RETRY_DELAY="${MSSQL_PYTHON_FETCH_RETRY_DELAY:-15}"
+attempt=1
+until git -C "$CLONE_DIR" fetch --depth 1 origin "$FETCH_REF"; do
+  if [ "$attempt" -ge "$FETCH_ATTEMPTS" ]; then
+    echo "##[error]Cannot fetch mssql-python pin $REVISION after $FETCH_ATTEMPTS attempts; no branch fallback is allowed" >&2
+    exit 1
+  fi
+  echo "##[warning]mssql-python fetch attempt $attempt of $FETCH_ATTEMPTS failed; retrying in ${FETCH_RETRY_DELAY}s"
+  sleep "$FETCH_RETRY_DELAY"
+  attempt=$((attempt + 1))
+done
 git -C "$CLONE_DIR" checkout --detach FETCH_HEAD
 HEAD="$(git -C "$CLONE_DIR" rev-parse HEAD)"
 echo "##[section]mssql-python HEAD: $HEAD"
