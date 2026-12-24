@@ -7883,6 +7883,44 @@
           "expr": "column_type"
         }
       ]
+    },
+    {
+      "id": "modern.sql.runtime_failed",
+      "message": "unable to start the runtime that talks to SQL Server: {error}",
+      "translation": "unable to start the runtime that talks to SQL Server: {error}",
+      "placeholders": [
+        {
+          "id": "error",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "error"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.connect_failed",
+      "message": "unable to connect to {server}: {error}",
+      "translation": "unable to connect to {server}: {error}",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "error",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "error"
+        }
+      ]
     }
   ]
 }
