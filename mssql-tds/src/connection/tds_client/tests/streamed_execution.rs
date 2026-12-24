@@ -1426,15 +1426,15 @@ mod value_binding {
         assert_eq!(values[0].param_name, "@P2");
     }
 
-    /// `NeedData` returns each ordinal name as given, both when the first
+    /// `NeedData` returns each numbered name as given, both when the first
     /// streamed parameter opens and when closing one opens the next, and
     /// each is declared as `@P{n}` on the wire.
     #[tokio::test]
-    async fn streamed_ordinal_name_is_reported_unrendered() {
+    async fn streamed_numbered_name_is_reported_unrendered() {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
-        let streamed = |ordinal| {
+        let streamed = |number| {
             RpcParameter::data_at_exec(
-                Some(ParameterName::ordinal(ordinal).unwrap()),
+                Some(ParameterName::numbered(number).unwrap()),
                 StatusFlags::NONE,
                 StreamedSqlType::VarBinaryMax,
             )
@@ -1456,7 +1456,7 @@ mod value_binding {
                 panic!("expected NeedData for @P{expected}, got {status:?}");
             };
             assert!(
-                matches!(param_name, ParameterName::Ordinal(n) if n.get() == expected),
+                matches!(param_name, ParameterName::Numbered(n) if n.get() == expected),
                 "{param_name:?}"
             );
             assert_eq!(param_name, format!("@P{expected}").as_str());
@@ -1998,7 +1998,7 @@ mod value_binding {
         let cek = [0x2a_u8; 32];
         insert_test_cek(&mut client, "@P2", cek.to_vec());
         // The ODBC driver records its output names as ordinals.
-        client.output_names_by_ordinal = vec![(3, ParameterName::ordinal(2).unwrap())];
+        client.output_names_by_ordinal = vec![(3, ParameterName::numbered(2).unwrap())];
         let cipher = AeadAes256CbcHmacSha256::new(&cek)
             .unwrap()
             .encrypt(&987_654_i64.to_le_bytes(), ColumnEncryptionType::Randomized)

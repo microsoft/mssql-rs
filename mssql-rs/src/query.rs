@@ -769,7 +769,7 @@ pub(crate) fn build_params_with_string_encoding(
         .enumerate()
         .map(|(i, p)| {
             Ok(RpcParameter::new(
-                Some(ParameterName::ordinal(i + 1)?),
+                Some(ParameterName::numbered(i + 1)?),
                 StatusFlags::NONE,
                 encode_string_parameters(p.to_sql()?, unicode),
             ))

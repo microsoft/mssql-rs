@@ -205,7 +205,7 @@ impl PreparedStatement {
                 let value = encode_string_parameters(param.to_sql()?, unicode);
                 Ok(format!(
                     "{} {}",
-                    ParameterName::ordinal(index + 1)?,
+                    ParameterName::numbered(index + 1)?,
                     Self::sql_declaration(&value)?
                 ))
             })
@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_declarations_name_multi_digit_ordinals() {
+    fn prepare_declarations_name_multi_digit_numbers() {
         let params = [&0i32 as &dyn ToSql; 11];
         let declaration = PreparedStatement::parameter_declaration(&params, true)
             .expect("eleven int parameters are valid");
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn unnameable_ordinals_are_usage_errors() {
+    fn out_of_range_parameter_numbers_are_usage_errors() {
         let params = vec![&0i32 as &dyn ToSql; 65_536];
         for result in [
             PreparedStatement::parameter_declaration(&params, true).map(drop),
