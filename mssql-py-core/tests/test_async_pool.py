@@ -133,6 +133,11 @@ def test_pool_rejects_unsupported_options_without_io(option, disabled):
     asyncio.run(run())
 
 
+def test_integrated_capability_flag_is_independent_of_the_auth_version():
+    assert core._ASYNC_POOL_INTEGRATED_VERSION == 1
+    assert core._ASYNC_POOL_AUTH_VERSION == 2
+
+
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize("entra", [
     {"entra_tenant": "tenant.example"},
