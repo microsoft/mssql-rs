@@ -150,7 +150,7 @@ pub fn mask_secrets(text: &str) -> String {
     while at < upper.len() {
         let keyword = ["PASSWORD", "PWD"]
             .into_iter()
-            .find(|keyword| upper[at..].starts_with(keyword));
+            .find(|keyword| upper.as_bytes()[at..].starts_with(keyword.as_bytes()));
         let Some(keyword) = keyword else {
             at += 1;
             continue;
@@ -381,6 +381,32 @@ pub(crate) mod tests {
         ] {
             assert_eq!(mask_secrets(text), text);
         }
+    }
+
+    #[test]
+    fn text_in_any_script_is_left_alone_and_never_panics() {
+        for text in [
+            "Ünïcode",
+            "데이터베이스를 만들었습니다",
+            "データベース、パスワード",
+            "数据库的密码",
+            "rocket 🚀 done\nnext 🚀",
+            "é",
+        ] {
+            assert_eq!(mask_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn secrets_are_masked_among_text_that_is_not_ascii() {
+        assert_eq!(mask_secrets("Ünï PWD=secret; ü"), "Ünï PWD=********; ü");
+        assert_eq!(
+            mask_secrets("名前 WITH PASSWORD = N'pässwörd-密码🚀', DEFAULT_DATABASE=[데이터]"),
+            "名前 WITH PASSWORD = N'********', DEFAULT_DATABASE=[데이터]"
+        );
+        // An unquoted value of any script is masked to its end.
+        assert_eq!(mask_secrets("pwd=пароль;x"), "pwd=********;x");
+        assert_eq!(mask_secrets("🚀PASSWORD='a'🚀"), "🚀PASSWORD='********'🚀");
     }
 
     #[test]
