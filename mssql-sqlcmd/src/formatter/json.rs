@@ -247,18 +247,20 @@ pub struct Message {
 }
 
 impl Message {
-    /// Whether an error-path message only informs (see [`is_informational`]):
-    /// it has no category and does not fail the operation. It is the one
-    /// definition the classification and the outcome both use; a category the
-    /// host supplied makes the message an error whatever it says.
+    /// Whether a message only informs (see [`is_informational`]): a message
+    /// that is not an error, or an error-path one that has no category and is
+    /// informational. Such a message never fails the operation and is written
+    /// as a `message` entry. It is the one definition the classification, the
+    /// entry type and the outcome all use; a category the host supplied makes
+    /// an error-path message an error whatever it says.
     fn informs_only(&self) -> bool {
-        self.is_error
-            && self.category.is_none()
-            && is_informational(
-                self.sql_state.as_deref(),
-                Some(i64::from(self.number)),
-                Some(i64::from(self.severity)),
-            )
+        !self.is_error
+            || (self.category.is_none()
+                && is_informational(
+                    self.sql_state.as_deref(),
+                    Some(i64::from(self.number)),
+                    Some(i64::from(self.severity)),
+                ))
     }
 }
 
@@ -655,7 +657,7 @@ impl JsonDocument {
         let produced_error = self
             .output
             .iter()
-            .any(|item| matches!(item, Output::Message(m) if m.is_error && !m.informs_only()));
+            .any(|item| matches!(item, Output::Message(m) if !m.informs_only()));
         let (execution_status, operation_outcome) =
             status_and_outcome(end, exit_code, produced_error);
         let session = self.connect_ms.is_some();
@@ -913,7 +915,7 @@ impl<'a> OutputView<'a> {
                 rows_affected: *rows_affected,
             },
             Output::RowsAffected(count) => OutputView::RowsAffected { count: *count },
-            Output::Message(message) if message.is_error => {
+            Output::Message(message) if !message.informs_only() => {
                 OutputView::Error(MessageView::new(message))
             }
             Output::Message(message) => OutputView::Message(MessageView::new(message)),
@@ -1379,9 +1381,13 @@ mod tests {
         };
         let succeeded = serde_json::json!("succeeded");
         let failed = serde_json::json!("failed");
-        // A login's `Changed database context`, by class and by SQLSTATE.
-        assert_eq!(outcome_of(vec![warning("01000", 5701, 10)]), succeeded);
+        // A login's `Changed database context`: by SQLSTATE, and by class alone.
         assert_eq!(outcome_of(vec![warning("01000", 5701, 0)]), succeeded);
+        let by_class = Message {
+            sql_state: None,
+            ..warning("01000", 5701, 10)
+        };
+        assert_eq!(outcome_of(vec![by_class]), succeeded);
         // The driver's own warnings, number 0.
         assert_eq!(outcome_of(vec![warning("01S00", 0, 0)]), succeeded);
         assert_eq!(outcome_of(vec![warning("01S02", 0, 0)]), succeeded);
@@ -1422,6 +1428,46 @@ mod tests {
                 "{state}"
             );
         }
+    }
+
+    /// An informational message is a `message` entry even when it arrives as an
+    /// error, with the identifiers it came with; an error, or a message the
+    /// host gave a category, is an `error` entry. So a `succeeded` document has
+    /// no `error` entry.
+    #[test]
+    fn an_informational_message_is_not_an_error_entry() {
+        let (mut document, start) = document();
+        let warning = |state: &str, number: i32| Message {
+            is_error: true,
+            number,
+            sql_state: Some(state.to_string()),
+            source: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            ..message(true, "a warning")
+        };
+        document.add_message(warning("01S00", 0));
+        document.add_message(Message {
+            category: Some(ErrorCategory::Connection),
+            ..warning("01S02", 0)
+        });
+        document.add_message(message(true, "Invalid column"));
+        document.add_message(message(false, "printed"));
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        let types: Vec<_> = json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(types, ["message", "error", "error", "message"]);
+        assert_eq!(json["output"][0]["sqlState"], "01S00");
+        assert_eq!(
+            json["output"][0]["source"],
+            "Microsoft ODBC Driver 18 for SQL Server"
+        );
+        assert!(json["output"][0].get("category").is_none());
     }
 
     /// The category an error is given, from what is known of it, by the stage

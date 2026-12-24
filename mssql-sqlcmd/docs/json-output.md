@@ -68,10 +68,12 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
   a non-zero code, whichever the exit code is: `exitCode` is the process exit
   code, unchanged by `--format json`, so an error that `-b` does not turn into
   an exit code is a `failed` document with `"exitCode": 0`. An informational
-  message never makes the operation fail, even when it arrives as an `error`
-  entry (class 10 or lower, or a SQLSTATE `01xxx` warning other than a `01000`
-  without a SQL Server error number, as the driver's `01S00` and `01S02`): it
-  has no `category`. Without any other error
+  message that arrives as an error does not make the operation fail, unless the
+  host gave it a `category`: it is written as a `message` entry, not an `error`
+  one, with the `source`, `number` and `sqlState` it came with. Informational
+  means class 10 or lower, or a SQLSTATE `01xxx` warning such as the driver's
+  `01S00` and `01S02`; `01000` without a SQL Server error number is still an
+  error. Without any other error
   and with exit code 0 it is `succeeded`; `canceled` and `notExecuted` are as
   before.
 - **Batches.** One `batch` entry per batch sent (`GO` separates batches), with

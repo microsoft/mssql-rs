@@ -157,7 +157,9 @@ typedef struct MssqlSqlcmdConnection {
 /* A message or error, with what the console shows for it. Every text but text
    is optional (NULL or empty when absent). */
 typedef struct MssqlSqlcmdMessage {
-    int32_t is_error;          /* non-zero for an error */
+    int32_t is_error;          /* non-zero for an error; an informational one (class 10 or lower, or a
+                                  01xxx SQLSTATE other than 01000 without a number) is not one, unless
+                                  category is set */
     int32_t number;            /* Msg; 0 when none */
     int32_t severity;          /* Level */
     int32_t state;
@@ -167,7 +169,8 @@ typedef struct MssqlSqlcmdMessage {
     MssqlSqlcmdText source;    /* who reported it when not the server: the driver, or "Sqlcmd" */
     MssqlSqlcmdText sql_state; /* the ODBC SQLSTATE */
     MssqlSqlcmdText text;      /* required */
-    int32_t category;          /* MSSQL_SQLCMD_CATEGORY_*, for an error */
+    int32_t category;          /* MSSQL_SQLCMD_CATEGORY_*, for an error; a non-zero one makes the message
+                                  an error whatever its SQLSTATE or severity */
 } MssqlSqlcmdMessage;
 
 /* Opaque document handle. Not thread-safe: calls on one handle, including
