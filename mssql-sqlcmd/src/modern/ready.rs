@@ -95,8 +95,18 @@ impl ReadyError {
 
 /// How to look at a container that SQL Server does not come up in.
 pub fn check_suggestions(runtime: &dyn ContainerRuntime, container: &ContainerId) -> Vec<String> {
-    let logs = CommandLine::from_words(&runtime.manual_command(&["logs", container.as_str()]));
-    vec![tr("modern.ready.hint_check", &[("command", &logs.text())])]
+    vec![
+        match runtime.manual_command(&["logs", container.as_str()]) {
+            Ok(words) => tr(
+                "modern.ready.hint_check",
+                &[("command", &CommandLine::from_words(&words).text())],
+            ),
+            Err(address) => tr(
+                "modern.ready.hint_check_runtime",
+                &[("id", &container), ("address", &address)],
+            ),
+        },
+    ]
 }
 
 /// A wait for SQL Server, on a deadline that is shared by everything it waits
@@ -369,6 +379,20 @@ mod tests {
         assert!(
             matches!(result, Err(ReadyError::TimedOut { after, last: None }) if after == READY_TIMEOUT)
         );
+    }
+
+    #[test]
+    fn a_runtime_no_command_reaches_is_named_for_looking_at_the_container() {
+        let harness = Harness::new();
+        *harness.runtime.unreachable_by_command.borrow_mut() =
+            Some("npipe:////./pipe/podman-machine-default".to_string());
+        let suggestions = check_suggestions(&*harness.runtime, &container());
+        assert_eq!(suggestions.len(), 1);
+        assert!(
+            suggestions[0].contains("npipe:////./pipe/podman-machine-default"),
+            "{suggestions:?}"
+        );
+        assert!(!suggestions[0].contains("docker logs"), "{suggestions:?}");
     }
 
     #[test]

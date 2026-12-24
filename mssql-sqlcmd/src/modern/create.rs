@@ -639,21 +639,23 @@ fn discard_container(
     let _ = runtime.stop(container);
     match runtime.remove(container) {
         Ok(()) => error,
-        Err(_) => error.with_suggestions(vec![tr(
-            "modern.create.hint_remove_container",
-            &[
-                ("id", &container.as_str()),
-                (
-                    "command",
-                    &CommandLine::from_words(&runtime.manual_command(&[
-                        "rm",
-                        "--force",
-                        container.as_str(),
-                    ]))
-                    .text(),
-                ),
-            ],
-        )]),
+        Err(_) => error.with_suggestions(vec![match runtime.manual_command(&[
+            "rm",
+            "--force",
+            container.as_str(),
+        ]) {
+            Ok(words) => tr(
+                "modern.create.hint_remove_container",
+                &[
+                    ("id", &container.as_str()),
+                    ("command", &CommandLine::from_words(&words).text()),
+                ],
+            ),
+            Err(address) => tr(
+                "modern.create.hint_remove_container_runtime",
+                &[("id", &container.as_str()), ("address", &address)],
+            ),
+        }]),
     }
 }
 
@@ -1681,6 +1683,27 @@ mod tests {
         };
         assert!(hints[0].contains(CONTAINER_ID), "{hints:?}");
         assert!(hints[0].contains("docker rm --force"), "{hints:?}");
+    }
+
+    #[test]
+    fn a_container_that_cannot_be_taken_down_on_a_runtime_no_command_reaches_names_the_runtime() {
+        let mut harness = accepted();
+        let path = harness.config.path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        *harness.runtime.fail.borrow_mut() = Some("rm");
+        *harness.runtime.unreachable_by_command.borrow_mut() =
+            Some("npipe:////./pipe/podman-machine-default".to_string());
+        let error = run(&mut harness, &[]).unwrap_err();
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert!(hints[0].contains(CONTAINER_ID), "{hints:?}");
+        assert!(
+            hints[0].contains("npipe:////./pipe/podman-machine-default"),
+            "{hints:?}"
+        );
+        assert!(!hints[0].contains(" rm "), "{hints:?}");
     }
 
     #[test]

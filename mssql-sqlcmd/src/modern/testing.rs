@@ -148,6 +148,8 @@ pub(crate) struct FakeRuntime {
     pub inspect_takes: Cell<Duration>,
     /// The command a user types to drive this runtime.
     pub tool: Cell<&'static str>,
+    /// The address of an engine that no command line reaches, when it is one.
+    pub unreachable_by_command: RefCell<Option<String>>,
     clock: Rc<FakeClock>,
     locks: Rc<LockProbe>,
 }
@@ -169,6 +171,7 @@ impl FakeRuntime {
             exec_failure: RefCell::default(),
             inspect_takes: Cell::default(),
             tool: Cell::new("docker"),
+            unreachable_by_command: RefCell::default(),
             clock,
             locks,
         }
@@ -200,6 +203,15 @@ impl ContainerRuntime for FakeRuntime {
         self.tool.get()
     }
 
+    fn manual_command(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        if let Some(address) = self.unreachable_by_command.borrow().as_ref() {
+            return Err(address.clone());
+        }
+        Ok(std::iter::once(self.tool.get())
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect())
+    }
     fn sql_endpoint(
         &self,
         _id: &ContainerId,
