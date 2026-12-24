@@ -152,11 +152,14 @@ def test_pooled_integrated_rejects_entra_inputs_without_io(entra, disabled):
     asyncio.run(run())
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS gate only")
-def test_pooled_integrated_authentication_is_gated_on_macos():
+@pytest.mark.skipif(
+    sys.platform == "win32" or sys.platform.startswith("linux"),
+    reason="gate for platforms without live coverage",
+)
+def test_pooled_integrated_authentication_is_gated_off_qualified_platforms():
     async def run():
         async with pool() as manager:
-            with pytest.raises(core.InterfaceError, match="macOS"):
+            with pytest.raises(core.InterfaceError, match="Windows and Linux"):
                 await core.PyAsyncConnection.connect(
                     {"server": "127.0.0.1,1", "trusted_connection": "Yes"},
                     pool=manager

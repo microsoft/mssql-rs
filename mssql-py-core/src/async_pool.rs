@@ -579,9 +579,11 @@ fn is_trusted_connection(options: &Bound<'_, PyDict>) -> PyResult<bool> {
 /// Validates integrated options on the calling thread, where impersonation is
 /// visible; the identity itself is read later, off the event loop.
 fn prepare_integrated(py: Python<'_>, options: &Bound<'_, PyDict>) -> PyResult<PendingIntegrated> {
-    if cfg!(target_os = "macos") {
+    // Qualified live: Windows (SSPI) and Linux (MIT Kerberos, see
+    // kerberos-test/run-kerberos-tests.sh). Others are refused before any I/O.
+    if !cfg!(any(windows, target_os = "linux")) {
         return Err(InterfaceError::new_err(
-            "Pooled integrated authentication is not yet supported on macOS",
+            "Pooled integrated authentication is supported only on Windows and Linux",
         ));
     }
     // A login on the pool's threads would not use the impersonated identity.

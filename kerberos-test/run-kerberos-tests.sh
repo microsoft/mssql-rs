@@ -88,6 +88,13 @@ KERBEROS_ENV=(
     -e KERBEROS_COLLECTION="DIR:$COLLECTION_DIR"
 )
 
+# Profiles that also run the pooled integrated tests through mssql-py-core:
+# glibc distributions whose system Python meets its 3.11 minimum.
+case "$PROFILE" in
+    debian|ubuntu24) POOL_TESTS=true ;;
+    *)               POOL_TESTS=false ;;
+esac
+
 # Map profile to container name
 case "$PROFILE" in
     alpine318) CONTAINER_NAME="kerberos-client-alpine318" ;;
@@ -219,6 +226,8 @@ members = [
     "mssql-mock-tds",
     "mssql-rs",
 ]
+# Copied only for the pooled tests; outside the workspace, as in the repository.
+exclude = ["mssql-py-core"]
 resolver = "2"
 
 [workspace.lints.rust]
@@ -380,6 +389,51 @@ else
         '
     fi
 fi
+
+# Pooled integrated authentication through mssql-py-core's private pool, live:
+# identity resolution and keying, idle lookup and reuse, reset, and capacity
+# after failed or cancelled checkouts. Built from source in both modes, since
+# mssql-py-core is outside the workspace the nextest archive covers.
+run_pool_tests() {
+    if [ "$POOL_TESTS" != true ]; then
+        echo "Pooled integrated tests run on the debian and ubuntu24 profiles; skipped on $PROFILE"
+        return 0
+    fi
+    echo ""
+    echo "Step 8: Run pooled integrated tests (mssql-py-core)..."
+    echo "----------------------------------------------"
+    (
+        set -o pipefail
+        tar -C "$REPO_ROOT" -cf - \
+            mssql-py-core/Cargo.toml mssql-py-core/pytest.ini mssql-py-core/src \
+            mssql-py-core/tests/__init__.py mssql-py-core/tests/test_async_pool_kerberos.py \
+            | docker exec -i "$CONTAINER_NAME" tar -xf - -C /workspace
+    )
+    docker exec "$CONTAINER_NAME" bash -c '
+        set -e
+        if ! python3 -c "import pytest" 2>/dev/null; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q && apt-get install -y -q python3 python3-pytest
+        fi
+        python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+        cd /workspace/mssql-py-core
+        cargo build --features pyo3/extension-module
+        mkdir -p target/pytest-lib
+        cp target/debug/libmssql_py_core.so target/pytest-lib/mssql_py_core.so
+    '
+    # --noconftest: these tests need only their own fixtures, not the SQL ones.
+    docker exec "${KERBEROS_ENV[@]}" "$CONTAINER_NAME" bash -c '
+        cd /workspace/mssql-py-core
+        PYTHONPATH=target/pytest-lib python3 -m pytest -p no:cacheprovider --noconftest \
+            -rA --junitxml=target/pytest-kerberos-pool.xml tests/test_async_pool_kerberos.py
+    '
+    if [ "$CI_MODE" = true ]; then
+        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE"
+        docker cp "$CONTAINER_NAME:/workspace/mssql-py-core/target/pytest-kerberos-pool.xml" \
+            "$SCRIPT_DIR/test-results/$PROFILE/pytest-kerberos-pool.xml"
+    fi
+}
+run_pool_tests
 
 echo ""
 echo "=============================================="

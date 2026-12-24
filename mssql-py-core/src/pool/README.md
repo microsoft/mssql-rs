@@ -238,7 +238,8 @@ Pooled admission supports SQL password, integrated authentication on Windows
 and Linux, system- or user-assigned managed identity, and client-secret service
 principal authentication in Azure Public. Certificate credentials and other
 Entra and raw-token modes stay gated, as does integrated authentication on
-macOS, which has no live coverage.
+other platforms, macOS included, which have no live coverage; they are refused
+before any I/O.
 
 ### Integrated authentication
 
@@ -265,7 +266,12 @@ verification, so the client is discarded. The identity is redacted from
 diagnostics. Live coverage: Windows CI logs in to its local SQL Server; the
 Kerberos container matrix checks the bound login, a principal without a ticket,
 a second cache holding the same principal, and a credential cache switched to a
-second principal.
+second principal. On the debian and ubuntu24 Kerberos clients,
+`tests/test_async_pool_kerberos.py` drives a private pool through
+`PyAsyncConnection.connect`: one cache reuses its own session, reset; another
+principal's cache, and another primary cache of a `DIR:` collection, each get
+their own session and never reuse the other's; and failed (no principal, or a
+principal without a ticket) and cancelled checkouts return their capacity.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a

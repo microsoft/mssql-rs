@@ -720,7 +720,7 @@ stages:
             sentinelName: test_macos
         - template: macos-aces-cleanup-template.yml
 
-# Kerberos tests for PRs (fast - 2 distros: ubuntu22 + alpine318)
+# Kerberos tests for PRs (fast - 3 distros: ubuntu22 + alpine318 + debian)
 - stage: Kerberos_Test_PR
   displayName: Kerberos Test (PR)
   dependsOn:
@@ -731,10 +731,12 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        # debian also runs the pooled integrated tests (mssql-py-core needs Python 3.11+).
         profiles:
           - ubuntu22
           - alpine318
-        testTimeout: 45
+          - debian
+        testTimeout: 60
         useArchive: false  # PR builds compile from source to validate the PR code
 
 # Kerberos tests for merge (full matrix across all distros)

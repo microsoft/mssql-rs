@@ -690,7 +690,8 @@ Pool SQL authentication first. Trusted auth is enabled only for platforms where
 its async login is actually nonblocking and its identity binding is stable:
 Windows (user SID and logon session; impersonating threads rejected) and Linux
 (Kerberos principal, with each login acquiring that principal's credentials).
-macOS stays gated until it has live coverage.
+Other platforms, macOS included, stay gated until they have live coverage; the
+Linux pool contracts run live in the Kerberos container matrix.
 Raw-token pooling requires the explicit adapter, encoding and key tests.
 
 Built-in Entra modes are enabled individually only when async credential support,
