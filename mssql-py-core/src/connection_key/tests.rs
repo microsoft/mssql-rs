@@ -1310,3 +1310,175 @@ fn service_principal_secret_is_redacted_from_diagnostics() {
         }
     });
 }
+
+fn integrated_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    [
+        ("server", "tcp:sql.example.local,1433"),
+        ("trusted_connection", "Yes"),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap()
+}
+
+fn as_principal(principal: &str) -> IntegratedIdentity {
+    IntegratedIdentity::new(principal.to_string())
+}
+
+fn prepared_integrated(options: &Bound<'_, PyDict>, principal: &str) -> PreparedSqlConnection {
+    prepare_integrated_connection(options)
+        .unwrap()
+        .bind(as_principal(principal))
+        .unwrap()
+}
+
+#[test]
+fn integrated_keys_and_bindings_partition_by_identity() {
+    Python::attach(|py| {
+        let alice = prepared_integrated(&integrated_options(py), "alice@EXAMPLE.LOCAL");
+        let again = prepared_integrated(&integrated_options(py), "alice@EXAMPLE.LOCAL");
+        assert_eq!(alice.key, again.key);
+        assert_eq!(alice.spec.expected_auth(), again.spec.expected_auth());
+        assert_eq!(
+            alice.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::SSPI
+        );
+        assert_eq!(
+            alice.spec.integrated_identity(),
+            Some(&as_principal("alice@EXAMPLE.LOCAL"))
+        );
+
+        let bob = prepared_integrated(&integrated_options(py), "bob@EXAMPLE.LOCAL");
+        // Principals are compared exactly, as the credential cache names them.
+        let case = prepared_integrated(&integrated_options(py), "ALICE@EXAMPLE.LOCAL");
+        let session = prepared_integrated(
+            &integrated_options(py),
+            "sid:010500000000000515000000;logon:0000000000012345",
+        );
+        let other_session = prepared_integrated(
+            &integrated_options(py),
+            "sid:010500000000000515000000;logon:0000000000054321",
+        );
+        for other in [&bob, &case, &session, &other_session] {
+            assert_ne!(alice.key, other.key);
+            assert_ne!(alice.spec.expected_auth(), other.spec.expected_auth());
+        }
+        assert_ne!(session.key, other_session.key);
+
+        // One principal's tickets in two credential caches are two contexts.
+        let cache = |name: &str| {
+            prepare_integrated_connection(&integrated_options(py))
+                .unwrap()
+                .bind(as_principal("alice@EXAMPLE.LOCAL").with_credential_cache(name.to_string()))
+                .unwrap()
+        };
+        let first_cache = cache("FILE:/tmp/krb5cc_a");
+        let second_cache = cache("FILE:/tmp/krb5cc_b");
+        for other in [&alice, &second_cache] {
+            assert_ne!(first_cache.key, other.key);
+            assert_ne!(first_cache.spec.expected_auth(), other.spec.expected_auth());
+        }
+        assert_eq!(
+            first_cache.spec.integrated_identity(),
+            Some(
+                &as_principal("alice@EXAMPLE.LOCAL")
+                    .with_credential_cache("FILE:/tmp/krb5cc_a".to_string())
+            )
+        );
+
+        let database = integrated_options(py);
+        database.set_item("database", "other").unwrap();
+        let spn = integrated_options(py);
+        spn.set_item("server_spn", "MSSQLSvc/other.example.local:1433")
+            .unwrap();
+        for changed in [
+            prepared_integrated(&database, "alice@EXAMPLE.LOCAL"),
+            prepared_integrated(&spn, "alice@EXAMPLE.LOCAL"),
+        ] {
+            assert_ne!(alice.key, changed.key);
+            assert_eq!(alice.spec.expected_auth(), changed.spec.expected_auth());
+        }
+    });
+}
+
+#[test]
+fn integrated_keys_never_match_a_sql_login_on_the_same_endpoint() {
+    Python::attach(|py| {
+        let integrated = prepared_integrated(&integrated_options(py), "pool-key-user");
+        let sql = integrated_options(py);
+        sql.del_item("trusted_connection").unwrap();
+        sql.set_item("user_name", "pool-key-user").unwrap();
+        sql.set_item("password", "dummy-password").unwrap();
+        let sql = prepared(&sql);
+        assert_ne!(integrated.key, sql.key);
+        assert_ne!(integrated.spec.expected_auth(), sql.spec.expected_auth());
+    });
+}
+
+#[test]
+fn integrated_preparation_ignores_uid_and_pwd_as_odbc_does() {
+    Python::attach(|py| {
+        let baseline = prepared_integrated(&integrated_options(py), "alice@EXAMPLE.LOCAL");
+        let supplied = integrated_options(py);
+        supplied.set_item("user_name", "someone-else").unwrap();
+        supplied.set_item("password", "ignored-password").unwrap();
+        let supplied = prepared_integrated(&supplied, "alice@EXAMPLE.LOCAL");
+        assert_eq!(baseline.key, supplied.key);
+        assert!(supplied.spec.context().user_name.is_empty());
+        assert!(supplied.spec.context().password.is_empty());
+    });
+}
+
+#[test]
+fn integrated_preparation_fails_closed() {
+    Python::attach(|py| {
+        // The general entry point never keys integrated logins without an identity.
+        assert!(prepare_connection(&integrated_options(py), None, None, None).is_err());
+
+        let not_trusted = integrated_options(py);
+        not_trusted.set_item("trusted_connection", "No").unwrap();
+        not_trusted.set_item("user_name", "pool-key-user").unwrap();
+        not_trusted.set_item("password", "dummy-password").unwrap();
+        let with_authentication = integrated_options(py);
+        with_authentication
+            .set_item("authentication", "ActiveDirectoryIntegrated")
+            .unwrap();
+        let unknown = integrated_options(py);
+        unknown.set_item("unexpected", "value").unwrap();
+        for options in [not_trusted, with_authentication, unknown] {
+            let error = prepare_integrated_connection(&options).unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py));
+        }
+
+        let cache_with_nul = prepare_integrated_connection(&integrated_options(py))
+            .unwrap()
+            .bind(as_principal("alice@EXAMPLE.LOCAL").with_credential_cache("FILE:\0".to_string()))
+            .unwrap_err();
+        assert!(cache_with_nul.is_instance_of::<PyValueError>(py));
+
+        for principal in ["", "alice\0@EXAMPLE.LOCAL"] {
+            let error = prepare_integrated_connection(&integrated_options(py))
+                .unwrap()
+                .bind(as_principal(principal))
+                .unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py));
+        }
+    });
+}
+
+#[test]
+fn integrated_principal_is_redacted_from_diagnostics() {
+    Python::attach(|py| {
+        let pending = prepare_integrated_connection(&integrated_options(py)).unwrap();
+        assert_eq!(format!("{pending:?}"), "PendingIntegrated([REDACTED])");
+        let prepared = pending
+            .bind(
+                as_principal("alice@EXAMPLE.LOCAL")
+                    .with_credential_cache("FILE:/tmp/cc".to_string()),
+            )
+            .unwrap();
+        let rendered = format!("{prepared:?} {:?}", prepared.spec.expected_auth());
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("tmp"), "{rendered}");
+    });
+}

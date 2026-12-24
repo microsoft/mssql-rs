@@ -68,6 +68,33 @@ case "$PROFILE" in
     *)       MUSL_RUSTFLAGS='' ;;
 esac
 
+# Credential caches the tests use, defined once for every mode: testuser's
+# default cache, pooluser's own cache, and a DIR: collection holding testuser's
+# ticket in two caches (tkt1, tkt2).
+DEFAULT_CCACHE="FILE:/tmp/krb5cc_0"
+SECOND_CCACHE="FILE:/tmp/krb5cc_pool"
+COLLECTION_DIR="/tmp/krb5tickets"
+# In CI a test whose fixture is missing fails instead of skipping its body.
+REQUIRE_FIXTURES=""
+if [ "$CI_MODE" = true ] || [ -n "${CI:-}" ] || [ -n "${TF_BUILD:-}" ]; then
+    REQUIRE_FIXTURES=1
+fi
+# Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility.
+KERBEROS_ENV=(
+    -e KERBEROS_TEST=1
+    -e KERBEROS_REQUIRE_FIXTURES="$REQUIRE_FIXTURES"
+    -e KRB5CCNAME="$DEFAULT_CCACHE"
+    -e KERBEROS_SECOND_CCACHE="$SECOND_CCACHE"
+    -e KERBEROS_COLLECTION="DIR:$COLLECTION_DIR"
+)
+
+# Profiles that also run the pooled integrated tests through mssql-py-core:
+# glibc distributions whose system Python meets its 3.11 minimum.
+case "$PROFILE" in
+    debian|ubuntu24) POOL_TESTS=true ;;
+    *)               POOL_TESTS=false ;;
+esac
+
 # Map profile to container name
 case "$PROFILE" in
     alpine318) CONTAINER_NAME="kerberos-client-alpine318" ;;
@@ -144,8 +171,15 @@ echo ""
 echo "Step 2: Acquire Kerberos ticket..."
 echo "----------------------------------------------"
 
-docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit testuser@EXAMPLE.LOCAL"
-docker exec "$CONTAINER_NAME" klist
+docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c $DEFAULT_CCACHE testuser@EXAMPLE.LOCAL"
+docker exec "$CONTAINER_NAME" klist -c "$DEFAULT_CCACHE"
+# A second principal's ticket in its own cache, for the pooled-binding tests.
+docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c $SECOND_CCACHE pooluser@EXAMPLE.LOCAL"
+# The first principal in two caches of one collection: two credential contexts.
+docker exec "$CONTAINER_NAME" mkdir -p -m 700 "$COLLECTION_DIR"
+for cache in tkt1 tkt2; do
+    docker exec "$CONTAINER_NAME" bash -c "echo '$TEST_USER_PASSWORD' | kinit -c DIR::$COLLECTION_DIR/$cache testuser@EXAMPLE.LOCAL"
+done
 
 echo "✓ Kerberos ticket acquired"
 
@@ -192,12 +226,21 @@ members = [
     "mssql-mock-tds",
     "mssql-rs",
 ]
+# Copied only for the pooled tests; outside the workspace, as in the repository.
+exclude = ["mssql-py-core"]
 resolver = "2"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(feature, values("sspi", "gssapi", "integrated-auth"))'] }
 OUTER_EOF
 }
+
+# Each test step records its exit status and still copies its JUnit report;
+# the script fails after every report is copied, so failing tests publish.
+archive_status=0
+unit_status=0
+e2e_status=0
+pool_status=0
 
 if [ "$ARCHIVE_MODE" = true ]; then
     # ============================================================
@@ -246,9 +289,8 @@ if [ "$ARCHIVE_MODE" = true ]; then
     echo "----------------------------------------------"
     
     # Run GSSAPI unit tests and Kerberos E2E tests from archive
-    # Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility
     # Note: For musl, RUSTFLAGS is already baked into the archive - see archive build step
-    docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 "$CONTAINER_NAME" bash -c "
+    docker exec "${KERBEROS_ENV[@]}" "$CONTAINER_NAME" bash -c "
         cd /workspace
         cargo nextest run \\
             --workspace-remap /workspace \\
@@ -257,7 +299,7 @@ if [ "$ARCHIVE_MODE" = true ]; then
             --run-ignored all \\
             --profile ci \\
             --no-fail-fast
-    "
+    " || archive_status=$?
     
     echo ""
     echo "Step 6: Copy JUnit XML results from container..."
@@ -308,18 +350,20 @@ else
     echo "Step 5: Run GSSAPI unit tests..."
     echo "----------------------------------------------"
     
-    # Set KRB5CCNAME explicitly for Heimdal Kerberos (Alpine) compatibility
-    # This ensures test processes can find the credential cache
     # Set RUSTFLAGS for musl targets to enable dynamic linking for GSSAPI dlopen
     if [ "$CI_MODE" = true ]; then
         # CI mode: use nextest with JUnit output
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(test_gssapi)" --profile ci --no-fail-fast
-        '
+        ' || unit_status=$?
+        # The E2E run below rewrites junit.xml, so keep this step's report separately.
+        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE"
+        docker cp "$CONTAINER_NAME:/workspace/target/nextest/ci/junit.xml" "$SCRIPT_DIR/test-results/$PROFILE/junit-gssapi.xml" 2>/dev/null || \
+            echo "Warning: Could not copy the GSSAPI unit test junit.xml"
     else
         # Local mode: use cargo test
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo test -p mssql-tds --features gssapi test_gssapi -- --nocapture
         '
@@ -332,10 +376,10 @@ else
     if [ "$CI_MODE" = true ]; then
         # CI mode: use nextest with JUnit output
         # Run ignored tests that require Kerberos environment
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo nextest run -p mssql-tds --features gssapi -E "test(kerberos)" --run-ignored ignored-only --profile ci --no-fail-fast
-        '
+        ' || e2e_status=$?
         
         echo ""
         echo "Step 7: Copy JUnit XML results from container..."
@@ -350,11 +394,67 @@ else
         fi
     else
         # Local mode: use cargo test
-        docker exec -e KERBEROS_TEST=1 -e KRB5CCNAME=FILE:/tmp/krb5cc_0 -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
+        docker exec "${KERBEROS_ENV[@]}" -e RUSTFLAGS="$MUSL_RUSTFLAGS" "$CONTAINER_NAME" bash -c '
             cd /workspace
             cargo test -p mssql-tds --features gssapi kerberos -- --nocapture --ignored
         '
     fi
+fi
+
+# Pooled integrated authentication through mssql-py-core's private pool, live:
+# identity resolution and keying, idle lookup and reuse, reset, and capacity
+# after failed or cancelled checkouts. Built from source in both modes, since
+# mssql-py-core is outside the workspace the nextest archive covers.
+# Called as `run_pool_tests || pool_status=$?`, which disables errexit inside
+# it, so every step that must stop the run returns its failure explicitly.
+run_pool_tests() {
+    if [ "$POOL_TESTS" != true ]; then
+        echo "Pooled integrated tests run on the debian and ubuntu24 profiles; skipped on $PROFILE"
+        return 0
+    fi
+    echo ""
+    echo "Step 8: Run pooled integrated tests (mssql-py-core)..."
+    echo "----------------------------------------------"
+    (
+        set -o pipefail
+        tar -C "$REPO_ROOT" -cf - \
+            mssql-py-core/Cargo.toml mssql-py-core/pytest.ini mssql-py-core/src \
+            mssql-py-core/tests/__init__.py mssql-py-core/tests/test_async_pool_kerberos.py \
+            | docker exec -i "$CONTAINER_NAME" tar -xf - -C /workspace
+    ) || return $?
+    docker exec "$CONTAINER_NAME" bash -c '
+        set -e
+        if ! python3 -c "import pytest" 2>/dev/null; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q && apt-get install -y -q python3 python3-pytest
+        fi
+        python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version"
+        cd /workspace/mssql-py-core
+        cargo build --features pyo3/extension-module
+        mkdir -p target/pytest-lib
+        cp target/debug/libmssql_py_core.so target/pytest-lib/mssql_py_core.so
+    ' || return $?
+    # --noconftest: these tests need only their own fixtures, not the SQL ones.
+    local status=0
+    docker exec "${KERBEROS_ENV[@]}" "$CONTAINER_NAME" bash -c '
+        cd /workspace/mssql-py-core
+        PYTHONPATH=target/pytest-lib python3 -m pytest -p no:cacheprovider --noconftest \
+            -rA --junitxml=target/pytest-kerberos-pool.xml tests/test_async_pool_kerberos.py
+    ' || status=$?
+    if [ "$CI_MODE" = true ]; then
+        mkdir -p "$SCRIPT_DIR/test-results/$PROFILE" || return $?
+        docker cp "$CONTAINER_NAME:/workspace/mssql-py-core/target/pytest-kerberos-pool.xml" \
+            "$SCRIPT_DIR/test-results/$PROFILE/pytest-kerberos-pool.xml" || \
+            echo "Warning: Could not copy pytest-kerberos-pool.xml"
+    fi
+    return "$status"
+}
+run_pool_tests || pool_status=$?
+
+if [ "$archive_status" -ne 0 ] || [ "$unit_status" -ne 0 ] || [ "$e2e_status" -ne 0 ] || [ "$pool_status" -ne 0 ]; then
+    echo ""
+    echo "❌ Kerberos tests failed on $PROFILE (archive=$archive_status gssapi=$unit_status e2e=$e2e_status pool=$pool_status)"
+    exit 1
 fi
 
 echo ""

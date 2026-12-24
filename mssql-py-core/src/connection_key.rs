@@ -14,7 +14,7 @@ use mssql_tds::{
     },
     core::EncryptionSetting,
     message::login_options::ApplicationIntent,
-    security::{fill_random, hmac_sha256},
+    security::{IntegratedIdentity, fill_random, hmac_sha256},
 };
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -99,6 +99,59 @@ enum PooledAuth {
     ServicePrincipal {
         tenant: String,
     },
+    /// The OS identity (Windows SID and logon session, or Kerberos principal
+    /// and credential cache) read before lookup; each login is bound to it.
+    Integrated(IntegratedIdentity),
+}
+
+/// A validated integrated-authentication context whose key waits for the
+/// caller's identity, which may have to be read off the event loop.
+pub(crate) struct PendingIntegrated {
+    context: ClientContext,
+}
+
+impl fmt::Debug for PendingIntegrated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PendingIntegrated([REDACTED])")
+    }
+}
+
+impl PendingIntegrated {
+    /// Keys the connection by `identity`; needs no Python state.
+    pub(crate) fn bind(self, identity: IntegratedIdentity) -> PyResult<PreparedSqlConnection> {
+        if identity.principal().is_empty()
+            || identity.principal().contains('\0')
+            || identity.credential_cache().contains('\0')
+        {
+            return Err(invalid_options());
+        }
+        fingerprint(
+            self.context,
+            PooledAuth::Integrated(identity),
+            process_key()?,
+        )
+    }
+}
+
+/// Validates `Trusted_Connection=Yes` options. Supplied UID and PWD are ignored,
+/// as ODBC ignores them, and never reach the key.
+pub(crate) fn prepare_integrated_connection(
+    options: &Bound<'_, PyDict>,
+) -> PyResult<PendingIntegrated> {
+    let options = validate_options(options)?;
+    let mut context =
+        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
+    if context.tds_authentication_method != TdsAuthenticationMethod::SSPI
+        || !context.user_name.is_empty()
+        || !context.password.is_empty()
+        || context.access_token.is_some()
+    {
+        return Err(invalid_options());
+    }
+    context
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    Ok(PendingIntegrated { context })
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
@@ -341,6 +394,7 @@ fn fingerprint(
             Some(tenant.as_str()),
             None,
         ),
+        PooledAuth::Integrated(identity) => ("integrated", None, Some(identity.principal())),
     };
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
         .then(|| std::mem::take(&mut context.password));
@@ -386,6 +440,12 @@ fn fingerprint(
             &context.user_name,
             credential_fingerprint.as_ref(),
         )),
+        PooledAuth::Integrated(identity) => serde_json::to_vec(&(
+            "mssql-python/integrated/v1",
+            if cfg!(windows) { "sspi" } else { "gssapi" },
+            identity.principal(),
+            identity.credential_cache(),
+        )),
     }
     .map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
@@ -426,6 +486,7 @@ fn fingerprint(
             context.password = client_secret.take().ok_or_else(invalid_options)?;
             ConnectSpec::service_principal(context, binding, tenant)
         }
+        PooledAuth::Integrated(identity) => ConnectSpec::integrated(context, binding, identity),
     };
     Ok(PreparedSqlConnection { key, spec })
 }

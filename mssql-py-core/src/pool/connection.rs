@@ -12,6 +12,7 @@ use mssql_tds::connection::{
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::CancelHandle;
+use mssql_tds::security::IntegratedIdentity;
 use tokio::time::Instant;
 
 use super::auth::RecoveryAuth;
@@ -197,6 +198,10 @@ enum ConnectAuth {
     ExactToken {
         expiry: TokenExpiry,
     },
+    /// The caller's OS identity, read before lookup; a physical login must use it.
+    Integrated {
+        identity: IntegratedIdentity,
+    },
 }
 
 /// Caller-validated connection options and expected authentication binding.
@@ -213,6 +218,20 @@ impl ConnectSpec {
             context,
             expected_auth,
             auth: ConnectAuth::SqlPassword,
+        }
+    }
+
+    /// `identity` is the caller's, read before lookup; a physical login must
+    /// use it.
+    pub(crate) fn integrated(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        identity: IntegratedIdentity,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            auth: ConnectAuth::Integrated { identity },
         }
     }
 
@@ -261,7 +280,9 @@ impl ConnectSpec {
         match &self.auth {
             ConnectAuth::ManagedIdentity { tenant, .. }
             | ConnectAuth::ServicePrincipal { tenant } => Some(tenant),
-            ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
+            ConnectAuth::SqlPassword
+            | ConnectAuth::ExactToken { .. }
+            | ConnectAuth::Integrated { .. } => None,
         }
     }
 
@@ -270,7 +291,8 @@ impl ConnectSpec {
             ConnectAuth::ExactToken { expiry } => Some(expiry),
             ConnectAuth::SqlPassword
             | ConnectAuth::ManagedIdentity { .. }
-            | ConnectAuth::ServicePrincipal { .. } => None,
+            | ConnectAuth::ServicePrincipal { .. }
+            | ConnectAuth::Integrated { .. } => None,
         }
     }
 
@@ -288,6 +310,17 @@ impl ConnectSpec {
         match &self.auth {
             ConnectAuth::ManagedIdentity { principal_id, .. } => principal_id.as_deref(),
             ConnectAuth::SqlPassword
+            | ConnectAuth::ServicePrincipal { .. }
+            | ConnectAuth::ExactToken { .. }
+            | ConnectAuth::Integrated { .. } => None,
+        }
+    }
+
+    pub(crate) fn integrated_identity(&self) -> Option<&IntegratedIdentity> {
+        match &self.auth {
+            ConnectAuth::Integrated { identity } => Some(identity),
+            ConnectAuth::SqlPassword
+            | ConnectAuth::ManagedIdentity { .. }
             | ConnectAuth::ServicePrincipal { .. }
             | ConnectAuth::ExactToken { .. } => None,
         }
@@ -331,6 +364,13 @@ impl ConnectSpec {
                     && uuid::Uuid::try_parse(&context.user_name)
                         .is_ok_and(|client_id| !client_id.is_nil())
                     && !context.password.is_empty()
+            }
+            (TdsAuthenticationMethod::SSPI, ConnectAuth::Integrated { identity }) => {
+                !identity.principal().is_empty()
+                    && context.access_token.is_none()
+                    && context.user_name.is_empty()
+                    && context.password.is_empty()
+                    && context.security_context_provider.is_none()
             }
             (TdsAuthenticationMethod::AccessToken, ConnectAuth::ExactToken { .. }) => {
                 context
@@ -442,7 +482,11 @@ impl OpenedConnection {
     pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
         self.auth.verify_binding(spec.expected_auth())?;
         match (&self.auth.expiry, &spec.auth) {
-            (TokenExpiry::NonToken, ConnectAuth::SqlPassword) if self.recovery.is_none() => Ok(()),
+            (TokenExpiry::NonToken, ConnectAuth::SqlPassword | ConnectAuth::Integrated { .. })
+                if self.recovery.is_none() =>
+            {
+                Ok(())
+            }
             (
                 TokenExpiry::Known(validity),
                 ConnectAuth::ManagedIdentity { .. } | ConnectAuth::ServicePrincipal { .. },
@@ -763,6 +807,49 @@ mod tests {
         .unwrap();
         let _ = shutdown.send(());
         task.await.unwrap().unwrap();
+    }
+
+    /// An integrated login is a non-token login without transparent recovery;
+    /// token metadata, or another identity's binding, cannot verify against it.
+    #[test]
+    fn integrated_logins_verify_only_as_non_token_logins_of_their_binding() {
+        let binding = AuthBinding::new(vec![7].into_boxed_slice()).unwrap();
+        let mut context = ClientContext::default();
+        context.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+        let spec = ConnectSpec::integrated(
+            context,
+            binding.clone(),
+            IntegratedIdentity::new("alice@EXAMPLE.LOCAL".to_string()),
+        );
+        let opened = |binding: &AuthBinding, expiry| {
+            OpenedConnection::new(
+                mssql_tds::test_client_support::tds_client_from_tokens(vec![]),
+                AuthMetadata {
+                    binding: binding.clone(),
+                    expiry,
+                },
+            )
+        };
+        opened(&binding, TokenExpiry::NonToken)
+            .verify_auth(&spec, Duration::ZERO)
+            .unwrap();
+        let known = TokenExpiry::Known(
+            TokenValidity::new(Utc::now() + chrono::Duration::hours(1), Duration::ZERO).unwrap(),
+        );
+        for expiry in [known, TokenExpiry::UnknownRawToken] {
+            assert!(matches!(
+                opened(&binding, expiry).verify_auth(&spec, Duration::ZERO),
+                Err(PoolError::InvalidRequest {
+                    field: "authentication",
+                    ..
+                })
+            ));
+        }
+        let other = AuthBinding::new(vec![8].into_boxed_slice()).unwrap();
+        assert!(matches!(
+            opened(&other, TokenExpiry::NonToken).verify_auth(&spec, Duration::ZERO),
+            Err(PoolError::IdentityMismatch)
+        ));
     }
 
     #[test]

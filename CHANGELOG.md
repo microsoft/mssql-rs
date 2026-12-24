@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `security::current_integrated_identity` and `IntegratedIdentity`
+  name who integrated authentication logs in as (Windows SID and logon session,
+  or Kerberos principal and credential cache), and
+  `security::create_bound_security_context` (`GssapiContext::bound`) makes a
+  GSSAPI login use that identity's own credentials, failing rather than
+  authenticating as someone else. `IntegratedAuthConfig` is unchanged, so
+  existing struct literals still compile.
+
 - `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) reports a known dead
   connection or probes an available, probe-capable client without waiting
   for the liveness interval. A false result can also mean liveness could not

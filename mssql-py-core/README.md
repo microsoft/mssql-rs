@@ -173,7 +173,8 @@ For SDK authors integrating the native runtime:
 - If creating a `commit()` or `rollback()` awaitable fails before native work
   starts, pending transactions and unread cursor results remain available.
 - Internal async pooling uses a loop-bound native `_AsyncPool` adapter with
-  explicit acquisition, cleanup and shutdown budgets. It supports SQL password
+  explicit acquisition, cleanup and shutdown budgets. It supports SQL password,
+  integrated authentication (`Trusted_Connection=Yes`) on Windows and Linux,
   plus system- or user-assigned managed identity and client-secret service
   principal authentication with a trusted tenant (`entra_tenant`);
   `managed_identity_tenant` remains a compatibility alias for managed identity.
@@ -184,8 +185,12 @@ For SDK authors integrating the native runtime:
   physical session. Provider failures raise `OperationalError` with a sanitized
   cause; SDK exception messages, tracebacks and notes are not exposed.
   Cancellation and driver-generated tenant diagnostics remain distinct.
+  Integrated sessions are keyed by the caller's OS identity (Windows user and
+  logon session, or Kerberos principal and credential cache), read before lookup, and each login is
+  bound to it; an impersonating thread and other platforms (macOS included) are
+  rejected.
   It does not enable a public pooling API or change
-  the sync pool. Certificate credentials, trusted and other Entra pooling, MARS
+  the sync pool. Certificate credentials, other Entra pooling, MARS
   and Always Encrypted remain unsupported; pooled transparent recovery is
   disabled. See the
   [pool contract](https://github.com/microsoft/mssql-rs/blob/main/mssql-py-core/src/pool/README.md#authentication-rollout-boundary)
