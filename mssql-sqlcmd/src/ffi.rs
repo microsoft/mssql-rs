@@ -2581,8 +2581,31 @@ mod tests {
             parsed["output"].as_array().unwrap().is_empty(),
             "{rendered}"
         );
-        assert_eq!(category_from(0), Some(None));
-        assert_eq!(category_from(3), Some(Some(ErrorCategory::Query)));
+        for (code, expected) in [
+            (MSSQL_SQLCMD_CATEGORY_DERIVE, None),
+            (
+                MSSQL_SQLCMD_CATEGORY_CONNECTION,
+                Some(ErrorCategory::Connection),
+            ),
+            (
+                MSSQL_SQLCMD_CATEGORY_AUTHENTICATION,
+                Some(ErrorCategory::Authentication),
+            ),
+            (MSSQL_SQLCMD_CATEGORY_QUERY, Some(ErrorCategory::Query)),
+            (
+                MSSQL_SQLCMD_CATEGORY_CANCELLATION,
+                Some(ErrorCategory::Cancellation),
+            ),
+            (MSSQL_SQLCMD_CATEGORY_TIMEOUT, Some(ErrorCategory::Timeout)),
+            (
+                MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+                Some(ErrorCategory::UnsupportedOperation),
+            ),
+        ] {
+            assert_eq!(category_from(code), Some(expected), "{code}");
+        }
+        assert_eq!(category_from(-1), None);
+        assert_eq!(category_from(7), None);
     }
 
     #[test]

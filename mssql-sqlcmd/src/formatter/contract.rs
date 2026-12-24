@@ -166,12 +166,14 @@ pub enum ErrorCategory {
 }
 
 /// The errors SQL Server raises when it refuses a login.
-pub const LOGIN_ERRORS: [u32; 7] = [18451, 18452, 18456, 18470, 18486, 18487, 18488];
+pub const LOGIN_ERRORS: [u32; 6] = [18452, 18456, 18470, 18486, 18487, 18488];
 
 /// The errors whose text quotes the login: the refusals above, and the other
 /// login errors whose message names the user (a logon trigger that failed, a
-/// login that is disabled, locked out or has to change its password). For
-/// redaction only: they do not make the failure a refused login.
+/// login that is disabled, locked out or has to change its password, or one
+/// that only administrators may use at this time: 18451, whose cause is the
+/// server's state). For redaction only: they do not make the failure a refused
+/// login.
 pub const LOGIN_NAMING_ERRORS: [u32; 12] = [
     17892, 18401, 18451, 18452, 18456, 18461, 18462, 18470, 18471, 18486, 18487, 18488,
 ];
@@ -197,12 +199,16 @@ pub fn trust_server_certificate(encrypt_mode: Option<&str>, trusted: Option<bool
 }
 
 /// Whether a message is informational, not an error whatever list it travels
-/// in: its SQLSTATE is a warning (`01…`) or its class is 10 or lower (the
-/// `Changed database context…` and `Changed language setting…` of a login,
-/// 5701 and 5703). An informational message has no category.
-pub fn is_informational(sql_state: Option<&str>, class: Option<i64>) -> bool {
-    sql_state.is_some_and(|state| state.starts_with("01"))
-        || class.is_some_and(|c| (1..=10).contains(&c))
+/// in: its class is 10 or lower (the `Changed database context…` and `Changed
+/// language setting…` of a login, 5701 and 5703), or its SQLSTATE is a warning
+/// (`01…`) that carries a server error number. A warning without one is the
+/// driver manager's own (unixODBC reports `01000` with number 0 when it cannot
+/// load the driver, and the connection fails), so it says nothing of the
+/// message being informational. An informational message has no category.
+pub fn is_informational(sql_state: Option<&str>, number: Option<i64>, class: Option<i64>) -> bool {
+    let warning =
+        sql_state.is_some_and(|state| state.starts_with("01")) && number.is_some_and(|n| n != 0);
+    warning || class.is_some_and(|c| (1..=10).contains(&c))
 }
 
 impl ErrorCategory {
@@ -236,14 +242,12 @@ impl ErrorCategory {
     /// (stage 3). The list is deliberately short: it holds the identifiers
     /// whose meaning does not depend on the context.
     pub fn from_identifiers(number: Option<i64>, sql_state: Option<&str>) -> Option<Self> {
-        // The driver could not get a Microsoft Entra token for the login.
-        const ENTRA_TOKEN_FAILED: &str = "FA004";
         let state = sql_state.unwrap_or_default();
         if number
             .and_then(|n| u32::try_from(n).ok())
             .is_some_and(|n| LOGIN_ERRORS.contains(&n))
             || state.starts_with("28")
-            || state == ENTRA_TOKEN_FAILED
+            || state == crate::diagnostics::driver::ENTRA_TOKEN_FAILED
         {
             Some(ErrorCategory::Authentication)
         } else if matches!(state, "HYT00" | "HYT01") {
@@ -268,7 +272,11 @@ mod tests {
             (Some(18456), Some("28000"), ErrorCategory::Authentication),
             (Some(18456), None, ErrorCategory::Authentication),
             (None, Some("28000"), ErrorCategory::Authentication),
-            (None, Some("FA004"), ErrorCategory::Authentication),
+            (
+                None,
+                Some(crate::diagnostics::driver::ENTRA_TOKEN_FAILED),
+                ErrorCategory::Authentication,
+            ),
             (Some(0), Some("HYT00"), ErrorCategory::Timeout),
             (None, Some("HYT01"), ErrorCategory::Timeout),
             (None, Some("HY008"), ErrorCategory::Cancellation),
@@ -345,12 +353,15 @@ mod tests {
 
     #[test]
     fn informational_messages_are_told_by_sqlstate_or_class() {
-        assert!(is_informational(Some("01000"), Some(10)));
-        assert!(is_informational(None, Some(10)));
-        assert!(is_informational(Some("01000"), None));
-        assert!(!is_informational(Some("28000"), Some(14)));
-        assert!(!is_informational(Some("HYT00"), Some(0)));
-        assert!(!is_informational(None, None));
+        assert!(is_informational(Some("01000"), Some(5701), Some(10)));
+        assert!(is_informational(None, None, Some(10)));
+        assert!(is_informational(Some("01000"), Some(5701), None));
+        assert!(!is_informational(Some("28000"), Some(18456), Some(14)));
+        assert!(!is_informational(Some("HYT00"), None, Some(0)));
+        assert!(!is_informational(None, None, None));
+        // unixODBC's `Can't open lib` is `01000` with number 0.
+        assert!(!is_informational(Some("01000"), Some(0), None));
+        assert!(!is_informational(Some("01000"), None, Some(0)));
     }
 
     #[test]

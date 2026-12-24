@@ -1968,8 +1968,9 @@ struct Diagnosis {
     /// a bound, by [`Diagnosis::resolve_accounts`].
     accounts: Vec<String>,
     /// The names the operating system knows the current user by, read on a
-    /// thread of its own; tests read them their own way.
-    account_lookup: fn() -> Vec<String>,
+    /// thread of its own (the argument says whether to ask for the user
+    /// principal name too); tests read them their own way.
+    account_lookup: fn(bool) -> Vec<String>,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -2197,7 +2198,7 @@ impl Diagnosis {
             },
             evidence_wants_spn_lookup: false,
             accounts: Vec::new(),
-            account_lookup: || identity::account_names(true),
+            account_lookup: identity::account_names,
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -7435,9 +7436,10 @@ impl Diagnosis {
     /// where an error or a finding quotes one. The names that need no
     /// directory are read at once; the user principal name can need a domain
     /// controller, so it is asked for on its own thread within the time limit
-    /// (at most [`ACCOUNT_LOOKUP_BOUND`]) and not after a cancel. Nothing is
-    /// read with local detail, which shows every name, or when the run has no
-    /// text to find one in.
+    /// (at most [`ACCOUNT_LOOKUP_BOUND`]) and not after a cancel, and only when
+    /// a text contains an `@`, the only place a user principal name can be
+    /// quoted. Nothing is read with local detail, which shows every name, or
+    /// when the run has no text to find one in.
     async fn resolve_accounts(&mut self, canceled: &dyn Fn() -> bool) {
         if self.request.local_detail || (self.errors.is_empty() && self.findings.is_empty()) {
             return;
@@ -7446,11 +7448,14 @@ impl Diagnosis {
         if canceled() {
             return;
         }
+        let with_upn = report::free_texts(&self.errors, &self.findings)
+            .iter()
+            .any(|text| text.contains('@'));
         let budget = self.request.timeout().min(ACCOUNT_LOOKUP_BOUND);
         let caller = identity::CallerIdentity::capture();
         let read = self.account_lookup;
         let lookup = within(budget, move || {
-            caller.and_then(|caller| caller.run(read)).ok()
+            caller.and_then(|caller| caller.run(|| read(with_upn))).ok()
         });
         tokio::select! {
             biased;
@@ -18334,10 +18339,7 @@ pub(crate) mod tests {
         } else {
             "security.authentication.kerberos"
         };
-        assert_eq!(
-            LOGIN_ERRORS,
-            [18451, 18452, 18456, 18470, 18486, 18487, 18488]
-        );
+        assert_eq!(LOGIN_ERRORS, [18452, 18456, 18470, 18486, 18487, 18488]);
         assert_eq!(DATABASE_ERRORS, [4060, 4064]);
         for number in LOGIN_ERRORS {
             for (authentication, area) in [
@@ -25724,7 +25726,7 @@ pub(crate) mod tests {
     fn a_cancel_during_the_account_lookup_cancels_the_run() {
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-        fn slow() -> Vec<String> {
+        fn slow(_with_upn: bool) -> Vec<String> {
             *STARTED_AT.lock().unwrap() = Some(Instant::now());
             STARTED.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(2));
@@ -25750,6 +25752,69 @@ pub(crate) mod tests {
         // the time the run spent before the lookup (DNS, the transport).
         let started = STARTED_AT.lock().unwrap().expect("the lookup started");
         assert!(started.elapsed() < Duration::from_millis(1_500));
+    }
+
+    /// The names the lookup finds are what the report redacts where a message
+    /// quotes one, here without the `for user` that names a login; and the
+    /// user principal name is asked for only when a text has an `@`.
+    #[test]
+    fn the_names_the_account_lookup_finds_are_redacted() {
+        static ASKED_UPN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn found(with_upn: bool) -> Vec<String> {
+            ASKED_UPN.store(with_upn, Ordering::SeqCst);
+            vec![
+                r"CONTOSO\alice".to_string(),
+                "alice@contoso.com".to_string(),
+            ]
+        }
+        for (message, with_upn) in [
+            (
+                r"The security package refused 'CONTOSO\alice' for this server",
+                false,
+            ),
+            (
+                "The security package refused 'alice@contoso.com' for this server",
+                true,
+            ),
+        ] {
+            let (hook, _) = fake_driver(driver_failure("08001", -1, message));
+            let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+            request.driver = Some(hook);
+            let report = run_prepared(request, &|| false, |diagnosis| {
+                diagnosis.account_lookup = found
+            });
+            assert_eq!(ASKED_UPN.load(Ordering::SeqCst), with_upn, "{message}");
+            let json = report::json(&report).unwrap();
+            let text = report::text(&report);
+            for shown in [&json, &text] {
+                assert!(shown.contains("security package refused"), "{shown}");
+                assert!(!shown.contains("alice"), "{message}: {shown}");
+            }
+        }
+    }
+
+    /// A lookup that outlasts the time limit does not hold the run: the report
+    /// keeps the names the environment gives.
+    #[test]
+    fn a_slow_account_lookup_leaves_the_environments_names() {
+        fn slow(_with_upn: bool) -> Vec<String> {
+            std::thread::sleep(Duration::from_secs(5));
+            vec![r"CONTOSO\alice".to_string()]
+        }
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.driver = Some(hook);
+        request.login_timeout_seconds = 1;
+        let started = Instant::now();
+        let report = run_prepared(request, &|| false, |diagnosis| {
+            diagnosis.account_lookup = slow
+        });
+        assert_eq!(report.accounts, identity::environment_account_names());
+        assert!(started.elapsed() < Duration::from_millis(4_000));
     }
 
     /// With sqlcmd's own driver connection, an ActiveDirectoryIntegrated login

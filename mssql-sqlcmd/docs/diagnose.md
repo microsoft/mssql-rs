@@ -743,7 +743,7 @@ could change without a migration):
   "diagnosticOutcome": "issueDetected",
   "exitCode": 1,
   "exitCategory": { "name": "issueDetected", "meaning": "the diagnosis identified an issue" },
-  "specialistDomain": { "primary": "target.sqlServer", "candidates": [] },
+  "specialistDomain": { "primary": "security.authentication.sql", "candidates": [] },
   "sharingWarning": "Diagnostic output may contain unobfuscated server names, ...",
   "reviewBeforeSharing": [ "Review error messages before sharing: ..." ],
   "requestedDepth": "sessionValidation",
@@ -829,10 +829,12 @@ could change without a migration):
   the Browser, TCP, TLS, the pre-login and login of the connection attempt, and
   a connection the server closed, in any check)
   or `query` (session validation's query). It is derived as the
-  [query output's](json-output.md#json-output) is: from the error's
+  [query output's](json-output.md#sqlcmd-json-output) is: from the error's
   identifiers first, then from the check it arose in; an error of sqlcmd's own
-  about the input has none, nor has an informational record (SQLSTATE `01xxx`,
-  or class 10 or lower, such as a login's `Changed database context`), nor what
+  about the input has none, nor has an informational record (class 10 or lower,
+  such as a login's `Changed database context`, or SQLSTATE `01xxx` with a SQL
+  Server error number; the driver manager's own `01000` with number 0, such as
+  unixODBC's `Can't open lib`, is not one and is a `connection` error), nor what
   diagnose reads for itself (`lsa` and `ldap` records). A security library's
   failure (`sspi`, `gssapi`, `kerberos`) is an `authentication` error only when
   the login failed. The whole chain decides over a record seen alone:
@@ -881,7 +883,13 @@ include the one given with `-U`, the login a SQL Server login failure names
 whatever the server's language, and by the English wording) and, when a message
 quotes it, the account of the person running sqlcmd (`DOMAIN\user`,
 `user@DOMAIN` and the user principal name on Windows, the account name
-elsewhere). Names in findings and limitations are replaced the same way (a directory given
+elsewhere). Three things are shown as they are. `NT AUTHORITY\…` principals,
+`(null)` and `<token-identified principal>` name no one's account and are often
+the clue to the failure. Off Windows, the account name is replaced only where it
+stands as a name (in quotes, or next to `\` or `@`), so a path such as
+`/home/alice/…` shows it. And the user principal name is asked of Windows only
+when a message has an `@`, within 2 s (or the `-l` limit, if shorter): if it is
+not returned in time, a message that quotes it shows it. Names in findings and limitations are replaced the same way (a directory given
 with a trailing separator, such as `DIR:/home/alice/cache/`, also where a file
 name in it follows: `path-1/primary`; not one made only
 of punctuation that could be the text's own, such as the database `.` or the

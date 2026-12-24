@@ -583,6 +583,7 @@ impl JsonDocument {
     fn classify(&self, message: &Message) -> Option<ErrorCategory> {
         if is_informational(
             message.sql_state.as_deref(),
+            Some(i64::from(message.number)),
             Some(i64::from(message.severity)),
         ) {
             return None;
@@ -1399,6 +1400,19 @@ mod tests {
         assert_eq!(
             category_of(true, driver("FA004", 0, "no token")),
             named("authentication")
+        );
+        // The driver manager's own warning when it cannot load the driver
+        // (unixODBC: `01000`, number 0) is no informational message.
+        assert_eq!(
+            category_of(
+                true,
+                driver(
+                    "01000",
+                    0,
+                    "[unixODBC][Driver Manager]Can't open lib 'ODBC Driver 18 for SQL Server' : file not found"
+                )
+            ),
+            named("connection")
         );
         // Connection failures, and a login timeout (a time limit all the same).
         // Stage 1.

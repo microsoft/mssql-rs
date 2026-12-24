@@ -163,14 +163,14 @@ fn os_version(_locale: &str) -> Option<String> {
 
 /// The words of the report that come from outside sqlcmd or quote what does:
 /// the errors and findings.
-fn free_texts(report: &Report) -> Vec<String> {
+pub(super) fn free_texts(errors: &[super::ErrorRecord], findings: &[Finding]) -> Vec<String> {
     let mut texts = Vec::new();
-    for error in &report.errors {
+    for error in errors {
         texts.push(error.message.render("en-US"));
         texts.extend(error.text.as_ref().map(|text| text.render("en-US")));
         texts.extend(error.printed.clone());
     }
-    texts.extend(report.findings.iter().map(|f| f.text.render("en-US")));
+    texts.extend(findings.iter().map(|f| f.text.render("en-US")));
     texts
 }
 
@@ -187,27 +187,21 @@ fn login_names(report: &Report, texts: &[String]) -> Vec<String> {
             .chain(error.native_error.and_then(|n| u32::try_from(n).ok()))
             .any(|number| LOGIN_NAMING_ERRORS.contains(&number))
             || error.sql_state.as_deref() == Some("28000");
-        if login_failure {
-            names.extend(redact::quoted_names(&error.message.render("en-US")));
-            names.extend(
-                error
-                    .text
-                    .iter()
-                    .flat_map(|text| redact::quoted_names(&text.render("en-US"))),
-            );
-        } else if error.sql_state.as_deref() == Some("FA004") {
+        let limit = if login_failure {
+            usize::MAX
+        } else if error.sql_state.as_deref() == Some(super::driver::ENTRA_TOKEN_FAILED) {
             // The driver's `Failed to authenticate the user '…'` quotes the
             // user first and the authentication method second.
+            1
+        } else {
+            continue;
+        };
+        for text in std::iter::once(&error.message).chain(&error.text) {
             names.extend(
-                redact::quoted_names(&error.message.render("en-US"))
-                    .into_iter()
-                    .take(1),
-            );
-            names.extend(error.text.iter().flat_map(|text| {
                 redact::quoted_names(&text.render("en-US"))
                     .into_iter()
-                    .take(1)
-            }));
+                    .take(limit),
+            );
         }
     }
     for text in texts {
@@ -269,7 +263,7 @@ fn redactor(report: &Report) -> Redactor {
     // can quote without the request ever naming it (an integrated login). The
     // account names were resolved during the run (see `Report::accounts`), so
     // nothing is looked up here.
-    let texts = free_texts(report);
+    let texts = free_texts(&report.errors, &report.findings);
     for name in login_names(report, &texts) {
         r.name(Category::User, &name);
     }
@@ -2184,13 +2178,17 @@ fn error_category(
 ) -> Option<ErrorCategory> {
     // A message that only informs (the `Changed database context…` of a
     // login) is not an error, so it has no class.
-    if is_informational(error.sql_state.as_deref(), error.class.map(i64::from)) {
-        return None;
-    }
     let number = error
         .number
         .map(i64::from)
         .or(error.native_error.map(i64::from));
+    if is_informational(
+        error.sql_state.as_deref(),
+        number,
+        error.class.map(i64::from),
+    ) {
+        return None;
+    }
     ErrorCategory::from_identifiers(number, error.sql_state.as_deref()).or_else(|| {
         // An address not tried is a timeout only when the time limit was
         // spent on the earlier ones; a local failure can end the attempt too.
@@ -4375,6 +4373,7 @@ Limitations:
     fn an_account_no_message_quotes_gets_no_label() {
         let mut report = failing_report();
         report.request.authentication = crate::diagnostics::Authentication::Integrated;
+        report.accounts = vec![r"CONTOSO\alice".to_string(), "alice".to_string()];
         let text = text(&report);
         assert!(
             !text.contains("Database and user names are shown as labels"),
