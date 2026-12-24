@@ -220,7 +220,7 @@ impl TdsClient {
             Some(id) => id,
             None => {
                 if orphaned.is_some() {
-                    self.unprepare_orphan(orphaned, opts.clone()).await?;
+                    Box::pin(self.unprepare_orphan(orphaned, opts.clone())).await?;
                     budget = Self::deduct_timeout(original_timeout, started.elapsed());
                     opts.timeout = budget.into_timeout()?.seconds();
                 }
@@ -342,13 +342,13 @@ impl TdsClient {
             .id
             .and_then(|id| self.prepared_handles.get(&id).copied());
         if live_handle.is_some() && orphaned.is_some() {
-            self.unprepare_orphan(
+            Box::pin(self.unprepare_orphan(
                 orphaned,
                 ExecuteOptions {
                     timeout: timeout_sec,
                     ..opts.clone()
                 },
-            )
+            ))
             .await?;
             let remaining = Self::deduct_timeout(opts.timeout, started.elapsed()).into_timeout()?;
             timeout_sec = remaining.seconds();
@@ -605,13 +605,13 @@ impl TdsClient {
         self.ensure_parameter_features_supported(named_params.iter())?;
         if self.should_encrypt_parameters() && !named_params.is_empty() {
             self.pending_prepared_param_encryption = Some(
-                self.encrypt_parameters(
+                Box::pin(self.encrypt_parameters(
                     statement.as_str(),
                     declaration.as_str(),
                     &mut named_params,
                     timeout_sec,
                     cancel_handle,
-                )
+                ))
                 .await?,
             );
             // The describe round-trip closes its own batch and clears the
