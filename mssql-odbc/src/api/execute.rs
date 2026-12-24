@@ -3671,6 +3671,58 @@ mod tests {
     }
 
     #[test]
+    fn a_re_execute_awaiting_data_hides_the_ended_batch_description() {
+        use crate::api::num_result_cols::sql_num_result_cols;
+        use crate::api::odbc_types::{SQL_NEED_DATA, SqlSmallInt};
+        use mssql_tds::test_client_support::{int_columns, tds_client_from_tokens};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let mut token = 7_i32;
+        let mut indicator = SQL_DATA_AT_EXEC;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_CHAR,
+                    SQL_VARCHAR,
+                    8,
+                    0,
+                    (&raw mut token).cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let mut client = tds_client_from_tokens(Vec::new());
+        let id = client.register_prepared_handle_for_test(77);
+        materialize_test_plan(h.stmt, id);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+        stmt.inner.lock().unwrap().ended_batch_description = Some(int_columns(3));
+
+        assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_NEED_DATA);
+        let mut columns: SqlSmallInt = -1;
+        assert_eq!(
+            unsafe { sql_num_result_cols(h.stmt, &mut columns) },
+            SQL_ERROR
+        );
+        assert_eq!(columns, -1);
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"HY010"
+        );
+    }
+
+    #[test]
     fn streamed_udt_without_a_type_name_fails_on_execute_before_need_data() {
         let h = TestHandles::with_env_dbc_stmt();
         h.mark_dbc_connected();
