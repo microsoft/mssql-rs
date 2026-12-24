@@ -141,7 +141,14 @@ runs the commands against fakes, and a wait takes no time in a test.
 - **Next steps** printed by `create` connect with this sqlcmd
   (`sqlcmd -S 127.0.0.1,<port> -U <user> -C`; `-C` trusts the container's own
   certificate, and the password is asked for), and say which hints are
-  go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
+  go-sqlcmd's: this sqlcmd has no `query` or `config` yet. Because the connect
+  hints ask for a password that go-sqlcmd's `query` would read from the saved
+  login, one more line says where the generated password is: in the sqlconfig
+  file, base64 encoded (`--password-encryption none`) or protected for the
+  Windows user (`dpapi`, which only go-sqlcmd's `config connection-strings` can
+  show), and that sqlcmd asks for it or reads `SQLCMDPASSWORD`. The password
+  itself is never printed. The line goes away when the modern `query` command
+  exists.
 - **A restored backup** gets its files under `/var/opt/mssql/data/restored`,
   named after the database and the file id, whatever paths the backup came
   with; the folder keeps them apart from the files of a `--user-database`.

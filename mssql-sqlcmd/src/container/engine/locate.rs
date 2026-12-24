@@ -261,7 +261,7 @@ pub(crate) mod tests {
         /// Paths that are links, and where they lead.
         pub links: HashMap<PathBuf, PathBuf>,
         /// What each address answers: the scripts of the connections made to it.
-        pub engines: RefCell<HashMap<String, Vec<Script>>>,
+        pub engines: RefCell<HashMap<String, ScriptedTransport>>,
     }
 
     impl FakeHost {
@@ -300,9 +300,10 @@ pub(crate) mod tests {
 
         /// An engine at `address` that answers `scripts`, one for a connection.
         pub(crate) fn engine(self, address: &str, scripts: Vec<Script>) -> Self {
-            self.engines
-                .borrow_mut()
-                .insert(Self::key(&Endpoint::parse(address).unwrap()), scripts);
+            self.engines.borrow_mut().insert(
+                Self::key(&Endpoint::parse(address).unwrap()),
+                ScriptedTransport::new(scripts),
+            );
             self
         }
 
@@ -351,8 +352,9 @@ pub(crate) mod tests {
         }
 
         fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {
-            let transport = match self.engines.borrow_mut().get_mut(&Self::key(endpoint)) {
-                Some(scripts) => ScriptedTransport::new(std::mem::take(scripts)),
+            // Every transport to an address shares the connections it has left.
+            let transport = match self.engines.borrow().get(&Self::key(endpoint)) {
+                Some(transport) => transport.clone(),
                 None => ScriptedTransport::refusing(),
             };
             Box::new(transport.described(endpoint.to_string()))

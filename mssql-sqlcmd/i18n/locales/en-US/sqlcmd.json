@@ -6560,6 +6560,67 @@
       "placeholders": []
     },
     {
+      "id": "modern.hint.password_none",
+      "message": "The password for {user} was generated and saved, base64 encoded, in {file}. sqlcmd asks for it, or reads the SQLCMDPASSWORD environment variable",
+      "translation": "The password for {user} was generated and saved, base64 encoded, in {file}. sqlcmd asks for it, or reads the SQLCMDPASSWORD environment variable",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        },
+        {
+          "id": "file",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.hint.password_dpapi",
+      "message": "The password for {user} was generated and saved in {file}, protected for your Windows user, so it cannot be read from the file by hand. sqlcmd asks for it, or reads the SQLCMDPASSWORD environment variable",
+      "translation": "The password for {user} was generated and saved in {file}, protected for your Windows user, so it cannot be read from the file by hand. sqlcmd asks for it, or reads the SQLCMDPASSWORD environment variable",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        },
+        {
+          "id": "file",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.hint.password_show",
+      "message": "To see it, run {command}",
+      "translation": "To see it, run {command}",
+      "placeholders": [
+        {
+          "id": "command",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "command"
+        }
+      ]
+    },
+    {
       "id": "modern.create.database_name_invalid",
       "message": "--user-database {name} contains non-ASCII chars and/or quotes",
       "translation": "--user-database {name} contains non-ASCII chars and/or quotes",

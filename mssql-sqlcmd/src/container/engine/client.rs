@@ -208,6 +208,31 @@ pub async fn probe(transport: &dyn Transport) -> Result<EngineInfo, ContainerErr
         })?
 }
 
+/// Asks the engine at `transport` for its daemon id, which `GET /info` gives
+/// and which is the same on every address the same daemon is reached at.
+/// `None` when the engine does not say, or does not answer in time: the id is
+/// only used to tell that two addresses are one engine, and an engine that
+/// cannot be asked is not taken for another's.
+pub async fn daemon_id(transport: &dyn Transport) -> Option<String> {
+    let within_time = async {
+        let mut response = http::send(transport, &Request::get("/info")).await.ok()?;
+        if response.status != 200 {
+            return None;
+        }
+        let bytes = response.body.bytes(ANSWER_LIMIT).await.ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        info.get("ID")?
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, within_time)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Asks the engine what it is and agrees an API version with it.
 pub async fn connect(
     transport: Box<dyn Transport>,
