@@ -67,8 +67,9 @@
 //!   `notExecuted`). The operation `failed` when the run produced an error
 //!   element (a SQL error, a timeout, a connection or login failure) or
 //!   exited with a non-zero code, so a run whose error `-b` did not turn into
-//!   an exit code is `failed` with `exitCode` 0. sqlcmd's exit code is
-//!   unchanged by `--format json`.
+//!   an exit code is `failed` with `exitCode` 0. An informational message
+//!   that arrives as an error element (see [`is_informational`]) never fails
+//!   the operation. sqlcmd's exit code is unchanged by `--format json`.
 //! - `connection` is described in [`super::contract`]: the server, database
 //!   (left out when none is known), authentication and, for a SQL login, the
 //!   `user`; whether the connection was `encrypt`ed (left out when no
@@ -179,7 +180,8 @@ pub enum RunEnd {
 }
 
 /// `executionStatus` and `operationOutcome` for a run that ended as `end` with
-/// `exit_code`, having produced an error or not. An error fails the operation
+/// `exit_code`, having produced an error or not (an informational message is
+/// not one). An error fails the operation
 /// whatever the exit code: `--format json` changes only how the run is
 /// represented, so `-b` and `-V` still decide the exit code, which an error
 /// can leave at 0.
@@ -242,6 +244,22 @@ pub struct Message {
     /// the library.
     pub category: Option<ErrorCategory>,
     pub text: String,
+}
+
+impl Message {
+    /// Whether an error-path message only informs (see [`is_informational`]):
+    /// it has no category and does not fail the operation. It is the one
+    /// definition the classification and the outcome both use; a category the
+    /// host supplied makes the message an error whatever it says.
+    fn informs_only(&self) -> bool {
+        self.is_error
+            && self.category.is_none()
+            && is_informational(
+                self.sql_state.as_deref(),
+                Some(i64::from(self.number)),
+                Some(i64::from(self.severity)),
+            )
+    }
 }
 
 /// Why a call could not be applied to the document.
@@ -581,11 +599,7 @@ impl JsonDocument {
     /// `:CONNECT` does not make a later unreadable `:r` file a connection
     /// error).
     fn classify(&self, message: &Message) -> Option<ErrorCategory> {
-        if is_informational(
-            message.sql_state.as_deref(),
-            Some(i64::from(message.number)),
-            Some(i64::from(message.severity)),
-        ) {
+        if message.informs_only() {
             return None;
         }
         if let Some(category) = ErrorCategory::from_identifiers(
@@ -641,7 +655,7 @@ impl JsonDocument {
         let produced_error = self
             .output
             .iter()
-            .any(|item| matches!(item, Output::Message(message) if message.is_error));
+            .any(|item| matches!(item, Output::Message(m) if m.is_error && !m.informs_only()));
         let (execution_status, operation_outcome) =
             status_and_outcome(end, exit_code, produced_error);
         let session = self.connect_ms.is_some();
@@ -1340,6 +1354,64 @@ mod tests {
         );
     }
 
+    /// An informational message that arrives as an error never fails the
+    /// operation; a real error still does, with or without one beside it.
+    #[test]
+    fn an_informational_message_does_not_fail_the_operation() {
+        let outcome_of = |messages: Vec<Message>| {
+            let (mut document, start) = document();
+            for message in messages {
+                document.add_message(message);
+            }
+            let rendered = document
+                .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            value["operationOutcome"].clone()
+        };
+        let warning = |state: &str, number: i32, severity: i32| Message {
+            is_error: true,
+            number,
+            severity,
+            sql_state: Some(state.to_string()),
+            source: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            ..message(true, "a warning")
+        };
+        let succeeded = serde_json::json!("succeeded");
+        let failed = serde_json::json!("failed");
+        // A login's `Changed database context`, by class and by SQLSTATE.
+        assert_eq!(outcome_of(vec![warning("01000", 5701, 10)]), succeeded);
+        assert_eq!(outcome_of(vec![warning("01000", 5701, 0)]), succeeded);
+        // The driver's own warnings, number 0.
+        assert_eq!(outcome_of(vec![warning("01S00", 0, 0)]), succeeded);
+        assert_eq!(outcome_of(vec![warning("01S02", 0, 0)]), succeeded);
+        // `01000` without a server number is unixODBC's failure to load the
+        // driver: an error.
+        assert_eq!(outcome_of(vec![warning("01000", 0, 0)]), failed);
+        // A real error, alone or with an informational message.
+        assert_eq!(outcome_of(vec![message(true, "Invalid column")]), failed);
+        assert_eq!(
+            outcome_of(vec![
+                Message {
+                    number: 208,
+                    ..message(true, "Invalid object name")
+                },
+                warning("01000", 5701, 10),
+            ]),
+            failed
+        );
+        assert_eq!(
+            outcome_of(vec![
+                warning("01S00", 0, 0),
+                Message {
+                    number: 208,
+                    ..message(true, "Invalid object name")
+                },
+            ]),
+            failed
+        );
+    }
+
     /// The category an error is given, from what is known of it, by the stage
     /// that decides it (see [`ErrorCategory`]): identifiers, then context,
     /// otherwise none.
@@ -1570,6 +1642,9 @@ mod tests {
             .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
             .unwrap();
         assert!(output_value(&rendered)[0].get("category").is_none());
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["operationOutcome"], "succeeded");
+        assert_eq!(value["exitCode"], 0);
     }
 
     /// Strict encryption validates the certificate whatever `-C` asked, so
