@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use super::config::PoolConfig;
 use super::control::AcquireControl;
 use super::error::{AcquireStage, PoolError, PoolResult};
-use super::manager::{Activity, check_runtime};
+use super::manager::{Activity, RETIRED_DRAIN_BOUND, Retired, check_runtime};
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> PoolResult<MutexGuard<'_, T>> {
     mutex.lock().map_err(|_| PoolError::Internal {
@@ -147,6 +147,7 @@ pub(super) struct PerKeyPool<C: Send + 'static> {
     runtime: Id,
     wakes: Arc<WakeBatch>,
     activity: Arc<Activity>,
+    retired: Weak<Retired<C>>,
 }
 
 impl<C: Send + 'static> PerKeyPool<C> {
@@ -155,6 +156,7 @@ impl<C: Send + 'static> PerKeyPool<C> {
         generation: u64,
         activity: Arc<Activity>,
         runtime: Id,
+        retired: Weak<Retired<C>>,
     ) -> PoolResult<Arc<Self>> {
         let slots = Pool::builder(SlotManager(PhantomData))
             .max_size(config.max_size().get())
@@ -177,7 +179,24 @@ impl<C: Send + 'static> PerKeyPool<C> {
             runtime,
             wakes: Arc::default(),
             activity,
+            retired,
         }))
+    }
+
+    /// Caller-driven share of the manager's queued retirements. The caller's own
+    /// operation already succeeded, so failures are logged rather than returned.
+    fn drain_retired(self: &Arc<Self>, own: bool) {
+        let Some(retired) = self.retired.upgrade() else {
+            return;
+        };
+        let result = if own {
+            retired.drain_pool(self)
+        } else {
+            retired.drain(RETIRED_DRAIN_BOUND)
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, "queued pool retirement failed");
+        }
     }
 
     fn check_runtime(&self) -> PoolResult<()> {
@@ -580,6 +599,7 @@ impl<C: Send + 'static> Future for AcquireSlot<C> {
             batch: pool.wakes.clone(),
             target: cx.waker().clone(),
         }));
+        let mut barrier = false;
         let outcome = match record.get.as_mut() {
             Some(get) => get.as_mut().poll(&mut Context::from_waker(&deferred)),
             None => Poll::Ready(Ok(record.assigned.take().expect("held grant"))),
@@ -598,6 +618,7 @@ impl<C: Send + 'static> Future for AcquireSlot<C> {
                 record.get = None;
                 record.assigned = Some(slot);
                 if state.retiring != 0 {
+                    barrier = true;
                     Poll::Pending
                 } else {
                     let mut record = state.pending.remove(&id).expect("owned registration");
@@ -620,6 +641,11 @@ impl<C: Send + 'static> Future for AcquireSlot<C> {
         };
         drop(state);
         pool.wakes.flush();
+        if barrier {
+            // A queued generation settles its barrier only through callers; the
+            // blocked waiter destroys its own key's queue entries and is woken.
+            pool.drain_retired(true);
+        }
         match result {
             Poll::Ready(Ok(mut guard)) => {
                 let loaded = guard.load();
@@ -881,6 +907,8 @@ impl<C: Send + 'static> Drop for SlotGuard<C> {
         {
             tracing::error!(%error, "discarded pool slot could not settle bookkeeping");
         }
+        // Every return path ends here, after all state locks are released.
+        self.pool.drain_retired(false);
     }
 }
 
