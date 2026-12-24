@@ -124,17 +124,6 @@ async fn acquire_exact(
         .unwrap()
 }
 
-async fn destroyed_eventually(destroyed: &AtomicUsize, expected: usize) {
-    let wait = async {
-        while destroyed.load(Ordering::SeqCst) != expected {
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), wait)
-        .await
-        .expect("background retirement did not destroy the rotated-out client");
-}
-
 #[test]
 fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
     Python::attach(|py| {
@@ -347,7 +336,11 @@ async fn prepared_exact_token_rotation_composes_family_from_physical_settings() 
         .await
         .return_quiescent()
         .unwrap();
-    destroyed_eventually(&first_destroyed, 1).await;
+    assert_eq!(
+        first_destroyed.load(Ordering::SeqCst),
+        1,
+        "the rotating caller's return must destroy the rotated-out client"
+    );
 
     let expiry_factory = exact_factory(
         &expiry_spec,
@@ -358,7 +351,11 @@ async fn prepared_exact_token_rotation_composes_family_from_physical_settings() 
         .await
         .return_quiescent()
         .unwrap();
-    destroyed_eventually(&rotated_destroyed, 1).await;
+    assert_eq!(
+        rotated_destroyed.load(Ordering::SeqCst),
+        1,
+        "the rotating caller's return must destroy the rotated-out client"
+    );
 
     let isolated_hit = Factory {
         clients: Mutex::new(VecDeque::new()),
