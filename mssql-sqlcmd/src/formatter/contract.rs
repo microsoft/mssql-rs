@@ -181,6 +181,12 @@ pub const LOGIN_NAMING_ERRORS: [u32; 12] = [
 /// The login succeeded but the database could not be opened.
 pub const DATABASE_ERRORS: [u32; 2] = [4060, 4064];
 
+/// The SQLSTATE of ODBC Driver 18's failure to authenticate a user with
+/// Microsoft Entra ID (`IDS_FA_AUTH_FAILED`): it could not get a token for the
+/// login. Defined here, which every target compiles, and re-exported by
+/// `diagnostics::driver`, which only 64-bit targets do.
+pub const ENTRA_TOKEN_FAILED: &str = "FA004";
+
 /// Whether an ODBC SQLSTATE says the driver could not be loaded or used for
 /// a connection (data source not found, driver not found or not loadable,
 /// environment or connection allocation failed). Other `IM` states are not
@@ -201,13 +207,15 @@ pub fn trust_server_certificate(encrypt_mode: Option<&str>, trusted: Option<bool
 /// Whether a message is informational, not an error whatever list it travels
 /// in: its class is 10 or lower (the `Changed database context…` and `Changed
 /// language setting…` of a login, 5701 and 5703), or its SQLSTATE is a warning
-/// (`01…`) that carries a server error number. A warning without one is the
-/// driver manager's own (unixODBC reports `01000` with number 0 when it cannot
-/// load the driver, and the connection fails), so it says nothing of the
-/// message being informational. An informational message has no category.
+/// (`01…`). The one exception is `01000` without a server error number, the
+/// state unixODBC's driver manager reports, with number 0, when it cannot load
+/// the driver (`Can't open lib`) and the connection fails. The driver's own
+/// warnings (`01S00`, `01S02`) come with a connection that succeeded and stay
+/// informational. An informational message has no category.
 pub fn is_informational(sql_state: Option<&str>, number: Option<i64>, class: Option<i64>) -> bool {
-    let warning =
-        sql_state.is_some_and(|state| state.starts_with("01")) && number.is_some_and(|n| n != 0);
+    let warning = sql_state.is_some_and(|state| {
+        state.starts_with("01") && (state != "01000" || number.is_some_and(|n| n != 0))
+    });
     warning || class.is_some_and(|c| (1..=10).contains(&c))
 }
 
@@ -247,7 +255,7 @@ impl ErrorCategory {
             .and_then(|n| u32::try_from(n).ok())
             .is_some_and(|n| LOGIN_ERRORS.contains(&n))
             || state.starts_with("28")
-            || state == crate::diagnostics::driver::ENTRA_TOKEN_FAILED
+            || state == ENTRA_TOKEN_FAILED
         {
             Some(ErrorCategory::Authentication)
         } else if matches!(state, "HYT00" | "HYT01") {
@@ -274,7 +282,7 @@ mod tests {
             (None, Some("28000"), ErrorCategory::Authentication),
             (
                 None,
-                Some(crate::diagnostics::driver::ENTRA_TOKEN_FAILED),
+                Some(ENTRA_TOKEN_FAILED),
                 ErrorCategory::Authentication,
             ),
             (Some(0), Some("HYT00"), ErrorCategory::Timeout),
@@ -359,9 +367,12 @@ mod tests {
         assert!(!is_informational(Some("28000"), Some(18456), Some(14)));
         assert!(!is_informational(Some("HYT00"), None, Some(0)));
         assert!(!is_informational(None, None, None));
-        // unixODBC's `Can't open lib` is `01000` with number 0.
+        // unixODBC's `Can't open lib` is `01000` with number 0; the driver's
+        // own `01S00` with number 0 comes with a connection that succeeded.
         assert!(!is_informational(Some("01000"), Some(0), None));
         assert!(!is_informational(Some("01000"), None, Some(0)));
+        assert!(is_informational(Some("01S00"), Some(0), None));
+        assert!(is_informational(Some("01S02"), None, None));
     }
 
     #[test]

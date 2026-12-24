@@ -832,9 +832,9 @@ could change without a migration):
   [query output's](json-output.md#sqlcmd-json-output) is: from the error's
   identifiers first, then from the check it arose in; an error of sqlcmd's own
   about the input has none, nor has an informational record (class 10 or lower,
-  such as a login's `Changed database context`, or SQLSTATE `01xxx` with a SQL
-  Server error number; the driver manager's own `01000` with number 0, such as
-  unixODBC's `Can't open lib`, is not one and is a `connection` error), nor what
+  such as a login's `Changed database context`, or a SQLSTATE `01xxx` warning,
+  except `01000` without a SQL Server error number: the driver manager's own,
+  such as unixODBC's `Can't open lib`, which is a `connection` error), nor what
   diagnose reads for itself (`lsa` and `ldap` records). A security library's
   failure (`sspi`, `gssapi`, `kerberos`) is an `authentication` error only when
   the login failed. The whole chain decides over a record seen alone:
