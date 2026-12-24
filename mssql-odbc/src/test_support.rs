@@ -783,13 +783,21 @@ fn connect_mock_server_configured(
 /// Counts heap allocations made on the current thread inside
 /// [`allocations_during`], so a test can prove a path allocates nothing.
 /// Every other allocation passes straight through to the system allocator.
+///
+/// Not installed under Miri: on Windows, std's `System` allocator reads a
+/// header just before the pointer it returned, which Stacked Borrows rejects
+/// once a wrapper sits between it and the allocation, failing every test in
+/// the binary at teardown.
+#[cfg(not(miri))]
 struct CountingAllocator;
 
+#[cfg(not(miri))]
 thread_local! {
     static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(not(miri))]
 impl CountingAllocator {
     fn record() {
         // `try_with`: allocations during thread-local teardown are not counted
@@ -803,6 +811,7 @@ impl CountingAllocator {
 // SAFETY: every method forwards unchanged to `System`, which upholds the
 // `GlobalAlloc` contract; the counters are const-initialized thread-locals
 // without destructors, so touching them never allocates or re-enters.
+#[cfg(not(miri))]
 unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         Self::record();
@@ -824,15 +833,23 @@ unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
     }
 }
 
+#[cfg(not(miri))]
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 /// Runs `f` and returns how many allocations and reallocations it made on this
-/// thread. Allocations by other threads are not counted.
-pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+/// thread, or `None` under Miri, where nothing is counted. Allocations by other
+/// threads are not counted.
+#[cfg(not(miri))]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
     ALLOCATIONS.with(|count| count.set(0));
     COUNTING.with(|counting| counting.set(true));
     let result = f();
     COUNTING.with(|counting| counting.set(false));
-    (result, ALLOCATIONS.with(std::cell::Cell::get))
+    (result, Some(ALLOCATIONS.with(std::cell::Cell::get)))
+}
+
+#[cfg(miri)]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
+    (f(), None)
 }
