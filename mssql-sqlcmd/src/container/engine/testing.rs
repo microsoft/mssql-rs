@@ -160,6 +160,7 @@ impl Transport for ScriptedTransport {
             script,
             position: 0,
             written,
+            reader: None,
         }))
     }
 
@@ -172,14 +173,20 @@ struct ScriptedStream {
     script: Script,
     position: usize,
     written: Rc<RefCell<Vec<u8>>>,
+    /// Who waits for the answer, which an engine gives only after a request.
+    reader: Option<std::task::Waker>,
 }
 
 impl AsyncRead for ScriptedStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.written.borrow().is_empty() {
+            self.reader = Some(context.waker().clone());
+            return Poll::Pending;
+        }
         let left = self.script.bytes.len() - self.position;
         if left == 0 {
             return if self.script.hang {
@@ -198,11 +205,14 @@ impl AsyncRead for ScriptedStream {
 
 impl AsyncWrite for ScriptedStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.written.borrow_mut().extend_from_slice(bytes);
+        if let Some(waker) = self.reader.take() {
+            waker.wake();
+        }
         Poll::Ready(Ok(bytes.len()))
     }
 
