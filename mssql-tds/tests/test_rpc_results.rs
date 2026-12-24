@@ -162,13 +162,9 @@ mod rpc_results {
         .unwrap();
 
         let params = vec![
+            RpcParameter::new(Some("@é".into()), StatusFlags::NONE, SqlType::Int(Some(41))),
             RpcParameter::new(
-                Some("@é".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(41)),
-            ),
-            RpcParameter::new(
-                Some("@résultat".to_string()),
+                Some("@résultat".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),
@@ -214,12 +210,12 @@ mod rpc_results {
 
         let params = vec![
             RpcParameter::new(
-                Some(max_name.clone()),
+                Some(max_name.clone().into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(41)),
             ),
             RpcParameter::new(
-                Some("@r".to_string()),
+                Some("@r".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),
@@ -239,7 +235,7 @@ mod rpc_results {
                 "#MaxParamName".to_string(),
                 None,
                 Some(vec![RpcParameter::new(
-                    Some(over_name),
+                    Some(over_name.into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(41)),
                 )]),

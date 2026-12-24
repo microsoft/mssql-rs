@@ -962,7 +962,7 @@ impl RpcParameter {
     /// would reject a positional parameter whose unused name happens to be
     /// overlong.
     pub(crate) fn validate_named_before_send(&self, db_collation: &SqlCollation) -> TdsResult<()> {
-        // `@P65535` is the longest ordinal name; rendering one per parameter per
+        // `@P65535` is the longest numbered name; rendering one per parameter per
         // execute just to measure it would cost more than the check.
         if let Some(ParameterName::Text(name)) = &self.name {
             Self::name_char_count(name)?;
@@ -2466,11 +2466,7 @@ mod tests {
     }
 
     fn serialize_named(name: &str) -> TdsResult<Vec<u8>> {
-        let param = RpcParameter::new(
-            Some(name.to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(1)),
-        );
+        let param = RpcParameter::new(Some(name.into()), StatusFlags::NONE, SqlType::Int(Some(1)));
         let mut mock = MockNetworkWriter::new(16384);
         let mut w = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
         block_on(param.serialize(&mut w, &SqlCollation::default(), false, &GenericEncoder {}))?;
@@ -2478,12 +2474,8 @@ mod tests {
     }
 
     fn validate_named(name: &str) -> TdsResult<()> {
-        RpcParameter::new(
-            Some(name.to_string()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(1)),
-        )
-        .validate_named_before_send(&SqlCollation::default())
+        RpcParameter::new(Some(name.into()), StatusFlags::NONE, SqlType::Int(Some(1)))
+            .validate_named_before_send(&SqlCollation::default())
     }
 
     /// [MS-TDS] 2.2.5.2.2: a B_VARCHAR count is in UTF-16 units, not UTF-8
@@ -2547,7 +2539,7 @@ mod tests {
     #[test]
     fn positional_parameter_ignores_overlong_name() {
         let param = RpcParameter::new(
-            Some(format!("@{}", "é".repeat(300))),
+            Some(format!("@{}", "é".repeat(300)).into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
