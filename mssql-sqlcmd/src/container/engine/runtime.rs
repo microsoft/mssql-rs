@@ -1257,7 +1257,9 @@ mod tests {
             200,
             b"{\"status\":\"Pulling from x\"}\n{\"error\":\"manifest unknown",
         )]);
-        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        let error = runtime
+            .pull("x:1", Some(&platform()), &mut |_| {})
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1278,7 +1280,9 @@ mod tests {
         )]);
         let mut shown = Vec::new();
         runtime
-            .pull("x:1", &platform(), &mut |line| shown.push(line.to_string()))
+            .pull("x:1", Some(&platform()), &mut |line| {
+                shown.push(line.to_string())
+            })
             .unwrap();
         assert_eq!(shown, ["Pulling from x", "Downloaded"]);
     }
@@ -1385,7 +1389,7 @@ mod tests {
             image: "i".into(),
             name: None,
             hostname: None,
-            platform: platform(),
+            platform: Some(platform()),
             env: Vec::new(),
             ports: Vec::new(),
             tty: true,
