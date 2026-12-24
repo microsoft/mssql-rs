@@ -92,7 +92,8 @@ const YES_NO: &[&str] = &["yes", "no"];
 // `IsAttrStrValid`, `KEY_TNIR`).
 const ENABLED_DISABLED: &[&str] = &["Enabled", "Disabled"];
 const ENCRYPT_VALUES: &[&str] = &["yes", "mandatory", "no", "optional", "strict"];
-const APPLICATION_INTENT_VALUES: &[&str] = &["ReadOnly", "ReadWrite"];
+pub(crate) const APPLICATION_INTENT_VALUES: &[&str] = &["ReadOnly", "ReadWrite"];
+pub(crate) const DEFAULT_APPLICATION_INTENT_ATTR: &str = "READWRITE";
 // Shown in the diagnostic when a numeric attribute (PacketSize, ConnectRetryCount,
 // …) is given a non-numeric or negative value.
 const INTEGER_EXPECTED: &[&str] = &["a non-negative integer"];

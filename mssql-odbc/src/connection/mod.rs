@@ -12,6 +12,6 @@
 pub(crate) mod connection_string_parser;
 pub(crate) mod odbc_authentication_transformer;
 pub(crate) mod odbc_authentication_validator;
-mod odbc_supported_auth_keywords;
+pub(crate) mod odbc_supported_auth_keywords;
 
 pub(crate) use connection_string_parser::{ConnectionParams, parse_connection_string};

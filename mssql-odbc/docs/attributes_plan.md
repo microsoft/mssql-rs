@@ -71,6 +71,9 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_INTEGRATED_SECURITY` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
+| `SQL_COPT_SS_SERVER_SPN` | ✅ | ✅ | pre-connect; overrides `ServerSPN`; read to the NUL terminator regardless of `StringLength` (as native); max 260 UTF-16 code units, `HY090` if exceeded |
+| `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; a null value selects `READWRITE`; for non-null input, a negative `StringLength` other than `SQL_NTS` (and, in the non-Windows wide setter, `SQL_NTS * 2`) is `HY090` and keeps the old value; the Unix ANSI `SQLSetConnectAttr` entry rejects `SQL_NTS * 2` too; invalid value clears the override and returns `HY024` |
+| `SQL_COPT_SS_AUTHENTICATION` | ✅ | ✅ | pre-connect; overrides `Authentication`; `SQL_AU_NONE` suppresses the keyword and `SQL_AU_RESET` restores keyword precedence without immediately changing readback |
 | `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
 | `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
 | `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
@@ -79,6 +82,29 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
+
+The Server SPN and application-intent getters return the stored spelling,
+including the resolved keyword while connected. With neither set, they return
+an empty string and `READWRITE`, respectively. Disconnect clears keyword-derived
+strings but preserves attributes set explicitly. All three setters return
+`HY011` after connecting.
+
+On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
+same entry point without identifying the encoding. When the bytes are valid UTF-8
+with optional trailing NUL padding, the driver interprets them as ANSI. Use
+`SQL_NTS` or the connection-string keywords to avoid ambiguous wide replay.
+As in msodbcsql, that entry point returns `HY090` before checking connection
+state or decoding when a string's byte length is negative or exceeds
+`FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing odd byte in wide
+replay is ignored.
+
+Authentication readback reports the native `SQL_AU_*` code, not the negotiated
+authentication method. Without an explicit attribute, a login attempt records
+the keyword's mode even if login fails, as msodbcsql does.
+`ActiveDirectoryDefault`, `ActiveDirectoryDeviceCodeFlow`,
+and `ActiveDirectoryWorkloadIdentity` do not have a native attribute code and
+report `SQL_AU_NONE`; login attempts using those unsupported keyword modes
+return `HYC00`.
 
 ### Statement (§4.2.3)
 
@@ -630,10 +656,11 @@ values, so they shipped as getters under AB#52141 (§2).
 
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
-  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `SERVER_SPN`, `FAILOVER_PARTNER`,
+  first: `FAILOVER_PARTNER`,
   `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
-  is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
-  no-op and on returning `HYC00`.
+  is routed (AB#49293), as are `AUTHENTICATION`, `APPLICATION_INTENT`, and
+  `SERVER_SPN` (AB#52140). `TNIR` is deliberately omitted, with off accepted
+  as a no-op and on returning `HYC00`.
 - **Read-only/diagnostic:** `SQL_COPT_SS_SPID`. `SQL_COPT_SS_USER_DATA` is
   implemented (AB#52142).
   `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID

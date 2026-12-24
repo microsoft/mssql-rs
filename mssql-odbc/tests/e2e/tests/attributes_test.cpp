@@ -96,16 +96,24 @@
 //   68. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
 //   69. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
 //   70. ConnectRetryAttributesAreNotSettable             - HY092 after connect
+//   71. ServerSpnAttributeOutranksTheKeyword             - attribute wins; only it
+//                                                          survives disconnect
+//   72. ApplicationIntentAttributeOutranksTheKeyword     - spelling kept; keyword
+//                                                          reverts to READWRITE
+//   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
+//                                                          after connect
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <random>
+#include <utility>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -2197,9 +2205,12 @@ TEST_F(AttributesTest, MaxRowsTruncatesARowsetRatherThanRoundingIt) {
 #define SQL_COPT_SS_ENCRYPT 1223
 #define SQL_COPT_SS_TXN_ISOLATION 1227
 #define SQL_COPT_SS_TRUST_SERVER_CERTIFICATE 1228
+#define SQL_COPT_SS_SERVER_SPN 1229
 #define SQL_COPT_SS_WARN_ON_CP_ERROR 1243
+#define SQL_COPT_SS_APPLICATION_INTENT 1247
 #define SQL_COPT_SS_MULTISUBNET_FAILOVER 1248
 #define SQL_COPT_SS_TNIR 1249
+#define SQL_COPT_SS_AUTHENTICATION 1255
 
 namespace {
 
@@ -2353,7 +2364,98 @@ SQLRETURN SetVendorAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLUINTEGER value) {
         SQL_IS_UINTEGER);
 }
 
+void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expected) {
+    SQLWCHAR out[128] = {};
+    SQLINTEGER bytes = -1;
+    EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, attribute, out, sizeof(out), &bytes),
+                  SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(static_cast<SQLINTEGER>(expected.size() * sizeof(SQLWCHAR)), bytes);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out));
+    EXPECT_EQ(0, out[expected.size()]);
+}
+
+// Connected readback reports the resolved value. Disconnected readback is not
+// asserted: Driver Managers answer it with 08003 before calling the driver, so
+// retention is covered by the driver's unit tests.
+void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
+                               const std::string& attr_value,
+                               const std::string& keyword,
+                               const std::string& keyword_value) {
+    for (const auto& c : {std::pair{true, false}, std::pair{false, true},
+                          std::pair{true, true}}) {
+        const auto [set_attribute, set_keyword] = c;
+        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute
+                                       << " keyword=" << set_keyword);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc)));
+        std::vector<SQLWCHAR> input(attr_value.begin(), attr_value.end());
+        input.push_back(0);
+        const auto input_bytes = static_cast<SQLINTEGER>((input.size() - 1) * sizeof(SQLWCHAR));
+        if (set_attribute) {
+            EXPECT_SQL_OK(SQLSetConnectAttrW(dbc, attribute, input.data(), input_bytes),
+                          SQL_HANDLE_DBC, dbc);
+        }
+        const SQLRETURN connected = ConnectWith(dbc, set_keyword ? keyword : "");
+        EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+        if (SQL_SUCCEEDED(connected)) {
+            ExpectWideAttr(dbc, attribute, set_attribute ? attr_value : keyword_value);
+            EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attribute, input.data(), input_bytes));
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
+            EXPECT_SQL_OK(SQLDisconnect(dbc), SQL_HANDLE_DBC, dbc);
+        }
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
 }  // namespace
+
+TEST_F(AttributesTest, ServerSpnAttributeOutranksTheKeyword) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN() || !cfg.HasCredentials()) {
+        GTEST_SKIP() << "Requires explicit SQL credentials; synthetic SPNs are not valid for integrated login";
+    }
+    CheckStringLoginAttribute(env_, SQL_COPT_SS_SERVER_SPN, "MSSQLSvc/attribute.example:1433",
+                              "ServerSPN=MSSQLSvc/keyword.example:1433;",
+                              "MSSQLSvc/keyword.example:1433");
+}
+
+TEST_F(AttributesTest, ApplicationIntentAttributeOutranksTheKeyword) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN()) {
+        GTEST_SKIP() << "Requires a connection string without a preexisting ApplicationIntent";
+    }
+    CheckStringLoginAttribute(env_, SQL_COPT_SS_APPLICATION_INTENT, "rEaDoNlY",
+                              "ApplicationIntent=ReadWrite;", "ReadWrite");
+}
+
+TEST_F(AttributesTest, AuthenticationAttributeOutranksTheKeyword) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN() || !cfg.HasCredentials()) {
+        GTEST_SKIP() << "Requires explicit SQL credentials";
+    }
+    constexpr SQLUINTEGER sql_password = 1;
+    for (const auto& c : {std::pair{true, ""}, std::pair{false, "Authentication=SqlPassword;"},
+                          std::pair{true, "Authentication=ActiveDirectoryPassword;"}}) {
+        const auto [set_attribute, keyword] = c;
+        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute << " keyword=" << keyword);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        if (set_attribute) {
+            EXPECT_SQL_OK(SetVendorAttr(dbc, SQL_COPT_SS_AUTHENTICATION, sql_password), SQL_HANDLE_DBC, dbc);
+        }
+        const SQLRETURN connected = ConnectWith(dbc, keyword);
+        EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+        if (SQL_SUCCEEDED(connected)) {
+            SQLRETURN rc = SQL_ERROR;
+            EXPECT_EQ(sql_password, GetVendorAttr(dbc, SQL_COPT_SS_AUTHENTICATION, &rc));
+            EXPECT_SQL_OK(rc, SQL_HANDLE_DBC, dbc);
+            EXPECT_EQ(SQL_ERROR, SetVendorAttr(dbc, SQL_COPT_SS_AUTHENTICATION, 0));
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
+            SQLDisconnect(dbc);
+        }
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
 
 // -------------------------------------------------------------------
 // Variation 59 - SQL_COPT_SS_ENCRYPT outranks the Encrypt keyword in both

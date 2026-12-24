@@ -48,7 +48,9 @@
 //! `SQL_ATTR_CP_MATCH` itself and never dispatches them, which the sweep
 //! confirmed: all three answer `HY092` when aimed at a connection or statement.
 
-use crate::api::odbc_types::SqlInteger;
+use crate::api::odbc_types::{
+    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN, SqlInteger,
+};
 use crate::api::sqlstate::{
     DiagMsg, ERR_INVALID_ATTRIBUTE_IDENTIFIER, ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED,
 };
@@ -143,7 +145,11 @@ static DBC_ATTRS: &[AttrRow] = &[
         "SQL_COPT_SS_TRUST_SERVER_CERTIFICATE",
         OP_SET | OP_GET,
     ),
-    (1229, "SQL_COPT_SS_SERVER_SPN", OP_SET | OP_GET),
+    (
+        SQL_COPT_SS_SERVER_SPN,
+        "SQL_COPT_SS_SERVER_SPN",
+        OP_SET | OP_GET,
+    ),
     (1230, "SQL_COPT_SS_FAILOVER_PARTNER_SPN", OP_SET | OP_GET),
     (1231, "SQL_COPT_SS_INTEGRATED_AUTHENTICATION_METHOD", OP_GET),
     (1232, "SQL_COPT_SS_MUTUALLY_AUTHENTICATED", OP_GET),
@@ -173,7 +179,11 @@ static DBC_ATTRS: &[AttrRow] = &[
     (1244, "SQL_COPT_SS_CONNECTION_DEAD", OP_GET),
     (1245, "SQL_COPT_SS_BROWSE_CACHE_DATA", OP_SET | OP_GET),
     (1246, "SQL_COPT_SS_RESET_CONNECTION", OP_SET),
-    (1247, "SQL_COPT_SS_APPLICATION_INTENT", OP_SET | OP_GET),
+    (
+        SQL_COPT_SS_APPLICATION_INTENT,
+        "SQL_COPT_SS_APPLICATION_INTENT",
+        OP_SET | OP_GET,
+    ),
     (1248, "SQL_COPT_SS_MULTISUBNET_FAILOVER", OP_SET | OP_GET),
     (1249, "SQL_COPT_SS_TNIR", OP_SET | OP_GET),
     (1250, "SQL_COPT_SS_COLUMN_ENCRYPTION", OP_SET | OP_GET),
@@ -181,7 +191,11 @@ static DBC_ATTRS: &[AttrRow] = &[
     (1252, "SQL_COPT_SS_CEKEYSTOREDATA", OP_SET | OP_GET),
     (1253, "SQL_COPT_SS_TRUSTEDCMKPATHS", OP_SET | OP_GET),
     (1254, "SQL_COPT_SS_CEKCACHETTL", OP_SET | OP_GET),
-    (1255, "SQL_COPT_SS_AUTHENTICATION", OP_SET | OP_GET),
+    (
+        SQL_COPT_SS_AUTHENTICATION,
+        "SQL_COPT_SS_AUTHENTICATION",
+        OP_SET | OP_GET,
+    ),
     (1256, "SQL_COPT_SS_ACCESS_TOKEN", OP_SET | OP_GET),
     (
         1400,

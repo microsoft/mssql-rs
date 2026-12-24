@@ -118,6 +118,16 @@ pub(crate) struct VendorConnOverrides {
     pub(crate) long_as_max: Option<usize>,
     /// Selected vector option, separate from the server's FEATUREEXTACK.
     pub(crate) vector_type_support: Option<mssql_tds::connection::client_context::VectorVersion>,
+    pub(crate) server_spn: Option<String>,
+    pub(crate) application_intent: Option<String>,
+    pub(crate) authentication: AuthenticationAttr,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthenticationAttr {
+    pub(crate) value: u32,
+    /// SQL_AU_RESET clears precedence, not the value used for immediate readback.
+    pub(crate) explicit: bool,
 }
 
 /// Mutable state within a connection handle, protected by `inner`.
