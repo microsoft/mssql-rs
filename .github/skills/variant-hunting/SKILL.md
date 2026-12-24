@@ -88,8 +88,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
-     restored on each. Cross the drop with each state the call can hold at that `.await`, such
-     as an open result set or a parked write, not only with calls that start a command.
+     restored on each. If sibling operations drain unread results before sending, inject a drain
+     error at each entry point and assert the original diagnostic and unchanged server state.
+     Cross the drop with each state the call can hold at that `.await`, such as a parked drain
+     before dispatch, a parked write, or a pending reply after dispatch. For a parked drain,
+     assert both connection retirement and that the new request never reaches the peer.
      Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
      when post-`.await` logic reconciles a side effect the callee may have committed before
      returning `Pending`, cross external poll-then-drop before and after commit across every send
@@ -112,6 +115,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
+   - **Executor / runtime:** a process-wide object (a cache, credential, client or pool) that
+     owns runtime-bound async state (a pooled connection, a spawned task, a timer) is used from
+     every caller's runtime, not only the one that created it. Cross a second consumer on its own
+     `current_thread` runtime while the first runtime is idle, and a drained or dropped first
+     runtime. A queue that tears down many owners serially is the same axis for teardown: cross
+     one owner whose teardown blocks with a later idle owner that must still be reclaimed.
    - **Recovery / generation:** cross the attempt limit with a deadline that prevents the
      first attempt, rules out the next interval or interrupts the final attempt. Compare
      the full diagnostic sequence with actual retry exhaustion. Cross best-effort cleanup
