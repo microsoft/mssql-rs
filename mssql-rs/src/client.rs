@@ -452,14 +452,17 @@ impl Client {
     /// compares names using the current database's collation, so a
     /// case-insensitive database matches `sp` and `SP`; reuse the exact name to
     /// stay portable. Reusing a name creates another savepoint.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Tds`] with
-    /// [`UsageError`](mssql_tds::error::Error::UsageError) for an invalid
-    /// name, any drain error, or the server's error. Saving outside a
-    /// transaction fails with SQL Server error 628 and leaves the connection
-    /// usable.
+    /// All errors are [`Error::Tds`]. An invalid name yields
+    /// [`UsageError`](mssql_tds::error::Error::UsageError) without any I/O.
+    /// Otherwise the method returns the dead-connection, drain, or I/O error
+    /// unchanged, or [`SqlServerError`](mssql_tds::error::Error::SqlServerError)
+    /// from the server. Saving outside a transaction fails with SQL Server
+    /// error 628 and leaves the connection usable.
     pub async fn save_transaction<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
         let name = name.into();
         validate_savepoint_name(&name)?;
