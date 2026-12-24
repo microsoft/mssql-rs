@@ -281,7 +281,8 @@ applies the connection flag when it captures each result's metadata: after
 execute, after a parameter array and on `SQLMoreResults`, so
 `SQLColAttribute` reports it.
 `SQLGetDescField` on the IRD still rejects `SQL_DESC_CASE_SENSITIVE` with
-`HY091` for every column except native JSON; that gap predates AB#49812.
+`HY091` for every column except native JSON; that gap predates AB#49812 and is
+tracked by [AB#52302](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52302).
 
 ## Capability ledger
 
