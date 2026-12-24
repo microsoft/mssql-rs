@@ -434,12 +434,22 @@ impl SqlString {
             },
             EncodingType::Utf16 => {
                 let mut decoder = encoding_rs::UTF_16LE.new_decoder_without_bom_handling();
-                out.reserve(
-                    decoder
-                        .max_utf8_buffer_length(bytes.len())
-                        .unwrap_or(bytes.len().saturating_mul(3)),
-                );
-                let (_result, _read, _had_errors) = decoder.decode_to_string(bytes, out, true);
+                // ASCII-heavy text needs one output byte per two input bytes; grow
+                // by the worst case only if the output fills up.
+                out.reserve(bytes.len() / 2);
+                let mut input = bytes;
+                loop {
+                    let (result, read, _had_errors) = decoder.decode_to_string(input, out, true);
+                    if result == encoding_rs::CoderResult::InputEmpty {
+                        break;
+                    }
+                    input = input.get(read..).unwrap_or_default();
+                    out.reserve(
+                        decoder
+                            .max_utf8_buffer_length(input.len())
+                            .unwrap_or(input.len().saturating_mul(3)),
+                    );
+                }
             }
             other => out.push_str(&Self::decode(bytes, other)),
         }
@@ -526,7 +536,13 @@ mod tests {
         let mut lone_surrogate: Vec<u8> =
             "a😀é".encode_utf16().flat_map(u16::to_le_bytes).collect();
         lone_surrogate.extend_from_slice(&0xD800u16.to_le_bytes());
-        let cases: [(&[u8], EncodingType); 4] = [
+        let long_non_ascii: Vec<u8> = "héllo wörld ✓ "
+            .repeat(20)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let cases: [(&[u8], EncodingType); 5] = [
+            (&long_non_ascii, EncodingType::Utf16),
             (&lone_surrogate, EncodingType::Utf16),
             (&[0x68, 0x00, 0x69], EncodingType::Utf16),
             ("héllo".as_bytes(), EncodingType::Utf8),

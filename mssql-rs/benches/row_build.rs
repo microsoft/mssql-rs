@@ -38,6 +38,21 @@ fn bench_row_build(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("ints_read", |b| {
+        let mut builder = RowBuilder::new();
+        b.iter(|| {
+            let mut rows = Vec::with_capacity(ROWS as usize);
+            for i in 0..ROWS {
+                let row = builder.build_row(i);
+                for col in 4..8usize {
+                    black_box(row.get::<i32, _>(col));
+                }
+                rows.push(row);
+            }
+            black_box(rows);
+        });
+    });
+
     group.finish();
 }
 

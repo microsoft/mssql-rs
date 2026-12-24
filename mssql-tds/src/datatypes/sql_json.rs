@@ -17,6 +17,12 @@ impl SqlJson {
         String::from_utf8(self.bytes.clone()).unwrap()
     }
 
+    /// Appends the UTF-8 text to `out` without an intermediate `String`.
+    /// Panics on invalid UTF-8, like [`Self::as_string`].
+    pub fn decode_into(&self, out: &mut String) {
+        out.push_str(std::str::from_utf8(&self.bytes).unwrap());
+    }
+
     /// Creates a `SqlJson` from raw UTF-8 bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
         Self { bytes }

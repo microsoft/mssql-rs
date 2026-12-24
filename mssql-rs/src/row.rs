@@ -66,7 +66,10 @@ impl DecodedText {
         let hint: usize = values
             .iter()
             .map(|v| match v {
-                ColumnValues::String(s) => s.bytes.len() + s.bytes.len() / 2,
+                ColumnValues::String(s) if s.is_utf16() => s.bytes.len() / 2,
+                ColumnValues::String(s) => s.bytes.len(),
+                ColumnValues::Xml(x) => x.bytes.len() / 2,
+                ColumnValues::Json(j) => j.bytes.len(),
                 _ => 0,
             })
             .sum();
@@ -79,14 +82,13 @@ impl DecodedText {
                     ColumnValues::String(s) => {
                         SqlString::decode_into(&s.bytes, *s.encoding_type(), &mut text)
                     }
-                    ColumnValues::Xml(x) => text.push_str(&x.as_string()),
-                    ColumnValues::Json(j) => text.push_str(&j.as_string()),
+                    ColumnValues::Xml(x) => x.decode_into(&mut text),
+                    ColumnValues::Json(j) => j.decode_into(&mut text),
                     _ => return NO_TEXT,
                 }
                 (start, text.len())
             })
             .collect();
-        text.shrink_to_fit();
         Self { text, ranges }
     }
 
@@ -101,9 +103,11 @@ impl DecodedText {
 
 /// A single result row with tiberius-style typed column access.
 ///
-/// String values are kept as received from the wire and decoded to UTF-8 the
-/// first time any column is read as `&str`, so rows whose strings are never
-/// read are never transcoded. The decoded text is cached for the row's lifetime.
+/// Text values (UTF-8, code-page and Unicode strings, XML, JSON) are kept as
+/// received from the wire and decoded to UTF-8 on the first read of any
+/// string-like column of the row, which decodes every string-like column of
+/// that row into one cached buffer. Rows whose text columns are never read,
+/// and reads of non-text columns, never transcode or allocate it.
 #[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<RowSchema>,
@@ -128,6 +132,12 @@ impl Row {
     /// UTF-8 text of the string-like column at `idx`. The first read decodes
     /// every string-like column of the row in one pass.
     fn str_at(&self, idx: usize) -> Option<&str> {
+        if !matches!(
+            self.values.get(idx)?,
+            ColumnValues::String(_) | ColumnValues::Xml(_) | ColumnValues::Json(_)
+        ) {
+            return None;
+        }
         self.decoded_strings
             .get_or_init(|| DecodedText::decode(&self.values))
             .get(idx)
@@ -1752,7 +1762,7 @@ mod tests {
             start.elapsed() / ROWS as u32
         );
         // One Vec for the row plus one owned wire buffer per string column.
-        assert_eq!(allocs / ROWS, 5);
+        assert_eq!(allocs, 5 * ROWS);
         assert_eq!(rows.len() as u64, ROWS);
 
         let row = rows.get(7).expect("row 7");
@@ -1760,5 +1770,33 @@ mod tests {
         assert_eq!(row.get::<&str, _>("d"), Some("row_name_123456789"));
         assert_eq!(row.get::<i32, _>("e"), Some(7));
         assert_eq!(row.get::<&str, _>("e"), None);
+    }
+
+    #[test]
+    fn non_text_reads_do_not_decode_strings() {
+        let row = make_typed_row(
+            &[
+                ("n", crate::column::ColumnType::Int4),
+                ("s", crate::column::ColumnType::NVarchar),
+                ("x", crate::column::ColumnType::Xml),
+            ],
+            vec![
+                ColumnValues::Int(5),
+                ColumnValues::String(SqlString::from_utf8_string("héllo".into())),
+                ColumnValues::Xml("<a/>".to_string().into()),
+            ],
+        );
+        assert_eq!(row.get::<i32, _>("n"), Some(5));
+        assert_eq!(row.get::<&str, _>("n"), None);
+        assert!(row.decoded_strings.get().is_none());
+
+        assert_eq!(row.get::<&str, _>("s"), Some("héllo"));
+        assert!(row.decoded_strings.get().is_some());
+        assert_eq!(row.get::<&str, _>("x"), Some("<a/>"));
+
+        let ints = make_row(&["a"], vec![ColumnValues::Int(1)]);
+        assert_eq!(ints.get::<i32, _>("a"), Some(1));
+        assert_eq!(ints.cells().count(), 1);
+        assert!(ints.decoded_strings.get().is_none());
     }
 }
