@@ -26,6 +26,8 @@ pub mod ffi;
 pub mod formatter;
 pub mod i18n;
 mod ingestion;
+#[cfg(target_pointer_width = "64")]
+pub mod modern;
 #[cfg(all(target_pointer_width = "64", target_os = "linux"))]
 mod openssl_runtime;
 pub mod server_info;
