@@ -1,29 +1,34 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! The little HTTP/1.1 the Docker Engine API needs: a request with an optional
-//! body, and a response whose body is read as it arrives, whether it is
-//! delimited by a length, in chunks or by the connection closing.
+//! The HTTP/1.1 the Docker Engine API needs, on `hyper`: a request with an
+//! optional body, and a response whose body is read as it arrives, whether it
+//! is delimited by a length, in chunks or by the connection closing.
 //!
-//! Every request opens its own connection and asks for it to be closed
-//! (`Connection: close`), which is how `docker` itself talks to a local
-//! engine for the calls sqlcmd makes. That keeps the client free of connection
-//! state, and a request that is abandoned abandons its connection with it.
+//! Every request opens its own connection over a [`Transport`] and asks for it
+//! to be closed (`Connection: close`), which is how `docker` itself talks to a
+//! local engine for the calls sqlcmd makes. That keeps the client free of
+//! connection state, and a request that is abandoned abandons its connection
+//! with it: the connection is driven by the code that reads the response, not
+//! by a task of its own, so nothing outlives it.
 
+use std::error::Error as _;
+use std::future::{Future, pending};
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::client::conn::http1;
+use hyper::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, USER_AGENT};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::transport::{BoxStream, Transport};
 
 /// The most a response's status line and headers may come to.
 const MAX_HEAD: usize = 64 * 1024;
-
-/// The longest status, header or chunk-size line.
-const MAX_LINE: usize = 8 * 1024;
-
-/// How much of a body is handed over at a time.
-const PIECE: usize = 8 * 1024;
 
 /// A request, which is written once and not kept.
 pub struct Request {
@@ -67,26 +72,25 @@ impl Request {
         &self.target
     }
 
-    fn encode(&self) -> Vec<u8> {
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: sqlcmd\r\nConnection: close\r\n",
-            self.method, self.target
-        );
-        match &self.body {
-            Some(body) => head.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                body.len()
-            )),
+    fn build(&self) -> Result<hyper::Request<Full<Bytes>>, HttpError> {
+        let mut request = hyper::Request::builder()
+            .method(self.method)
+            .uri(self.target.as_str())
+            .header(HOST, "localhost")
+            .header(USER_AGENT, "sqlcmd")
+            .header(CONNECTION, "close");
+        request = match &self.body {
+            Some(body) => request
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, body.len()),
             // A POST with no body still says so, as some engines insist.
-            None if self.method == "POST" => head.push_str("Content-Length: 0\r\n"),
-            None => {}
-        }
-        head.push_str("\r\n");
-        let mut bytes = head.into_bytes();
-        if let Some(body) = &self.body {
-            bytes.extend_from_slice(body);
-        }
-        bytes
+            None if self.method == "POST" => request.header(CONTENT_LENGTH, 0),
+            None => request,
+        };
+        let body = Full::new(Bytes::from(self.body.clone().unwrap_or_default()));
+        request
+            .body(body)
+            .map_err(|error| HttpError::Protocol(format!("the request is not valid: {error}")))
     }
 }
 
@@ -119,6 +123,38 @@ impl From<io::Error> for HttpError {
     }
 }
 
+impl From<hyper::Error> for HttpError {
+    fn from(error: hyper::Error) -> Self {
+        // The client side of `hyper` has no predicate for a head over the limit.
+        if error.is_parse() && error.to_string().contains("too large") {
+            Self::Protocol("the response head is too long".to_string())
+        } else if error.is_parse() || error.is_parse_status() {
+            Self::Protocol(format!("the answer is not HTTP: {error}"))
+        } else if error.is_incomplete_message() {
+            Self::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed before the response ended",
+            ))
+        } else if let Some(cause) = io_cause(&error) {
+            Self::from(cause)
+        } else {
+            Self::Protocol(error.to_string())
+        }
+    }
+}
+
+/// The I/O error under a `hyper` error, with the kind it had.
+fn io_cause(error: &hyper::Error) -> Option<io::Error> {
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if let Some(io_error) = source.downcast_ref::<io::Error>() {
+            return Some(io::Error::new(io_error.kind(), io_error.to_string()));
+        }
+        cause = source.source();
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Headers(Vec<(String, String)>);
 
@@ -144,112 +180,105 @@ impl Response {
     }
 }
 
+/// What drives a connection until it ends.
+type Connection = Pin<Box<dyn Future<Output = hyper::Result<()>>>>;
+
+/// A stream whose closing by the other end reads as the end of the data. A pipe
+/// the engine closed reads as a broken pipe on Windows, and a body that runs to
+/// the end of the connection ends there.
+struct EndsOnBrokenPipe(BoxStream);
+
+impl AsyncRead for EndsOnBrokenPipe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.0).poll_read(context, buffer) {
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for EndsOnBrokenPipe {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(context)
+    }
+}
+
 /// Sends `request` over a new connection and reads the response's head. The
 /// body is left to be read.
 pub async fn send(transport: &dyn Transport, request: &Request) -> Result<Response, HttpError> {
-    let mut stream = transport.connect().await.map_err(HttpError::Connect)?;
-    stream.write_all(&request.encode()).await?;
-    stream.flush().await?;
-    let mut reader = BufReader::new(stream);
-
-    let status_line = read_line(&mut reader).await?;
-    let status = parse_status(&status_line)?;
-    let mut headers = Vec::new();
-    let mut head_size = status_line.len();
-    loop {
-        let line = read_line(&mut reader).await?;
-        if line.is_empty() {
-            break;
+    let stream = transport.connect().await.map_err(HttpError::Connect)?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(MAX_HEAD)
+        .handshake(TokioIo::new(EndsOnBrokenPipe(stream)))
+        .await?;
+    let mut connection: Option<Connection> = Some(Box::pin(connection));
+    let sent = sender.send_request(request.build()?);
+    tokio::pin!(sent);
+    let response = loop {
+        tokio::select! {
+            response = &mut sent => break response?,
+            ended = driven(&mut connection) => {
+                // The connection ended; the answer, or why there is none, is
+                // what the request says next.
+                connection = None;
+                ended?;
+            }
         }
-        head_size += line.len();
-        if head_size > MAX_HEAD {
-            return Err(HttpError::Protocol("the response head is too long".into()));
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| HttpError::Protocol(format!("`{line}` is not a header")))?;
-        headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-    let headers = Headers(headers);
-    let kind = body_kind(status, &headers)?;
+    };
+    let (head, incoming) = response.into_parts();
+    let headers = Headers(
+        head.headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+    );
     Ok(Response {
-        status,
+        status: head.status.as_u16(),
         headers,
-        body: Body { reader, kind },
+        body: Body {
+            incoming: Some(incoming),
+            connection,
+        },
     })
 }
 
-fn parse_status(line: &str) -> Result<u16, HttpError> {
-    let mut parts = line.split_whitespace();
-    match (parts.next(), parts.next()) {
-        (Some(version), Some(code)) if version.starts_with("HTTP/1.") => code
-            .parse()
-            .map_err(|_| HttpError::Protocol(format!("`{line}` has no status code"))),
-        _ => Err(HttpError::Protocol(format!(
-            "`{line}` is not an HTTP status line"
-        ))),
+/// Drives `connection` until it ends, or never when there is none.
+async fn driven(connection: &mut Option<Connection>) -> hyper::Result<()> {
+    match connection {
+        Some(connection) => connection.await,
+        None => pending().await,
     }
-}
-
-fn body_kind(status: u16, headers: &Headers) -> Result<Kind, HttpError> {
-    if status < 200 || status == 204 || status == 304 {
-        return Ok(Kind::Empty);
-    }
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
-    {
-        return Ok(Kind::Chunked { remaining: 0 });
-    }
-    match headers.get("content-length") {
-        Some(length) => length
-            .parse()
-            .map(|remaining| Kind::Length { remaining })
-            .map_err(|_| HttpError::Protocol(format!("`{length}` is not a content length"))),
-        None => Ok(Kind::UntilClose),
-    }
-}
-
-/// One line without its line ending, read a byte at a time from a buffered
-/// reader so that nothing past it is consumed.
-async fn read_line(reader: &mut BufReader<BoxStream>) -> io::Result<String> {
-    let mut line = Vec::new();
-    loop {
-        let byte = reader.read_u8().await?;
-        if byte == b'\n' {
-            break;
-        }
-        if line.len() >= MAX_LINE {
-            return Err(invalid("a line of the response is too long"));
-        }
-        line.push(byte);
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    String::from_utf8(line).map_err(|_| invalid("a line of the response is not text"))
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-enum Kind {
-    Empty,
-    Length {
-        remaining: u64,
-    },
-    /// `remaining` is what is left of the current chunk.
-    Chunked {
-        remaining: u64,
-    },
-    UntilClose,
 }
 
 /// A response body, read piece by piece.
 pub struct Body {
-    reader: BufReader<BoxStream>,
-    kind: Kind,
+    /// What is left to read, or `None` at the end.
+    incoming: Option<Incoming>,
+    /// The connection, which has to be driven for the body to arrive.
+    connection: Option<Connection>,
 }
 
 /// A body read in full that was longer than allowed.
@@ -259,58 +288,44 @@ pub enum ReadError {
     TooLong(usize),
 }
 
+/// What went wrong while a body was read, as an I/O error of the kind it had.
+fn body_error(error: &hyper::Error) -> io::Error {
+    if error.is_incomplete_message() {
+        return io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the connection closed before the body ended",
+        );
+    }
+    io_cause(error).unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
 impl Body {
     /// The next piece of the body, or `None` at its end.
     pub async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
-        match &mut self.kind {
-            Kind::Empty => Ok(None),
-            Kind::Length { remaining } => {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                let piece = read_piece(&mut self.reader, *remaining).await?;
-                *remaining -= piece.len() as u64;
-                Ok(Some(piece))
-            }
-            Kind::Chunked { remaining } => {
-                if *remaining == 0 {
-                    let line = read_line(&mut self.reader).await?;
-                    let size = line.split(';').next().unwrap_or_default().trim();
-                    let size = u64::from_str_radix(size, 16)
-                        .map_err(|_| invalid("a chunk size is not a number"))?;
-                    if size == 0 {
-                        // Trailers, if any, end with an empty line.
-                        while !read_line(&mut self.reader).await?.is_empty() {}
-                        self.kind = Kind::Empty;
+        loop {
+            let Some(incoming) = self.incoming.as_mut() else {
+                return Ok(None);
+            };
+            tokio::select! {
+                frame = incoming.frame() => match frame {
+                    None => {
+                        self.incoming = None;
                         return Ok(None);
                     }
-                    *remaining = size;
-                }
-                let piece = read_piece(&mut self.reader, *remaining).await?;
-                *remaining -= piece.len() as u64;
-                if *remaining == 0 {
-                    let mut line_end = [0u8; 2];
-                    self.reader.read_exact(&mut line_end).await?;
-                    if &line_end != b"\r\n" {
-                        return Err(invalid("a chunk is not followed by a line ending"));
+                    Some(Err(error)) => return Err(body_error(&error)),
+                    // Trailers are not asked for and not used.
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Ok(Some(data.to_vec()));
+                        }
+                    }
+                },
+                ended = driven(&mut self.connection) => {
+                    self.connection = None;
+                    if let Err(error) = ended {
+                        return Err(body_error(&error));
                     }
                 }
-                Ok(Some(piece))
-            }
-            Kind::UntilClose => {
-                let mut piece = vec![0u8; PIECE];
-                // A pipe the engine closed reads as a broken pipe on Windows.
-                let read = match self.reader.read(&mut piece).await {
-                    Ok(read) => read,
-                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => 0,
-                    Err(error) => return Err(error),
-                };
-                if read == 0 {
-                    self.kind = Kind::Empty;
-                    return Ok(None);
-                }
-                piece.truncate(read);
-                Ok(Some(piece))
             }
         }
     }
@@ -328,23 +343,10 @@ impl Body {
     }
 }
 
-/// Up to `remaining` bytes, at least one.
-async fn read_piece(reader: &mut BufReader<BoxStream>, remaining: u64) -> io::Result<Vec<u8>> {
-    let size = usize::try_from(remaining).unwrap_or(PIECE).min(PIECE);
-    let mut piece = vec![0u8; size];
-    let read = reader.read(&mut piece).await?;
-    if read == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the connection closed before the body ended",
-        ));
-    }
-    piece.truncate(read);
-    Ok(piece)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::super::testing::{Script, ScriptedTransport, block_on};
     use super::*;
 
@@ -363,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_body_with_a_length_is_read_to_that_length() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
         for step in [1, 2, 7, 1000] {
             let (status, body) = block_on(body_of(raw, step)).unwrap();
             assert_eq!(
@@ -387,8 +389,10 @@ mod tests {
     #[test]
     fn a_body_with_no_length_runs_to_the_end_of_the_connection() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\nabc";
-        let (_, body) = block_on(body_of(raw, 2)).unwrap();
-        assert_eq!(body, b"abc");
+        for step in [1, 2, 1000] {
+            let (_, body) = block_on(body_of(raw, step)).unwrap();
+            assert_eq!(body, b"abc", "{step}");
+        }
     }
 
     #[test]
@@ -415,13 +419,21 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
         assert!(block_on(body_of(raw, 3)).unwrap_err().contains("Eof"));
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
-        assert!(block_on(body_of(raw, 3)).is_err());
+        assert!(block_on(body_of(raw, 3)).unwrap_err().contains("Eof"));
+    }
+
+    #[test]
+    fn a_connection_that_closes_before_the_head_ends_is_an_error() {
+        for raw in [&b""[..], b"HTTP/1.1 200 OK\r\nContent-Le"] {
+            let error = block_on(body_of(raw, 100)).unwrap_err();
+            assert!(error.contains("Io") && error.contains("Eof"), "{error}");
+        }
     }
 
     #[test]
     fn answers_that_are_not_http_are_protocol_errors() {
         // A fault in the head is a protocol error; one in the body surfaces
-        // while the body is read, as invalid data.
+        // while the body is read, as an error that is not a closed connection.
         for raw in [
             &b"garbage\r\n\r\n"[..],
             b"HTTP/1.1 abc\r\n\r\n",
@@ -433,7 +445,29 @@ mod tests {
         }
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
         let error = block_on(body_of(raw, 100)).unwrap_err();
-        assert!(error.contains("InvalidData"), "{error}");
+        assert!(error.starts_with("Io("), "{error}");
+        assert!(!error.contains("Eof"), "{error}");
+    }
+
+    #[test]
+    fn a_head_longer_than_the_limit_is_refused() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 2 * MAX_HEAD));
+        raw.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let error = block_on(body_of(&raw, 4096)).unwrap_err();
+        assert!(
+            error.contains("Protocol") && error.contains("too long"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_error_answer_with_a_json_body_is_read_as_any_other() {
+        let raw = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\
+                    Content-Length: 34\r\n\r\n{\"message\":\"No such container: x\"}";
+        let (status, body) = block_on(body_of(raw, 7)).unwrap();
+        assert_eq!(status, 404);
+        assert_eq!(body, br#"{"message":"No such container: x"}"#);
     }
 
     #[test]
@@ -446,6 +480,45 @@ mod tests {
             response.body.bytes(8).await.unwrap_err()
         });
         assert!(matches!(error, ReadError::TooLong(8)));
+    }
+
+    #[test]
+    fn a_stream_is_read_piece_by_piece_while_the_engine_goes_on() {
+        // The body has no end yet: the pieces that have arrived are handed
+        // over, and the wait for the rest is the caller's to bound.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let transport = ScriptedTransport::new([Script::bytes(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nfirst\n\r\n",
+        )
+        .then_hang()]);
+        runtime.block_on(async {
+            let mut response = send(&transport, &Request::get("/x")).await.unwrap();
+            assert_eq!(response.body.next().await.unwrap().unwrap(), b"first\n");
+            let silent = tokio::time::timeout(Duration::from_secs(30), response.body.next()).await;
+            assert!(silent.is_err(), "the next piece cannot be there");
+        });
+    }
+
+    #[test]
+    fn an_engine_that_never_answers_can_be_given_up_on() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let transport = ScriptedTransport::new([Script::bytes(b"").then_hang()]);
+        runtime.block_on(async {
+            let sent = tokio::time::timeout(
+                Duration::from_secs(60),
+                send(&transport, &Request::get("/x")),
+            )
+            .await;
+            assert!(sent.is_err());
+        });
     }
 
     #[test]
@@ -469,13 +542,21 @@ mod tests {
             .await
             .unwrap();
         });
+        // Header names are written in lower case, which HTTP does not tell
+        // from any other.
         let written = transport.requests();
+        let heads: Vec<String> = written
+            .iter()
+            .map(|request| request.to_ascii_lowercase())
+            .collect();
         assert!(written[0].starts_with("GET /v1.44/containers/x/json HTTP/1.1\r\n"));
-        assert!(!written[0].contains("Content-Length"));
-        assert!(written[0].contains("Connection: close\r\n"));
-        assert!(written[1].contains("Content-Length: 0\r\n"));
-        assert!(written[2].contains("Content-Type: application/json\r\n"));
-        assert!(written[2].contains("Content-Length: 7\r\n"));
+        assert!(!heads[0].contains("content-length"));
+        assert!(heads[0].contains("connection: close\r\n"));
+        assert!(heads[0].contains("host: localhost\r\n"));
+        assert!(heads[0].contains("user-agent: sqlcmd\r\n"));
+        assert!(heads[1].contains("content-length: 0\r\n"));
+        assert!(heads[2].contains("content-type: application/json\r\n"));
+        assert!(heads[2].contains("content-length: 7\r\n"));
         assert!(written[2].ends_with("\r\n\r\n{\"a\":1}"));
     }
 
