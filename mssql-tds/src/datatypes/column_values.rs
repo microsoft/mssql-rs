@@ -30,6 +30,20 @@ impl SqlXml {
         String::from_utf16(&u16_buffer).unwrap()
     }
 
+    /// Appends the decoded text to `out` without an intermediate `Vec<u16>` or
+    /// `String`. Panics on an odd byte count or unpaired surrogate, like
+    /// [`Self::as_string`].
+    pub fn decode_into(&self, out: &mut String) {
+        out.reserve(self.bytes.len() / 2);
+        let units = self
+            .bytes
+            .chunks(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+        for ch in char::decode_utf16(units) {
+            out.push(ch.unwrap());
+        }
+    }
+
     /// Returns `true` if a UTF-16LE BOM (0xFFFE) is present.
     pub fn has_bom(&self) -> bool {
         self.bytes.len() >= 2 && (self.bytes[0] == 0xFF && self.bytes[1] == 0xFE)

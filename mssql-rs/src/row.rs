@@ -50,59 +50,118 @@ impl RowSchema {
     }
 }
 
+/// UTF-8 text of a row's string-like columns in one buffer, so a row costs two
+/// allocations however many string columns it has.
+#[derive(Debug, Clone)]
+struct DecodedText {
+    text: String,
+    /// Per column: byte range into `text`, or `NO_TEXT` for non-string columns.
+    ranges: Vec<(usize, usize)>,
+}
+
+const NO_TEXT: (usize, usize) = (usize::MAX, usize::MAX);
+
+impl DecodedText {
+    fn decode(values: &[ColumnValues]) -> Self {
+        let hint: usize = values
+            .iter()
+            .map(|v| match v {
+                ColumnValues::String(s) if s.is_utf16() => s.bytes.len() / 2,
+                ColumnValues::String(s) => s.bytes.len(),
+                ColumnValues::Xml(x) => x.bytes.len() / 2,
+                ColumnValues::Json(j) => j.bytes.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut text = String::with_capacity(hint);
+        let ranges = values
+            .iter()
+            .map(|v| {
+                let start = text.len();
+                match v {
+                    ColumnValues::String(s) => {
+                        SqlString::decode_into(&s.bytes, *s.encoding_type(), &mut text)
+                    }
+                    ColumnValues::Xml(x) => x.decode_into(&mut text),
+                    ColumnValues::Json(j) => j.decode_into(&mut text),
+                    _ => return NO_TEXT,
+                }
+                (start, text.len())
+            })
+            .collect();
+        Self { text, ranges }
+    }
+
+    fn get(&self, idx: usize) -> Option<&str> {
+        let &(start, end) = self.ranges.get(idx)?;
+        if (start, end) == NO_TEXT {
+            return None;
+        }
+        self.text.get(start..end)
+    }
+}
+
 /// A single result row with tiberius-style typed column access.
 ///
-/// String values are eagerly decoded from UTF-16 to UTF-8 at construction
-/// time, enabling `row.get::<&str, _>("col")` without allocation.
+/// Text values (UTF-8, code-page and Unicode strings, XML, JSON) are kept as
+/// received from the wire and decoded to UTF-8 on the first read of any
+/// string-like column of the row, which decodes every string-like column of
+/// that row into one cached buffer. Rows whose text columns are never read,
+/// and reads of non-text columns, never transcode or allocate it.
 #[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<RowSchema>,
     values: Vec<ColumnValues>,
     result_index: usize,
-    /// Pre-decoded UTF-8 strings for &str borrowing support.
-    decoded_strings: Vec<Option<String>>,
+    /// UTF-8 text backing `&str` borrows, populated on first string read.
+    decoded_strings: OnceLock<DecodedText>,
     compat_values: OnceLock<Vec<crate::ColumnData<'static>>>,
 }
 
 impl Row {
-    fn from_parts(
-        schema: Arc<RowSchema>,
-        values: Vec<ColumnValues>,
-        result_index: usize,
-        decoded_strings: Vec<Option<String>>,
-    ) -> Self {
+    fn from_parts(schema: Arc<RowSchema>, values: Vec<ColumnValues>, result_index: usize) -> Self {
         Self {
             schema,
             values,
             result_index,
-            decoded_strings,
+            decoded_strings: OnceLock::new(),
             compat_values: OnceLock::new(),
         }
     }
 
-    fn build_compat_values(
-        schema: &RowSchema,
-        values: &[ColumnValues],
-        decoded_strings: &[Option<String>],
-    ) -> Vec<crate::ColumnData<'static>> {
-        values
-            .iter()
-            .zip(decoded_strings)
-            .enumerate()
-            .map(|(index, (value, decoded))| {
-                let column_type = schema
-                    .columns
-                    .get(index)
-                    .map_or(crate::ColumnType::Null, Column::column_type);
-                crate::compat::conversion::column_data_ref(value, decoded.as_deref(), column_type)
-                    .into_owned()
-            })
-            .collect()
+    /// UTF-8 text of the string-like column at `idx`. The first read decodes
+    /// every string-like column of the row in one pass.
+    fn str_at(&self, idx: usize) -> Option<&str> {
+        if !matches!(
+            self.values.get(idx)?,
+            ColumnValues::String(_) | ColumnValues::Xml(_) | ColumnValues::Json(_)
+        ) {
+            return None;
+        }
+        self.decoded_strings
+            .get_or_init(|| DecodedText::decode(&self.values))
+            .get(idx)
     }
 
     fn compat_values(&self) -> &[crate::ColumnData<'static>] {
         self.compat_values.get_or_init(|| {
-            Self::build_compat_values(&self.schema, &self.values, &self.decoded_strings)
+            self.values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let column_type = self
+                        .schema
+                        .columns
+                        .get(index)
+                        .map_or(crate::ColumnType::Null, Column::column_type);
+                    crate::compat::conversion::column_data_ref(
+                        value,
+                        self.str_at(index),
+                        column_type,
+                    )
+                    .into_owned()
+                })
+                .collect()
         })
     }
 
@@ -110,16 +169,7 @@ impl Row {
     /// streaming and buffered code paths — clones the `Arc`, never the
     /// underlying `Vec<Column>`/`HashMap`.
     pub fn from_schema(schema: Arc<RowSchema>, values: Vec<ColumnValues>) -> Self {
-        let decoded_strings: Vec<Option<String>> = values
-            .iter()
-            .map(|v| match v {
-                ColumnValues::String(s) => Some(s.to_utf8_string()),
-                ColumnValues::Xml(x) => Some(x.as_string()),
-                ColumnValues::Json(j) => Some(j.as_string()),
-                _ => None,
-            })
-            .collect();
-        Self::from_parts(schema, values, 0, decoded_strings)
+        Self::from_parts(schema, values, 0)
     }
 
     /// Build a Row from mssql-tds column metadata and decoded values.
@@ -217,10 +267,7 @@ impl Row {
             index: idx,
             count: self.values.len(),
         })?;
-        Ok(T::from_sql_with_str(
-            value,
-            self.decoded_strings.get(idx).and_then(|s| s.as_deref()),
-        ))
+        Ok(T::from_sql_with_str(value, self.str_at(idx)))
     }
 
     fn resolve_name_ci(&self, name: &str) -> Result<usize> {
@@ -248,7 +295,7 @@ impl Row {
     #[cfg(feature = "serde")]
     #[inline]
     pub(crate) fn decoded_str_at(&self, idx: usize) -> Option<&str> {
-        self.decoded_strings.get(idx).and_then(|s| s.as_deref())
+        self.str_at(idx)
     }
 
     /// Deserialize this row into a `T` using `serde`. Consumes the row.
@@ -337,16 +384,10 @@ impl IntoIterator for Row {
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let Row {
-            schema,
-            values,
-            decoded_strings,
-            compat_values,
-            ..
-        } = self;
-        compat_values
+        self.compat_values();
+        self.compat_values
             .into_inner()
-            .unwrap_or_else(|| Self::build_compat_values(&schema, &values, &decoded_strings))
+            .unwrap_or_default()
             .into_iter()
     }
 }
@@ -818,7 +859,6 @@ pub(crate) struct DriverRowWriter {
     schema: Arc<RowSchema>,
     result_index: usize,
     values: Vec<ColumnValues>,
-    decoded_strings: Vec<Option<String>>,
     col_count: usize,
 }
 
@@ -834,7 +874,6 @@ impl DriverRowWriter {
             schema,
             result_index,
             values: Vec::with_capacity(col_count),
-            decoded_strings: Vec::with_capacity(col_count),
             col_count,
         }
     }
@@ -842,142 +881,108 @@ impl DriverRowWriter {
     /// Takes the completed [`Row`], resetting the writer for the next row.
     pub(crate) fn take_row(&mut self) -> Row {
         let values = std::mem::replace(&mut self.values, Vec::with_capacity(self.col_count));
-        let decoded_strings = std::mem::replace(
-            &mut self.decoded_strings,
-            Vec::with_capacity(self.col_count),
-        );
-        Row::from_parts(
-            self.schema.clone(),
-            values,
-            self.result_index,
-            decoded_strings,
-        )
+        Row::from_parts(self.schema.clone(), values, self.result_index)
     }
 }
 
 impl RowWriter for DriverRowWriter {
     fn write_null(&mut self, _col: usize) {
         self.values.push(ColumnValues::Null);
-        self.decoded_strings.push(None);
     }
 
     fn write_bool(&mut self, _col: usize, val: bool) {
         self.values.push(ColumnValues::Bit(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_u8(&mut self, _col: usize, val: u8) {
         self.values.push(ColumnValues::TinyInt(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_i16(&mut self, _col: usize, val: i16) {
         self.values.push(ColumnValues::SmallInt(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_i32(&mut self, _col: usize, val: i32) {
         self.values.push(ColumnValues::Int(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_i64(&mut self, _col: usize, val: i64) {
         self.values.push(ColumnValues::BigInt(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_f32(&mut self, _col: usize, val: f32) {
         self.values.push(ColumnValues::Real(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_f64(&mut self, _col: usize, val: f64) {
         self.values.push(ColumnValues::Float(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_string(&mut self, _col: usize, val: Cow<'_, [u8]>, encoding: EncodingType) {
-        let val = SqlString::new(val.into_owned(), encoding);
-        let decoded = val.to_utf8_string();
-        self.values.push(ColumnValues::String(val));
-        self.decoded_strings.push(Some(decoded));
+        self.values.push(ColumnValues::String(SqlString::new(
+            val.into_owned(),
+            encoding,
+        )));
     }
 
     fn write_bytes(&mut self, _col: usize, val: Cow<'_, [u8]>) {
         self.values.push(ColumnValues::Bytes(val.into_owned()));
-        self.decoded_strings.push(None);
     }
 
     fn write_decimal(&mut self, _col: usize, val: DecimalParts) {
         self.values.push(ColumnValues::Decimal(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_numeric(&mut self, _col: usize, val: DecimalParts) {
         self.values.push(ColumnValues::Numeric(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_date(&mut self, _col: usize, val: SqlDate) {
         self.values.push(ColumnValues::Date(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_time(&mut self, _col: usize, val: SqlTime) {
         self.values.push(ColumnValues::Time(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_datetime(&mut self, _col: usize, val: SqlDateTime) {
         self.values.push(ColumnValues::DateTime(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_smalldatetime(&mut self, _col: usize, val: SqlSmallDateTime) {
         self.values.push(ColumnValues::SmallDateTime(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_datetime2(&mut self, _col: usize, val: SqlDateTime2) {
         self.values.push(ColumnValues::DateTime2(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_datetimeoffset(&mut self, _col: usize, val: SqlDateTimeOffset) {
         self.values.push(ColumnValues::DateTimeOffset(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_money(&mut self, _col: usize, val: SqlMoney) {
         self.values.push(ColumnValues::Money(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_smallmoney(&mut self, _col: usize, val: SqlSmallMoney) {
         self.values.push(ColumnValues::SmallMoney(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_uuid(&mut self, _col: usize, val: Uuid) {
         self.values.push(ColumnValues::Uuid(val));
-        self.decoded_strings.push(None);
     }
 
     fn write_xml(&mut self, _col: usize, val: SqlXml) {
-        let decoded = val.as_string();
         self.values.push(ColumnValues::Xml(val));
-        self.decoded_strings.push(Some(decoded));
     }
 
     fn write_json(&mut self, _col: usize, val: SqlJson) {
-        let decoded = val.as_string();
         self.values.push(ColumnValues::Json(val));
-        self.decoded_strings.push(Some(decoded));
     }
 
     fn write_vector(&mut self, _col: usize, val: SqlVector) {
         self.values.push(ColumnValues::Vector(val));
-        self.decoded_strings.push(None);
     }
 
     fn end_row(&mut self) {
@@ -1667,5 +1672,131 @@ mod tests {
         let a = make_row(&["x"], vec![ColumnValues::Null]);
         let b = make_row(&["x"], vec![ColumnValues::Null]);
         assert_eq!(a, b);
+    }
+
+    mod alloc_count {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ALLOCS: Cell<u64> = const { Cell::new(0) };
+            static BYTES: Cell<u64> = const { Cell::new(0) };
+        }
+
+        pub struct Counting;
+
+        // SAFETY: delegates every call to `System`; the counters are const-initialised
+        // thread-locals that never allocate.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                ALLOCS.with(|c| c.set(c.get() + 1));
+                BYTES.with(|c| c.set(c.get() + layout.size() as u64));
+                // SAFETY: forwarded with the caller's layout.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: forwarded with the caller's pointer and layout.
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                ALLOCS.with(|c| c.set(c.get() + 1));
+                BYTES.with(|c| c.set(c.get() + new_size as u64));
+                // SAFETY: forwarded with the caller's pointer, layout and size.
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        pub fn measure<R>(f: impl FnOnce() -> R) -> (R, u64, u64) {
+            let (a0, b0) = (ALLOCS.with(Cell::get), BYTES.with(Cell::get));
+            let r = f();
+            (r, ALLOCS.with(Cell::get) - a0, BYTES.with(Cell::get) - b0)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: alloc_count::Counting = alloc_count::Counting;
+
+    /// Allocation profile of building one row from borrowed wire bytes:
+    /// 3 NVARCHAR + 1 VARCHAR (UTF-8) + 4 INT columns, none of the strings read.
+    #[test]
+    fn writer_allocations_per_row() {
+        const ROWS: u64 = 1000;
+        let cols = [
+            ("a", crate::column::ColumnType::NVarchar),
+            ("b", crate::column::ColumnType::NVarchar),
+            ("c", crate::column::ColumnType::NVarchar),
+            ("d", crate::column::ColumnType::Varchar),
+            ("e", crate::column::ColumnType::Int4),
+            ("f", crate::column::ColumnType::Int4),
+            ("g", crate::column::ColumnType::Int4),
+            ("h", crate::column::ColumnType::Int4),
+        ];
+        let schema = make_typed_row(&cols, vec![]).schema;
+        let utf16: Vec<u8> = "row_name_123456789"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let utf8 = b"row_name_123456789";
+        let mut writer = DriverRowWriter::new(schema);
+        let mut rows = Vec::with_capacity(ROWS as usize);
+
+        let start = std::time::Instant::now();
+        let ((), allocs, bytes) = alloc_count::measure(|| {
+            for i in 0..ROWS {
+                writer.write_string(0, Cow::Borrowed(&utf16), EncodingType::Utf16);
+                writer.write_string(1, Cow::Borrowed(&utf16), EncodingType::Utf16);
+                writer.write_string(2, Cow::Borrowed(&utf16), EncodingType::Utf16);
+                writer.write_string(3, Cow::Borrowed(utf8), EncodingType::Utf8);
+                for col in 4..8 {
+                    writer.write_i32(col, i as i32);
+                }
+                rows.push(writer.take_row());
+            }
+        });
+        eprintln!(
+            "writer_allocations_per_row: {} allocs/row, {} bytes/row, {:?}/row",
+            allocs / ROWS,
+            bytes / ROWS,
+            start.elapsed() / ROWS as u32
+        );
+        // One Vec for the row plus one owned wire buffer per string column.
+        assert_eq!(allocs, 5 * ROWS);
+        assert_eq!(rows.len() as u64, ROWS);
+
+        let row = rows.get(7).expect("row 7");
+        assert_eq!(row.get::<&str, _>("b"), Some("row_name_123456789"));
+        assert_eq!(row.get::<&str, _>("d"), Some("row_name_123456789"));
+        assert_eq!(row.get::<i32, _>("e"), Some(7));
+        assert_eq!(row.get::<&str, _>("e"), None);
+    }
+
+    #[test]
+    fn non_text_reads_do_not_decode_strings() {
+        let row = make_typed_row(
+            &[
+                ("n", crate::column::ColumnType::Int4),
+                ("s", crate::column::ColumnType::NVarchar),
+                ("x", crate::column::ColumnType::Xml),
+            ],
+            vec![
+                ColumnValues::Int(5),
+                ColumnValues::String(SqlString::from_utf8_string("héllo".into())),
+                ColumnValues::Xml("<a/>".to_string().into()),
+            ],
+        );
+        assert_eq!(row.get::<i32, _>("n"), Some(5));
+        assert_eq!(row.get::<&str, _>("n"), None);
+        assert!(row.decoded_strings.get().is_none());
+
+        assert_eq!(row.get::<&str, _>("s"), Some("héllo"));
+        assert!(row.decoded_strings.get().is_some());
+        assert_eq!(row.get::<&str, _>("x"), Some("<a/>"));
+
+        let ints = make_row(&["a"], vec![ColumnValues::Int(1)]);
+        assert_eq!(ints.get::<i32, _>("a"), Some(1));
+        assert_eq!(ints.cells().count(), 1);
+        assert!(ints.decoded_strings.get().is_none());
     }
 }
