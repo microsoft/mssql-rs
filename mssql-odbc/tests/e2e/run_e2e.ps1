@@ -541,10 +541,12 @@ function Read-JunitXml([string]$Path) {
         Write-Host "JUnit file is empty: $full"
         return $null
     }
+    # LoadXml, unlike an [xml] cast, keeps the file's contents out of the error.
+    $doc = [System.Xml.XmlDocument]::new()
     try {
-        $doc = [xml]$text
+        $doc.LoadXml($text)
     } catch {
-        Write-Host "JUnit file is not valid XML ($($text.Length) chars): ${full}: $($_.Exception.Message)"
+        Write-Host "JUnit file is not valid XML ($($text.Length) chars): ${full}: $($_.Exception.InnerException.Message)"
         return $null
     }
     return $doc

@@ -976,7 +976,7 @@ Write-Host "a=$($map['a']) b=$($map['b'])"
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
-@pytest.mark.parametrize("junit", [None, "", "<testsuite/>", "<testsuite>"])
+@pytest.mark.parametrize("junit", [None, "", "<testsuite/>", "<testsuite><testcase name='REPORT_BODY'/>"])
 def test_e2e_empty_or_unreadable_junit_still_fails_with_its_cause(tmp_path, junit):
     if junit is not None:
         (tmp_path / "junit.xml").write_text(junit, encoding="utf-8")
@@ -1000,10 +1000,11 @@ try {
         None: "JUnit file not found",
         "": "JUnit file is empty",
         "<testsuite/>": None,
-        "<testsuite>": "is not valid XML",
+        "<testsuite><testcase name='REPORT_BODY'/>": "is not valid XML",
     }[junit]
     if cause:
         assert cause in result.stdout
+    assert "REPORT_BODY" not in result.stdout + result.stderr
 
 
 @pytest.mark.skipif(
