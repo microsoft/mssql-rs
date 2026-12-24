@@ -80,9 +80,10 @@ it, committing the work only when it reaches zero; one rollback undoes all level
 ### Savepoints
 
 Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
-need no escaping. SQL Server matches names with its own rules, such as
-collation. Reusing a name creates another savepoint. Outside a transaction,
-SQL Server returns error 628 and the connection remains usable.
+need no escaping. SQL Server compares names using the current database's
+collation, so a case-insensitive database matches `sp` and `SP`; reuse the
+exact name to stay portable. Reusing a name creates another savepoint. Outside
+a transaction, SQL Server returns error 628 and the connection remains usable.
 
 ## Conversions and rows
 

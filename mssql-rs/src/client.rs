@@ -449,8 +449,9 @@ impl Client {
     /// request, never interpolated into SQL, so quotes and brackets are kept
     /// as written. Names must be nonempty and at most 32 UTF-16 code units;
     /// other names are rejected before unread results are drained. SQL Server
-    /// matches names using its own rules (for example, collation), and reusing
-    /// a name creates another savepoint.
+    /// compares names using the current database's collation, so a
+    /// case-insensitive database matches `sp` and `SP`; reuse the exact name to
+    /// stay portable. Reusing a name creates another savepoint.
     ///
     /// # Errors
     ///
