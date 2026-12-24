@@ -13,7 +13,7 @@ use tracing::{debug, error};
 use crate::api::exec_common::snapshot_bound_params;
 use crate::api::output_params::write_back_output_params;
 
-use mssql_tds::connection::tds_client::{ResultSet, StatementResult};
+use mssql_tds::connection::tds_client::StatementResult;
 
 use super::close_cursor::reset_cursor_state;
 use super::ird::{clear_ird_classification, populate_ird};
@@ -238,7 +238,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
         let mut data_classification = None;
         let mut settled = None;
         if matches!(result, StatementResult::Rows) {
-            metadata = Some(client.get_metadata().clone());
+            metadata = Some(super::col_attribute::result_metadata(&client));
             data_classification = super::data_classification::capture(&client);
             // msodbcsql's navigation reads an empty parameter set through its
             // DONE (OnDone), reporting that set's status and any error now
