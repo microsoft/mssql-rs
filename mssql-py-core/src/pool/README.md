@@ -252,7 +252,12 @@ At most eight reads run at once, process-wide, and each holds its slot until it
 returns, even after its caller times out or is cancelled. Waiting for a slot
 counts against the acquisition deadline, and a caller that gives up while
 waiting starts no read, so a stuck credential cache cannot accumulate blocking
-threads ahead of pool admission:
+threads ahead of pool admission. The bound is process-wide, not per pool or
+per identity, so eight stuck reads make every integrated acquisition in the
+process time out at `ResolveIdentity` until one returns. That head-of-line
+trade-off is deliberate: on Linux every read goes to the default cache named
+by the process-wide `KRB5CCNAME`, so a stuck backend stalls all of them anyway,
+and Windows token reads are in-process and fast:
 
 | Platform | Identity in the key and binding | How each login is held to it |
 |----------|---------------------------------|------------------------------|

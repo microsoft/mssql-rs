@@ -30,6 +30,14 @@ use super::error::{OpenError, PoolError, PoolResult};
 /// so nothing else bounds the replacements. Eight stuck reads leave the rest of
 /// Tokio's blocking pool (512 threads by default) to other work, while healthy
 /// reads finish in well under a millisecond and rarely queue.
+///
+/// The bound is deliberately not per pool or per identity: while eight reads
+/// are stuck, every integrated acquisition in the process waits for a slot and
+/// times out at `ResolveIdentity`, healthy identities included, until a read
+/// returns. That head-of-line blocking is accepted because the source is
+/// process-wide anyway: on Linux every read uses the default cache that the
+/// process-wide `KRB5CCNAME` names, so one stuck backend stalls them all, and
+/// Windows token reads are in-process and do not block.
 const MAX_IDENTITY_RESOLUTIONS: usize = 8;
 
 /// Process-wide because the blocking pool and the credential cache backend are,
