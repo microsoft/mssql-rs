@@ -767,9 +767,10 @@ impl DaeLengthLimit {
     /// would reassemble as `U+0061 U+6300`. Carrying it keeps the sequence
     /// aligned and the value intact.
     ///
-    /// Returns the bytes to keep and the units they consumed. The caller
-    /// releases anything still carried when the value ends, so a value that
-    /// genuinely ends mid-unit still reaches the wire rather than vanishing.
+    /// Returns the bytes to keep and the units they consumed. A unit still
+    /// carried when the value ends was never completed: an untranscoded wide
+    /// stream drops it, as msodbcsql sends only whole code units, and a
+    /// transcoded one hands it to the transcoder's close.
     pub(crate) fn fit_chunk(
         &self,
         carry: &mut Vec<u8>,
@@ -823,10 +824,10 @@ impl DaeLengthLimit {
         // the mask below a defensive no-op there.
         //
         // It floors what a single-call caller is *measured* against, mirroring
-        // msodbcsql's `cbValue &= ~(SQLULEN)1` in `ValidatePutDataLength` --
-        // which masks a local copy governing the length check, and runs after
-        // the bytes have already been pushed. That floors the measurement, not
-        // the payload: msodbcsql streams the odd byte.
+        // msodbcsql's `cbValue &= ~(SQLULEN)1` in `ValidatePutDataLength`.
+        // msodbcsql also sends only whole code units (measured on 18.7.1.1:
+        // five bytes of UTF-16 `abc` store `ab`), so a unit no later chunk
+        // completes is dropped when the value closes.
         let unit = self.pad_unit.len();
         let chunk = match unit {
             0 | 1 => chunk,
@@ -871,6 +872,35 @@ impl DaeLengthLimit {
         }
         Ok((&chunk[..split], consumed))
     }
+}
+
+/// Splits a chunk of an untranscoded `SQL_C_WCHAR` stream into the whole
+/// UTF-16 code units it can send now, holding a trailing byte in `carry` until
+/// the chunk that completes its unit arrives.
+///
+/// msodbcsql sends only whole code units of a wide value (measured on 18.7.1.1),
+/// and SQL Server rejects an odd-length `nvarchar` stream with 8028, so a byte
+/// no later chunk completes must never reach the wire. A whole-unit chunk, the
+/// usual case, is returned borrowed; only one that completes a held byte is
+/// copied.
+pub(crate) fn whole_wide_units<'a>(
+    carry: &mut Vec<u8>,
+    chunk: &'a [u8],
+) -> Result<Cow<'a, [u8]>, ParamBuildError> {
+    if carry.is_empty() {
+        let whole = chunk.len() & !1;
+        reserve_dae_buffer(carry, chunk.len() - whole)?;
+        carry.extend_from_slice(&chunk[whole..]);
+        return Ok(Cow::Borrowed(&chunk[..whole]));
+    }
+    let mut joined = std::mem::take(carry);
+    reserve_dae_buffer(&mut joined, chunk.len())?;
+    joined.extend_from_slice(chunk);
+    let whole = joined.len() & !1;
+    reserve_dae_buffer(carry, joined.len() - whole)?;
+    carry.extend_from_slice(&joined[whole..]);
+    joined.truncate(whole);
+    Ok(Cow::Owned(joined))
 }
 
 /// The `ColumnSize` bound a buffered parameter is held to as its chunks arrive,
@@ -7129,6 +7159,40 @@ mod tests {
         );
     }
 
+    /// AB#52277: an unbounded untranscoded wide stream forwards only whole
+    /// code units, borrowing the chunk unless it completes a held byte.
+    #[test]
+    fn whole_wide_units_holds_back_a_partial_code_unit() {
+        let abc: Vec<u8> = "abc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for pieces in [
+            &[6][..],
+            &[5],
+            &[3, 2],
+            &[3, 3],
+            &[1, 1, 1, 1, 1, 1],
+            &[2, 1, 2, 1],
+        ] {
+            let mut carry = Vec::new();
+            let mut sent = Vec::new();
+            let mut offset = 0;
+            for &piece in pieces {
+                let chunk = &abc[offset..offset + piece];
+                offset += piece;
+                let held = !carry.is_empty();
+                let whole = whole_wide_units(&mut carry, chunk).unwrap();
+                assert_eq!(whole.len() % 2, 0, "{pieces:?}");
+                assert_eq!(
+                    matches!(whole, Cow::Owned(_)),
+                    held,
+                    "only a chunk completing a held byte is copied: {pieces:?}"
+                );
+                sent.extend_from_slice(&whole);
+                assert_eq!(carry.len(), offset % 2, "{pieces:?}");
+            }
+            assert_eq!(sent, abc[..offset & !1], "{pieces:?}");
+        }
+    }
+
     #[test]
     fn dae_reservation_capacity_overflow_maps_to_hy001() {
         let error = reserve_dae_buffer(&mut Vec::new(), usize::MAX).unwrap_err();
@@ -7161,13 +7225,11 @@ mod tests {
     /// `[0x00, 0x20]` would be read as half of one blank plus half of the next
     /// and reported `22001`.
     ///
-    /// This floors the *measurement* only, matching msodbcsql's
-    /// `cbValue &= ~(SQLULEN)1` (`odbc/sqlccmd.cpp:10931`), which masks a local
-    /// copy used for the length check after the bytes have already been pushed.
-    /// Neither driver drops the byte from the value: msodbcsql streams it, and
-    /// multi-call callers here go through [`DaeLengthLimit::fit_chunk`], which
-    /// carries the split byte into the next chunk, with
-    /// the caller releasing a trailing partial unit.
+    /// This floors the *measurement*, matching msodbcsql's
+    /// `cbValue &= ~(SQLULEN)1` (`odbc/sqlccmd.cpp:10931`). Multi-call callers
+    /// go through [`DaeLengthLimit::fit_chunk`], which carries the split byte
+    /// into the next chunk; a partial unit still carried when the value ends is
+    /// dropped, as msodbcsql sends only whole code units (AB#52277).
     #[test]
     fn dae_limit_fit_measures_whole_units_only() {
         let wide = dae_length_limit(SQL_C_WCHAR, SQL_WVARCHAR, 1)
