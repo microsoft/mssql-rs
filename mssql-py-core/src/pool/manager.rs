@@ -206,6 +206,9 @@ pub(crate) struct AsyncPoolManager<C: Send + 'static = OpenedConnection> {
     retired: Arc<Retired<C>>,
     activity: Arc<Activity>,
     runtime: Handle,
+    /// Runs after a rotation arms its barrier but before it publishes the entry.
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<C: Send + 'static> AsyncPoolManager<C> {
@@ -230,6 +233,8 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             state,
             activity: Arc::default(),
             runtime,
+            #[cfg(test)]
+            before_publish: Mutex::default(),
         })
     }
 
@@ -472,8 +477,23 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         }
         // Retired generations wait for later caller-driven operations, so this
         // admission does not wait for old-token clients to close.
+        let published: Vec<_> = queued.iter().map(|entry| entry.pool.clone()).collect();
+        #[cfg(test)]
+        {
+            let hook = self.before_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if let Err(failure) = self.retired.push(queued) {
             error = Some(failure);
+        }
+        // A same-key waiter may have met the armed barrier before publication and
+        // found nothing to drain; wake it so it drains the published entry.
+        for pool in published {
+            if let Err(failure) = pool.wake_waiters() {
+                error = Some(failure);
+            }
         }
         for retirement in retirements {
             if let Err(failure) = retirement.finish() {
