@@ -338,6 +338,30 @@ impl CreateMssql {
             sqlconfig(sqlcmd(&["delete"])).example(tr("modern.hint.remove", &[])),
         ]);
         out.info_with_examples(&tr("modern.create.ready", &[("port", &port)]), &examples);
+        // TODO: this line goes away when the modern `query` command exists:
+        // go-sqlcmd's hints are `sqlcmd query ...`, which read the saved
+        // login, and nobody needs to know the generated password. Until then
+        // the connect hints above ask for it, and it must be said where it is.
+        // The password itself is never printed.
+        let (key, protected) = match self.password_encryption {
+            PasswordEncryption::None => ("modern.hint.password_none", false),
+            #[cfg(windows)]
+            PasswordEncryption::Dpapi => ("modern.hint.password_dpapi", true),
+        };
+        let mut note = tr(
+            key,
+            &[("user", &username), ("file", &config.path().display())],
+        );
+        if protected {
+            // Only go-sqlcmd can read what dpapi protects.
+            let show = sqlconfig(sqlcmd(&["config", "connection-strings"]));
+            note.push(' ');
+            note.push_str(&show.introduced_by(go_sqlcmd(&tr(
+                "modern.hint.password_show",
+                &[("command", &show.text())],
+            ))));
+        }
+        out.info(&note);
         Ok(())
     }
 
@@ -1760,6 +1784,63 @@ mod tests {
             printed.contains("See connection strings (go-sqlcmd)"),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn the_next_steps_say_where_the_password_is_and_never_print_it() {
+        let mut harness = accepted();
+        // A folder with a space in its name, as a `--sqlconfig` can be in.
+        let folder = harness.config.path().parent().unwrap().join("my config");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("sqlconfig");
+        let mut config = ConfigFile::open(&path).unwrap();
+        let options = create_options(&[]);
+        harness
+            .run(|env, _, out| options.run(env, &mut config, out))
+            .unwrap();
+        let printed = harness.printed();
+        let password = login_password(&harness.queries());
+        assert!(!printed.contains(&password), "{printed}");
+        let user = harness.os_user.clone();
+        assert!(
+            printed.contains(&format!(
+                "The password for {user} was generated and saved, base64 encoded, in {}. sqlcmd asks for it, or reads the SQLCMDPASSWORD environment variable\n",
+                path.display()
+            )),
+            "{printed}"
+        );
+        // No command that carries it, and no go-sqlcmd command, which
+        // `none` does not need.
+        assert!(!printed.contains(" -P "), "{printed}");
+        assert!(!printed.contains("To see it"), "{printed}");
+        // The line comes after the examples it explains.
+        let examples = printed.find("Run a query").unwrap();
+        assert!(
+            examples < printed.find("The password for").unwrap(),
+            "{printed}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_password_protected_for_the_user_says_so_and_how_go_sqlcmd_shows_it() {
+        let mut harness = accepted();
+        run(&mut harness, &["--password-encryption", "dpapi"]).unwrap();
+        let printed = harness.printed();
+        let password = login_password(&harness.queries());
+        assert!(!printed.contains(&password), "{printed}");
+        assert!(
+            printed.contains(
+                "protected for your Windows user, so it cannot be read from the file by hand"
+            ),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("To see it, run sqlcmd config connection-strings")
+                && printed.contains("(go-sqlcmd)"),
+            "{printed}"
+        );
+        assert!(!printed.contains("base64"), "{printed}");
     }
 
     #[test]
