@@ -33,6 +33,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.5.5.1.8` | Date and time value ranges | The mock rejects dates after 9999-12-31, times of a day or more, `datetime` outside 1753-01-01 to 9999-12-31, and a `datetimeoffset` whose local time leaves years 0001 to 9999, in every container, as SQL Server 2025 did. |
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); both release a live OUTPUT handle with `>= 3` args, echo the request's handle name, and answer `590` on `NoExecFlag` |
+| `MS-TDS` | `2.2.6.6` | RPC parameter name length | Count names in UTF-16 code units and reject names over 128 units before writing the RPC, which also keeps the `NoExecFlag`/`BatchFlag` counts `0xFE`/`0xFF` off the wire |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
@@ -392,6 +393,32 @@ and `@h`, `< 3` arguments, and `fDefaultValue`); ProcID 12 `sp_execute` and Proc
 `prepexec_echoes_output_handle_and_refuses_by_value`,
 `prepexec_releases_piggybacked_input_handle`,
 `default_value_flag_discards_handle_and_statement_payloads`.
+
+## MS-TDS 2.2.6.6 — RPC parameter name length
+
+**What the spec says / leaves open.** Each `ParameterData` starts with the
+parameter name as a `B_VARCHAR`, whose one-byte count is in UTF-16 code units
+(2.2.5.2.2). The section gives no name limit below the 255 that one byte can
+hold, and doesn't say that the counts `0xFE` and `0xFF` collide with
+`NoExecFlag` and `BatchFlag`, which can appear at the same position between
+RPCs in a batch.
+
+**What really happens.** SQL Server 2019 LocalDB (15.0.4382.1) accepted a
+128-unit name (`@` followed by 127 × `名`, 382 UTF-8 bytes). A 129-unit name
+failed with error 8005, "Parameter 1: The parameter name is invalid".
+
+**Resolution (what we do).** Count the name in UTF-16 code units and reject
+names over 128 units before any byte of the RPC is written. This also keeps
+the reserved `0xFE`/`0xFF` counts off the wire.
+
+**Authoritative source.** Live LocalDB stored-procedure calls through
+`execute_stored_procedure` with 128- and 129-unit names.
+
+**Pinned by.** `named_parameter_name_count_is_utf16_units`,
+`named_parameter_name_bound_is_128_utf16_units`,
+`an_overlong_name_on_a_later_named_parameter_sends_nothing`,
+`test_stored_proc_non_ascii_parameter_names`, and
+`test_stored_proc_parameter_name_length_bound` in `mssql-tds`.
 
 ## MS-TDS 2.2.6.9 — Transaction manager names
 

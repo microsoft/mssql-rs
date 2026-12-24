@@ -19,7 +19,9 @@ use crate::api::txn::apply_post_connect_txn_settings;
 use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::DbcHandle;
-use crate::handles::dbc::{ConnectionIdentity, ConnectionState, DbcState, VendorConnOverrides};
+use crate::handles::dbc::{
+    ConnectRetrySettings, ConnectionIdentity, ConnectionState, DbcState, VendorConnOverrides,
+};
 use crate::handles::{HandleType, handle_from_raw};
 
 use mssql_tds::connection::client_context::{
@@ -490,6 +492,7 @@ fn do_connect(
     // failed attempt does not leave a reusable DBC requesting a size it never
     // actually established.
     let resolved_packet_size = u32::from(context.packet_size);
+    let configured_retry = (context.connect_retry_count, context.connect_retry_interval);
 
     // Connect via mssql-tds. The caller's DBC lock is still held across this
     // I/O, so other entry points block here rather than observing 'Connecting'.
@@ -588,7 +591,19 @@ fn do_connect(
     // slot; the negotiated value only resizes msodbcsql's own TDS buffer
     // (`TdsHlp.cpp: BATCHCTX::NewPacketSize`), a separate internal detail.
     state.effective_packet_size = Some(resolved_packet_size);
+    // msodbcsql reports the configured values, except that it zeroes the count
+    // when the server did not acknowledge session recovery (`sqlcconn.cpp:943`):
+    // such a session can never be recovered, which mssql-tds also enforces.
+    state.connect_retry = Some(ConnectRetrySettings::effective(
+        configured_retry.0,
+        configured_retry.1,
+        client.is_session_recovery_enabled(),
+    ));
     state.server_version = client.server_version();
+    // Recorded now, not only when a lease returns: after a login to a
+    // case-sensitive database, the first call to claim the client would
+    // otherwise leave `SQL_IDENTIFIER_CASE` answering from a stale `false`.
+    state.case_sensitive_collation_seen = client.case_sensitive_collation_seen();
     state.wire.install(client);
     state.applied_max_length = Some(0);
     state.connection_state = ConnectionState::Connected;
@@ -2287,6 +2302,98 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         let _ = server_runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
+    }
+
+    #[test]
+    fn connect_retry_getters_report_values_from_the_negotiated_session() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::get_connect_attr::sql_get_connect_attr_w;
+        use crate::api::odbc_types::{
+            SQL_COPT_SS_CONNECT_RETRY_COUNT, SQL_COPT_SS_CONNECT_RETRY_INTERVAL, SqlInteger,
+            SqlPointer,
+        };
+        use mssql_mock_tds::MockTdsServer;
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (addr, registry, shutdown_tx, server_handle) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .expect("failed to start mock server");
+            let addr = server.local_addr();
+            let registry = server.query_registry();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(server.run_with_shutdown(rx));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (addr, registry, tx, handle)
+        });
+
+        for recovery_acknowledged in [false, true] {
+            runtime.block_on(async {
+                registry
+                    .lock()
+                    .await
+                    .set_session_recovery(recovery_acknowledged);
+            });
+
+            let h = TestHandles::with_env_dbc();
+            let conn_str: Vec<u16> = cs(&format!(
+                "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
+                 TrustServerCertificate=yes;ConnectRetryCount=3;ConnectRetryInterval=20",
+                addr.ip(),
+                addr.port()
+            ))
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+            let ret = unsafe {
+                sql_driver_connect_w(
+                    h.dbc,
+                    std::ptr::null_mut(),
+                    conn_str.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(
+                matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+                "connect failed with session-recovery acknowledgement \
+                 {recovery_acknowledged}: {ret}"
+            );
+
+            let expected_count = if recovery_acknowledged { 3 } else { 0 };
+            for (attribute, expected) in [
+                (SQL_COPT_SS_CONNECT_RETRY_COUNT, expected_count),
+                (SQL_COPT_SS_CONNECT_RETRY_INTERVAL, 20),
+            ] {
+                let mut actual: SqlSmallInt = -1;
+                let mut string_length: SqlInteger = -1;
+                let get_ret = unsafe {
+                    sql_get_connect_attr_w(
+                        h.dbc,
+                        attribute,
+                        &mut actual as *mut SqlSmallInt as SqlPointer,
+                        std::mem::size_of::<SqlSmallInt>() as SqlInteger,
+                        &mut string_length,
+                    )
+                };
+                assert_eq!(
+                    get_ret, SQL_SUCCESS,
+                    "attribute {attribute}, recovery acknowledged: {recovery_acknowledged}"
+                );
+                assert_eq!(actual, expected);
+                assert_eq!(string_length, 2);
+            }
+
+            assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = runtime
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
     }
 

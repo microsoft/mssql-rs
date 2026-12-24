@@ -474,6 +474,7 @@ pub struct QueryRegistry {
     reset_connection_ack: bool,
     data_classification_ack: DataClassificationAck,
     json_ack: Option<Vec<u8>>,
+    login_collation: [u8; 5],
 }
 
 /// How the mock answers a Login7 that requests Data Classification (feature `0x09`).
@@ -505,6 +506,7 @@ impl QueryRegistry {
             reset_connection_ack: true,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
+            login_collation: crate::protocol::DEFAULT_COLLATION,
         };
 
         // Add default responses
@@ -700,6 +702,18 @@ impl QueryRegistry {
 
     pub(crate) fn json_ack(&self) -> Option<&[u8]> {
         self.json_ack.as_deref()
+    }
+
+    /// Database collation, as five TDS collation bytes, that subsequent logins
+    /// report, including reconnects. Defaults to
+    /// [`DEFAULT_COLLATION`](crate::protocol::DEFAULT_COLLATION)
+    /// (`SQL_Latin1_General_CP1_CI_AS`).
+    pub fn set_login_collation(&mut self, collation: [u8; 5]) {
+        self.login_collation = collation;
+    }
+
+    pub(crate) fn login_collation(&self) -> [u8; 5] {
+        self.login_collation
     }
 
     /// Register a response of several result sets, each with optional raw

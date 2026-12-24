@@ -10,12 +10,12 @@ use crate::protocol::{
     TransactionNames, answer_transaction_manager_request, build_attention_ack_packet,
     build_attention_ack_packet_from, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
-    build_login_ack_with_version, build_prelogin_response, build_prelogin_response_full,
-    build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
-    build_transaction_manager_response, build_update_count_response, check_request_body,
-    debug_assert_packets_fit, frame_message, frame_packets, parse_fedauth_token, parse_login7,
-    parse_login7_auth, parse_prelogin_mars_requested, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    build_login_ack_with_version_and_collation, build_prelogin_response,
+    build_prelogin_response_full, build_query_results, build_reset_connection_envchange_token,
+    build_routing_login_response, build_transaction_manager_response, build_update_count_response,
+    check_request_body, debug_assert_packets_fit, frame_message, frame_packets,
+    parse_fedauth_token, parse_login7, parse_login7_auth, parse_prelogin_mars_requested,
+    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
@@ -333,19 +333,10 @@ impl ConnectionProcessor {
     /// finished after a FedAuth challenge uses it too, so it acknowledges the
     /// same features as a direct one.
     async fn login_response_packet(&self, fedauth: bool) -> BytesMut {
-        let mut response = build_login_ack_with_version(
-            self.smp_config.login_ack_tds_version,
-            self.smp_config.prelogin_major_version,
-        );
-        if fedauth {
-            debug!("Including FeatureExtAck for FedAuth");
-            response.extend_from_slice(&build_feature_ext_ack_fedauth());
-        }
-
         // Session recovery and Data Classification share one FEATUREEXTACK
         // token, as SQL Server sends them.
         let mut acknowledged: Vec<(u8, Vec<u8>)> = Vec::new();
-        {
+        let collation = {
             let registry = self.query_registry.lock().await;
             if self
                 .requested_feature_ids
@@ -370,6 +361,17 @@ impl ConnectionProcessor {
             {
                 acknowledged.push((FEATURE_EXT_JSON, payload.to_vec()));
             }
+            registry.login_collation()
+        };
+
+        let mut response = build_login_ack_with_version_and_collation(
+            self.smp_config.login_ack_tds_version,
+            self.smp_config.prelogin_major_version,
+            collation,
+        );
+        if fedauth {
+            debug!("Including FeatureExtAck for FedAuth");
+            response.extend_from_slice(&build_feature_ext_ack_fedauth());
         }
         if !acknowledged.is_empty() {
             response.extend_from_slice(&build_feature_ext_ack(&acknowledged));
@@ -3686,6 +3688,44 @@ mod tests {
             payload.len() > 5000 && done[0] == 0xFD,
             "{} bytes",
             payload.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn login_response_combines_smp_version_and_login_collation() {
+        use crate::protocol::test_oracle::message_payload;
+
+        const CUSTOM_TDS_VERSION: u32 = 0x730B0003; // TDS 7.3B (MS-TDS 2.2.7.14)
+        const CUSTOM_MAJOR_VERSION: u8 = 15;
+        const CUSTOM_COLLATION: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x33];
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.set_login_collation(CUSTOM_COLLATION);
+        let smp_config = SmpMockConfig {
+            login_ack_tds_version: CUSTOM_TDS_VERSION,
+            prelogin_major_version: CUSTOM_MAJOR_VERSION,
+            ..SmpMockConfig::default()
+        };
+        let processor = ConnectionProcessor::new_with_config(
+            0,
+            "127.0.0.1:1".parse().unwrap(),
+            registry,
+            None,
+            None,
+            smp_config,
+            false,
+        );
+
+        let payload = message_payload(&processor.login_response_packet(false).await);
+        // LOGINACK (0xAD): len = 36 ("MockTdsServer" UTF-16LE = 26 bytes + 10 fixed bytes).
+        assert_eq!(payload[0], 0xAD);
+        assert_eq!(&payload[1..3], &36u16.to_le_bytes());
+        assert_eq!(&payload[4..8], &CUSTOM_TDS_VERSION.to_be_bytes());
+        assert_eq!(payload[35], CUSTOM_MAJOR_VERSION);
+        // SQL_COLLATION ENVCHANGE (0xE3, type 7) immediately follows LOGINACK at offset 39.
+        assert_eq!(
+            &payload[39..50],
+            &[0xE3, 8, 0, 7, 5, 0x09, 0x04, 0xC0, 0x00, 0x33, 0]
         );
     }
 
