@@ -925,6 +925,87 @@ def test_e2e_ctest_registration_protects_shared_resources(tmp_path):
         assert props.get("RUN_SERIAL", False) == (base == "col_attribute_test")
 
 
+def _run_e2e_functions(tmp_path, names, body):
+    command = r"""
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
+foreach ($name in $env:FUNCTIONS -split ',') {
+    $function = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$script:IsCI = $true
+$ScriptDir = $env:FIXTURE
+""" + body
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        env={**os.environ, "RUNNER": str(_WINDOWS_E2E), "FIXTURE": str(tmp_path),
+             "FUNCTIONS": ",".join(names)},
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+
+
+# Defined after the script's functions, so it shadows the cmdlet the way the
+# broken Windows ARM session did (PR build 203547).
+_BROKEN_GET_CONTENT = r"""
+function Get-Content { throw [System.NullReferenceException]::new('Object reference not set to an instance of an object.') }
+"""
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+def test_e2e_junit_read_survives_a_failing_get_content(tmp_path):
+    (tmp_path / "junit.xml").write_text(
+        '<testsuite><testcase name="a"/><testcase name="b"><failure/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    result = _run_e2e_functions(
+        tmp_path, ["Write-FailureDiagnostics", "Read-JunitXml", "Assert-TestsExecuted",
+                   "Get-JunitResults"],
+        _BROKEN_GET_CONTENT + r"""
+Assert-TestsExecuted (Join-Path $ScriptDir 'junit.xml') 'mssql-odbc'
+$map = Get-JunitResults (Join-Path $ScriptDir 'junit.xml')
+Write-Host "a=$($map['a']) b=$($map['b'])"
+""",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mssql-odbc leg executed 2 test(s)." in result.stdout
+    assert "a=PASS b=FAIL" in result.stdout
+    assert "System.NullReferenceException" in result.stdout
+    assert "reading it directly" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+@pytest.mark.parametrize("junit", [None, "", "<testsuite/>", "<testsuite>"])
+def test_e2e_empty_or_unreadable_junit_still_fails_with_its_cause(tmp_path, junit):
+    if junit is not None:
+        (tmp_path / "junit.xml").write_text(junit, encoding="utf-8")
+    last_test = tmp_path / "build" / "Testing" / "Temporary"
+    last_test.mkdir(parents=True)
+    (last_test / "LastTest.log").write_text("last test output", encoding="utf-8")
+    result = _run_e2e_functions(
+        tmp_path, ["Write-FailureDiagnostics", "Read-JunitXml", "Assert-TestsExecuted"],
+        _BROKEN_GET_CONTENT + r"""
+try {
+    Assert-TestsExecuted (Join-Path $ScriptDir 'junit.xml') 'mssql-odbc'
+} catch {
+    Write-Host "THROWN: $($_.Exception.Message)"
+}
+""",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "THROWN: No tests were executed for 'mssql-odbc'" in result.stdout
+    assert "could not read" in result.stdout
+    cause = {
+        None: "JUnit file not found",
+        "": "JUnit file is empty",
+        "<testsuite/>": None,
+        "<testsuite>": "is not valid XML",
+    }[junit]
+    if cause:
+        assert cause in result.stdout
+
+
 @pytest.mark.skipif(
     any(shutil.which(tool) is None for tool in ("pwsh", "ctest")),
     reason="needs PowerShell and CTest",
@@ -973,7 +1054,7 @@ def test_windows_ctest_workers_preserve_isolation_retries_and_results(
     command = r"""
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER, [ref]$null, [ref]$null)
-foreach ($name in @('Invoke-CtestRun', 'Assert-TestsExecuted')) {
+foreach ($name in @('Invoke-CtestRun', 'Read-JunitXml', 'Assert-TestsExecuted')) {
     $function = $ast.Find({ param($n)
         $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
         $n.Name -eq $name
