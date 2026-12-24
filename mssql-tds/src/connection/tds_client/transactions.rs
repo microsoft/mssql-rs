@@ -238,7 +238,7 @@ impl TdsClient {
         let resolved = Self::deduct_timeout(timeout, reconnect_elapsed).into_timeout()?;
         self.remaining_request_timeout =
             Self::bulk_copy_time_remaining(operation_deadline)?.or(resolved.duration());
-        self.cancel_handle = cancel.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel.map(CancelHandle::observer);
         let prior_conversion_loss = matches!(
             transaction_params,
             TransactionManagementType::Commit { .. } | TransactionManagementType::Rollback { .. }

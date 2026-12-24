@@ -113,6 +113,17 @@ impl CancelHandle {
         }
     }
 
+    /// Share this handle's cancellation state for a request that only observes
+    /// it. Unlike [`child_handle`](Self::child_handle), no token-tree node is
+    /// allocated or linked under the parent's lock, so callers must never
+    /// cancel the result.
+    pub(crate) fn observer(&self) -> Self {
+        Self {
+            cancel_token: self.cancel_token.clone(),
+            settlement: self.settlement.clone(),
+        }
+    }
+
     /// Observe cancellation from an external data producer without granting it
     /// the ability to cancel the parent request.
     pub fn child_token(&self) -> CancellationToken {

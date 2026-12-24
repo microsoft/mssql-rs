@@ -106,7 +106,7 @@ impl TdsClient {
         Self::bulk_copy_time_remaining(operation_deadline)?;
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 

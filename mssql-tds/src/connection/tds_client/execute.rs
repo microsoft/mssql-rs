@@ -211,7 +211,7 @@ impl TdsClient {
 
         // Store timeout and cancel handle for this operation
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel.map(CancelHandle::observer);
 
         self.transport.reset_reader();
         let send_started = self.request_timeout_start();
@@ -293,7 +293,7 @@ impl TdsClient {
             // The describe round-trip closes its own batch, which clears the
             // per-operation timeout/cancel state; restore it for the real RPC.
             self.remaining_request_timeout = request_timeout;
-            self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+            self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         }
 
         let rpc =
@@ -338,7 +338,7 @@ impl TdsClient {
         self.remaining_request_timeout = timeout_sec
             .filter(|seconds| *seconds > 0)
             .map(|seconds| Duration::from_secs(u64::from(seconds)));
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.transport.reset_reader();
 
         let database_collation = self.negotiated_settings.database_collation;
