@@ -13,8 +13,9 @@ not as a database or authentication service.
 
 ## Features
 
-- **Connection setup:** PreLogin and Login7, with database, collation, and
-  4096-byte packet-size ENVCHANGE responses.
+- **Connection setup:** PreLogin and Login7, with database, collation
+  (`SQL_Latin1_General_CP1_CI_AS` by default), and 4096-byte packet-size
+  ENVCHANGE responses.
 - **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
   host's supported TLS versions. SQL Server requires
   [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
@@ -148,6 +149,11 @@ represents an empty value.
 acknowledgement for subsequent connections. `None` (the default) omits it;
 `Some(vec![0])` declines support. Other payloads can exercise invalid
 acknowledgements. The mock sends this only when LOGIN7 requested JSON.
+
+`QueryRegistry::set_login_collation(bytes)` changes the database collation that
+subsequent logins report, for example a case-sensitive collation. It takes five
+TDS collation bytes and defaults to `protocol::DEFAULT_COLLATION`
+(`SQL_Latin1_General_CP1_CI_AS`).
 
 For this example, also add `mssql-tds = "0.4"` under `[dev-dependencies]` and
 place the test in your project's `tests/` directory. It uses the default

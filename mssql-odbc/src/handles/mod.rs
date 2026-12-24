@@ -4,6 +4,7 @@
 pub(crate) mod dbc;
 pub(crate) mod desc;
 mod env;
+mod runtime;
 pub(crate) mod stmt;
 pub(crate) mod wire;
 
@@ -11,7 +12,9 @@ pub(crate) use dbc::DbcHandle;
 pub(crate) use desc::DescHandle;
 pub(crate) use env::EnvHandle;
 pub(crate) use env::OdbcVersion;
-pub(crate) use env::process_is_shutting_down;
+pub(crate) use runtime::ConnectionRuntime;
+pub(crate) use runtime::new_connection_runtime;
+pub(crate) use runtime::process_is_shutting_down;
 pub(crate) use stmt::StmtHandle;
 
 use std::collections::HashMap;
@@ -195,7 +198,7 @@ mod tests {
 
     #[test]
     fn handle_is_live_after_alloc_and_not_after_free() {
-        let env = EnvHandle::new().expect("failed to create EnvHandle for test");
+        let env = EnvHandle::new();
         let raw = handle_to_raw(Box::new(env));
 
         assert!(is_live(raw), "a freshly allocated handle must be live");
@@ -223,7 +226,7 @@ mod tests {
             panic!("poison the live-handles registry lock");
         });
 
-        let env = EnvHandle::new().expect("failed to create EnvHandle for test");
+        let env = EnvHandle::new();
         let raw = handle_to_raw(Box::new(env));
         assert!(
             is_live(raw),
@@ -263,7 +266,7 @@ mod tests {
     /// allocation is in any way still valid.
     #[test]
     fn is_live_cannot_distinguish_a_reused_address_from_the_original_allocation() {
-        let original = EnvHandle::new().expect("failed to create EnvHandle for test");
+        let original = EnvHandle::new();
         let raw = handle_to_raw(Box::new(original));
 
         unsafe { free_handle::<EnvHandle>(raw) };

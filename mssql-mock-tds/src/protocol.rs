@@ -28,8 +28,9 @@ const DONE_ERROR: u16 = 0x0002;
 /// SQL_Latin1_General_CP1_CI_AS per `MS-TDS 2.2.5.1.2`: LCID 0x0409 in the low
 /// 20 bits of a little-endian DWORD, case-, kana- and width-insensitive
 /// ColFlags (0x0D), version 0, then SortId 52. The `MS-TDS 4.4` Login Response
-/// example sends these bytes in its SQL Collation ENVCHANGE.
-pub(crate) const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+/// example sends these bytes in its SQL Collation ENVCHANGE. The login collation
+/// unless a test chooses another.
+pub const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -894,6 +895,16 @@ pub fn build_login_ack() -> BytesMut {
 
 /// Build a LoginAck token response with explicit TDS version and server major version.
 pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) -> BytesMut {
+    login_ack(tds_version, server_major_version, DEFAULT_COLLATION)
+}
+
+/// [`build_login_ack`] with `collation`, five TDS collation bytes, as the
+/// database collation the login reports.
+pub fn build_login_ack_with_collation(collation: [u8; 5]) -> BytesMut {
+    login_ack(0x74000004, 16, collation)
+}
+
+fn login_ack(tds_version: u32, server_major_version: u8, collation: [u8; 5]) -> BytesMut {
     let mut token_data = BytesMut::new();
 
     // LoginAck token (0xAD)
@@ -938,7 +949,7 @@ pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) 
 
     // New value length: 5 bytes for collation
     token_data.put_u8(5);
-    token_data.put_slice(&DEFAULT_COLLATION);
+    token_data.put_slice(&collation);
 
     // Old value length: 0 (no old value)
     token_data.put_u8(0);

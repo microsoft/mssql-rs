@@ -9,8 +9,8 @@ use crate::protocol::{
     answer_transaction_manager_request, build_attention_ack_packet,
     build_attention_ack_packet_from, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
-    build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
-    build_reset_connection_envchange_token, build_routing_login_response,
+    build_login_ack_with_collation, build_prelogin_response, build_prelogin_response_with_fedauth,
+    build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
     build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
     frame_message, frame_packets, message_tokens, parse_fedauth_token, parse_login7,
     parse_login7_auth, parse_sql_batch, parse_transaction_descriptor_header,
@@ -290,7 +290,8 @@ impl ConnectionProcessor {
     /// finished after a FedAuth challenge uses it too, so it acknowledges the
     /// same features as a direct one.
     async fn login_response_packet(&self, fedauth: bool) -> BytesMut {
-        let mut response = build_login_ack();
+        let collation = self.query_registry.lock().await.login_collation();
+        let mut response = build_login_ack_with_collation(collation);
         if fedauth {
             debug!("Including FeatureExtAck for FedAuth");
             response.extend_from_slice(&build_feature_ext_ack_fedauth());

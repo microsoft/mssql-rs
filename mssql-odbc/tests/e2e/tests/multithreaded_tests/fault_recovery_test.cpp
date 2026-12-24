@@ -31,8 +31,9 @@ const char* const kWaitfor = "WAITFOR DELAY '00:00:30'";
 // wait close to the hold. The gap absorbs agent noise: on a 16-core dev box
 // with a local server, healthy queries occasionally took 2-5 s with no fault
 // at all (a victim that only slept), on both drivers, and the server showed
-// those queries as running, not waiting. Blocking the ENV runtime's worker
-// on a stalled read (a mutation) made healthy queries wait 40 s.
+// those queries as running, not waiting. Under the former per-ENV runtime,
+// blocking its worker on a stalled read (a mutation) made healthy queries
+// wait 40 s.
 constexpr long long kMaxStallMs = 8000;
 constexpr std::chrono::seconds kStallHold{15};
 

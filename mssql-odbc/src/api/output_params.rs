@@ -87,13 +87,15 @@ pub(crate) unsafe fn write_back_output_params(
             };
             &ColumnValues::Int(status)
         } else {
-            let name = format!("@P{}", index + 1);
-            let matched = outputs.iter().find(|v| {
-                if v.param_name.is_empty() {
-                    usize::from(v.param_ordinal) == index - usize::from(returns_status)
-                } else {
-                    v.param_name.eq_ignore_ascii_case(&name)
-                }
+            // Rendered once per binding, not once per returned value.
+            let matched = super::exec_common::parameter_name(index).with_str(|name| {
+                outputs.iter().find(|v| {
+                    if v.param_name.is_empty() {
+                        usize::from(v.param_ordinal) == index - usize::from(returns_status)
+                    } else {
+                        v.param_name.eq_ignore_ascii_case(name)
+                    }
+                })
             });
             let Some(value) = matched else {
                 debug!(

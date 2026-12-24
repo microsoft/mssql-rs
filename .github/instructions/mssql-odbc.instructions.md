@@ -380,6 +380,14 @@ on the `master` branch.
   Read the connection's atomic timeout only after taking the cancellation lock,
   so a waiting publisher cannot overwrite a newer budget with an older snapshot.
   Timeout changes must not restart an already-latched settlement deadline.
+- Deferred teardown that may block (dropping a runtime waits for its
+  `spawn_blocking` work, which a login timeout can abandon inside
+  `getaddrinfo` or Kerberos) must not run serially for many owners: one stuck
+  owner would hold every later one, and its resources, until it finished. Give
+  each owner its own teardown and join them all where the owning handle is
+  freed. Test shape: retire one owner whose teardown is held behind a release
+  signal, then an idle one, and assert the idle one is reclaimed before the
+  release.
 
 ### 7.1. Handle hierarchy and locking
 
@@ -758,6 +766,14 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- A delivery fast path that computes its own slot, indicator or octet-length
+  pointers repeats address math the general path's tests already pin, so its
+  tests must pin that math again. Audit question: does any test drive this
+  path with a nonzero `SQL_ATTR_ROW_BIND_OFFSET_PTR`, a row index above 0, and
+  split indicator and octet-length pointers? Test shape: displace all three
+  pointers by one `SqlLen`, write row 1, assert each value in its displaced
+  slot and every other byte untouched, then drop `bind_offset` from each use in
+  turn and confirm the test fails.
 - The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
   scope each call enters) runs on every API call, so anything added there,
   including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.
