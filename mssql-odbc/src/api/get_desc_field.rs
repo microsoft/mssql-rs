@@ -536,6 +536,8 @@ fn record_field_value(
         // SQL_UNNAMED (1) / SQL_NAMED (0): derived from `name`, not stored.
         SQL_DESC_UNNAMED => FieldValue::SmallInt(if record.name.is_empty() { 1 } else { 0 }),
         SQL_DESC_PARAMETER_TYPE => FieldValue::SmallInt(record.parameter_type),
+        // msodbcsql's default IRD width, an SDWORD (`GetIRDField`).
+        SQL_DESC_CASE_SENSITIVE => FieldValue::Integer(SqlInteger::from(record.case_sensitive)),
         SQL_DESC_DATA_PTR => FieldValue::Pointer(record.data_ptr),
         SQL_DESC_INDICATOR_PTR => FieldValue::Pointer(record.indicator_ptr),
         SQL_DESC_OCTET_LENGTH_PTR => FieldValue::Pointer(record.octet_length_ptr),

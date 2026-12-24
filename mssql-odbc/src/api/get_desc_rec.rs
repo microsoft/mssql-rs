@@ -557,6 +557,7 @@ mod tests {
                 udt_names: None,
                 udt_name_claimed: Default::default(),
                 vector_dimension: 0,
+                case_sensitive: false,
             },
         );
 
@@ -597,6 +598,7 @@ mod tests {
                 udt_names: None,
                 udt_name_claimed: Default::default(),
                 vector_dimension: 0,
+                case_sensitive: false,
             },
         );
 
@@ -636,6 +638,7 @@ mod tests {
                 udt_names: None,
                 udt_name_claimed: Default::default(),
                 vector_dimension: 0,
+                case_sensitive: false,
             },
         );
 

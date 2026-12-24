@@ -13,6 +13,8 @@
 //   9. ImpRowDescRecordPastCountReturnsNoData - IRD RecNumber > SQL_DESC_COUNT
 //      -> SQL_NO_DATA, on a prepared statement (see the test for why prepare
 //      is required)
+//  10. ImpRowDescCaseSensitiveMatchesColAttribute - IRD SQL_DESC_CASE_SENSITIVE
+//      is a four-byte SQLINTEGER agreeing with SQLColAttribute per column
 
 #include "odbc_test_fixture.h"
 
@@ -143,4 +145,28 @@ TEST_F(GetDescFieldLiveTest, ImpRowDescRecordPastCountReturnsNoData) {
                   SQL_HANDLE_STMT, stmt_);
     SQLHDESC hdesc = ImpRowDesc();
     EXPECT_EQ(SQL_NO_DATA, SQLGetDescFieldW(hdesc, 1, SQL_DESC_TYPE, nullptr, 0, nullptr));
+}
+
+TEST_F(GetDescFieldLiveTest, ImpRowDescCaseSensitiveMatchesColAttribute) {
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(
+        "SELECT CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CS_AS AS cs, "
+        "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS AS ci, 1 AS n");
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLHDESC hdesc = ImpRowDesc();
+    const SQLLEN expected[] = {SQL_TRUE, SQL_FALSE, SQL_FALSE};
+    for (SQLSMALLINT column = 1; column <= 3; ++column) {
+        SQLLEN fromColAttribute = -99;
+        ASSERT_SQL_OK(SQLColAttributeW(stmt_, column, SQL_DESC_CASE_SENSITIVE, nullptr, 0,
+                                       nullptr, &fromColAttribute),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER fromIrd = -99;
+        SQLINTEGER length = -99;
+        ASSERT_SQL_OK(SQLGetDescFieldW(hdesc, column, SQL_DESC_CASE_SENSITIVE, &fromIrd, 0,
+                                       &length),
+                      SQL_HANDLE_DESC, hdesc);
+        EXPECT_EQ(expected[column - 1], fromColAttribute) << "column " << column;
+        EXPECT_EQ(expected[column - 1], fromIrd) << "column " << column;
+        EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(fromIrd)), length) << "column " << column;
+    }
 }
