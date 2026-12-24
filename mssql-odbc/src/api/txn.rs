@@ -1157,10 +1157,10 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
     let Some(mut client) = client else {
         return;
     };
-    // The rollback is a server round-trip, so it needs the scheduler's worker to
-    // drive the socket — and that worker is gone if the host is disconnecting
-    // from a static destructor or `onexit` handler during
-    // `DLL_PROCESS_DETACH`, where `block_on` would park this thread forever
+    // The rollback is a server round-trip through `block_on`. If the host is
+    // disconnecting from a static destructor or `onexit` handler during
+    // `DLL_PROCESS_DETACH`, a thread the OS terminated inside `block_on` may
+    // still own the runtime's core, and this thread would park forever
     // (AB#47510). Skipping costs nothing the exit does not already cost: the
     // server rolls the transaction back when the socket closes — the same
     // fallback the cursor-sweep bail-out above takes.
@@ -3345,7 +3345,8 @@ mod tests {
 
     /// The AB#47510 guard on the `SQLDisconnect` rollback. A host that
     /// disconnects from a static destructor or `onexit` handler reaches this
-    /// after the loader has terminated the runtime's worker, where
+    /// after the loader has terminated the process's other threads, one of
+    /// which may still own the runtime's core, so
     /// `block_on(rollback_transaction())` can never complete. The flag is
     /// threaded in because a live test process always reads it as `false`;
     /// without that seam this arm is dead code under test.
