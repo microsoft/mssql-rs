@@ -609,13 +609,15 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 /// The command that connects this native sqlcmd to the server, which asks for
-/// the password.
+/// the password. The container's certificate is its own, so it is trusted
+/// (`-C`).
 pub(super) fn connect_command(address: &str, port: u16, username: &str) -> CommandLine {
     CommandLine::new("sqlcmd")
         .word("-S")
         .value(&format!("{address},{port}"))
         .word("-U")
         .value(username)
+        .word("-C")
 }
 
 /// `command` with `--sqlconfig` naming `path`, unless that is where sqlcmd
@@ -1739,10 +1741,16 @@ mod tests {
         let quote = if cfg!(windows) { '"' } else { '\'' };
         assert!(
             printed.contains(&format!(
-                "sqlcmd -S 127.0.0.1,1433 -U {user} -Q {quote}SELECT @@version{quote}\n"
+                "sqlcmd -S 127.0.0.1,1433 -U {user} -C -Q {quote}SELECT @@version{quote}\n"
             )),
             "{printed}"
         );
+        // The interactive hint has the same trust flag, and no password.
+        assert!(
+            printed.contains(&format!("sqlcmd -S 127.0.0.1,1433 -U {user} -C\n")),
+            "{printed}"
+        );
+        assert!(!printed.contains(" -P "), "{printed}");
         assert!(!printed.contains("sqlcmd query"), "{printed}");
         assert!(
             printed.contains("View sqlcmd configuration (go-sqlcmd)"),

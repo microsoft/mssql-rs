@@ -1298,9 +1298,10 @@ mod tests {
             panic!("no suggestions");
         };
         assert!(
-            hints[0].contains("sqlcmd -S 127.0.0.1,1433 -U alice -d master -Q"),
+            hints[0].contains("sqlcmd -S 127.0.0.1,1433 -U alice -C -d master -Q"),
             "{hints:?}"
         );
+        assert!(!hints[0].contains(" -P "), "{hints:?}");
         assert!(!hints[0].contains("sqlcmd query"), "{hints:?}");
     }
 

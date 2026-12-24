@@ -136,7 +136,8 @@ runs the commands against fakes, and a wait takes no time in a test.
   `"`, `^`, `&`, `|`, `<`, `>`, `!`) cannot be written for both, so the command
   is written for PowerShell, in single quotes, and the hint says `(PowerShell)`.
 - **Next steps** printed by `create` connect with this sqlcmd
-  (`sqlcmd -S 127.0.0.1,<port> -U <user>`), and say which hints are
+  (`sqlcmd -S 127.0.0.1,<port> -U <user> -C`; `-C` trusts the container's own
+  certificate, and the password is asked for), and say which hints are
   go-sqlcmd's: this sqlcmd has no `query` or `config` yet.
 - **A restored backup** gets its files under `/var/opt/mssql/data/restored`,
   named after the database and the file id, whatever paths the backup came
