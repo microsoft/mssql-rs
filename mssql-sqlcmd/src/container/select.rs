@@ -352,7 +352,7 @@ mod tests {
         fn pull(
             &self,
             _: &str,
-            _: &Platform,
+            _: Option<&Platform>,
             _: &mut dyn FnMut(&str),
         ) -> Result<(), ContainerError> {
             Ok(())

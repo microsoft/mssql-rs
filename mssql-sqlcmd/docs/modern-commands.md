@@ -21,6 +21,9 @@ sqlcmd create mssql ...
     v
   create / lifecycle / tags     src/modern/{create,lifecycle,tags}.rs
     v
+  Profile                       src/modern/profile.rs: what the image needs
+    v                           (SQL Server, Azure SQL)
+    v
   RuntimeResolver               src/modern/selection.rs: which runtime, and what is
     v                           said when there is none
   RuntimeCatalog                src/container/select.rs: the choice, over providers
@@ -162,8 +165,77 @@ runs the commands against fakes, and a wait takes no time in a test.
   `DEBUG: ...` and `TRACE: ...` lines, with secrets masked. The TDS driver's own
   events are not printed at any level: at debug level it dumps every packet,
   and the login packet carries the password only obfuscated.
+- **`get-tags`** lists the tags of the image `--registry` and `--repo` name.
+  go-sqlcmd always lists those of `mssql/server`. The registry is reached over
+  HTTPS without signing in, so it works for registries that list their tags to
+  everyone, as `mcr.microsoft.com` does.
+- **An Azure SQL Database container** is made with
+  `--repo mssql/azure-sql-db-server`. See [Azure SQL container](#azure-sql-container).
 - **Not here yet:** the `open ads` hint of `create`, and `config`, `query`,
   `open` and `completion`.
+
+## Azure SQL container
+
+```text
+sqlcmd create mssql --repo mssql/azure-sql-db-server --accept-eula
+sqlcmd create mssql --repo mssql/azure-sql-db-server get-tags
+```
+
+There is no command or option of its own: the repository chooses a *profile*
+(`src/modern/profile.rs`), read from the image's name, for `create` and again
+for `delete`, which needs it too. The Azure SQL image
+(`mcr.microsoft.com/mssql/azure-sql-db-server`, one tag, `latest`, for `amd64`
+and `arm64`) is not SQL Server in a box, so what `create` does differs:
+
+| | SQL Server (`mssql/server`) | Azure SQL (`mssql/azure-sql-db-server`) |
+|---|---|---|
+| Login | A login for the user of this computer, a sysadmin; `sa` is rotated and disabled | `sa` stays, and is the context's user, with the password the container was started with |
+| Ready when | The `The default language` log line appears, then a login as `sa` works | A login as `sa` works (the log has no such line) |
+| Environment | `ACCEPT_EULA`, `MSSQL_SA_PASSWORD`, `MSSQL_COLLATION` | `ACCEPT_EULA`, `MSSQL_SA_PASSWORD` |
+| Platform | `linux/amd64`, or `--architecture` | The runtime's own, unless `--architecture` is given |
+| Port published on | Every address | `127.0.0.1` only |
+| `--using`, `--user-database`, `--collation`, `--errorlog-wait-line` | Work | Refused before anything is downloaded |
+
+Both wait on the one deadline of 5 minutes described above, with a login tried
+every two seconds, and not once the container has stopped; `start` waits for the
+saved login (`sa`'s) in the same way.
+
+What the image was seen to do (Docker Desktop, Windows, 2026-12; image
+`18.0.256.6210`), which is why:
+
+- It needs `ACCEPT_EULA=Y` and `MSSQL_SA_PASSWORD`; the port is `1433`.
+  `MSSQL_PID` is set to `SqlDbDev` in the image.
+- `sa` logs in over TDS from this crate with the same options as for SQL Server
+  (encryption off unless the server insists, certificate trusted).
+  `SERVERPROPERTY('EngineEdition')` is `5`, Azure SQL Database.
+- It takes about ten seconds to accept logins. Until then a login is refused
+  (`Login failed for user 'sa'`) or the connection is, so nothing but a login
+  says it is up. Its log has no `The default language` line.
+- Started with `MSSQL_COLLATION`, even with the default value, SQL Server exits
+  (code 255) without a message. The collation is
+  `SQL_Latin1_General_CP1_CI_AS`, so `--collation` is refused unless it is that.
+- `sa` is not in `sys.server_principals`: it cannot be altered or disabled, and
+  `ALTER LOGIN ... DEFAULT_DATABASE` is not supported. So the login for the
+  user is not made, and `--user-database`, which sets a default database for it,
+  is refused. `CREATE DATABASE` works as `sa`, and the new database shows in
+  `sys.databases` (`database_id` 6 or more).
+- `RESTORE` is not supported, so `--using` is refused.
+- `find`, `bash` and the SQL tools exist in the image. Its data folder is
+  `/var/opt/mssql/data`, as SQL Server's, and has one file more that is not a
+  user's database, `sqldbdev_logical_master.mdf`.
+- `stop` and `start` work, and `sa` logs in again after the container is back.
+
+`delete` finds the profile from the context's image. Its safety check logs in
+with the context's login, which is `sa`, lists `sys.databases` for databases
+with `database_id` above 4, and then searches the container for `.mdf` files:
+the Azure SQL profile counts `sqldbdev_logical_master.mdf` among SQL Server's own.
+A container made with another name for the image (a mirror with a different
+repository name) is taken for SQL Server, and `delete` then refuses over the
+logical master until `--force`: it errs on the side of not deleting.
+
+`sa`'s password stays in the container's environment, which anyone who can use
+the runtime can read, as it always was; that is why the port is published on
+this computer only.
 
 ## Container runtimes
 
@@ -222,15 +294,21 @@ which sqlcmd looks for the runtime again.
 
 The engine adapter is tested against scripted engines, and against real ones
 with `tests/container_runtimes_live.rs` and `tests/modern_live.rs` (both
-`#[ignore]`: they need a runtime, and the second downloads SQL Server):
+`#[ignore]`: they need a runtime, and the second downloads SQL Server and the
+Azure SQL image):
 
 - Docker Desktop and Podman on Windows, through their pipes, by name, by
   address and with `auto`: the whole of `create` (with `--user-database` and
   `--using`), `stop`, `start` and `delete`, including `delete` of a container
   that is not running, with and without `--force`.
 - Docker on Linux, through `/var/run/docker.sock`.
+- The Azure SQL container, on Docker Desktop on Windows: `create`, a login as
+  `sa` over TDS, `stop`, `start`, a login again, and `delete` with and without
+  a user database (`tests/modern_live.rs`). On Podman, only that a port
+  published on `127.0.0.1` is reached from Windows.
 
-Not run yet: Podman on Linux, anything on macOS, and the sockets listed for them.
+Not run yet: Podman on Linux, the Azure SQL container on Podman, on `arm64` and
+on Linux, anything on macOS, and the sockets listed for them.
 
 ### Adding a runtime
 

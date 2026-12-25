@@ -230,9 +230,10 @@ impl ContainerRuntime for FakeRuntime {
     fn pull(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         _on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError> {
+        let platform = platform.map_or_else(|| "native".to_string(), ToString::to_string);
         self.record("pull", format!("pull {image} {platform}"))
     }
 
