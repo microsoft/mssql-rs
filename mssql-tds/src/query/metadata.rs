@@ -47,6 +47,15 @@ impl ColumnMetadata {
     pub fn is_case_sensitive(&self) -> bool {
         (self.flags & 0x02) != 0x00
     }
+    /// Overrides the `fCaseSen` bit, for a driver that reports case
+    /// sensitivity from something other than the column's own collation.
+    pub fn set_case_sensitive(&mut self, case_sensitive: bool) {
+        if case_sensitive {
+            self.flags |= 0x02;
+        } else {
+            self.flags &= !0x02;
+        }
+    }
     /// Column is an identity (auto-increment) column.
     pub fn is_identity(&self) -> bool {
         (self.flags & 0x10) != 0x00
@@ -352,6 +361,18 @@ mod tests {
         let metadata =
             create_test_column_metadata(0x00, TypeInfoVariant::FixedLen(FixedLengthTypes::Int4));
         assert!(!metadata.is_case_sensitive());
+    }
+
+    #[test]
+    fn set_case_sensitive_changes_only_the_case_bit() {
+        let mut metadata =
+            create_test_column_metadata(0x31, TypeInfoVariant::FixedLen(FixedLengthTypes::Int4));
+        metadata.set_case_sensitive(true);
+        assert_eq!(metadata.flags, 0x33);
+        metadata.set_case_sensitive(true);
+        assert_eq!(metadata.flags, 0x33);
+        metadata.set_case_sensitive(false);
+        assert_eq!(metadata.flags, 0x31);
     }
 
     #[test]

@@ -61,7 +61,8 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_ATTR_AUTOCOMMIT` | ✅ | ✅ | |
 | `SQL_ATTR_TXN_ISOLATION` / `SQL_COPT_SS_TXN_ISOLATION` | ✅ | ✅ | |
 | `SQL_ATTR_RESET_CONNECTION` / `SQL_COPT_SS_RESET_CONNECTION` | ✅ | — | |
-| `SQL_ATTR_CONNECTION_DEAD` | — | ✅ | |
+| `SQL_ATTR_CONNECTION_DEAD` | — | ✅ | cached verdict |
+| `SQL_COPT_SS_CONNECTION_DEAD` | — | ✅ | forced socket probe; see [deviation 55](parity-deviations.md) |
 | `SQL_COPT_SS_ACCESS_TOKEN` | ✅ | — | pre-connect only |
 | `SQL_ATTR_ANSI_APP` | ✅ no-op | ✗ `HYC00` | deliberate |
 | `SQL_ATTR_QUERY_TIMEOUT` | ✅ fan-out | ✗ `HY092` | write-only on a connection |
@@ -70,6 +71,8 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_INTEGRATED_SECURITY` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
+| `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
+| `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
 | `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
 | `SQL_COPT_SS_AUTOBEGINTXN` | ✅ unchecked | ✗ `HY092` | low 32 bits nonzero = on (default); survives disconnect. See [transactions plan §4.2](transactions_plan.md) |
 | `SQL_COPT_SS_USER_DATA` | ✅ unchecked | ✅ low 32 bits, `StringLength` 4 | opaque cookie; any state; default null (`SQL_UD_NOTSET`); survives disconnect (AB#52142) |
@@ -608,11 +611,14 @@ the value reported back through `SQLGetConnectAttr`, pinned by a unit test, so
 the two cannot drift.
 
 **Deliberately not routed:** `APPLICATION_INTENT`, `MULTISUBNET_FAILOVER`,
-`CONNECT_RETRY_COUNT`/`_INTERVAL`, `SERVER_SPN`, `AUTHENTICATION` and the rest of
-the vendor band have S1 sweep return codes but no *confirmed routing*. They are
+`SERVER_SPN`, `AUTHENTICATION` and the rest of the vendor band have S1 sweep
+return codes but no *confirmed routing*. They are
 left to S5b rather than wired up on the assumption that they behave like the
 three above — which the `CURRENT_CATALOG` contrast shows is not safe.
 (`MULTISUBNET_FAILOVER` was routed later in AB#49293; `TNIR` accepts off only.)
+`CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
+treats both as get-only (`HY092` on set) and reports the live connection's
+values, so they shipped as getters under AB#52141 (§2).
 
 **Size:** M. **Depends on:** S1, S3.
 
@@ -624,8 +630,7 @@ three above — which the `CURRENT_CATALOG` contrast shows is not safe.
 
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
-  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `CONNECT_RETRY_COUNT`,
-  `CONNECT_RETRY_INTERVAL`, `SERVER_SPN`, `FAILOVER_PARTNER`,
+  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `SERVER_SPN`, `FAILOVER_PARTNER`,
   `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
   is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
   no-op and on returning `HYC00`.
