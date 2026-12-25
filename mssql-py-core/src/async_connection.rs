@@ -37,22 +37,24 @@ use crate::python_logger_adapter::python_logger_dispatch;
 /// One-shot `FutureWarning` per process; silenceable via `warnings.filterwarnings`.
 static PREVIEW_WARNED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
-    let optional_string = |key| -> PyResult<Option<String>> {
-        dict.get_item(key)?
-            .filter(|value| !value.is_none())
-            .map(|value| {
-                value
-                    .extract()
-                    .map_err(|_| InterfaceError::new_err(format!("{key} must be a string or None")))
-            })
-            .transpose()
-    };
-    let trusted_connection = optional_string("trusted_connection")?;
+fn optional_context_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+    dict.get_item(key)?
+        .filter(|value| !value.is_none())
+        .map(|value| {
+            value
+                .extract()
+                .map_err(|_| InterfaceError::new_err(format!("{key} must be a string or None")))
+        })
+        .transpose()
+}
+
+/// Lists every authentication source in the context other than `exclusive`.
+fn auth_conflicts(dict: &Bound<'_, PyDict>, exclusive: &str) -> PyResult<Vec<&'static str>> {
+    let trusted_connection = optional_context_string(dict, "trusted_connection")?;
     let trusted_connection = match trusted_connection.as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("yes") => Some(true),
-        Some(value) if value.eq_ignore_ascii_case("no") => Some(false),
-        None => None,
+        Some(value) if value.eq_ignore_ascii_case("yes") => true,
+        Some(value) if value.eq_ignore_ascii_case("no") => false,
+        None => false,
         Some(_) => {
             return Err(InterfaceError::new_err(
                 "Trusted_Connection must be 'Yes' or 'No'",
@@ -60,19 +62,24 @@ pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResul
         }
     };
     let mut conflicts = Vec::new();
-    if trusted_connection == Some(true) {
+    if trusted_connection {
         conflicts.push("trusted_connection");
     }
     for key in ["authentication", "user_name", "password"] {
-        if optional_string(key)?.is_some_and(|value| !value.is_empty()) {
+        if optional_context_string(dict, key)?.is_some_and(|value| !value.is_empty()) {
             conflicts.push(key);
         }
     }
     for key in ["access_token", "entra_id_token_factory"] {
-        if dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
+        if key != exclusive && dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
             conflicts.push(key);
         }
     }
+    Ok(conflicts)
+}
+
+pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    let conflicts = auth_conflicts(dict, "")?;
     if !conflicts.is_empty() {
         return Err(InterfaceError::new_err(format!(
             "token_provider cannot be combined with: {}",
@@ -80,6 +87,30 @@ pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResul
         )));
     }
     Ok(())
+}
+
+/// Returns a caller-supplied raw access token after rejecting every other
+/// authentication source. Errors never include the token.
+pub(crate) fn validate_access_token_context(dict: &Bound<'_, PyDict>) -> PyResult<Option<String>> {
+    let Some(value) = dict
+        .get_item("access_token")?
+        .filter(|value| !value.is_none())
+    else {
+        return Ok(None);
+    };
+    let token = value
+        .extract::<String>()
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| InterfaceError::new_err("access_token must be a non-empty string"))?;
+    let conflicts = auth_conflicts(dict, "access_token")?;
+    if !conflicts.is_empty() {
+        return Err(InterfaceError::new_err(format!(
+            "access_token cannot be combined with: {}",
+            conflicts.join(", ")
+        )));
+    }
+    Ok(Some(token))
 }
 
 fn emit_preview_warning(py: Python<'_>) -> PyResult<()> {
@@ -230,6 +261,10 @@ impl PyAsyncConnection {
     /// lookup and is reused for any physical miss; no other identity is tried.
     /// An integer `expires_on` is checked against the pool's refresh margin; a
     /// missing or `None` value means unknown expiry with no refresh promise.
+    /// A raw `access_token` context string (the plain token, not the ODBC
+    /// structure) must be the only authentication source on both paths. With
+    /// `pool` it keys the lookup by its exact fingerprint with unknown expiry
+    /// and no refresh promise; it never invokes a provider.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]
@@ -298,6 +333,8 @@ impl PyAsyncConnection {
         let mut uses_async_auth = token_provider.is_some();
         if uses_async_auth {
             validate_custom_token_context(client_context_dict)?;
+        } else {
+            validate_access_token_context(client_context_dict)?;
         }
         let mut context = PyCoreConnection::dict_to_client_context(client_context_dict)?;
         let mut auth_cancellation_callback = None;

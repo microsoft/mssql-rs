@@ -672,12 +672,13 @@ AB#50759 provides the private operation bridge, expiry capture and tracked-lease
 seam. Native pooled admission permits SQL password, user-assigned and
 system-assigned managed identity with a trusted tenant supplied through the
 private `managed_identity_tenant` seam (system-assigned also requires its trusted
-ARM principal ID), client-secret service principal with a trusted tenant, and a
-caller-owned `token_provider` (section 8.4). This is the private slice only:
-each of those modes still needs its relevant live/platform evidence before any
-public support claim. Trusted, raw-token and default-chain pooling stay gated
-until their preparation, caller binding contract, AQE operation activation and
-that evidence exist. Existing direct async authentication behavior is
+ARM principal ID), client-secret service principal with a trusted tenant, a
+caller-owned `token_provider` (section 8.4), and raw caller tokens under
+exact-token binding with unknown expiry. This is the private slice only: each of
+those modes still needs its relevant live/platform evidence before any public
+support claim. Trusted and default-chain pooling stay gated until their
+preparation, caller binding contract, AQE operation activation and that evidence
+exist. Existing direct async authentication behavior is
 unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
@@ -835,13 +836,18 @@ and subsequent commit/rollback on direct, fresh pooled and reused connections.
 Pooled options go through Rust's private key/spec preparation, not a Python key.
 SQL password, user-assigned managed identity, system-assigned managed identity
 (with its trusted ARM principal ID), client-secret service principal (with a
-trusted tenant) and a caller-owned async `token_provider` (keyed by its exact
-token, section 5.3) are the enabled pooled modes in this private slice. Enabled
-here does not mean live or platform qualified; those gates stay separate
-(section 6.6). Unsupported fields, trusted/raw-token authentication, other Entra
-modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled. A pooled `token_provider` combined with another
-authentication source is rejected before the provider is called.
+trusted tenant), a caller-owned async `token_provider` and a caller-supplied raw
+access token (both keyed by the exact token, section 5.3) are the enabled pooled
+modes in this private slice. Enabled here does not mean live or platform
+qualified; those gates stay separate (section 6.6). Unsupported fields, trusted
+authentication, other Entra modes, MARS, and Always Encrypted are rejected before
+network I/O, including when a manager is disabled. A pooled `token_provider` or
+raw access token combined with another authentication source is rejected before
+the provider is called or any socket opens. mssql-python decodes
+`attrs_before[SQL_COPT_SS_ACCESS_TOKEN]` once at its boundary into the plain
+`access_token` string; raw tokens carry unknown expiry and no refresh promise,
+and share the exact-token rotation family of their physical options, so admitting
+a different token retires earlier tokens' idle sessions.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in
