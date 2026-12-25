@@ -1392,3 +1392,214 @@ fn service_principal_secret_is_redacted_from_diagnostics() {
         }
     });
 }
+
+const DEFAULT_TENANT: &str = "tenant.example";
+
+fn default_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = [
+        ("server", "tcp:localhost,1433"),
+        ("database", "master"),
+        ("authentication", "ActiveDirectoryDefault"),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap();
+    options.set_item("connect_retry_count", 0).unwrap();
+    options
+}
+
+fn default_context(options: &Bound<'_, PyDict>, tenant: &str) -> ExactTokenContext {
+    prepare_default_credential_context(options, Some(tenant), None, None)
+        .unwrap()
+        .unwrap()
+}
+
+fn default_prepared(
+    options: &Bound<'_, PyDict>,
+    tenant: &str,
+    token: &str,
+) -> PreparedSqlConnection {
+    let expires_on = chrono::Utc::now() + chrono::Duration::hours(1);
+    prepare_exact_token_connection(
+        default_context(options, tenant),
+        ResolvedAccessToken::new(token.into(), Some(expires_on)).unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap()
+}
+
+#[test]
+fn default_credential_context_selects_only_default_with_a_trusted_tenant() {
+    Python::attach(|py| {
+        let context = default_context(&default_options(py), "Tenant.Example");
+        assert_eq!(context.default_credential_tenant(), Some(DEFAULT_TENANT));
+        assert_eq!(
+            context.context.tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryDefault
+        );
+        assert!(context.context.access_token.is_none());
+        assert_eq!(format!("{context:?}"), "ExactTokenContext([REDACTED])");
+
+        // Other modes keep their existing preparation path.
+        for other in [options(py), identity_options(py), provider_options(py)] {
+            assert!(
+                prepare_default_credential_context(&other, None, None, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Without the private pool path, Default never reaches stable keying.
+        assert!(
+            prepare_connection(&default_options(py), Some(DEFAULT_TENANT), None, None).is_err()
+        );
+    });
+}
+
+#[test]
+fn default_credential_context_rejects_untrusted_tenants_and_other_sources() {
+    Python::attach(|py| {
+        let rejected = |options: &Bound<'_, PyDict>,
+                        tenant: Option<&str>,
+                        mi_tenant: Option<&str>,
+                        principal: Option<&str>| {
+            let error = prepare_default_credential_context(options, tenant, mi_tenant, principal)
+                .err()
+                .unwrap();
+            assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+        };
+        for tenant in [
+            None,
+            Some(""),
+            Some("common"),
+            Some("Organizations"),
+            Some("CONSUMERS"),
+            Some("a/b"),
+            Some("tenant?x"),
+            Some("tenant example"),
+        ] {
+            rejected(&default_options(py), tenant, None, None);
+        }
+        rejected(&default_options(py), None, Some(DEFAULT_TENANT), None);
+        rejected(
+            &default_options(py),
+            Some(DEFAULT_TENANT),
+            Some(DEFAULT_TENANT),
+            None,
+        );
+        rejected(
+            &default_options(py),
+            Some(DEFAULT_TENANT),
+            None,
+            Some(SYSTEM_PRINCIPAL_ID),
+        );
+        for (field, value) in [
+            ("user_name", "11111111-2222-3333-4444-555555555555"),
+            ("password", "default-credential-password"),
+            ("access_token", "raw-token"),
+            ("unsupported", "value"),
+            ("encryption", "bogus"),
+        ] {
+            let input = default_options(py);
+            input.set_item(field, value).unwrap();
+            rejected(&input, Some(DEFAULT_TENANT), None, None);
+        }
+        for (field, value) in [("connect_retry_count", 1), ("connect_retry_interval", 0)] {
+            let input = default_options(py);
+            input.set_item(field, value).unwrap();
+            rejected(&input, Some(DEFAULT_TENANT), None, None);
+        }
+        let omitted_retry = default_options(py);
+        omitted_retry.del_item("connect_retry_count").unwrap();
+        rejected(&omitted_retry, Some(DEFAULT_TENANT), None, None);
+    });
+}
+
+#[test]
+fn default_credential_keys_follow_the_exact_token_never_a_stable_principal() {
+    Python::attach(|py| {
+        let first_token = opaque_token(10);
+        let first = default_prepared(&default_options(py), DEFAULT_TENANT, &first_token);
+        let same = default_prepared(&default_options(py), "TENANT.EXAMPLE", &first_token);
+        assert_eq!(first.key, same.key);
+        assert_eq!(first.spec.expected_auth(), same.spec.expected_auth());
+        assert!(
+            first
+                .spec
+                .context()
+                .access_token
+                .as_ref()
+                .is_some_and(|actual| actual.as_bytes() == first_token.as_bytes())
+        );
+        assert_eq!(
+            first.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::AccessToken
+        );
+        assert!(first.spec.entra_tenant().is_none());
+        assert!(matches!(
+            first.spec.exact_token_expiry(),
+            Some(TokenExpiry::Known(_))
+        ));
+
+        // The same configuration and tenant can resolve another identity.
+        let rotated = default_prepared(&default_options(py), DEFAULT_TENANT, &opaque_token(11));
+        assert_ne!(first.key, rotated.key);
+        assert_ne!(first.spec.expected_auth(), rotated.spec.expected_auth());
+
+        // Source and tenant separate families but never merge identities.
+        let other_tenant = default_prepared(&default_options(py), "other.example", &first_token);
+        assert_ne!(first.key, other_tenant.key);
+        let provider = prepare_exact_token_connection(
+            prepare_exact_token_context(&provider_options(py)).unwrap(),
+            ResolvedAccessToken::new(
+                first_token.clone(),
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            )
+            .unwrap(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_ne!(first.key, provider.key);
+
+        let database = default_options(py);
+        database.set_item("database", "other").unwrap();
+        assert_ne!(
+            first.key,
+            default_prepared(&database, DEFAULT_TENANT, &first_token).key
+        );
+        for diagnostic in [
+            format!("{first:?}"),
+            format!("{:?}", first.key),
+            format!("{:?}", first.spec.expected_auth()),
+        ] {
+            assert!(!diagnostic.contains(&first_token));
+            assert!(!diagnostic.contains(DEFAULT_TENANT));
+        }
+    });
+}
+
+#[test]
+fn default_credential_token_inside_the_refresh_margin_fails_closed() {
+    Python::attach(|py| {
+        let token = opaque_token(12);
+        let error = prepare_exact_token_connection(
+            default_context(&default_options(py), DEFAULT_TENANT),
+            ResolvedAccessToken::new(
+                token.clone(),
+                Some(chrono::Utc::now() + chrono::Duration::seconds(10)),
+            )
+            .unwrap(),
+            Duration::from_secs(300),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("pool_reason")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "TokenExpired"
+        );
+        assert!(!error.to_string().contains(&token));
+    });
+}
