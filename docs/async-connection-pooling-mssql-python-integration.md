@@ -669,12 +669,15 @@ No recovery path may switch principal or silently acquire a new token under an
 old exact-token key.
 
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
-seam. Native pooled admission permits SQL password and explicit user-assigned
-managed identity with a trusted tenant supplied through the private
-`managed_identity_tenant` seam (section 8.4). Trusted, raw-token, default-chain,
-service-principal and system-assigned identity pooling stay gated until their
-preparation, caller binding contract, AQE operation activation and relevant
-live/platform evidence exist. Existing direct async authentication behavior is
+seam. Native pooled admission permits SQL password, user-assigned and
+system-assigned managed identity with a trusted tenant supplied through the
+private `managed_identity_tenant` seam (system-assigned also requires its trusted
+ARM principal ID), client-secret service principal with a trusted tenant, and a
+caller-owned `token_provider` (section 8.4). This is the private slice only:
+each of those modes still needs its relevant live/platform evidence before any
+public support claim. Trusted, raw-token and default-chain pooling stay gated
+until their preparation, caller binding contract, AQE operation activation and
+that evidence exist. Existing direct async authentication behavior is
 unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
@@ -830,10 +833,15 @@ with READ COMMITTED. Requested isolation therefore survives transaction starts
 and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
-SQL password and explicit user-assigned managed identity are the enabled pooled
-modes. Unsupported fields, trusted/token/provider authentication, other Entra
+SQL password, user-assigned managed identity, system-assigned managed identity
+(with its trusted ARM principal ID), client-secret service principal (with a
+trusted tenant) and a caller-owned async `token_provider` (keyed by its exact
+token, section 5.3) are the enabled pooled modes in this private slice. Enabled
+here does not mean live or platform qualified; those gates stay separate
+(section 6.6). Unsupported fields, trusted/raw-token authentication, other Entra
 modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled.
+a manager is disabled. A pooled `token_provider` combined with another
+authentication source is rejected before the provider is called.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in

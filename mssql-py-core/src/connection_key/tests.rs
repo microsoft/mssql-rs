@@ -1152,6 +1152,70 @@ fn managed_identity_physical_options_still_partition() {
     });
 }
 
+fn provider_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = [
+        ("server", "tcp:localhost,1433"),
+        ("database", "master"),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap();
+    options.set_item("connect_retry_count", 0).unwrap();
+    options
+}
+
+fn provider_key(options: &Bound<'_, PyDict>, token: &str) -> PoolKey {
+    prepare_exact_token_connection(
+        prepare_exact_token_context(options).unwrap(),
+        ResolvedAccessToken::new(token.into(), None).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .key
+}
+
+#[test]
+fn provider_context_admits_only_provider_owned_authentication() {
+    Python::attach(|py| {
+        let context = prepare_exact_token_context(&provider_options(py)).unwrap();
+        assert_eq!(
+            context.tds_authentication_method,
+            TdsAuthenticationMethod::Password
+        );
+        assert!(context.access_token.is_none());
+        assert!(context.user_name.is_empty() && context.password.is_empty());
+
+        let explicit_no = provider_options(py);
+        explicit_no.set_item("trusted_connection", "No").unwrap();
+        assert!(prepare_exact_token_context(&explicit_no).is_ok());
+
+        for (field, value) in [
+            ("authentication", "ActiveDirectoryMSI"),
+            ("authentication", "ActiveDirectoryDefault"),
+            ("authentication", "SqlPassword"),
+            ("user_name", "user"),
+            ("password", "dummy-password"),
+            ("trusted_connection", "Yes"),
+            ("encryption", "bogus"),
+            ("server", ""),
+            ("unsupported", "value"),
+        ] {
+            let input = provider_options(py);
+            input.set_item(field, value).unwrap();
+            let error = prepare_exact_token_context(&input).err().unwrap();
+            assert!(
+                error.is_instance_of::<PyValueError>(py),
+                "{field}={value}: {error}"
+            );
+        }
+        for (field, value) in [("connect_retry_count", 1), ("connect_retry_interval", 0)] {
+            let input = provider_options(py);
+            input.set_item(field, value).unwrap();
+            assert!(prepare_exact_token_context(&input).is_err(), "{field}");
+        }
+    });
+}
+
 const SERVICE_PRINCIPAL_ID: &str = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 fn service_principal_options(py: Python<'_>) -> Bound<'_, PyDict> {
@@ -1285,6 +1349,24 @@ fn service_principal_requires_prepared_client_secret_configuration() {
             .set_item("client_certificate", "credential.pem")
             .unwrap();
         assert!(prepare_connection(&certificate, Some("tenant.example"), None, None).is_err());
+    });
+}
+
+#[test]
+fn provider_context_keys_match_equivalent_options_and_partition_tokens() {
+    Python::attach(|py| {
+        let token = opaque_token(7);
+        let first = provider_key(&provider_options(py), &token);
+        let reordered = [("multi_subnet_failover", "No"), ("database", "master")]
+            .into_py_dict(py)
+            .unwrap();
+        reordered.set_item("connect_retry_count", 0).unwrap();
+        reordered.set_item("server", "tcp:localhost,1433").unwrap();
+        assert_eq!(first, provider_key(&reordered, &token));
+        assert_ne!(first, provider_key(&provider_options(py), &opaque_token(8)));
+        let database = provider_options(py);
+        database.set_item("database", "other").unwrap();
+        assert_ne!(first, provider_key(&database, &token));
     });
 }
 
