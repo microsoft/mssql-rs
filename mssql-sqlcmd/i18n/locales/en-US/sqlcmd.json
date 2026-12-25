@@ -6469,6 +6469,97 @@
           "expr": "check"
         }
       ]
+    },
+    {
+      "id": "modern.sql.connect_timed_out",
+      "message": "SQL Server at {server} did not answer within {seconds} seconds",
+      "translation": "SQL Server at {server} did not answer within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "seconds",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.query_timed_out",
+      "message": "SQL Server did not finish the batch within {seconds} seconds",
+      "translation": "SQL Server did not finish the batch within {seconds} seconds",
+      "placeholders": [
+        {
+          "id": "seconds",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "seconds"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.unsupported_value",
+      "message": "SQL Server returned a value that cannot be read as text ({type})",
+      "translation": "SQL Server returned a value that cannot be read as text ({type})",
+      "placeholders": [
+        {
+          "id": "type",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "column_type"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.runtime_failed",
+      "message": "unable to start the runtime that talks to SQL Server: {error}",
+      "translation": "unable to start the runtime that talks to SQL Server: {error}",
+      "placeholders": [
+        {
+          "id": "error",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "error"
+        }
+      ]
+    },
+    {
+      "id": "modern.sql.connect_failed",
+      "message": "unable to connect to {server}: {error}",
+      "translation": "unable to connect to {server}: {error}",
+      "placeholders": [
+        {
+          "id": "server",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "server"
+        },
+        {
+          "id": "error",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "error"
+        }
+      ]
     }
   ]
 }

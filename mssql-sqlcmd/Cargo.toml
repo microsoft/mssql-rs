@@ -15,6 +15,7 @@ crate-type = ["staticlib", "rlib"]
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+thiserror = "2.0.17"
 tracing = "0.1.43"
 uuid = { version = "1.19.0", features = ["v4"] }
 
@@ -36,13 +37,26 @@ workspace = true
 # authentication (-G).
 async-trait = "0.1.89"
 mssql-tds = { path = "../mssql-tds" }
-tokio = { version = "1.48.0", features = ["rt", "time", "macros", "sync"] }
-tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
+# The container engine API's HTTP, and its URLs' escaping.
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+percent-encoding = "2.3"
+tokio = { version = "1.48.0", features = ["rt", "time", "macros", "sync", "net", "io-util"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std", "fmt"] }
 unicode-width = "0.2"
+# The modern commands (create, start, stop, delete): the sqlconfig file, and
+# the passwords they generate and store.
+base64 = "0.22"
+rand = "0.9.2"
+serde_norway = "0.9"
 
-# diagnostics tests: a TDS server that answers a Microsoft Entra login.
+# diagnostics tests: a TDS server that answers a Microsoft Entra login. The
+# container tests run the engine API client on a paused clock.
 [target.'cfg(target_pointer_width = "64")'.dev-dependencies]
+tempfile = "3.13"
 mssql-mock-tds = { path = "../mssql-mock-tds" }
+tokio = { version = "1.48.0", features = ["test-util"] }
 
 # diagnostics: the client's operating-system version and, off Windows, the
 # user's Kerberos credentials cache, read with the Kerberos library loaded at
@@ -52,6 +66,6 @@ libc = "0.2"
 
 # diagnostics: the client's operating-system version, its logon session's
 # Kerberos tickets (LSA), and the directory its SPN is looked up in (Windows
-# LDAP, loaded at run time).
+# LDAP, loaded at run time). Modern commands: DPAPI for sqlconfig passwords.
 [target.'cfg(all(target_pointer_width = "64", windows))'.dependencies]
-windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
