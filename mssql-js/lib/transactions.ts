@@ -37,8 +37,9 @@ export class Transaction {
   }
 
   /**
-   * Rolls back the transaction or to a savepoint if a name is provided.
-   * @param savepointName Optional savepoint name to roll back to.
+   * Rolls back to a named savepoint, or rolls back the full transaction if the name is omitted.
+   * An empty name rejects without rolling back the transaction.
+   * @param savepointName Optional non-empty savepoint name to roll back to.
    */
   async rollback(savepointName?: string): Promise<Transaction> {
     await this.connection.rollbackTransaction(savepointName);
