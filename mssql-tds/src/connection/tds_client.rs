@@ -21,7 +21,8 @@ use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::message::bulk_load::{StreamingBulkLoadWriter, build_insert_bulk_command};
 use crate::message::messages::{PacketType, ResetConnectionMode};
 use crate::message::parameters::rpc_parameters::{
-    RequestText, RpcParameter, StatusFlags, StreamedSqlType, build_parameter_list_string,
+    ParameterName, RequestText, RpcParameter, StatusFlags, StreamedSqlType,
+    build_parameter_list_string,
 };
 use crate::message::rpc::{RpcProcs, RpcType, SqlRpc, ValueBinding, write_rpc_value};
 use crate::message::transaction_management::{
@@ -602,7 +603,7 @@ struct StreamedWriteContext {
 struct StreamedPreparedContext {
     issued_id: Option<StatementId>,
     /// Parameter names of the issued plan's declaration, in order.
-    declaration: Box<[String]>,
+    declaration: Box<[ParameterName]>,
     orphaned: Option<StatementId>,
 }
 
@@ -711,6 +712,10 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
+    /// A forced [`probe_connection_dead`](Self::probe_connection_dead) found
+    /// the socket dead. See that method for why this is kept apart from the
+    /// transport's known-dead verdict.
+    probe_found_dead: bool,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
     /// Per-statement affected-row counts captured (in order) from every counted
@@ -797,7 +802,7 @@ pub struct TdsClient {
     /// bound by ordinal. SQL Server returns such a value with an empty name;
     /// the name is restored so callers, and the CEK lookup above, see what a
     /// named send returns. msodbcsql pairs them by ordinal (`GetReturnValue`).
-    output_names_by_ordinal: Vec<(u16, String)>,
+    output_names_by_ordinal: Vec<(u16, ParameterName)>,
     /// State of the most recent `ReturnStatus` token, captured while draining a
     /// cursor RPC response and interpreted as a [`CursorStatus`](crate::cursor::CursorStatus).
     pub(in crate::connection) last_return_status: ReturnStatus,
@@ -1059,6 +1064,7 @@ impl TdsClient {
             buffered_row_support: None,
             count_map: HashMap::new(),
             requests_admitted: 0,
+            probe_found_dead: false,
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             prepared_batch: None,
@@ -1190,8 +1196,10 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.probe_found_dead = false;
         self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
+        let case_sensitive_collation_seen = self.negotiated_settings.case_sensitive_collation_seen;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
         // security context, impersonation and temp tables of the old one are
@@ -1201,6 +1209,9 @@ impl TdsClient {
         // moves backwards and an entry cached before the blip can match after
         // it, which is the one direction that is unsafe.
         self.negotiated_settings.database_change_count = database_changes.wrapping_add(1);
+        // msodbcsql keeps its case-sensitivity flags on the connection across a
+        // recovery, so a session that saw a case-sensitive collation still does.
+        self.negotiated_settings.case_sensitive_collation_seen |= case_sensitive_collation_seen;
         self.execution_context = execution_context;
 
         // Reset per-request state
@@ -1518,6 +1529,14 @@ impl TdsClient {
     /// token without comparing names (`sqlctokn.cpp:2866-2882`).
     pub fn database_change_count(&self) -> u64 {
         self.negotiated_settings.database_change_count
+    }
+
+    /// Returns `true` once any database collation this session reported, at
+    /// login or on a later database change, compared identifiers
+    /// case-sensitively. Never reverts for the life of the session, matching
+    /// msodbcsql's `SQL_IDENTIFIER_CASE` (`sqlctokn.cpp:2994-2998`).
+    pub fn case_sensitive_collation_seen(&self) -> bool {
+        self.negotiated_settings.case_sensitive_collation_seen
     }
 
     /// Returns the language the connection is currently using.
@@ -2036,7 +2055,7 @@ pub struct PreparedStatement {
     id: Option<StatementId>,
     /// Parameter names of the live plan's `@params` declaration, in order;
     /// `None` when unknown.
-    declaration: Option<Box<[String]>>,
+    declaration: Option<Box<[ParameterName]>>,
 }
 
 impl PreparedStatement {
@@ -2069,7 +2088,7 @@ impl PreparedStatement {
         &self.sql
     }
 
-    fn materialize(&mut self, id: StatementId, declaration: Box<[String]>) {
+    fn materialize(&mut self, id: StatementId, declaration: Box<[ParameterName]>) {
         self.id = Some(id);
         self.declaration = Some(declaration);
     }
@@ -2099,7 +2118,7 @@ impl PreparedStatement {
 
 /// Names of `values` in order: the declaration `build_parameter_list_string`
 /// produces from them.
-fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[String]> {
+fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[ParameterName]> {
     values
         .into_iter()
         .filter_map(|value| value.name.clone())

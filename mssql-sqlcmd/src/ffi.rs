@@ -33,6 +33,7 @@ use crate::diagnostics::{
     self, ApplicationIntent, Authentication, Depth, Dsn, DsnStatus, Encrypt, IpAddressPreference,
     Request, SettingSources,
 };
+use crate::formatter::contract::ErrorCategory;
 use crate::formatter::json::{Column, Connection, JsonDocument, Message, RunEnd};
 use crate::i18n;
 use crate::server_info::RawServerInfo;
@@ -56,12 +57,27 @@ pub const MSSQL_SQLCMD_UNSUPPORTED: i32 = 5;
 pub const MSSQL_SQLCMD_TELEMETRY_TIMEOUT: i32 = 6;
 
 /// [`mssql_sqlcmd_json_render`]'s `end`: sqlcmd ran to its end, and the exit
-/// code says whether the work succeeded.
+/// code and the errors recorded say whether the work succeeded.
 pub const MSSQL_SQLCMD_RUN_FINISHED: i32 = 0;
 /// The run was canceled, e.g. with Ctrl+C.
 pub const MSSQL_SQLCMD_RUN_CANCELED: i32 = 1;
 /// The command line was rejected; nothing ran.
 pub const MSSQL_SQLCMD_RUN_INVALID_INVOCATION: i32 = 2;
+
+/// [`MssqlSqlcmdMessage::category`]: the library derives it from the rest.
+pub const MSSQL_SQLCMD_CATEGORY_DERIVE: i32 = 0;
+/// The server could not be reached, or the connection was lost.
+pub const MSSQL_SQLCMD_CATEGORY_CONNECTION: i32 = 1;
+/// The server refused the login.
+pub const MSSQL_SQLCMD_CATEGORY_AUTHENTICATION: i32 = 2;
+/// A statement failed.
+pub const MSSQL_SQLCMD_CATEGORY_QUERY: i32 = 3;
+/// The operation was canceled.
+pub const MSSQL_SQLCMD_CATEGORY_CANCELLATION: i32 = 4;
+/// A time limit ran out.
+pub const MSSQL_SQLCMD_CATEGORY_TIMEOUT: i32 = 5;
+/// The command or option is not supported with `--format json`.
+pub const MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION: i32 = 6;
 
 /// [`mssql_sqlcmd_telemetry_record_usage`]'s `command`: not a command measured by name.
 pub const MSSQL_SQLCMD_COMMAND_NONE: i32 = 0;
@@ -276,16 +292,26 @@ pub struct MssqlSqlcmdColumn {
     /// 0 not nullable, 1 nullable, anything else unknown.
     pub nullable: i32,
 }
-/// The `connection` object of the document. A null or empty text is unknown
-/// (JSON `null`).
+/// The `connection` object of the document. A null or empty `server` or
+/// `authentication` is unknown (JSON `null`); an unknown `database`, `user` or
+/// `encrypt_mode` is left out.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MssqlSqlcmdConnection {
     pub server: MssqlSqlcmdText,
     pub database: MssqlSqlcmdText,
     pub authentication: MssqlSqlcmdText,
-    /// Non-zero when the connection is encrypted.
+    /// 1 when the connection is encrypted, 0 when it is not, and any other
+    /// value (e.g. -1) when that is not known: it is then left out.
     pub encrypt: i32,
+    /// The encryption mode asked for: `mandatory`, `optional` or `strict`.
+    pub encrypt_mode: MssqlSqlcmdText,
+    /// 1 when the server's certificate is trusted without validation, 0 when
+    /// it is validated, and any other value when that does not apply (no
+    /// connection was asked for): it is then left out.
+    pub trust_server_certificate: i32,
+    /// The login name of a SQL login; null or empty for any other login.
+    pub user: MssqlSqlcmdText,
 }
 
 /// A message or error, with what the console shows for it. Every text but
@@ -312,6 +338,11 @@ pub struct MssqlSqlcmdMessage {
     pub sql_state: MssqlSqlcmdText,
     /// The message text; must have non-null data.
     pub text: MssqlSqlcmdText,
+    /// A `MSSQL_SQLCMD_CATEGORY_*` value for an error whose class the caller
+    /// knows; 0 leaves it to the library, which derives it from the number,
+    /// the SQLSTATE and where the run is. Any other value is
+    /// [`MSSQL_SQLCMD_INVALID_ARGUMENT`], and nothing is recorded.
+    pub category: i32,
 }
 
 /// Opaque JSON document handle.
@@ -695,6 +726,8 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_message(
                 procedure: read_optional_text(message.procedure),
                 line: (message.line > 0).then_some(message.line),
                 source: read_optional_text(message.source),
+                sql_state: read_optional_text(message.sql_state),
+                category: category_from(message.category).ok_or(MSSQL_SQLCMD_INVALID_ARGUMENT)?,
                 text: read_text(message.text).ok_or(MSSQL_SQLCMD_NULL_ARGUMENT)?,
             });
             Ok(())
@@ -735,6 +768,34 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_add_server_list(
     }
 }
 
+/// A tri-state flag from the C side: 1 is true, 0 is false, anything else
+/// (e.g. -1) is unknown.
+fn flag_from(value: i32) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The category for a `MSSQL_SQLCMD_CATEGORY_*` value: `Some(None)` for
+/// `MSSQL_SQLCMD_CATEGORY_DERIVE`, which leaves the library to derive it, and
+/// `None` for a value that is none of them.
+fn category_from(value: i32) -> Option<Option<ErrorCategory>> {
+    match value {
+        MSSQL_SQLCMD_CATEGORY_DERIVE => Some(None),
+        MSSQL_SQLCMD_CATEGORY_CONNECTION => Some(Some(ErrorCategory::Connection)),
+        MSSQL_SQLCMD_CATEGORY_AUTHENTICATION => Some(Some(ErrorCategory::Authentication)),
+        MSSQL_SQLCMD_CATEGORY_QUERY => Some(Some(ErrorCategory::Query)),
+        MSSQL_SQLCMD_CATEGORY_CANCELLATION => Some(Some(ErrorCategory::Cancellation)),
+        MSSQL_SQLCMD_CATEGORY_TIMEOUT => Some(Some(ErrorCategory::Timeout)),
+        MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION => {
+            Some(Some(ErrorCategory::UnsupportedOperation))
+        }
+        _ => None,
+    }
+}
+
 /// The run end for a `MSSQL_SQLCMD_RUN_*` value; `None` for an unknown value.
 fn run_end_from(value: i32) -> Option<RunEnd> {
     match value {
@@ -756,7 +817,8 @@ fn run_end_from(value: i32) -> Option<RunEnd> {
 /// leaving them stale, a null handle or the other output being null included.
 ///
 /// `end` is a `MSSQL_SQLCMD_RUN_*` value: whether the run was canceled or its
-/// command line rejected; otherwise the exit code decides the outcome.
+/// command line rejected; otherwise the exit code and the errors recorded
+/// decide the outcome.
 ///
 /// # Safety
 /// `document` as for [`mssql_sqlcmd_json_free`]; `version` must have non-null
@@ -796,7 +858,10 @@ pub unsafe extern "C" fn mssql_sqlcmd_json_render(
                 server: read_optional_text(connection.server),
                 database: read_optional_text(connection.database),
                 authentication: read_optional_text(connection.authentication),
-                encrypt: connection.encrypt != 0,
+                encrypt: flag_from(connection.encrypt),
+                encrypt_mode: read_optional_text(connection.encrypt_mode),
+                trust_server_certificate: flag_from(connection.trust_server_certificate),
+                user: read_optional_text(connection.user),
             };
             let rendered: Box<[u16]> = document
                 .render(&version, &connection, exit_code, end)
@@ -1852,6 +1917,9 @@ mod tests {
         database: NULL_TEXT,
         authentication: NULL_TEXT,
         encrypt: 0,
+        encrypt_mode: NULL_TEXT,
+        trust_server_certificate: -1,
+        user: NULL_TEXT,
     };
 
     fn column(name: &[u16], driver_type: &[u16], size: i64) -> MssqlSqlcmdColumn {
@@ -1908,6 +1976,7 @@ mod tests {
             source: NULL_TEXT,
             sql_state: NULL_TEXT,
             text: text(text_units),
+            category: MSSQL_SQLCMD_CATEGORY_DERIVE,
         }
     }
 
@@ -1953,6 +2022,9 @@ mod tests {
                 database: NULL_TEXT,
                 authentication: NULL_TEXT,
                 encrypt: -1,
+                encrypt_mode: NULL_TEXT,
+                trust_server_certificate: -1,
+                user: NULL_TEXT,
             },
         );
         assert!(rendered.contains("\"statistics\":"));
@@ -1989,6 +2061,8 @@ mod tests {
             (utf16("boom"), utf16("p"), utf16("db01"), utf16("42000"));
         let (server, server_version) = (utf16("localhost"), utf16("17.00.1000"));
         let (database, authentication) = (utf16("master"), utf16("SqlPassword"));
+        let encrypt_mode = utf16("mandatory");
+        let user = utf16("app");
         // SAFETY: test pointers are valid for each call.
         unsafe {
             assert_eq!(mssql_sqlcmd_json_connecting(document), MSSQL_SQLCMD_OK);
@@ -2049,6 +2123,9 @@ mod tests {
                 database: text(&database),
                 authentication: text(&authentication),
                 encrypt: 1,
+                encrypt_mode: text(&encrypt_mode),
+                trust_server_certificate: 0,
+                user: text(&user),
             },
             1,
             MSSQL_SQLCMD_RUN_FINISHED,
@@ -2060,8 +2137,7 @@ mod tests {
             "\"contractVersion\": \"1.0\"",
             "\"server\": \"localhost\"",
             "\"database\": \"master\"",
-            "\"authentication\": \"SqlPassword\"",
-            "\"encrypt\": true",
+            "\"authentication\": \"SqlPassword\",\n    \"user\": \"app\",\n    \"encrypt\": true,\n    \"encryptMode\": \"mandatory\",\n    \"trustServerCertificate\": false",
             "\"serverVersion\": \"17.00.1000\"",
             "\"connectMs\": ",
             "\"startTime\": \"",
@@ -2071,7 +2147,7 @@ mod tests {
             "\"text\": \"SELECT 1\"",
             "\"rowsAffected\": 2",
             "\"count\": 3",
-            "\"number\": 50000,\n      \"severity\": 16,\n      \"state\": 1,\n      \"server\": \"db01\",\n      \"procedure\": \"p\",\n      \"line\": 2,\n      \"text\": \"boom\"",
+            "\"number\": 50000,\n      \"severity\": 16,\n      \"state\": 1,\n      \"server\": \"db01\",\n      \"procedure\": \"p\",\n      \"line\": 2,\n      \"sqlState\": \"42000\",\n      \"category\": \"query\",\n      \"text\": \"boom\"",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -2197,20 +2273,22 @@ mod tests {
                 database: text(&empty),
                 authentication: text(&empty),
                 encrypt: 0,
+                encrypt_mode: text(&empty),
+                trust_server_certificate: -1,
+                user: text(&empty),
             },
         );
         // SAFETY: freed once.
         unsafe { mssql_sqlcmd_json_free(document) };
-        for expected in [
-            "\"server\": null",
-            "\"database\": null",
-            "\"authentication\": null",
-        ] {
+        for expected in ["\"server\": null", "\"authentication\": null"] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in {rendered}"
             );
         }
+        // An unknown database and user are left out, not null.
+        assert!(!rendered.contains("\"database\""), "{rendered}");
+        assert!(!rendered.contains("\"user\""), "{rendered}");
         let document: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(
             document["output"][0]["columns"],
@@ -2418,6 +2496,116 @@ mod tests {
             ),
             "{failed_json}"
         );
+    }
+
+    /// A caller that knows an error's class passes it; one it leaves at 0 is
+    /// derived from the SQLSTATE and the connection phase.
+    #[test]
+    fn an_errors_category_is_given_or_derived() {
+        let document = mssql_sqlcmd_json_new();
+        let (refused, timeout, own) = (utf16("refused"), utf16("timed out"), utf16("no"));
+        let (source, hyt00, sqlcmd) = (utf16("driver"), utf16("HYT00"), utf16("Sqlcmd"));
+        // SAFETY: test pointers are valid for each call.
+        unsafe {
+            assert_eq!(mssql_sqlcmd_json_connecting(document), MSSQL_SQLCMD_OK);
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        source: text(&sqlcmd),
+                        category: MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+                        ..message(1, &refused)
+                    }
+                ),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        source: text(&source),
+                        sql_state: text(&hyt00),
+                        ..message(1, &timeout)
+                    }
+                ),
+                MSSQL_SQLCMD_OK
+            );
+            assert_eq!(
+                mssql_sqlcmd_json_add_message(document, &message(1, &own)),
+                MSSQL_SQLCMD_OK
+            );
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        let categories: Vec<_> = parsed["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["category"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            categories,
+            ["unsupportedOperation", "timeout", "connection"],
+            "{rendered}"
+        );
+        assert_eq!(parsed["operationOutcome"], "failed");
+        assert_eq!(parsed["output"][1]["sqlState"], "HYT00");
+    }
+
+    /// A category that is none of `MSSQL_SQLCMD_CATEGORY_*` is the caller's
+    /// mistake, reported and not recorded, as an unknown run end is.
+    #[test]
+    fn an_unknown_category_is_an_invalid_argument() {
+        let document = mssql_sqlcmd_json_new();
+        let body = utf16("boom");
+        for category in [-1, 7] {
+            // SAFETY: test pointers are valid for each call.
+            let status = unsafe {
+                mssql_sqlcmd_json_add_message(
+                    document,
+                    &MssqlSqlcmdMessage {
+                        category,
+                        ..message(1, &body)
+                    },
+                )
+            };
+            assert_eq!(status, MSSQL_SQLCMD_INVALID_ARGUMENT, "{category}");
+        }
+        let rendered = render(document, NO_CONNECTION);
+        // SAFETY: freed once.
+        unsafe { mssql_sqlcmd_json_free(document) };
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert!(
+            parsed["output"].as_array().unwrap().is_empty(),
+            "{rendered}"
+        );
+        for (code, expected) in [
+            (MSSQL_SQLCMD_CATEGORY_DERIVE, None),
+            (
+                MSSQL_SQLCMD_CATEGORY_CONNECTION,
+                Some(ErrorCategory::Connection),
+            ),
+            (
+                MSSQL_SQLCMD_CATEGORY_AUTHENTICATION,
+                Some(ErrorCategory::Authentication),
+            ),
+            (MSSQL_SQLCMD_CATEGORY_QUERY, Some(ErrorCategory::Query)),
+            (
+                MSSQL_SQLCMD_CATEGORY_CANCELLATION,
+                Some(ErrorCategory::Cancellation),
+            ),
+            (MSSQL_SQLCMD_CATEGORY_TIMEOUT, Some(ErrorCategory::Timeout)),
+            (
+                MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+                Some(ErrorCategory::UnsupportedOperation),
+            ),
+        ] {
+            assert_eq!(category_from(code), Some(expected), "{code}");
+        }
+        assert_eq!(category_from(-1), None);
+        assert_eq!(category_from(7), None);
     }
 
     #[test]
@@ -3069,15 +3257,16 @@ mod tests {
                 .starts_with("[!!!"),
             "{rendered}"
         );
+        let errors = crate::diagnostics::report::elements(&value, "error");
         assert!(
-            !value["errors"][0]["message"]
+            !errors[0]["text"]
                 .as_str()
                 .unwrap()
                 .contains("is not a port number from 0 to 65535"),
             "{rendered}"
         );
         assert_eq!(value["executionStatus"], "completed");
-        assert_eq!(value["errors"][0]["code"], "invalidPort");
+        assert_eq!(errors[0]["code"], "invalidPort");
         assert!(crate::i18n::set_locale("en-US"));
     }
 
@@ -3112,9 +3301,9 @@ mod tests {
                 assert_eq!(status, MSSQL_SQLCMD_OK);
                 let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
                 if source == MSSQL_SQLCMD_SOURCE_UNKNOWN {
-                    assert!(json["target"].get("workstationName").is_none());
+                    assert!(json["connection"].get("workstationName").is_none());
                 } else {
-                    assert_eq!(json["target"]["workstationName"], "");
+                    assert_eq!(json["connection"]["workstationName"], "");
                 }
             }
         }
@@ -3148,7 +3337,7 @@ mod tests {
             "ipAddressPreference",
             "transparentNetworkIpResolution",
         ] {
-            assert!(plain["target"].get(key).is_none(), "{key}: {plain}");
+            assert!(plain["connection"].get(key).is_none(), "{key}: {plain}");
         }
 
         request.dsn = text(&dsn);
@@ -3168,7 +3357,7 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["serverSpn"], "MSSQLSvc/db01.contoso.com:1433");
         assert_eq!(target["attachDbFile"], "file-1");
         assert_eq!(target["serverCertificate"], "file-2");
@@ -3176,7 +3365,8 @@ mod tests {
         assert_eq!(target["ipAddressPreference"], "IPv6First");
         assert_eq!(target["transparentNetworkIpResolution"], "enabled");
         let dsn_source = serde_json::json!({ "source": "dsn", "name": "Prod" });
-        let sources = &value["checks"][0]["sources"];
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        let sources = &checks[0]["sources"];
         assert_eq!(sources["serverSpn"], dsn_source, "{rendered}");
         assert_eq!(sources["attachDbFile"], dsn_source);
         assert_eq!(sources["failoverPartner"], dsn_source);
@@ -3217,10 +3407,13 @@ mod tests {
             "dedicatedAdminConnection",
             "workstationName",
         ] {
-            assert!(plain["target"].get(key).is_none(), "{key}: {plain}");
+            assert!(plain["connection"].get(key).is_none(), "{key}: {plain}");
         }
         let expected = if cfg!(windows) { "auto" } else { "tcp" };
-        assert_eq!(plain["checks"][0]["protocol"], expected);
+        assert_eq!(
+            crate::diagnostics::report::elements(&plain, "check")[0]["protocol"],
+            expected
+        );
 
         request.application_intent = MSSQL_SQLCMD_INTENT_READ_ONLY;
         request.multi_subnet_failover = 1;
@@ -3233,7 +3426,7 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["server"], "127.0.0.1");
         assert_eq!(target["applicationIntent"], "readOnly");
         assert_eq!(target["multiSubnetFailover"], true);
@@ -3244,8 +3437,9 @@ mod tests {
             "{rendered}"
         );
         // -M connects over TCP only.
-        assert_eq!(value["checks"][0]["protocol"], "tcp", "{rendered}");
-        let sources = &value["checks"][0]["sources"];
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        assert_eq!(checks[0]["protocol"], "tcp", "{rendered}");
+        let sources = &checks[0]["sources"];
         assert_eq!(
             sources["applicationIntent"],
             serde_json::json!({ "source": "commandLine", "name": "-K" })
@@ -3271,12 +3465,13 @@ mod tests {
         let (status, rendered, _) = run_diagnostics(&dac, MSSQL_SQLCMD_REPORT_JSON);
         assert_eq!(status, MSSQL_SQLCMD_OK);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["target"]["server"], "127.0.0.1");
-        assert_eq!(value["target"]["dedicatedAdminConnection"], true);
+        assert_eq!(value["connection"]["server"], "127.0.0.1");
+        assert_eq!(value["connection"]["dedicatedAdminConnection"], true);
         // -A connects as admin:, the dedicated administrator connection.
-        assert_eq!(value["checks"][0]["protocol"], "admin", "{rendered}");
+        let checks = crate::diagnostics::report::elements(&value, "check");
+        assert_eq!(checks[0]["protocol"], "admin", "{rendered}");
         assert_eq!(
-            value["checks"][0]["sources"]["dedicatedAdminConnection"],
+            checks[0]["sources"]["dedicatedAdminConnection"],
             serde_json::json!({ "source": "commandLine", "name": "-A" })
         );
     }
@@ -3388,11 +3583,13 @@ mod tests {
             renderings.push(rendered);
         }
         let value: serde_json::Value = serde_json::from_str(&renderings[1]).unwrap();
+        let checks = crate::diagnostics::report::elements(&value, "check");
         assert_eq!(
-            value["checks"][0]["sources"]["authentication"],
+            checks[0]["sources"]["authentication"],
             serde_json::json!({ "source": "dsn", "name": "Prod" })
         );
-        let limitations = value["limitations"].as_array().unwrap();
+        let limitations = crate::diagnostics::report::elements(&value, "limitation");
+        let limitations = limitations.as_array().unwrap();
         assert_eq!(limitations.len(), 2, "{limitations:?}");
 
         // Without the client certificate only the method is reported, and
@@ -3400,14 +3597,21 @@ mod tests {
         request.client_certificate_set = 0;
         let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(value["limitations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            crate::diagnostics::report::elements(&value, "limitation")
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         request.depth = MSSQL_SQLCMD_DEPTH_CONNECTION_INPUT;
         let (_, rendered, _) = run_diagnostics(&request, MSSQL_SQLCMD_REPORT_JSON);
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert!(
-            value
-                .get("limitations")
-                .is_none_or(|l| l.as_array().unwrap().is_empty())
+            crate::diagnostics::report::elements(&value, "limitation")
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -3759,6 +3963,28 @@ mod tests {
                 MSSQL_SQLCMD_FORMAT_UNRECOGNIZED,
             ),
             ("MSSQL_SQLCMD_FORMAT_MISSING", MSSQL_SQLCMD_FORMAT_MISSING),
+            ("MSSQL_SQLCMD_CATEGORY_DERIVE", MSSQL_SQLCMD_CATEGORY_DERIVE),
+            (
+                "MSSQL_SQLCMD_CATEGORY_CONNECTION",
+                MSSQL_SQLCMD_CATEGORY_CONNECTION,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_AUTHENTICATION",
+                MSSQL_SQLCMD_CATEGORY_AUTHENTICATION,
+            ),
+            ("MSSQL_SQLCMD_CATEGORY_QUERY", MSSQL_SQLCMD_CATEGORY_QUERY),
+            (
+                "MSSQL_SQLCMD_CATEGORY_CANCELLATION",
+                MSSQL_SQLCMD_CATEGORY_CANCELLATION,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_TIMEOUT",
+                MSSQL_SQLCMD_CATEGORY_TIMEOUT,
+            ),
+            (
+                "MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION",
+                MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION,
+            ),
             (
                 "MSSQL_SQLCMD_AUTH_SQL_PASSWORD",
                 MSSQL_SQLCMD_AUTH_SQL_PASSWORD,

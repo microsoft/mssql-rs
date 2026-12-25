@@ -11,6 +11,7 @@
 
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+use mssql_tds::message::transaction_management::TransactionIsolationLevel;
 use std::sync::Arc;
 
 use futures_core::Stream;
@@ -19,6 +20,37 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::operation::{Operation, ensure_usable};
 use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_encoding};
+
+/// Isolation requested by [`Client::begin_transaction_with_isolation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IsolationLevel {
+    /// Keep the current session isolation (normally read committed on a new connection).
+    Unspecified,
+    /// Permit dirty reads.
+    ReadUncommitted,
+    /// Read only committed data.
+    ReadCommitted,
+    /// Prevent changes to rows already read until the transaction ends.
+    RepeatableRead,
+    /// Prevent changes to rows and key ranges already read until the transaction ends.
+    Serializable,
+    /// Read a transaction-level snapshot; requires snapshot isolation on the database.
+    Snapshot,
+}
+
+impl IsolationLevel {
+    fn into_native(self) -> TransactionIsolationLevel {
+        match self {
+            Self::Unspecified => TransactionIsolationLevel::NoChange,
+            Self::ReadUncommitted => TransactionIsolationLevel::ReadUncommitted,
+            Self::ReadCommitted => TransactionIsolationLevel::ReadCommitted,
+            Self::RepeatableRead => TransactionIsolationLevel::RepeatableRead,
+            Self::Serializable => TransactionIsolationLevel::Serializable,
+            Self::Snapshot => TransactionIsolationLevel::Snapshot,
+        }
+    }
+}
 
 /// An async SQL Server client with tiberius-style query methods.
 ///
@@ -35,7 +67,7 @@ use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_e
 /// discards dead connections on recycle. [`is_connection_dead`](Self::is_connection_dead)
 /// observes this state without I/O.
 ///
-/// This applies to queries, execution, prepared statements, and bulk
+/// This applies to queries, execution, transactions, prepared statements, and bulk
 /// sends, including response collection and cleanup. Unpolled futures and
 /// unused bulk builders do not affect the connection. [`ping`](Self::ping) only
 /// checks cached health and completes on its first poll. For wire streams, dropping
@@ -58,6 +90,24 @@ use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_e
 /// native operation must keep being polled to finish its ATTENTION cleanup.
 /// Direct operations through [`inner_mut`](Self::inner_mut) bypass the driver's
 /// guards; see that method's safety contract.
+///
+/// # Transaction drain errors
+///
+/// The transaction methods drain unread results before sending a request. If
+/// the drain returns an error, the request is not sent. If the session survives
+/// that drain failure, any transaction still active after the previous statement
+/// remains open.
+///
+/// An unread SQL error comes from the previous statement, not the new request.
+/// A fatal SQL error (severity 20 or higher) retires the connection. Check
+/// [`is_connection_dead`](Self::is_connection_dead) before reusing the client.
+/// See the [Tiberius compatibility guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#transactions).
+///
+/// # Transaction deadlines
+///
+/// The transaction methods have no built-in deadline or per-call timeout option.
+/// If an external timeout drops an in-flight call, the connection is retired
+/// and the outcome of the begin, commit, or rollback may be unknown.
 ///
 /// # Example
 ///
@@ -314,6 +364,62 @@ impl Client {
         }
         .await;
         operation.complete(result)
+    }
+
+    /// Begin a transaction using the current session isolation level.
+    ///
+    /// Drains unread results before sending the request. Finish the transaction
+    /// explicitly with [`Self::commit_transaction`] or [`Self::rollback_transaction`].
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn begin_transaction(&mut self) -> Result<()> {
+        self.begin_transaction_with_isolation(IsolationLevel::Unspecified)
+            .await
+    }
+
+    /// Begin a transaction with the requested isolation level.
+    ///
+    /// Like [`Self::begin_transaction`], this drains any unread results first.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn begin_transaction_with_isolation(&mut self, level: IsolationLevel) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.begin_transaction(level.into_native(), None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Commit the current transaction after draining any unread results.
+    ///
+    /// The request is never retried on another session.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn commit_transaction(&mut self) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.commit_transaction(None, None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Roll back the current transaction after draining any unread results.
+    ///
+    /// The request is never retried on another session.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn rollback_transaction(&mut self) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.rollback_transaction(None, None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
     }
 
     /// Execute a parameterized query and return rows as a true wire-level
@@ -759,6 +865,21 @@ impl Client {
 mod tests {
     use super::*;
     use mssql_tds::test_client_support::{tds_client_from_int_rows, tds_client_from_tokens};
+
+    #[test]
+    fn isolation_levels_map_to_transaction_manager_values() {
+        // MS-TDS 2.2.6.9, ISOLATION_LEVEL.
+        for (level, expected) in [
+            (IsolationLevel::Unspecified, 0x00),
+            (IsolationLevel::ReadUncommitted, 0x01),
+            (IsolationLevel::ReadCommitted, 0x02),
+            (IsolationLevel::RepeatableRead, 0x03),
+            (IsolationLevel::Serializable, 0x04),
+            (IsolationLevel::Snapshot, 0x05),
+        ] {
+            assert_eq!(level.into_native() as u8, expected, "{level:?}");
+        }
+    }
 
     fn client_for_test(inner: TdsClient) -> Client {
         Client {

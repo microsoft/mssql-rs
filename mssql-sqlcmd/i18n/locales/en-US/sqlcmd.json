@@ -6456,6 +6456,21 @@
       "placeholders": []
     },
     {
+      "id": "diagnose.skip.blocked_by_no_browser_port",
+      "message": "blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port",
+      "translation": "blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port",
+      "placeholders": [
+        {
+          "id": "check",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "check"
+        }
+      ]
+    },
+    {
       "id": "modern.sql.connect_timed_out",
       "message": "SQL Server at {server} did not answer within {seconds} seconds",
       "translation": "SQL Server at {server} did not answer within {seconds} seconds",
