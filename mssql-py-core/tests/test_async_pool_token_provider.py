@@ -554,30 +554,44 @@ def test_idle_client_holds_no_provider_or_caller_context(context, server):
     asyncio.run(run())
 
 
-def test_concurrent_same_token_connects_respect_max_size_and_fifo(context, server):
+def test_concurrent_same_token_connects_respect_max_size_and_reuse(context, server):
+    # Python cannot observe native queue registration, and a waiter's provider
+    # call precedes it, so this case checks capacity and reuse only. Waiter order
+    # is covered deterministically in Rust by
+    # pool::manager::tests::queue_limit_counts_queued_not_assigned_grants_and_preserves_fifo,
+    # pool::manager::tests::exact_token_retirement_preserves_fifo_and_max_waiting and
+    # pool::fit::cancellation_before_and_after_assignment_preserves_fifo.
     async def run():
         provider = Provider()
-        order = []
+        completed = []
+        active_sessions = 0
+        peak_sessions = 0
         async with provider_pool(max_size=1) as active:
             holder = await pooled_connect(context, active, provider)
+            active_sessions = peak_sessions = 1
 
             async def borrow(index):
+                nonlocal active_sessions, peak_sessions
                 connection = await pooled_connect(context, active, provider)
-                order.append(index)
-                await select_one(connection)
-                await connection.close()
+                active_sessions += 1
+                peak_sessions = max(peak_sessions, active_sessions)
+                try:
+                    await select_one(connection)
+                finally:
+                    active_sessions -= 1
+                    await connection.close()
+                completed.append(index)
 
-            tasks = []
-            for index in range(3):
-                tasks.append(asyncio.create_task(borrow(index)))
-                while len(provider.scopes) < index + 2:
-                    await asyncio.sleep(0.01)
-                await asyncio.sleep(0.1)
-            assert order == []
+            tasks = [asyncio.create_task(borrow(index)) for index in range(3)]
+            while len(provider.scopes) < 4:
+                await asyncio.sleep(0.01)
+            assert completed == []
+            active_sessions -= 1
             await holder.close()
             await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-        assert order == [0, 1, 2]
+        assert sorted(completed) == [0, 1, 2]
+        assert peak_sessions == 1
         assert provider.scopes == [SCOPE] * 4
         assert server.connection_count() == 1
 
