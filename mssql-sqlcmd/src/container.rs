@@ -8,6 +8,7 @@
 //! [`RuntimeCatalog`] chooses among the providers' runtimes from what the user
 //! asked and what is on the computer. [`engine`] is the provider for every
 //! runtime that speaks the Docker Engine API, Docker and Podman among them.
+//! [`registry`] lists the tags of an image without a runtime.
 
 // The engine API client runs on tokio, which only 64-bit builds have, as the
 // modern commands that use it do.
@@ -15,6 +16,7 @@
 pub mod engine;
 pub mod error;
 pub mod provider;
+pub mod registry;
 pub mod runtime;
 #[cfg(target_pointer_width = "64")]
 pub mod select;

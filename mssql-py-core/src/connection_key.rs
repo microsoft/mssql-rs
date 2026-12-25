@@ -2,11 +2,16 @@
 // Licensed under the MIT License.
 
 //! Private pooled-connection preparation shared by keying and physical opening.
+//! Stable authentication uses trusted configuration; unknown identity is keyed
+//! only from one already-resolved opaque token without inspecting its contents.
 
-use std::{fmt, sync::OnceLock};
+use std::{fmt, sync::OnceLock, time::Duration};
 
 use mssql_tds::{
-    connection::client_context::{ClientContext, IPAddressPreference, TdsAuthenticationMethod},
+    connection::client_context::{
+        ClientContext, ColumnEncryptionSetting, IPAddressPreference, TdsAuthenticationMethod,
+        VectorVersion,
+    },
     core::EncryptionSetting,
     message::login_options::ApplicationIntent,
     security::{fill_random, hmac_sha256},
@@ -18,10 +23,13 @@ use pyo3::{
 };
 
 use crate::{
+    async_errors::map_pool_error,
     connection::PyCoreConnection,
     pool::{
         auth::validate_tenant,
-        connection::{AuthBinding, ConnectSpec, PoolKey},
+        connection::{
+            AuthBinding, ConnectSpec, PoolKey, ResolvedAccessToken, TokenExpiry, TokenValidity,
+        },
     },
 };
 
@@ -172,7 +180,11 @@ pub(crate) fn prepare_connection(
     context
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
-    let secret = PROCESS_KEY
+    fingerprint(context, auth, process_key()?)
+}
+
+fn process_key() -> PyResult<&'static [u8; 32]> {
+    PROCESS_KEY
         .get_or_init(|| {
             let mut secret = [0; 32];
             fill_random(&mut secret)
@@ -180,8 +192,45 @@ pub(crate) fn prepare_connection(
                 .map_err(|_| "Cannot initialize the private connection fingerprint key")
         })
         .as_ref()
-        .map_err(|message| PyRuntimeError::new_err(*message))?;
-    fingerprint(context, auth, secret)
+        .map_err(|message| PyRuntimeError::new_err(*message))
+}
+
+/// Finalizes one pre-resolved token into the only spec a physical miss may use.
+#[allow(
+    dead_code,
+    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+)]
+pub(crate) fn prepare_exact_token_connection(
+    mut context: ClientContext,
+    token: ResolvedAccessToken,
+    margin: Duration,
+) -> PyResult<PreparedSqlConnection> {
+    if !context.attach_db_file.is_empty()
+        || context.access_token.is_some()
+        || !context.auth_method_map.is_empty()
+        || context.column_encryption_setting != ColumnEncryptionSetting::Disabled
+        || context.enlist
+        || context.entra_integrated_sspi_fallback
+        || context.mars_enabled
+        || !context.new_password.is_empty()
+        || context.pooling
+        || context.replication
+        || context.requested_data_classification_version.is_some()
+        || context.security_context_provider.is_some()
+        || context.user_instance
+        || context.vector_version != VectorVersion::V2
+        || !context.user_name.is_empty()
+        || !context.password.is_empty()
+        || !context.change_password.is_empty()
+        || context.connect_retry_count != 0
+    {
+        return Err(invalid_options());
+    }
+    context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
+    context
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    fingerprint_exact_token(context, token, margin, process_key()?)
 }
 
 fn normalize_uuid(value: &str) -> PyResult<String> {
@@ -272,29 +321,6 @@ fn fingerprint(
     auth: PooledAuth,
     secret: &[u8; 32],
 ) -> PyResult<PreparedSqlConnection> {
-    let encryption = match context.encryption_options.mode {
-        EncryptionSetting::PreferOff => "optional",
-        EncryptionSetting::On | EncryptionSetting::Required => "mandatory",
-        EncryptionSetting::Strict => "strict",
-    };
-    let intent = match context.application_intent {
-        ApplicationIntent::ReadOnly => "read-only",
-        ApplicationIntent::ReadWrite => "read-write",
-    };
-    let ip_preference = match context.ipaddress_preference {
-        IPAddressPreference::IPv4First => "ipv4-first",
-        IPAddressPreference::IPv6First => "ipv6-first",
-        IPAddressPreference::UsePlatformDefault => "platform-default",
-    };
-    let policy = context
-        .multi_subnet_failover_policy()
-        .ok_or_else(invalid_options)?;
-    let certificate = context
-        .encryption_options
-        .server_certificate
-        .as_ref()
-        .map(|path| path.to_str().ok_or_else(invalid_options))
-        .transpose()?;
     let (auth_mode, tenant, principal_id) = match &auth {
         PooledAuth::SqlPassword => ("sql-password", None, None),
         PooledAuth::SystemAssignedIdentity {
@@ -323,67 +349,6 @@ fn fingerprint(
         .map(|value| hmac_sha256(secret, value.as_bytes()))
         .transpose()
         .map_err(|_| PyRuntimeError::new_err("Credential fingerprint failed"))?;
-    let mut descriptor = serde_json::to_vec(&(
-        "mssql-python/async-pool/v3",
-        (
-            "endpoint",
-            &context.data_source,
-            &context.database_instance,
-            policy.enabled,
-            &context.failover_partner,
-            context.ssrp_timeout_ms,
-        ),
-        (
-            "login",
-            auth_mode,
-            tenant,
-            principal_id,
-            &context.user_name,
-            &context.password,
-            &context.database,
-            &context.application_name,
-            intent,
-            &context.language,
-            &context.workstation_id,
-            &context.server_spn,
-            &context.login_server_name,
-        ),
-        ("credential", credential_fingerprint.as_ref()),
-        (
-            "tls",
-            encryption,
-            context.encryption_options.trust_server_certificate,
-            &context.encryption_options.host_name_in_cert,
-            certificate,
-        ),
-        (
-            "transport",
-            context.packet_size,
-            ip_preference,
-            context.keep_alive_in_ms,
-            context.keep_alive_interval_in_ms,
-            context.connect_timeout,
-            context.login_timeout,
-        ),
-        (
-            "recovery",
-            context.connect_retry_count,
-            context.connect_retry_interval,
-        ),
-        (
-            "driver",
-            &context.library_name,
-            context.encode_driver_version(),
-            &context.user_agent.library_name,
-            &context.user_agent.driver_version,
-            &context.user_agent.runtime,
-        ),
-    ))
-    .map_err(|_| invalid_options())?;
-    let key = hmac_sha256(secret, &descriptor);
-    descriptor.fill(0);
-    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
-
     let mut auth_descriptor = match &auth {
         PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
@@ -427,6 +392,20 @@ fn fingerprint(
     auth_descriptor.fill(0);
     let binding =
         binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+
+    let mut descriptor = connection_descriptor(
+        &context,
+        auth_mode,
+        tenant,
+        principal_id,
+        Some(&binding),
+        credential_fingerprint
+            .as_ref()
+            .map(|fingerprint| fingerprint.as_slice()),
+    )?;
+    let key = hmac_sha256(secret, &descriptor);
+    descriptor.fill(0);
+    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
     if let Some(value) = &mut credential_fingerprint {
         value.fill(0);
     }
@@ -449,6 +428,154 @@ fn fingerprint(
         }
     };
     Ok(PreparedSqlConnection { key, spec })
+}
+
+#[allow(
+    dead_code,
+    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+)]
+fn fingerprint_exact_token(
+    mut context: ClientContext,
+    token: ResolvedAccessToken,
+    margin: Duration,
+    secret: &[u8; 32],
+) -> PyResult<PreparedSqlConnection> {
+    let (token, expires_on) = token.into_parts();
+    let (expiry, auth_mode) = match expires_on {
+        Some(expires_on) => (
+            TokenExpiry::Known(TokenValidity::new(expires_on, margin).map_err(map_pool_error)?),
+            "exact-access-token-known-expiry",
+        ),
+        None => (
+            TokenExpiry::UnknownRawToken,
+            "exact-access-token-unknown-expiry",
+        ),
+    };
+    let mut binding_key = hmac_sha256(secret, b"mssql-python/exact-token-binding-key/v1")
+        .map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+    let binding = hmac_sha256(&binding_key, token.as_bytes());
+    binding_key.fill(0);
+    let binding =
+        binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+
+    let mut descriptor =
+        connection_descriptor(&context, auth_mode, None, None, Some(&binding), None)?;
+    let key = hmac_sha256(secret, &descriptor);
+    descriptor.fill(0);
+    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+
+    // The family is the physical settings, not the token source, and keeps one
+    // settled key. Identities sharing a pool with identical settings retire each
+    // other's idle clients; use a pool per identity until a bounded family exists.
+    let mut family_descriptor =
+        connection_descriptor(&context, "exact-access-token", None, None, None, None)?;
+    let family = hmac_sha256(secret, &family_descriptor);
+    family_descriptor.fill(0);
+    let family = family.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+
+    context.access_token = Some(token);
+    let key = PoolKey::exact_token(Box::new(key), Box::new(family))
+        .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
+    let binding = AuthBinding::new(Box::new(binding))
+        .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
+    Ok(PreparedSqlConnection {
+        key,
+        spec: ConnectSpec::exact_token(context, binding, expiry),
+    })
+}
+
+fn connection_descriptor(
+    context: &ClientContext,
+    auth_mode: &str,
+    tenant: Option<&str>,
+    principal_id: Option<&str>,
+    auth_binding: Option<&[u8]>,
+    credential_fingerprint: Option<&[u8]>,
+) -> PyResult<Vec<u8>> {
+    let encryption = match context.encryption_options.mode {
+        EncryptionSetting::PreferOff => "optional",
+        EncryptionSetting::On | EncryptionSetting::Required => "mandatory",
+        EncryptionSetting::Strict => "strict",
+    };
+    let intent = match context.application_intent {
+        ApplicationIntent::ReadOnly => "read-only",
+        ApplicationIntent::ReadWrite => "read-write",
+    };
+    let ip_preference = match context.ipaddress_preference {
+        IPAddressPreference::IPv4First => "ipv4-first",
+        IPAddressPreference::IPv6First => "ipv6-first",
+        IPAddressPreference::UsePlatformDefault => "platform-default",
+    };
+    let policy = context
+        .multi_subnet_failover_policy()
+        .ok_or_else(invalid_options)?;
+    let certificate = context
+        .encryption_options
+        .server_certificate
+        .as_ref()
+        .map(|path| path.to_str().ok_or_else(invalid_options))
+        .transpose()?;
+    serde_json::to_vec(&(
+        "mssql-python/async-pool/v4",
+        (
+            "endpoint",
+            &context.data_source,
+            &context.database_instance,
+            policy.enabled,
+            &context.failover_partner,
+            context.ssrp_timeout_ms,
+        ),
+        (
+            "login",
+            auth_mode,
+            tenant,
+            principal_id,
+            &context.user_name,
+            &context.password,
+            auth_binding,
+            &context.database,
+            &context.application_name,
+            intent,
+            &context.language,
+            &context.workstation_id,
+            &context.server_spn,
+            &context.login_server_name,
+        ),
+        ("credential", credential_fingerprint),
+        (
+            "tls",
+            encryption,
+            context.encryption_options.trust_server_certificate,
+            &context.encryption_options.host_name_in_cert,
+            certificate,
+        ),
+        (
+            "transport",
+            context.packet_size,
+            ip_preference,
+            context.keep_alive_in_ms,
+            context.keep_alive_interval_in_ms,
+            context.connect_timeout,
+            context.login_timeout,
+            context.liveness_check_interval,
+        ),
+        (
+            "recovery",
+            context.connect_retry_count,
+            context.connect_retry_interval,
+        ),
+        (
+            "driver",
+            &context.library_name,
+            context.encode_driver_version(),
+            &context.user_agent.library_name,
+            &context.user_agent.driver_version,
+            &context.user_agent.runtime,
+            context.user_agent.application_id,
+            context.user_agent.driver_properties,
+        ),
+    ))
+    .map_err(|_| invalid_options())
 }
 
 #[cfg(test)]

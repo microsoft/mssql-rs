@@ -136,31 +136,87 @@ fn ensure_end_of_line(message: &str) -> String {
     }
 }
 
-/// Hides what a T-SQL `PASSWORD = N'...'` line quotes, which commands print
-/// when they show the statements they run.
+/// Hides the secrets in the text that commands print when they show the
+/// statements they run: what follows `PASSWORD` or `PWD` and `=` or `:`, which is
+/// a quoted literal (`'...'`, `N'...'` or `"..."`, in whole, with a doubled
+/// quote inside it) or, after `=`, a word up to a `;` or a space, as in a
+/// connection string.
 pub fn mask_secrets(text: &str) -> String {
-    text.split_inclusive('\n')
-        .map(mask_line)
-        .collect::<Vec<_>>()
-        .concat()
+    // ASCII uppercasing keeps every byte offset, so matches map back onto `text`.
+    let upper = text.to_ascii_uppercase();
+    let mut masked = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < upper.len() {
+        let keyword = ["PASSWORD", "PWD"]
+            .into_iter()
+            .find(|keyword| upper.as_bytes()[at..].starts_with(keyword.as_bytes()));
+        let Some(keyword) = keyword else {
+            at += 1;
+            continue;
+        };
+        let Some((start, end)) = secret_span(text, at + keyword.len()) else {
+            at += keyword.len();
+            continue;
+        };
+        masked.push_str(&text[copied..start]);
+        masked.push_str("********");
+        copied = end;
+        at = end.max(at + keyword.len());
+    }
+    masked.push_str(&text[copied..]);
+    masked
 }
 
-fn mask_line(line: &str) -> String {
-    let Some(start) = line.find("PASSWORD") else {
-        return line.to_string();
-    };
-    let Some(equals) = line[start..].find('=').map(|offset| start + offset) else {
-        return line.to_string();
-    };
-    // The text between the last two quotes after the equals sign.
-    let quotes: Vec<usize> = line[equals..]
-        .match_indices('\'')
-        .map(|(offset, _)| equals + offset)
-        .collect();
-    let [.., open, close] = quotes[..] else {
-        return line.to_string();
-    };
-    format!("{}********{}", &line[..=open], &line[close..])
+/// The start and the end of the secret that follows a keyword that ends at
+/// `from`, or `None` when none does.
+fn secret_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    // A key written in quotes, as in JSON, closes its quote first.
+    let rest = text[from..]
+        .strip_prefix('"')
+        .unwrap_or(&text[from..])
+        .trim_start();
+    let separator = rest.chars().next().filter(|c| matches!(c, '=' | ':'))?;
+    let after = rest[1..].trim_start();
+    let value = text.len() - after.len();
+    let literal = after.strip_prefix(['N', 'n']).unwrap_or(after);
+    if let Some(quote) = literal.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+        let start = text.len() - literal.len() + 1;
+        return Some((start, literal_end(text, start, quote as u8)));
+    }
+    // Without quotes a word is a secret only after `=`: `password: ` is
+    // often what is said about one.
+    if separator != '=' {
+        return None;
+    }
+    let length = after
+        .find(|c: char| c == ';' || c.is_whitespace())
+        .unwrap_or(after.len());
+    (length > 0).then_some((value, value + length))
+}
+
+/// The offset of the quote that closes the literal opened before `from`, or
+/// the end of the text when it is never closed. A doubled quote stays inside,
+/// and so does any byte that follows a backslash in a `"` literal (as in JSON,
+/// where `\"` is a quote in the value); a `'` literal is SQL and has no escapes.
+fn literal_end(text: &str, from: usize, quote: u8) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        if quote == b'"' && bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            if bytes.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            return index;
+        }
+        index += 1;
+    }
+    bytes.len()
 }
 
 #[cfg(test)]
@@ -274,6 +330,115 @@ pub(crate) mod tests {
             mask_secrets("ALTER LOGIN [sa] WITH PASSWORD = N'hunter2';"),
             "ALTER LOGIN [sa] WITH PASSWORD = N'********';"
         );
+    }
+
+    #[test]
+    fn a_password_literal_is_masked_whole() {
+        assert_eq!(
+            mask_secrets("WITH PASSWORD = N'it''s'' a ''secret', DEFAULT_LANGUAGE = N'us_english'"),
+            "WITH PASSWORD = N'********', DEFAULT_LANGUAGE = N'us_english'"
+        );
+        assert_eq!(
+            mask_secrets("WITH PASSWORD='a''', CHECK_POLICY=OFF, NAME='keep'"),
+            "WITH PASSWORD='********', CHECK_POLICY=OFF, NAME='keep'"
+        );
+        assert_eq!(
+            mask_secrets("with password = N'one\ntwo', x"),
+            "with password = N'********', x"
+        );
+        assert_eq!(
+            mask_secrets("PASSWORD = N'first' OLD_PASSWORD = N'second'"),
+            "PASSWORD = N'********' OLD_PASSWORD = N'********'"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_password_literal_is_masked_to_the_end() {
+        assert_eq!(
+            mask_secrets("WITH PASSWORD = N'start of\nsecret"),
+            "WITH PASSWORD = N'********"
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_the_next_byte_in_a_double_quoted_literal() {
+        assert_eq!(
+            mask_secrets(r#"{"password":"ab\"cd","user":"sa"}"#),
+            r#"{"password":"********","user":"sa"}"#
+        );
+        assert_eq!(
+            mask_secrets(r#"{"password": "a\\", "user": "sa"}"#),
+            r#"{"password": "********", "user": "sa"}"#
+        );
+        assert_eq!(
+            mask_secrets(r#"{"password":"é\é\"x","k":1}"#),
+            r#"{"password":"********","k":1}"#
+        );
+        // An escape with nothing after it leaves the literal unclosed.
+        assert_eq!(mask_secrets(r#"pwd="abc\"#), r#"pwd="********"#);
+    }
+
+    #[test]
+    fn a_backslash_in_a_single_quoted_literal_is_plain() {
+        assert_eq!(
+            mask_secrets(r"WITH PASSWORD = N'a\', DEFAULT_LANGUAGE = N'us_english'"),
+            r"WITH PASSWORD = N'********', DEFAULT_LANGUAGE = N'us_english'"
+        );
+    }
+
+    #[test]
+    fn other_forms_of_a_password_are_masked_too() {
+        assert_eq!(
+            mask_secrets("Server=s;UID=u;PWD=hunter2;Encrypt=yes"),
+            "Server=s;UID=u;PWD=********;Encrypt=yes"
+        );
+        assert_eq!(
+            mask_secrets("pwd = \"a b\"\"c\" next"),
+            "pwd = \"********\" next"
+        );
+        assert_eq!(
+            mask_secrets("{\"password\": \"hunter2\", \"user\": \"sa\"}"),
+            "{\"password\": \"********\", \"user\": \"sa\"}"
+        );
+        assert_eq!(
+            mask_secrets("ALTER LOGIN x WITH PASSWORD = N'a' OLD_PASSWORD = N'b'"),
+            "ALTER LOGIN x WITH PASSWORD = N'********' OLD_PASSWORD = N'********'"
+        );
+        // Prose about a password, and a word that only contains the keyword.
+        for text in [
+            "password: needed",
+            "PWDCOMPARE(x)",
+            "the PWD is",
+            "PASSWORD =",
+        ] {
+            assert_eq!(mask_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn text_in_any_script_is_left_alone_and_never_panics() {
+        for text in [
+            "Ünïcode",
+            "데이터베이스를 만들었습니다",
+            "データベース、パスワード",
+            "数据库的密码",
+            "rocket 🚀 done\nnext 🚀",
+            "é",
+        ] {
+            assert_eq!(mask_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn secrets_are_masked_among_text_that_is_not_ascii() {
+        assert_eq!(mask_secrets("Ünï PWD=secret; ü"), "Ünï PWD=********; ü");
+        assert_eq!(
+            mask_secrets("名前 WITH PASSWORD = N'pässwörd-密码🚀', DEFAULT_DATABASE=[데이터]"),
+            "名前 WITH PASSWORD = N'********', DEFAULT_DATABASE=[데이터]"
+        );
+        // An unquoted value of any script is masked to its end.
+        assert_eq!(mask_secrets("pwd=пароль;x"), "pwd=********;x");
+        assert_eq!(mask_secrets("🚀PASSWORD='a'🚀"), "🚀PASSWORD='********'🚀");
     }
 
     #[test]

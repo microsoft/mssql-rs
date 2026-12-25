@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use azure_core::cloud::{CloudConfiguration, CustomConfiguration};
 use azure_core::credentials::{Secret, TokenCredential};
-use azure_core::http::ClientOptions;
+use azure_core::http::{ClientOptions, Transport};
 use azure_identity::{
     ClientSecretCredential, ClientSecretCredentialOptions, ManagedIdentityCredential,
     ManagedIdentityCredentialOptions, UserAssignedId,
@@ -119,16 +119,7 @@ impl AzureTokenFactory {
         match &self.config {
             CredentialConfig::ServicePrincipalSecret { client_id, secret } => {
                 let (authority_host, tenant_id) = split_sts_url(sts_url)?;
-                // `CustomConfiguration` is `#[non_exhaustive]`, so it must be
-                // built by mutating a default (a struct literal cannot name a
-                // non_exhaustive foreign type); the field-reassign lint does not
-                // fire on it.
-                let mut custom = CustomConfiguration::default();
-                custom.authority_host = authority_host;
-                let client_options = ClientOptions {
-                    cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
-                    ..Default::default()
-                };
+                let client_options = client_options(Some(authority_host))?;
                 let credential: Arc<dyn TokenCredential> = ClientSecretCredential::new(
                     &tenant_id,
                     client_id.clone(),
@@ -151,7 +142,7 @@ impl AzureTokenFactory {
                 let credential: Arc<dyn TokenCredential> =
                     ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions {
                         user_assigned_id,
-                        ..Default::default()
+                        client_options: client_options(None)?,
                     }))
                     .map_err(|e| {
                         Error::ConnectionError(format!(
@@ -162,6 +153,27 @@ impl AzureTokenFactory {
             }
         }
     }
+}
+
+/// Every credential sends token requests through [`token_http_client`]; a
+/// service principal also names the authority host from the STS URL.
+fn client_options(authority_host: Option<String>) -> TdsResult<ClientOptions> {
+    let options = ClientOptions {
+        transport: Some(Transport::new(Arc::new(token_http_client()?))),
+        ..Default::default()
+    };
+    let Some(authority_host) = authority_host else {
+        return Ok(options);
+    };
+    // `CustomConfiguration` is `#[non_exhaustive]`, so it must be built by
+    // mutating a default (a struct literal cannot name a non_exhaustive foreign
+    // type); the field-reassign lint does not fire on it.
+    let mut custom = CustomConfiguration::default();
+    custom.authority_host = authority_host;
+    Ok(ClientOptions {
+        cloud: Some(Arc::new(CloudConfiguration::Custom(custom))),
+        ..options
+    })
 }
 
 #[async_trait]
@@ -232,6 +244,19 @@ impl CredentialCacheKey {
 /// — or bad luck — being able to alias a new secret onto a stale credential.
 fn digest(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
+}
+
+/// The SDK's default reqwest client without idle-connection pooling. A pooled
+/// connection is driven by the runtime that opened it, and a cached credential
+/// is reused from other runtimes, such as mssql-odbc's per-connection ones.
+fn token_http_client() -> TdsResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| Error::ConnectionError(format!("failed to build the Entra HTTP client: {e}")))
 }
 
 /// Entra ID credentials, shared process-wide so a burst of new connections for
@@ -538,6 +563,159 @@ mod tests {
             token1.token.secret(),
             token2.token.secret(),
             "each call must reach the shared credential rather than a frozen cached token"
+        );
+    }
+
+    /// Serves `body` with `200 OK` to every HTTP/1.1 request on a connection,
+    /// keeping the connection open, so a pooling client would reuse it.
+    fn serve_keep_alive(
+        listener: std::net::TcpListener,
+        body: &'static str,
+    ) -> tokio::runtime::Runtime {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("server runtime");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        server.spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            if socket.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        server
+    }
+
+    fn connection_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime")
+    }
+
+    /// A cached credential is used from whichever runtime the next login runs
+    /// on, and mssql-odbc gives each connection its own `current_thread`
+    /// runtime, which only makes progress inside its own `block_on`. A pooled
+    /// HTTP/1 connection is driven by a task spawned on the runtime that opened
+    /// it, so a second runtime reusing it stalls while the first sits idle.
+    #[test]
+    fn a_token_request_never_waits_on_the_runtime_of_an_earlier_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let _server = serve_keep_alive(listener, "ok");
+
+        let client = token_http_client().expect("build the token HTTP client");
+        let fetch = |runtime: &tokio::runtime::Runtime| {
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    client.get(&url).send().await?.text().await
+                })
+                .await
+            })
+        };
+
+        let first = connection_runtime();
+        assert_eq!(fetch(&first).expect("first request").unwrap(), "ok");
+
+        // `first` stays alive but idle, as an open connection between calls does.
+        let second = connection_runtime();
+        let reply = fetch(&second)
+            .expect("a token request stalled behind a connection driven by another, idle runtime");
+        assert_eq!(reply.unwrap(), "ok");
+        drop(first);
+    }
+
+    /// The same stall end to end, through the credential `create_token` builds
+    /// and caches. Managed identity is the reachable source: its App Service
+    /// endpoint comes from the environment and accepts plain HTTP, while a
+    /// service principal's authority must be HTTPS.
+    #[test]
+    fn a_cached_credential_never_waits_on_the_runtime_of_an_earlier_login() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let endpoint = format!("http://{}/msi/token", listener.local_addr().unwrap());
+        // SAFETY: set before this test starts any thread, and nextest runs each
+        // test in its own process, so nothing reads the environment concurrently.
+        unsafe {
+            std::env::set_var("IDENTITY_ENDPOINT", &endpoint);
+            std::env::set_var("IDENTITY_HEADER", "wiring-test");
+        }
+        let _server = serve_keep_alive(
+            listener,
+            r#"{"access_token":"t","expires_on":"4102444800","token_type":"Bearer","resource":"r"}"#,
+        );
+        let factory = AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
+            client_id: Some("wiring-test-identity".to_string()),
+        });
+        // A different resource each time, so the credential's token cache misses.
+        let login = |runtime: &tokio::runtime::Runtime, spn: &str| {
+            let token = factory.create_token(
+                spn.to_string(),
+                String::new(),
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+            );
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), token).await
+            })
+        };
+
+        let first = connection_runtime();
+        login(&first, "https://first.example/")
+            .expect("first login")
+            .expect("first token");
+
+        let second = connection_runtime();
+        login(&second, "https://second.example/")
+            .expect("a token request stalled behind a connection driven by another, idle runtime")
+            .expect("second token");
+        drop(first);
+    }
+
+    /// The SDK's default transport (`None`) pools, so options built without
+    /// [`token_http_client`] reintroduce the stall pinned above.
+    #[test]
+    fn every_credential_sends_through_the_unpooled_token_client() {
+        let service_principal = client_options(Some("https://login.microsoftonline.com".into()));
+        let managed_identity = client_options(None);
+        for options in [&service_principal, &managed_identity] {
+            assert!(
+                options.as_ref().unwrap().transport.is_some(),
+                "a credential fell back to the SDK's pooling transport"
+            );
+        }
+        assert!(
+            service_principal.unwrap().cloud.is_some(),
+            "a service principal must keep the authority host from the STS URL"
+        );
+        assert!(
+            managed_identity.unwrap().cloud.is_none(),
+            "managed identity must keep the SDK's default cloud"
         );
     }
 }

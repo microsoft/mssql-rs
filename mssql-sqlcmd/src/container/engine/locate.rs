@@ -110,10 +110,38 @@ pub fn configured(host: &dyn Host) -> Option<Configured> {
                 .map_err(|error| format!("DOCKER_HOST is `{address}`, and {error}")),
         });
     }
-    let config = docker_config_folder(host)?;
-    let context = host
+    if host
         .var("DOCKER_CONTEXT")
-        .filter(|value| !value.trim().is_empty())
+        .is_some_and(|value| value.trim() == "default")
+    {
+        // The default context is Docker's own address. The user asked for it
+        // by name, so an engine that is not there is not replaced by another.
+        let endpoint = match host.os() {
+            HostOs::Windows => Endpoint::NamedPipe("docker_engine".to_string()),
+            _ => Endpoint::Unix(PathBuf::from("/var/run/docker.sock")),
+        };
+        return Some(Configured {
+            source: "DOCKER_CONTEXT".to_string(),
+            endpoint: Ok(endpoint),
+        });
+    }
+    let explicit = host
+        .var("DOCKER_CONTEXT")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(config) = docker_config_folder(host) else {
+        // An explicit context is the user's choice even when its store cannot
+        // be located, so it is a configured engine that is not there rather
+        // than no setting at all.
+        return explicit.map(|context| Configured {
+            source: format!("the Docker context {context}"),
+            endpoint: Err(format!(
+                "the Docker context {context} cannot be looked up, as none of DOCKER_CONFIG, \
+                 HOME and USERPROFILE says where Docker's settings are"
+            )),
+        });
+    };
+    let context = explicit
         .or_else(|| current_context(host, &config))
         .filter(|name| name != "default")?;
     Some(Configured {
@@ -246,7 +274,7 @@ pub(crate) mod tests {
         /// Paths that are links, and where they lead.
         pub links: HashMap<PathBuf, PathBuf>,
         /// What each address answers: the scripts of the connections made to it.
-        pub engines: RefCell<HashMap<Endpoint, Vec<Script>>>,
+        pub engines: RefCell<HashMap<String, ScriptedTransport>>,
     }
 
     impl FakeHost {
@@ -285,10 +313,17 @@ pub(crate) mod tests {
 
         /// An engine at `address` that answers `scripts`, one for a connection.
         pub(crate) fn engine(self, address: &str, scripts: Vec<Script>) -> Self {
-            self.engines
-                .borrow_mut()
-                .insert(Endpoint::parse(address).unwrap(), scripts);
+            self.engines.borrow_mut().insert(
+                Self::key(&Endpoint::parse(address).unwrap()),
+                ScriptedTransport::new(scripts),
+            );
             self
+        }
+
+        /// What an address is called, whatever case and separators it was
+        /// written with.
+        fn key(endpoint: &Endpoint) -> String {
+            endpoint.identity().replace('\\', "/").to_lowercase()
         }
     }
 
@@ -330,8 +365,9 @@ pub(crate) mod tests {
         }
 
         fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {
-            let transport = match self.engines.borrow_mut().get_mut(endpoint) {
-                Some(scripts) => ScriptedTransport::new(std::mem::take(scripts)),
+            // Every transport to an address shares the connections it has left.
+            let transport = match self.engines.borrow().get(&Self::key(endpoint)) {
+                Some(transport) => transport.clone(),
                 None => ScriptedTransport::refusing(),
             };
             Box::new(transport.described(endpoint.to_string()))
@@ -435,6 +471,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_explicit_default_context_is_dockers_own_address_and_not_nothing() {
+        let linux = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&linux),
+            Some(Configured {
+                source: "DOCKER_CONTEXT".to_string(),
+                endpoint: Ok(Endpoint::Unix("/var/run/docker.sock".into())),
+            })
+        );
+        let windows = FakeHost::new(HostOs::Windows).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&windows).unwrap().endpoint,
+            Ok(Endpoint::NamedPipe("docker_engine".into()))
+        );
+        // DOCKER_HOST still wins over it.
+        let both = linux.var("DOCKER_HOST", "unix:///other.sock");
+        assert_eq!(
+            configured(&both).unwrap().endpoint,
+            Ok(Endpoint::Unix("/other.sock".into()))
+        );
+    }
+
+    #[test]
     fn the_default_context_and_no_context_name_nothing() {
         let default = FakeHost::new(HostOs::Linux)
             .var("HOME", "/h")
@@ -449,6 +508,14 @@ pub(crate) mod tests {
             .var("HOME", "/h")
             .file("/h/.docker/config.json", r#"{"currentContext":""}"#);
         assert_eq!(configured(&empty), None);
+    }
+
+    #[test]
+    fn an_explicit_context_without_a_settings_folder_is_a_configured_engine_that_is_missing() {
+        let host = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "desktop-linux");
+        let configured = configured(&host).unwrap();
+        assert_eq!(configured.source, "the Docker context desktop-linux");
+        assert!(configured.endpoint.unwrap_err().contains("DOCKER_CONFIG"));
     }
 
     #[test]

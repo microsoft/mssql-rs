@@ -160,7 +160,7 @@ impl RuntimeCatalog {
                 }
                 self.select_named(name, self.discover())
             }
-            RuntimeRequest::Auto => self.select_automatically(self.discover()),
+            RuntimeRequest::Auto => self.select_auto(),
         }
     }
 
@@ -238,6 +238,24 @@ impl RuntimeCatalog {
                 found: usable(&candidates).map(|(c, i)| found(c, i)).collect(),
             }),
         }
+    }
+
+    /// What the user's own settings name is the choice, and is opened first.
+    /// The others are looked for after it and only to be told about, so that
+    /// whatever they are cannot decide it.
+    fn select_auto(&self) -> Result<Selected, SelectError> {
+        let configured = self
+            .providers
+            .iter()
+            .find_map(|provider| provider.configured());
+        if let Some(configured) = configured
+            && configured.state.is_ok()
+        {
+            let mut selected = self.open(&configured, Vec::new())?;
+            selected.others = others(&self.discover(), &configured);
+            return Ok(selected);
+        }
+        self.select_automatically(self.discover())
     }
 
     fn select_automatically(&self, candidates: Vec<Candidate>) -> Result<Selected, SelectError> {
@@ -362,11 +380,12 @@ mod tests {
         ) -> Result<LogWait, ContainerError> {
             Ok(LogWait::Found)
         }
-        fn exec_with_env(
+        fn exec_with_env_within(
             &self,
             _: &ContainerId,
             _: &[EnvVar],
             _: &[&str],
+            _: std::time::Duration,
         ) -> Result<ExecOutput, ContainerError> {
             Ok(ExecOutput::default())
         }
@@ -378,6 +397,8 @@ mod tests {
         candidates: Vec<Candidate>,
         address: Option<Result<Candidate, AddressRefused>>,
         opened: RefCell<Vec<String>>,
+        /// How many times every runtime was looked for.
+        discoveries: Rc<std::cell::Cell<usize>>,
     }
 
     impl FakeProvider {
@@ -392,6 +413,7 @@ mod tests {
                 candidates,
                 address: None,
                 opened: RefCell::default(),
+                discoveries: Rc::default(),
             }
         }
     }
@@ -404,7 +426,14 @@ mod tests {
             self.names
         }
         fn discover(&self) -> Vec<Candidate> {
+            self.discoveries.set(self.discoveries.get() + 1);
             self.candidates.clone()
+        }
+        fn configured(&self) -> Option<Candidate> {
+            self.candidates
+                .iter()
+                .find(|candidate| matches!(candidate.origin, Origin::Configured(_)))
+                .cloned()
         }
         fn candidate_at(&self, _: &str) -> Option<Result<Candidate, AddressRefused>> {
             self.address.clone()
@@ -491,19 +520,29 @@ mod tests {
 
     #[test]
     fn with_nothing_asked_the_users_own_setting_is_used_and_nothing_else_is_looked_at() {
-        let catalog = catalog(vec![
-            candidate("engine", "pipe-podman", "podman", Origin::Detected),
-            candidate(
-                "engine",
-                "pipe-docker",
-                "docker",
-                Origin::Configured("DOCKER_HOST".into()),
-            ),
-        ]);
+        let provider = FakeProvider::new(
+            "engine",
+            &["docker", "podman"],
+            vec![
+                candidate("engine", "pipe-podman", "podman", Origin::Detected),
+                candidate(
+                    "engine",
+                    "pipe-docker",
+                    "docker",
+                    Origin::Configured("DOCKER_HOST".into()),
+                ),
+            ],
+        );
+        let discoveries = Rc::clone(&provider.discoveries);
+        let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
         let selected = catalog.select(&RuntimeRequest::Auto).ok().unwrap();
+        // The configured one is the choice, opened before anything else is
+        // looked for; the others are found after it to be told about.
         assert_eq!(selected.destination.address, "pipe-docker");
         assert_eq!(selected.origin, Origin::Configured("DOCKER_HOST".into()));
+        assert_eq!(discoveries.get(), 1);
         assert_eq!(selected.others.len(), 1);
+        assert_eq!(selected.others[0].identity.name, "podman");
     }
 
     #[test]

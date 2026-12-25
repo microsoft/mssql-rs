@@ -12,7 +12,8 @@ RuntimeCatalog          src/container/select.rs: the choice, over providers
   RuntimeProvider       src/container/provider.rs: finds and opens one kind
     EngineProvider      src/container/engine/provider.rs: the Docker Engine API
       locate            engine/locate.rs: where engines listen, found without asking
-      client, http      engine/client.rs, http.rs: a small HTTP/1.1 client on tokio
+      client, http      engine/client.rs, http.rs: HTTP/1.1 through hyper's client
+                        connection, one connection per request, over a transport
   ContainerRuntime      src/container/runtime.rs: what the commands need
     EngineRuntime       engine/runtime.rs: pull, create, start, stop, remove,
                         inspect, follow the log, run a command
@@ -50,9 +51,18 @@ runtime when one is a link to the other), the pipe name without regard to case.
 The name and version a runtime reports only label it. Two daemons that answer
 alike at two addresses, as a rootful and a rootless Podman do, are two runtimes;
 so is a Podman machine's engine reached on both the default Docker pipe and its
-own, which is listed at both. A destination (the provider and the address) is
-what is kept to go back to the same runtime, and the address in it is this
-canonical one.
+own, unless the two say they are one daemon (see below). A destination (the
+provider and the address) is what is kept to go back to the same runtime, and
+the address in it is this canonical one.
+
+Discovery has one exception to the address being the identity. Two different
+canonical addresses that answer with the same reported identity and the same
+daemon ID from `/info` are listed once, at the address found first, which is the
+user's own setting when there is one: that is how one daemon reached through two
+addresses, such as a Podman machine's engine on both pipes, is not shown twice.
+An engine that gives no daemon ID, or whose ID differs, is never merged. This
+applies only to listing what is found; a saved destination stays address-based
+and is opened at exactly that address.
 
 A runtime that cannot be reached is not replaced by another one. If the
 configured runtime is down, the choice fails and names the others that are

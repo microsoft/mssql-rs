@@ -40,6 +40,7 @@ pub(crate) fn map_pool_error(error: PoolError) -> PyErr {
         PoolError::WaitQueueFull => "WaitQueueFull",
         PoolError::Closed => "Closed",
         PoolError::AcquireTimeout { .. } => "AcquireTimeout",
+        PoolError::TokenExpired => "TokenExpired",
         PoolError::CleanupTimeout => "CleanupTimeout",
         PoolError::ShutdownTimeout => "ShutdownTimeout",
         _ => "PoolError",
@@ -331,6 +332,23 @@ mod tests {
                 .unwrap()
                 .concat();
             assert!(!rendered.contains("private-native-provider-diagnostic"));
+        });
+    }
+
+    #[test]
+    fn token_expiry_keeps_its_operational_pool_classification() {
+        let error = map_pool_error(PoolError::TokenExpired);
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<OperationalError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("pool_reason")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "TokenExpired"
+            );
         });
     }
 

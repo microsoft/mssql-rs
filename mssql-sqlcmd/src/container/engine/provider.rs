@@ -8,13 +8,13 @@ use std::rc::Rc;
 
 use super::super::error::ContainerError;
 use super::super::provider::{
-    AddressRefused, Candidate, Destination, Opened, Origin, RuntimeProvider,
+    AddressRefused, Candidate, Destination, Identity, Opened, Origin, RuntimeProvider,
 };
 use super::client;
 use super::endpoint::Endpoint;
 use super::info::EngineInfo;
 use super::locate::{Host, SystemHost, configured, well_known};
-use super::runtime::EngineRuntime;
+use super::runtime::{BackgroundRuntime, EngineRuntime};
 
 /// The adapter's name in sqlconfig.
 pub const PROVIDER_ID: &str = "engine";
@@ -25,7 +25,7 @@ const NAMES: &[&str] = &["docker", "podman"];
 
 pub struct EngineProvider<H: Host = SystemHost> {
     host: H,
-    runtime: RefCell<Option<Rc<tokio::runtime::Runtime>>>,
+    runtime: RefCell<Option<Rc<BackgroundRuntime>>>,
 }
 
 impl EngineProvider {
@@ -50,7 +50,7 @@ impl<H: Host> EngineProvider<H> {
 
     /// The runtime that drives the requests, made when first needed and then
     /// shared by every engine this adapter opens.
-    fn runtime(&self) -> Result<Rc<tokio::runtime::Runtime>, ContainerError> {
+    fn runtime(&self) -> Result<Rc<BackgroundRuntime>, ContainerError> {
         let mut slot = self.runtime.borrow_mut();
         if let Some(runtime) = slot.as_ref() {
             return Ok(Rc::clone(runtime));
@@ -62,7 +62,7 @@ impl<H: Host> EngineProvider<H> {
                 endpoint: "the engine API client".to_string(),
                 source,
             })?;
-        let runtime = Rc::new(runtime);
+        let runtime = Rc::new(BackgroundRuntime::new(runtime));
         *slot = Some(Rc::clone(&runtime));
         Ok(runtime)
     }
@@ -81,11 +81,16 @@ impl<H: Host> EngineProvider<H> {
     }
 
     /// `endpoint` as one runtime is reached however it was written: a socket
-    /// by the path its links lead to.
+    /// by the path its links lead to, and a pipe or a host without the case
+    /// it was typed in, which neither Windows nor DNS tells apart.
     fn canonical(&self, endpoint: &Endpoint) -> Endpoint {
         match endpoint {
             Endpoint::Unix(path) => Endpoint::Unix(self.host.resolve(path)),
-            other => other.clone(),
+            Endpoint::NamedPipe(name) => Endpoint::NamedPipe(name.to_ascii_lowercase()),
+            Endpoint::Tcp { host, port } => Endpoint::Tcp {
+                host: host.to_ascii_lowercase(),
+                port: *port,
+            },
         }
     }
 
@@ -100,11 +105,47 @@ impl<H: Host> EngineProvider<H> {
         }
     }
 
+    /// The daemon id of the engine at `endpoint`, if it gives one.
+    fn daemon_id(&self, endpoint: &Endpoint) -> Option<String> {
+        let runtime = self.runtime().ok()?;
+        let transport = self.host.transport(endpoint);
+        runtime.block_on(client::daemon_id(&*transport))
+    }
+
+    /// Whether the engine at `endpoint`, which answered as `who`, is one that
+    /// `found` has already: it answered alike at another address and says it is
+    /// the same daemon. Two daemons that answer alike, as a rootful and a
+    /// rootless Podman do, are two runtimes, so an engine that does not give an
+    /// id, or whose id is not the other's, is not taken for it.
+    fn is_found_already(&self, found: &mut Found, endpoint: &Endpoint, who: &Identity) -> bool {
+        let twins: Vec<usize> = found
+            .engines
+            .iter()
+            .enumerate()
+            .filter(|(_, engine)| found.candidates[engine.candidate].state.as_ref() == Ok(who))
+            .map(|(index, _)| index)
+            .collect();
+        if twins.is_empty() {
+            return false;
+        }
+        let Some(id) = self.daemon_id(endpoint) else {
+            return false;
+        };
+        twins.into_iter().any(|twin| {
+            let known = &mut found.engines[twin];
+            let other = known
+                .id
+                .get_or_insert_with(|| self.daemon_id(&known.endpoint));
+            other.as_deref() == Some(id.as_str())
+        })
+    }
+
     /// Asks the engine at `endpoint` what it is and adds it to `found`, unless
-    /// an engine was already asked at the same address. What a runtime is
-    /// is where it is: two daemons that answer alike, as a rootful and a
-    /// rootless one do, are two runtimes, and the name and version they give
-    /// only label them.
+    /// an engine was already asked at the same address, or answers as the same
+    /// daemon as one already found at another: the first address found is the
+    /// one kept, which is the user's own setting when there is one. What a
+    /// runtime is is where it is, and the name and version a daemon gives only
+    /// label it.
     fn add(&self, found: &mut Found, endpoint: &Endpoint, origin: Origin) {
         let endpoint = self.canonical(endpoint);
         let identity = endpoint.identity();
@@ -112,7 +153,37 @@ impl<H: Host> EngineProvider<H> {
             return;
         }
         found.addresses.push(identity);
-        found.candidates.push(self.candidate(&endpoint, origin));
+        let candidate = self.candidate(&endpoint, origin);
+        if let Ok(who) = &candidate.state
+            && self.is_found_already(found, &endpoint, who)
+        {
+            return;
+        }
+        found.engines.push(Engine {
+            candidate: found.candidates.len(),
+            endpoint,
+            id: None,
+        });
+        found.candidates.push(candidate);
+    }
+    /// Adds what the user's settings name, if they name anything, to `found`.
+    fn add_configured(&self, found: &mut Found) {
+        let Some(setting) = configured(&self.host) else {
+            return;
+        };
+        match setting.endpoint {
+            Ok(endpoint) => self.add(found, &endpoint, Origin::Configured(setting.source)),
+            // A setting that points nowhere is still the user's choice, and
+            // is reported as one.
+            Err(reason) => found.candidates.push(Candidate {
+                destination: Destination {
+                    provider: PROVIDER_ID.to_string(),
+                    address: setting.source.clone(),
+                },
+                origin: Origin::Configured(setting.source),
+                state: Err(reason),
+            }),
+        }
     }
 }
 
@@ -122,6 +193,17 @@ struct Found {
     candidates: Vec<Candidate>,
     /// The identities of the addresses asked.
     addresses: Vec<String>,
+    /// The engines among the candidates, those that answered.
+    engines: Vec<Engine>,
+}
+
+/// An engine that answered, kept to tell whether another address is the same.
+struct Engine {
+    /// Its place among the candidates.
+    candidate: usize,
+    endpoint: Endpoint,
+    /// The daemon id, once asked: `Some(None)` is an engine that gave none.
+    id: Option<Option<String>>,
 }
 
 impl<H: Host> RuntimeProvider for EngineProvider<H> {
@@ -135,26 +217,17 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
 
     fn discover(&self) -> Vec<Candidate> {
         let mut found = Found::default();
-
-        if let Some(setting) = configured(&self.host) {
-            match setting.endpoint {
-                Ok(endpoint) => self.add(&mut found, &endpoint, Origin::Configured(setting.source)),
-                // A setting that points nowhere is still the user's choice,
-                // and is reported as one.
-                Err(reason) => found.candidates.push(Candidate {
-                    destination: Destination {
-                        provider: PROVIDER_ID.to_string(),
-                        address: setting.source.clone(),
-                    },
-                    origin: Origin::Configured(setting.source),
-                    state: Err(reason),
-                }),
-            }
-        }
+        self.add_configured(&mut found);
         for endpoint in well_known(&self.host) {
             self.add(&mut found, &endpoint, Origin::Detected);
         }
         found.candidates
+    }
+
+    fn configured(&self) -> Option<Candidate> {
+        let mut found = Found::default();
+        self.add_configured(&mut found);
+        found.candidates.pop()
     }
 
     fn candidate_at(&self, address: &str) -> Option<Result<Candidate, AddressRefused>> {
@@ -243,6 +316,98 @@ mod tests {
             .engine("npipe:////./pipe/podman-machine-default", vec![podman()])
     }
 
+    fn info(id: &str) -> Script {
+        Script::json(200, &format!(r#"{{"ID":"{id}","Name":"host"}}"#))
+    }
+
+    /// The addresses found, in order.
+    fn addresses(provider: &EngineProvider<FakeHost>) -> Vec<String> {
+        provider
+            .discover()
+            .iter()
+            .map(|candidate| candidate.destination.address.clone())
+            .collect()
+    }
+
+    #[test]
+    fn two_addresses_of_one_docker_desktop_are_one_runtime() {
+        // Docker Desktop answers its own pipe and the default Docker pipe
+        // alike, and says it is the same daemon at both.
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/dockerDesktopLinuxEngine")
+            .engine(
+                "npipe:////./pipe/dockerDesktopLinuxEngine",
+                vec![docker(), info("A7K2:JKMV")],
+            )
+            .engine(
+                "npipe:////./pipe/docker_engine",
+                vec![docker(), info("A7K2:JKMV")],
+            )
+            .engine("npipe:////./pipe/podman-machine-default", vec![podman()]);
+        let provider = EngineProvider::with_host(host);
+        let found = provider.discover();
+        // The one the user's setting names is kept, and Podman is another.
+        assert_eq!(
+            found
+                .iter()
+                .map(|candidate| candidate.destination.address.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "npipe:////./pipe/dockerdesktoplinuxengine",
+                "npipe:////./pipe/podman-machine-default"
+            ]
+        );
+        assert!(matches!(found[0].origin, Origin::Configured(_)));
+    }
+
+    #[test]
+    fn engines_that_answer_alike_with_other_ids_or_none_are_different_runtimes() {
+        let different = FakeHost::new(HostOs::Windows)
+            .engine(
+                "npipe:////./pipe/dockerDesktopLinuxEngine",
+                vec![docker(), info("AAAA")],
+            )
+            .engine(
+                "npipe:////./pipe/docker_engine",
+                vec![docker(), info("BBBB")],
+            );
+        assert_eq!(
+            addresses(&EngineProvider::with_host(different)),
+            [
+                "npipe:////./pipe/dockerdesktoplinuxengine",
+                "npipe:////./pipe/docker_engine",
+                "npipe:////./pipe/podman-machine-default"
+            ]
+        );
+
+        // A daemon that does not say which it is is not taken for another.
+        let silent = FakeHost::new(HostOs::Windows)
+            .engine(
+                "npipe:////./pipe/dockerDesktopLinuxEngine",
+                vec![docker(), info("AAAA")],
+            )
+            .engine("npipe:////./pipe/docker_engine", vec![docker()]);
+        assert_eq!(addresses(&EngineProvider::with_host(silent)).len(), 3);
+
+        // A rootful and a rootless Podman, which answer alike, with the ids
+        // of their own.
+        let podmans = FakeHost::new(HostOs::Windows)
+            .engine(
+                "npipe:////./pipe/docker_engine",
+                vec![podman(), info("1111")],
+            )
+            .engine(
+                "npipe:////./pipe/podman-machine-default",
+                vec![podman(), info("2222")],
+            );
+        let found = EngineProvider::with_host(podmans).discover();
+        let podmans: Vec<_> = found
+            .iter()
+            .filter(|candidate| candidate.state.is_ok())
+            .collect();
+        assert_eq!(podmans.len(), 2);
+    }
+
     #[test]
     fn docker_and_podman_running_together_are_told_apart_by_what_answers() {
         let provider = EngineProvider::with_host(windows_with_both());
@@ -264,7 +429,7 @@ mod tests {
             summary,
             [
                 (
-                    "npipe:////./pipe/dockerDesktopLinuxEngine".to_string(),
+                    "npipe:////./pipe/dockerdesktoplinuxengine".to_string(),
                     "docker".to_string(),
                     true
                 ),
@@ -365,8 +530,22 @@ mod tests {
                 .state
                 .as_ref()
                 .unwrap_err()
-                .contains("dockerDesktopLinuxEngine")
+                .contains("dockerdesktoplinuxengine")
         );
+    }
+
+    #[test]
+    fn spellings_of_one_pipe_or_host_select_one_destination() {
+        let host = FakeHost::new(HostOs::Windows)
+            .engine("npipe:////./pipe/docker_engine", vec![docker(), docker()])
+            .engine("tcp://localhost:2375", vec![docker(), docker()]);
+        let provider = EngineProvider::with_host(host);
+        let at = |address: &str| provider.candidate_at(address).unwrap().unwrap().destination;
+        assert_eq!(
+            at("npipe:////./pipe/Docker_Engine"),
+            at("npipe:////./pipe/docker_engine")
+        );
+        assert_eq!(at("tcp://LOCALHOST:2375"), at("tcp://localhost:2375"));
     }
 
     #[test]
