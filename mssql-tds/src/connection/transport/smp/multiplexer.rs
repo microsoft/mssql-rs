@@ -108,6 +108,7 @@ impl SmpMultiplexer {
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
+        require_drained: bool,
     ) -> InlineWrite {
         write_inline(
             &self.io,
@@ -117,6 +118,7 @@ impl SmpMultiplexer {
             payload,
             deadline,
             cancel,
+            require_drained,
         )
     }
 
@@ -125,22 +127,27 @@ impl SmpMultiplexer {
         write_ack_inline(&self.io, &self.shared, &self.driver_waker, entry)
     }
 
-    /// Reads what the stream holds on the caller's thread, leaving the driver task
-    /// registered for more, or wakes the task when this thread cannot.
-    fn read_available(&self) {
-        if !matches!(
-            self.dispatch_arrived(),
-            InlineRead::WouldBlock | InlineRead::Incomplete
-        ) {
+    /// Reads what the stream holds on the caller's thread within the caller's
+    /// remaining `budget`, leaving the driver task registered for more, or wakes
+    /// the task when `budget` is exhausted or this thread cannot finish catching
+    /// up.
+    fn read_available_with_budget(&self, budget: &mut usize) {
+        if *budget == 0
+            || !matches!(
+                self.read_inline(None, budget),
+                InlineRead::WouldBlock | InlineRead::Incomplete
+            )
+        {
             self.shared.wake_driver();
         }
     }
 
-    /// Dispatches everything that arrived, within one read budget. Only
-    /// `WouldBlock` means all of it was seen.
-    fn dispatch_arrived(&self) -> InlineRead {
+    /// Reads what the stream holds on the caller's thread within one fresh
+    /// inline read budget, leaving the driver task registered for more, or wakes
+    /// the task when this thread cannot.
+    fn read_available(&self) {
         let mut budget = MAX_INLINE_FRAMES;
-        self.read_inline(None, &mut budget)
+        self.read_available_with_budget(&mut budget);
     }
 
     /// See [`SmpShared::idle_catch_up_pending`].
@@ -346,6 +353,16 @@ impl SmpMultiplexer {
     pub(crate) fn active_sid_count(&self) -> usize {
         self.shared.active_sid_count()
     }
+
+    #[cfg(test)]
+    pub(crate) fn demand_mode(&self) -> bool {
+        self.shared.demand_mode()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_read_waiters(&self) -> bool {
+        self.shared.has_read_waiters()
+    }
 }
 
 /// Handle to one logical SMP session (`SID`) multiplexed over [`SmpMultiplexer`].
@@ -383,10 +400,12 @@ impl SmpSession {
             .store(outstanding, Ordering::Release);
     }
 
-    /// Ends the whole connection instead of closing this session, for a session
-    /// whose request may still run on the server (see [`FatalSmpError::Retired`]),
-    /// and marks it retired even when it already failed. Takes no lock: callable
-    /// from any `Drop`.
+    /// Ends the whole connection instead of closing only this session — either
+    /// because its request may still run on the server (see
+    /// [`FatalSmpError::Retired`]) or because an unparsed withdrawal discarded
+    /// unreconciled connection-wide state (`MS-TDS 2.2.1.7`) — and marks it
+    /// retired even when it already failed. Takes no lock: callable from any
+    /// `Drop`.
     pub(crate) fn retire_connection(&self) {
         self.mux.shared.request_retire();
     }
@@ -414,6 +433,16 @@ impl SmpSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         core.state() == SmpSessionState::FinReceived && !core.has_recv_data()
+    }
+
+    /// True when at least one non-empty received `DATA` payload sits queued on
+    /// this session (`Session.ReceivePacketQueue`).
+    pub(crate) fn has_queued_recv_bytes(&self) -> bool {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .has_queued_recv_bytes()
     }
 
     /// Receive-window growth this session holds, borrowed from its connection's
@@ -472,18 +501,51 @@ impl SmpSession {
     /// the driver task would only add a thread wake per `ACK`. A wait that ends
     /// without suspending, on an `ACK` already read, or one for the local quota,
     /// does not count, so every frame written this way follows a yield.
-    pub(crate) async fn send_data_with_hook(
+    pub(crate) fn send_data_with_hook(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         await_write: bool,
         inline: bool,
+        on_enqueued: impl FnMut(),
+    ) -> impl Future<Output = TdsResult<bool>> {
+        self.send_data_gated(
+            payload,
+            deadline,
+            cancel,
+            await_write,
+            inline,
+            false,
+            on_enqueued,
+        )
+    }
+
+    /// As [`Self::send_data_with_hook`], with `require_drained` rejecting a
+    /// frame when received payload bytes are queued on the session (such as the
+    /// first packet of a request, which would take them for its response). Both
+    /// paths check the session's queue again under its lock as they reserve
+    /// credit, and again with the bytes read but not yet dispatched as the frame
+    /// is stamped, inline or by the driver, failing with `Error::ProtocolError`.
+    /// Bytes still in the socket at the stamp pass unseen, like bytes in flight,
+    /// as does a frame whose header has not yet named it.
+    /// A sender that stops waiting once the frame is queued does not hear a
+    /// refusal at the stamp.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_data_gated(
+        &self,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&CancelHandle>,
+        await_write: bool,
+        inline: bool,
+        require_drained: bool,
         mut on_enqueued: impl FnMut(),
     ) -> TdsResult<bool> {
         // Whether the last wait suspended for the peer's credit, and whether any did.
         let mut promote = false;
         let mut waited_for_peer = false;
+        let mut coop_checked = inline;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
@@ -498,12 +560,16 @@ impl SmpSession {
                     "Timed out waiting for SMP send window".to_string(),
                 )));
             }
+            if !coop_checked {
+                coop_checked = true;
+                tokio::task::coop::consume_budget().await;
+            }
 
             // Written on this thread when nothing else writes ([`write_inline`]).
             if inline || promote {
                 match self
                     .mux
-                    .write_inline(&self.entry, payload, deadline, cancel)
+                    .write_inline(&self.entry, payload, deadline, cancel, require_drained)
                 {
                     InlineWrite::Written => {
                         #[cfg(test)]
@@ -531,9 +597,14 @@ impl SmpSession {
             }
 
             // Credit is usually available, so try before registering for a wakeup.
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, deadline, cancel, await_write, &mut on_enqueued)?
-            {
+            if let Enqueued::Committed(done_rx) = self.try_enqueue_data(
+                payload,
+                deadline,
+                cancel,
+                await_write,
+                require_drained,
+                &mut on_enqueued,
+            )? {
                 break done_rx;
             }
             let notified = self.entry.send_window_notify.notified();
@@ -545,6 +616,7 @@ impl SmpSession {
                 deadline,
                 cancel,
                 await_write,
+                require_drained,
                 &mut on_enqueued,
             )? {
                 Enqueued::Committed(done_rx) => break done_rx,
@@ -647,6 +719,7 @@ impl SmpSession {
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         await_write: bool,
+        require_drained: bool,
         on_enqueued: &mut impl FnMut(),
     ) -> TdsResult<Enqueued> {
         let mut core = self
@@ -670,6 +743,12 @@ impl SmpSession {
         if core.is_closing() || core.state() != SmpSessionState::Established {
             return Err(Error::ConnectionClosed(format!(
                 "SMP session {} is closing or closed",
+                self.entry.sid
+            )));
+        }
+        if require_drained && core.has_queued_recv_bytes() {
+            return Err(Error::ProtocolError(format!(
+                "SMP session {} received payload bytes before its next request was sent",
                 self.entry.sid
             )));
         }
@@ -698,6 +777,7 @@ impl SmpSession {
             deadline,
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
+            require_drained,
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();
@@ -761,15 +841,43 @@ impl SmpSession {
         }
         let mut charge_data = true;
         loop {
+            // Queue pops bypass `AsyncRead::poll_read`, so async reads consume
+            // Tokio's cooperative budget explicitly to preserve sibling and
+            // cancellation fairness across multi-packet reads. Keep
+            // `RestoreOnPending` scoped to `take_recv_data` so it never nests
+            // over `read_inline`'s own `poll_read`.
+            let coop = if wait && charge_data {
+                match tokio::task::coop::poll_proceed(cx) {
+                    Poll::Ready(coop) => Some(coop),
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                None
+            };
+            let budget_before = *budget;
             match self.take_recv_data(budget, charge_data) {
-                Taken::Ready(ready) => return Poll::Ready(ready),
+                Taken::Ready(ready) => {
+                    if let Some(coop) = coop {
+                        coop.made_progress();
+                    }
+                    return Poll::Ready(ready);
+                }
                 Taken::Budget => {
+                    if let Some(coop) = coop {
+                        coop.made_progress();
+                    }
                     if wait {
                         cx.waker().wake_by_ref();
                     }
                     return Poll::Pending;
                 }
                 Taken::Nothing => {
+                    if *budget < budget_before
+                        && let Some(ref coop) = coop
+                    {
+                        coop.made_progress();
+                    }
+                    drop(coop);
                     charge_data = true;
                 }
             }
@@ -942,19 +1050,29 @@ impl SmpSession {
     ///
     /// When the last streaming session on the connection stops, the driver task,
     /// which did not poll the stream meanwhile, reads eagerly again. This reader
-    /// catches up with what arrived and leaves the task registered for more,
-    /// without waking it: a wake per response costs a thread hand-off. A failure
-    /// it finds is left for the task to publish; until a pass catches up,
-    /// admission waits for that ([`SmpShared::idle_catch_up_pending`]), so an idle
-    /// connection can still recover.
-    pub(crate) fn set_streaming(&self, streaming: bool) {
+    /// catches up with what arrived within the caller's remaining `budget` and
+    /// leaves the task registered for more without waking it when catch-up
+    /// finishes inline; when `budget` is exhausted (or the stream is busy or
+    /// hit a failure), it wakes the driver task so one outer poll never exceeds
+    /// its frame budget. Until a pass catches up, admission waits for that
+    /// ([`SmpShared::idle_catch_up_pending`]), so an idle connection can still
+    /// recover.
+    pub(crate) fn set_streaming_with_budget(&self, streaming: bool, budget: &mut usize) {
         if self
             .mux
             .shared
             .set_session_streaming(&self.entry, streaming)
         {
-            self.mux.read_available();
+            self.mux.read_available_with_budget(budget);
         }
+    }
+
+    /// Test convenience wrapper for [`Self::set_streaming_with_budget`] with a
+    /// fresh [`MAX_INLINE_FRAMES`] budget.
+    #[cfg(test)]
+    pub(crate) fn set_streaming(&self, streaming: bool) {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.set_streaming_with_budget(streaming, &mut budget);
     }
 
     /// Dispatches what the stream holds when a response streams and nobody may be

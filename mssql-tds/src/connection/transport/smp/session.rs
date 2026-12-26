@@ -372,6 +372,13 @@ impl SmpSessionCore {
         !self.recv_queue.is_empty()
     }
 
+    /// True when at least one non-empty received `DATA` payload is queued for
+    /// retrieval (`recv_buffered_bytes > 0`), ignoring zero-byte `DATA` frames
+    /// (`MC-SMP 2.2.5`) that readers skip transparently.
+    pub(crate) fn has_queued_recv_bytes(&self) -> bool {
+        self.recv_buffered_bytes > 0
+    }
+
     /// True when the next queued `DATA` payload is zero-byte (`LENGTH == 16`, `MC-SMP 2.2.5`).
     pub(crate) fn front_recv_is_empty(&self) -> bool {
         self.recv_queue.front().is_some_and(Bytes::is_empty)

@@ -392,13 +392,14 @@ impl TdsClient {
         let start = self.request_timeout_start();
         for (info_token, length) in infos {
             self.transport
-                .consume_buffered_token(length)
+                .consume_buffered_token(length, false)
                 .map_err(Self::buffered_read_error)?;
             info!(?info_token);
             self.capture_info_message(&info_token);
         }
+        let ends_response = !in_proc && done.ends_response();
         self.transport
-            .consume_buffered_token(done_length)
+            .consume_buffered_token(done_length, ends_response)
             .map_err(Self::buffered_read_error)?;
         if let Some(start) = start {
             self.update_remaining_timeout(start);

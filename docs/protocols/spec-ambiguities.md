@@ -26,11 +26,13 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a clean withdrawn SQL batch with `DONE_ERROR` and a withdrawn bulk load with `INFO` 3621 + `DONE_ERROR`, but can emit `ERROR` 4002 on multi-packet RPC withdrawals and `ENVCHANGE` 10 (rollback) + `SESSIONSTATE` when withdrawing inside a transaction; unparsed withdrawal settles only on `[INFO*] DONE_ERROR` (<= 8 KiB) and any other answer fails settlement and retires the shared connection |
 | `MS-TDS` | `2.2.6.6` | RPC parameter name length | Count names in UTF-16 code units and reject names over 128 units before writing the RPC, which also keeps the `NoExecFlag`/`BatchFlag` counts `0xFE`/`0xFF` off the wire |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
+| `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is settled with `ATTENTION`, `EOM \| IGNORE`, or its framing tail instead, and the physical connection is retired without `FIN` when that cannot be done |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
 ## Entry template
@@ -51,6 +53,91 @@ and pin them with a unit test rather than adding ledger noise.
 
 Keep entries sorted by document (`MS-TDS`, then `MC-SMP`) and then numerically by section number.
 Mirror each entry's one-line resolution into the index table above.
+
+## MS-TDS 2.2.1.7 — The answer to a withdrawn message
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.1.7` has a client end a partly sent message with
+a packet carrying `IGNORE` and `EOM`, and the server then "returns a table response with a single
+DONE token ... that has a status of DONE_ERROR". It does not single out a bulk load's data message
+(`BulkLoad`, `0x07`), which the server starts loading before the message is complete.
+
+**What really happens.** On SQL Server 2025:
+- Outside a transaction (with TLS off and on):
+  - A 16 MiB SQL batch withdrawn while it is still being sent is answered by a single `DONE` with
+    `DONE_ERROR`, as the spec says.
+  - A bulk load's data withdrawn after 20,000 rows is answered by an `INFO` token first (Msg 3621,
+    class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR` and without
+    `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+- Measured on LocalDB `17.0.4025.3` (named pipes, plaintext after login):
+  - For SQL batches outside a transaction across packet sizes `2,048–32,576` (up to 26 packets) and
+    at packet size `8,000` (1–256 packets): withdrawing after ≤ 5 packets returns `DONE(0x0002,
+    curcmd 0x0000, rowcount 0)`, and withdrawing after 6+ packets with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`. Outside a transaction at packet size `8,000`,
+    withdrawing an `sp_executesql` RPC after 1 or 5 packets also returns plain `DONE(0x0002, curcmd
+    0x0000, rowcount 0)` (4/4).
+  - At packet size `8,000`, withdrawing a batch or `sp_executesql` RPC after ≤ 5 packets inside a
+    committable Transaction Manager transaction returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`
+    and leaves the transaction open; withdrawing a 6+ packet batch with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)` and leaves the transaction open.
+  - At packet size `8,000` with 6+ packets, withdrawing an `sp_executesql` RPC or withdrawing a
+    batch inside a committable TM transaction under `XACT_ABORT ON` emits additional tokens before
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`, never `DONEPROC`:
+    - outside a transaction, a 6+ packet RPC returns `ERROR` 4002 (state 4, class 16) →
+      `DONE(DONE_ERROR)` (30/30);
+    - inside a committable TM transaction, a 6+ packet batch with `XACT_ABORT ON` returns
+      `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)` with no `ERROR`
+      (20/20 rollbacks);
+    - inside a committable TM transaction, a 6+ packet RPC with either `XACT_ABORT OFF` or `ON`
+      returns `ERROR` 4002 → `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` →
+      `DONE(DONE_ERROR)` (40/40 rollbacks; 60/60 combined across both transactional kinds).
+  - Similarly, cancelling a running batch with `ATTENTION` inside a committable TM transaction at
+    packet size `8,000` under `XACT_ABORT ON` emits `ENVCHANGE` 10 (RollbackTransaction) →
+    `SESSIONSTATE` → `DONE(DONE_ERROR)` → `DONE(DONE_ATTN)` and rolls back the transaction (4/4),
+    whereas under `XACT_ABORT OFF` the transaction survives.
+
+**Resolution (what we do).** `NetworkTransport::drain_unparsed` (`UnparsedEnd::Withdrawal`) and
+`answers_withdrawal` accept as the answer to an unparsed withdrawal only a `DONE` with `DONE_ERROR`
+and without `MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO` tokens, at most 8 KiB in
+all — matching the cases where no connection-wide state changed (`SmpSettlement::Withdrawal`
+therefore keeps `skips_response() == false`). Any other withdrawal answer — including `ERROR`,
+`ENVCHANGE` (such as rollback type 10), `SESSIONSTATE`, wrong `DONE` flags, or answers exceeding 8
+KiB (whether crossed before or on the EOM packet) — fails settlement with `Error::ProtocolError`,
+marks the transport dead, and retires the shared physical connection
+(`SmpSession::retire_connection`), even if peer `FIN` accompanied the reply. An answer cut short by
+peer `FIN` (or a peer `FIN` dispatched before settlement starts) fails settlement with
+`Error::ConnectionClosed`, and a drain dropped after consuming part of an answer or after peer
+`FIN` — or a session retried, closed, aborted, or dropped after peer `FIN` arrives while an
+unvalidated withdrawal is still owed — retires the shared connection the same way: `drain_unparsed`
+cannot reconcile connection-wide transaction or session-state changes, and leaving the multiplexer
+alive would let sibling sessions reuse an invalidated transaction descriptor (SQL Server Msg 3971).
+After any failed or dropped settlement (including peer `FIN` while a withdrawal packet still waits
+for send credit), callers must re-read `smp_settlement()` (`Ended` reports `skips_response() ==
+false` for a clean peer close, `Close` reports `skips_response() == true`, and `Unsettleable`
+retires the shared connection on the next settle, close, abort, or drop). Unparsed `ATTENTION`
+settlement (`SmpSettlement::Attention`) already reports `skips_response() == true`, so higher MARS
+connection layers must reconcile or retire rather than reusing shared transaction state across an
+unparsed settlement.
+
+**Authoritative source.** Live SQL Server 2025:
+- `mcr.microsoft.com/mssql/server:2025-latest` (TLS off and on): driver wire traces of a 16 MiB SQL
+  batch withdrawn mid-send and a `BulkLoad` (`0x07`) data stream withdrawn after 20,000 rows (raw
+  106-byte SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
+  `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`).
+- LocalDB `17.0.4025.3` (named pipes, plaintext after login): empirical probes of non-transactional
+  batch withdrawals across packet sizes `2,048–32,576` (up to 26 packets), plus 1–256 packet batch
+  and `sp_executesql` RPC withdrawals, transactional batch/RPC withdrawals, and `ATTENTION` under
+  `XACT_ABORT OFF`/`ON` at packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002,
+  `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
+`drain_unparsed`, `retire_if_request_may_be_active`, `smp_settlement`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+(`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
+split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002
+replies plus synthetic peer-`FIN` retirement cases — including non-EOM rollback prefix + `FIN`,
+dropped guard after `FIN`, truncated first packet + `FIN`, `drop_before_fin` across retry / drop /
+close / abort, `ignore_answer_fin_before_*`, and `fin_while_withdrawal_waits_for_credit` —
+`an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
 
 ## MS-TDS 2.2.6.6 — RPC parameter name length
 
@@ -284,6 +371,73 @@ elided when an intervening `DATA` already piggybacked it).
 `growth_is_advertised_at_once_even_off_the_ack_schedule`,
 `growth_pool_is_conserved_across_sessions`,
 `state_machine_invariants_hold_under_interleaved_traffic_and_wraparound`.
+
+## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
+
+**What the spec says / leaves open.** `[MC-SMP] 3.1.4.4` lets the higher layer close an established
+session at any time: SMP sends `FIN` and enters FIN SENT. `[MS-TDS] 2.2.1.7` cancels a request with
+`ATTENTION`, or a partly sent one with `EOM | IGNORE`. Neither says what a `FIN` does to a request
+the server is still running, or to a message it holds only part of.
+
+**What really happens.** On SQL Server 2025, a `FIN` on a MARS session puts the server session (SPID)
+in the kill state when the session's request is still running, or the server holds only part of its
+message. The connection's next request, on any session, then fails with Msg 596 class 21 ("Cannot
+continue the execution because the session is in the kill state"), after Msg 3980 when the message
+was partly sent. The connection is closed and every sibling request is lost with it. Measured three
+rounds each, with the next request about 2 ms after the `FIN`:
+- a `USE tempdb; WAITFOR DELAY '00:00:03'` batch closed 500 ms in;
+- an 8 MiB batch closed 3 ms into its send.
+
+A `FIN` after the request completed on the server is harmless. A request closed that way never
+completes later on a live connection.
+
+**Resolution (what we do).** A session whose request may still run is never closed with `FIN`.
+`NetworkTransport` records four facts (`smp_request_may_be_active`) that say whether a request may
+still be active:
+- part of a message is sent (`smp_mid_message`);
+- a response is owed whose final `DONE`, or an `ATTENTION` acknowledgement, has not been read
+  (`smp_response_owed && !response_done`);
+- an `INSERT BULK` preamble awaits its data (`awaiting_bulk_load`);
+- an `ATTENTION` is unacknowledged (`attention_outstanding`).
+
+`settle_smp_session` settles the session from those facts with `ATTENTION`, a header-only
+`EOM | IGNORE`, or by reading the packets that frame a final `DONE` already read. When the session
+cannot be settled — an `ATTENTION` is already outstanding, the transport failed, settlement fails
+or times out, or the transport is dropped/closed/aborted while active —
+`retire_if_request_may_be_active` retires the physical connection (`SmpSession::retire_connection`)
+without emitting a session `FIN`, marking the multiplexer retired even if it already failed. It
+does so only while one of the four facts still holds; otherwise only the session ends, as when a
+response's or an `ATTENTION` acknowledgement's framing tail fails or its wait is dropped (unparsed
+withdrawal answers that fail validation retire separately under `MS-TDS 2.2.1.7` because they may
+have discarded connection-wide state tokens).
+Graceful multiplexer shutdown (`SmpMultiplexer::shutdown(true)`) is the one exception: it `FIN`s
+every session once the whole connection is closed for good, when no later request can meet the kill
+state.
+
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
+off: empirical probe closing an active MARS session with `FIN` mid-batch (`WAITFOR DELAY`) and
+mid-send (8 MiB batch), then issuing `SELECT DB_NAME()` on a sibling session 2 ms and 5 s later
+(observing Msg 596 / Msg 3980 and connection reset). That measures the first two facts only:
+`awaiting_bulk_load` and `attention_outstanding` were not probed live and are treated as active by
+extension, so a wrong guess costs an unneeded `ATTENTION` or a retired connection, never the kill
+state.
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`SmpSettlement`,
+`smp_settlement`, `settle_smp_session`, `retire_if_request_may_be_active`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+(`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,
+`smp_retirement_after_eof_depends_on_active_work_at_drop_read_or_send`,
+`close_and_abort_retire_smp_connection_only_when_request_may_be_active`,
+`each_active_request_fact_alone_retires_the_connection_instead_of_a_fin`,
+`a_smp_session_owed_a_response_is_settled_with_attention`,
+`a_smp_session_holding_part_of_a_message_is_withdrawn`,
+`a_smp_session_awaiting_bulk_data_is_settled_with_attention`,
+`an_unacknowledged_smp_attention_leaves_its_session_unsettleable`,
+`reentering_cancellation_after_dropped_attention_rejects_and_retires`,
+`an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connection`,
+`a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_session`);
+`mssql-tds/src/connection/transport/smp/multiplexer/tests.rs` +
+`a_requested_retirement_is_the_failure_reported`.
 
 ## MC-SMP 3.3.2.2 — SID of a new session
 

@@ -6,7 +6,7 @@
 pub(crate) mod driver;
 pub(crate) mod header;
 pub(crate) mod io;
-// Dark-launched for upcoming W1-2 (`NetworkTransport` SMP integration) slice (#953).
+// Dark-launched for upcoming W1-3 (`MarsConnection` / `SmpMultiplexer` integration) slice (#953).
 #[allow(dead_code)]
 pub(crate) mod multiplexer;
 pub(crate) mod session;

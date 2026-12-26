@@ -39,6 +39,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Fixed-width and length-prefixed blocks:* for fixed-width options, headers, or TLV fields
        of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
        buffer and overrunning its end) rather than holding the declared length at `N`; for
+       a header read while it may still be arriving, cross splits before and after the byte
+       that completes each field a check reads, not only a whole header; for
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
@@ -63,6 +65,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).
+     - *Terminal-token consumers:* cross every token kind and status an acceptance check admits
+       (`DONE`, `DONEPROC` and `DONEINPROC`, with and without `RPC_IN_BATCH`), not only the
+       canonical one, and assert each records what the canonical one does: a fact recorded
+       elsewhere, such as by a parser, may cover only some of them.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      Cross declared input totals with per-call truncation or code-unit rounding:
@@ -90,15 +96,31 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
-     restored on each. If sibling operations drain unread results before sending, inject a drain
-     error at each entry point and assert the original diagnostic and unchanged server state.
-     Cross the drop with each state the call can hold at that `.await`, such as a parked drain
-     before dispatch, a parked write, or a pending reply after dispatch. For a parked drain,
-     assert both connection retirement and that the new request never reaches the peer.
+     restored on each. A failure after the token that ends a request was read, while its framing
+     tail is still pending, is an exit of its own: the request has ended even though the read
+     failed. If sibling operations drain unread results before sending, inject a drain error at
+     each entry point and assert the original diagnostic and unchanged server state. Cross the
+     drop with each state the call can hold at that `.await`, such as an open result set, a
+     parked drain before dispatch, a parked write, or a pending reply after dispatch, not only
+     with calls that start a command. For a parked drain, assert both connection retirement and
+     that the new request never reaches the peer.
      Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
      when post-`.await` logic reconciles a side effect the callee may have committed before
      returning `Pending`, cross external poll-then-drop before and after commit across every send
      variant (non-final, final, header-only, abort/ignore) and direct owner drop without detach.
+     For cancellation futures that commit an out-of-band cancellation packet before awaiting its
+     acknowledgement, cross poll-then-drop after commit with re-entry into every cancellation and
+     outbound send path (same-path and cross-path) while the first acknowledgement is queued,
+     asserting rejection, zero duplicate wire bytes, and connection retirement.
+   - **Teardown entry point:** cross graceful close, abort, owner drop and failure with active
+     and idle work. Can detachment make later cleanup ineffective, or a caller mask a missing
+     cleanup? Assert shared state at each boundary before the fallback runs, even after I/O
+     failure, and remove each guard independently.
+   - **Shared-transport death propagation:** when multiple logical handles share one background I/O
+     driver, cross both peer EOF and sibling retirement against an untouched handle across every
+     cached (non-probing) and live liveness predicate before that handle attempts I/O, and cross a
+     per-session peer close with every send path (idle, credit-wait, queued start refused at stamp,
+     continuation, and client request) asserting local dead marking without retiring siblings.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
@@ -111,8 +133,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Every emitting site:** each place that writes to the wire or the peer, timers and
      background tasks included, in every state (open, closing, after its own close, after an
      error).
-   - **Interleaving / concurrency:** a sibling request, cancellation or reconnect landing between
-     a check and the action that relies on it, and a hook installed after the event it observes
+   - **Interleaving / concurrency:** a sibling request, cancellation, reconnect or peer data landing
+     between a check and the action that relies on it (an await between them, such as a credit
+     wait, reopens the window), and a hook installed after the event it observes
      may already have fired. Another test on the same server counts too: nextest runs tests in
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`

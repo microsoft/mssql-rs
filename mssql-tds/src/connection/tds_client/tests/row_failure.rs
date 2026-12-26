@@ -1405,6 +1405,129 @@ async fn sync_tail_reads_a_buffered_rpc_tail_like_async() {
     assert_eq!(client.get_return_status(), Some(0));
 }
 
+/// Buffered sync tail consumption (`try_end_row_set_from_buffer` in `rows.rs`
+/// and `try_complete_current_result` in `response.rs`) must forward
+/// `ends_response` accurately so `[MC-SMP]` transitions to `SmpSettlement::Tail`
+/// only when a non-EOM packet delivers the final `DONE` / `DONEPROC`, never on
+/// `INFO`, `DONEINPROC`, or `DONE` with `MORE`.
+#[tokio::test(start_paused = true)]
+async fn sync_buffered_tail_tracks_smp_ends_response_across_rows_and_rpc() {
+    use crate::connection::transport::network_transport::{
+        NetworkTransport, SmpSettlement, SmpTransportTemplate,
+    };
+    use crate::connection::transport::smp::{
+        INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpHeader, SmpMultiplexer,
+    };
+    use crate::core::EncryptionSetting;
+    use crate::io::reader_writer::NetworkWriter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    async fn smp_client_after_last_row(
+        payload: &[u8],
+    ) -> (TdsClient, tokio::io::DuplexStream) {
+        let (client_side, mut server_side) = duplex(16 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server_side.read_exact(&mut syn).await.unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 4096,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(session, &template);
+        let req = TestPacketBuilder::new(crate::message::messages::PacketType::SqlBatch)
+            .append_bytes(b"req")
+            .build();
+        transport.send(&req).await.unwrap();
+
+        let packet = tail_packet(payload, false);
+        let mut raw_hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, packet.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut raw_hdr);
+        server_side.write_all(&raw_hdr).await.unwrap();
+        server_side.write_all(&packet).await.unwrap();
+
+        assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+        client.current_metadata = Some(int_column_metadata(1));
+        client.current_result_set_has_been_read_till_end = false;
+        client.execution_context.set_has_open_batch(true);
+        (client, server_side)
+    }
+
+    // 1. RPC tail: INFO + DONEINPROC(MORE) must NOT end response; RETURNSTATUS
+    // + final DONEPROC MUST end response (`Tail`).
+    {
+        let mut payload = vec![0xff];
+        payload.extend(rpc_row_set_tail());
+        let (mut client, _server) = smp_client_after_last_row(&payload).await;
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            SmpSettlement::Attention
+        );
+
+        assert_eq!(
+            client.try_peek_past_current_row().unwrap(),
+            CursorPoll::Ready(false)
+        );
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            SmpSettlement::Attention,
+            "INFO + DONEINPROC must not mark response_done"
+        );
+
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Ready(true)
+        );
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            SmpSettlement::Tail,
+            "final DONEPROC in try_complete_current_result must mark response_done"
+        );
+    }
+
+    // 2. Row set ending with plain DONE(MORE) must keep `Attention`, whereas
+    // plain final DONE must mark `Tail` (`rows.rs` `!in_proc && done.ends_response()`).
+    for (token, expected, label) in [
+        (
+            tail_done_bytes(TokenType::DoneInProc, DoneStatus::FINAL),
+            SmpSettlement::Attention,
+            "final DONEINPROC never ends response",
+        ),
+        (
+            tail_done_bytes(TokenType::Done, DoneStatus::MORE),
+            SmpSettlement::Attention,
+            "DONE with MORE does not end response",
+        ),
+        (
+            tail_done_bytes(TokenType::Done, DoneStatus::FINAL),
+            SmpSettlement::Tail,
+            "final DONE ends response",
+        ),
+    ] {
+        let mut payload = vec![0xff];
+        payload.extend(tail_info_bytes("info"));
+        payload.extend(token);
+        let (mut client, _server) = smp_client_after_last_row(&payload).await;
+        assert_eq!(
+            client.try_peek_past_current_row().unwrap(),
+            CursorPoll::Ready(false),
+            "{label}"
+        );
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            expected,
+            "{label}"
+        );
+    }
+}
+
 /// A tail split across packets cannot be read from the buffer: the sync
 /// attempt consumes nothing and the async path reads all of it.
 #[tokio::test]

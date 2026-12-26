@@ -4568,10 +4568,16 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     // Exercise `try_enqueue_data` directly (as when `write_inline` returns `NotNow`
     // after time crosses `deadline` right before enqueue).
     let mut direct_called = false;
-    let direct_err =
-        session.try_enqueue_data(b"late-direct", Some(expired), None, true, &mut || {
+    let direct_err = session.try_enqueue_data(
+        b"late-direct",
+        Some(expired),
+        None,
+        true,
+        false,
+        &mut || {
             direct_called = true;
-        });
+        },
+    );
     assert!(
         matches!(direct_err, Err(Error::TimeoutError(_))),
         "direct try_enqueue_data must reject expired deadline"
@@ -4584,7 +4590,7 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     cancel.cancel();
     let mut cancel_called = false;
     let cancel_err =
-        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, &mut || {
+        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, false, &mut || {
             cancel_called = true;
         });
     assert!(
@@ -6184,4 +6190,145 @@ async fn poll_recv_data_with_budget_charges_queued_payloads_once_and_does_not_do
     }
     assert_eq!(budget, 0);
     assert_eq!(wakes.count(), 0);
+}
+
+/// `SmpSession` async reads from `recv_queue` and non-inline pipelined sends
+/// participate in Tokio's cooperative budget so multi-frame loops yield to
+/// sibling tasks and observe cancellations triggered across that yield.
+#[tokio::test(start_paused = true)]
+async fn smp_session_recv_and_non_inline_send_participate_in_tokio_coop() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::duplex;
+    use tokio::time::timeout;
+
+    // 1. Direct `SmpSession::recv_data()` across 200 pre-queued frames in a
+    // grown window must yield cooperatively so a ready sibling task runs
+    // mid-drain.
+    {
+        const BASE: u32 = 64;
+        const FRAMES: usize = 200;
+        let (client_io, mut server_io) = duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(client_io),
+            SmpRecvWindow {
+                base: BASE,
+                max: 256,
+            },
+        );
+        let session = mux.open_session().unwrap();
+        let (syn, _) = read_smp_frame(&mut server_io).await;
+        assert_eq!(syn, SmpHeader::syn(0, BASE));
+
+        let mut seq = 1u32;
+        for _ in 0..BASE {
+            write_smp_frame(&mut server_io, SmpHeader::data(0, 1, seq, 4).unwrap(), b"w").await;
+            seq += 1;
+        }
+        wait_queued(&session, BASE as usize).await;
+        for _ in 0..BASE {
+            assert_eq!(session.recv_data().await.unwrap().unwrap().as_ref(), b"w");
+        }
+        assert_eq!(session.granted_growth(), 192);
+
+        for i in 0..FRAMES {
+            let b = [(i & 0xFF) as u8];
+            write_smp_frame(&mut server_io, SmpHeader::data(0, 1, seq, 4).unwrap(), &b).await;
+            seq += 1;
+        }
+        wait_queued(&session, FRAMES).await;
+
+        let sibling_ran = Arc::new(AtomicBool::new(false));
+        let sibling_flag = Arc::clone(&sibling_ran);
+        let sibling = tokio::spawn(async move {
+            sibling_flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut polls = 0usize;
+        let mut sibling_ran_before_finish = false;
+        let drain = async {
+            for i in 0..FRAMES {
+                let got = session.recv_data().await.unwrap().unwrap();
+                assert_eq!(got.as_ref(), &[(i & 0xFF) as u8]);
+            }
+        };
+        tokio::pin!(drain);
+        std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls > 1 && sibling_ran.load(Ordering::SeqCst) {
+                sibling_ran_before_finish = true;
+            }
+            drain.as_mut().poll(cx)
+        })
+        .await;
+        sibling.await.unwrap();
+        assert!(
+            polls >= 2,
+            "200 queued recv_data frames must yield cooperatively (got {polls} poll)"
+        );
+        assert!(
+            sibling_ran_before_finish,
+            "ready sibling task must run before 200 recv_data frames drain"
+        );
+    }
+
+    // 2. Non-inline `send_data_with_hook(..., await_write = false, inline = false)`
+    // yields before committing when Tokio's cooperative budget is spent, and
+    // re-checks cancellation on resume so a cancelled send emits zero wire bytes.
+    {
+        let (client_io, mut server_io) = duplex(4096);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let (syn, _) = read_smp_frame(&mut server_io).await;
+        assert_eq!(syn, SmpHeader::syn(0, INITIAL_SMP_WINDOW));
+
+        let cancel = CancelHandle::new();
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_hook = Arc::clone(&committed);
+        let send_fut =
+            session.send_data_with_hook(b"mid", None, Some(&cancel), false, false, || {
+                committed_hook.store(true, Ordering::SeqCst);
+            });
+        tokio::pin!(send_fut);
+
+        // Exhaust Tokio's per-poll cooperative budget inside one `poll_fn`,
+        // then poll `send_fut` once: it must return `Pending` without committing.
+        let first = std::future::poll_fn(|cx| {
+            while tokio::task::coop::has_budget_remaining() {
+                let mut f = Box::pin(tokio::task::coop::consume_budget());
+                if f.as_mut().poll(cx).is_pending() {
+                    break;
+                }
+            }
+            Poll::Ready(send_fut.as_mut().poll(cx))
+        })
+        .await;
+        assert!(
+            first.is_pending(),
+            "non-inline send must yield before committing when coop budget is spent"
+        );
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "on_enqueued must not fire before cooperative yield completes"
+        );
+
+        // Cancelling before the resumed poll must abort cleanly with zero wire bytes.
+        cancel.cancel();
+        let err = send_fut.await.expect_err("cancelled after coop yield");
+        assert!(
+            matches!(err, Error::OperationCancelledError(_)),
+            "expected OperationCancelledError, got {err:?}"
+        );
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "cancelled non-inline send must never commit"
+        );
+        tokio::task::yield_now().await;
+        let mut buf = [0u8; 1];
+        assert!(
+            timeout(Duration::from_millis(50), server_io.read(&mut buf))
+                .await
+                .is_err(),
+            "cancelled non-inline send must emit zero wire bytes"
+        );
+    }
 }
