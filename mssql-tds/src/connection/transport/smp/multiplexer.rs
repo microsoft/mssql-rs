@@ -521,9 +521,9 @@ impl SmpSession {
         )
     }
 
-    /// As [`Self::send_data_with_hook`], for a frame that must not reach the
-    /// wire while received payload bytes are queued on the session, such as the
-    /// first packet of a request, which would take them for its response. Both
+    /// As [`Self::send_data_with_hook`], with `require_drained` rejecting a
+    /// frame when received payload bytes are queued on the session (such as the
+    /// first packet of a request, which would take them for its response). Both
     /// paths check the session's queue again under its lock as they reserve
     /// credit, and again with the bytes read but not yet dispatched as the frame
     /// is stamped, inline or by the driver, failing with `Error::ProtocolError`.
@@ -531,28 +531,8 @@ impl SmpSession {
     /// as does a frame whose header has not yet named it.
     /// A sender that stops waiting once the frame is queued does not hear a
     /// refusal at the stamp.
-    pub(crate) fn send_drained_data_with_hook(
-        &self,
-        payload: &[u8],
-        deadline: Option<Instant>,
-        cancel: Option<&CancelHandle>,
-        await_write: bool,
-        inline: bool,
-        on_enqueued: impl FnMut(),
-    ) -> impl Future<Output = TdsResult<bool>> {
-        self.send_data_gated(
-            payload,
-            deadline,
-            cancel,
-            await_write,
-            inline,
-            true,
-            on_enqueued,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    async fn send_data_gated(
+    pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
