@@ -1346,6 +1346,7 @@ impl SmpTransportIo {
     /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`]. Any catch-up
     /// triggered when EOM ends the last streaming session draws from the
     /// caller's remaining `budget` (deferring to the driver task when spent).
+    #[inline(never)]
     fn note_packet_framed(&mut self, end_of_message: bool, budget: &mut usize) {
         if end_of_message {
             self.unended_packets = 0;
@@ -1363,6 +1364,7 @@ impl SmpTransportIo {
     /// `Ready(Ok(0))` once the peer's `FIN` ended the session. Without `wait`
     /// (a synchronous probe) nothing is registered for `Pending`. `budget` is
     /// shared across session reads within one outer poll.
+    #[inline(never)]
     fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -1414,8 +1416,13 @@ impl SmpReadWait {
 
 impl Drop for SmpReadWait {
     fn drop(&mut self) {
-        if let Some(session) = self.0.take() {
+        #[cold]
+        #[inline(never)]
+        fn release(session: Arc<SmpSession>) {
             session.end_read_wait();
+        }
+        if let Some(session) = self.0.take() {
+            release(session);
         }
     }
 }
@@ -2374,6 +2381,8 @@ impl NetworkTransport {
     /// A connection that already failed is marked retired too: its failure hook
     /// may not have decided yet whether it recovers, and the request releases its
     /// admission once the session is gone.
+    #[cold]
+    #[inline(never)]
     fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
             return;
@@ -2407,6 +2416,8 @@ impl NetworkTransport {
     /// request's caller may hold that release off while the other sessions wait
     /// on a connection that may be stalled. SqlClient likewise breaks the
     /// connection when an attention goes unacknowledged.
+    #[cold]
+    #[inline(never)]
     fn set_known_dead(&mut self) {
         if !std::mem::replace(&mut self.known_dead, true) {
             self.retire_if_request_may_be_active("failed before it was settled");
@@ -3481,7 +3492,7 @@ impl NetworkTransport {
         &mut self,
         base_offset: usize,
         bytes_available: usize,
-        budget: &mut usize,
+        budget: Option<&mut usize>,
     ) -> TdsResult<Option<usize>> {
         if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
             return Ok(None);
@@ -3554,17 +3565,24 @@ impl NetworkTransport {
     /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at))
     /// and updates `[MC-SMP]` response framing state within the caller's
     /// remaining `budget`.
-    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: &mut usize) {
+    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: Option<&mut usize>) {
         self.tds_read_buffer.end_of_message = is_end_of_message;
         if is_end_of_message && let Some(at) = &mut self.last_response_at {
             *at = std::time::Instant::now();
         }
-        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.note_packet_framed(is_end_of_message, budget);
-        }
-        if is_end_of_message {
-            self.smp_response_owed = false;
-            self.smp_request.withdrawal_owed = false;
+        if let Some(budget) = budget {
+            if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+                smp.note_packet_framed(is_end_of_message, budget);
+                if is_end_of_message {
+                    self.smp_response_owed = false;
+                    self.smp_request.withdrawal_owed = false;
+                }
+            }
+        } else {
+            debug_assert!(
+                !matches!(self.stream, Some(TransportIo::Smp(_))),
+                "SMP packet framing must supply a frame budget"
+            );
         }
     }
 
@@ -3629,9 +3647,11 @@ impl NetworkTransport {
                         return Ok(None);
                     }
                 };
-                if let Some(packet_size) =
-                    self.complete_tds_packet_if_available(base_offset, bytes_available, budget)?
-                {
+                if let Some(packet_size) = self.complete_tds_packet_if_available(
+                    base_offset,
+                    bytes_available,
+                    Some(budget),
+                )? {
                     coop.made_progress();
                     return Ok(Some(packet_size));
                 }
@@ -3639,7 +3659,7 @@ impl NetworkTransport {
                 // not run, so dropping `coop` restores budget before `poll_read`.
                 drop(coop);
             } else if let Some(packet_size) =
-                self.complete_tds_packet_if_available(base_offset, bytes_available, budget)?
+                self.complete_tds_packet_if_available(base_offset, bytes_available, Some(budget))?
             {
                 return Ok(Some(packet_size));
             }
@@ -3690,6 +3710,8 @@ impl NetworkTransport {
 
     /// The error for a stream that ended `bytes_available` bytes into a TDS
     /// packet, which leaves the transport dead.
+    #[cold]
+    #[inline(never)]
     fn closed_mid_packet(&mut self, bytes_available: usize) -> crate::error::Error {
         self.set_known_dead();
         let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
@@ -3702,34 +3724,36 @@ impl NetworkTransport {
         ))
     }
 
+    #[inline(never)]
+    async fn get_new_tds_packet_smp(&mut self) -> TdsResult<usize> {
+        // One outer `poll_fn` gives each poll of this future a single shared
+        // `MAX_INLINE_FRAMES` budget via `poll_new_tds_packet`, and parks any
+        // partial packet on `Pending` so dropping mid-packet loses nothing.
+        let mut read_wait = SmpReadWait::default();
+        poll_fn(|cx| match self.poll_new_tds_packet(cx, true) {
+            Ok(Some(packet_size)) => Poll::Ready(Ok(packet_size)),
+            Ok(None) => {
+                if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                    read_wait.arm(&smp.session);
+                }
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        })
+        .await
+    }
+
     async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            // One outer `poll_fn` gives each poll of this future a single shared
-            // `MAX_INLINE_FRAMES` budget via `poll_new_tds_packet`, and parks any
-            // partial packet on `Pending` so dropping mid-packet loses nothing.
-            let mut read_wait = SmpReadWait::default();
-            return poll_fn(|cx| match self.poll_new_tds_packet(cx, true) {
-                Ok(Some(packet_size)) => Poll::Ready(Ok(packet_size)),
-                Ok(None) => {
-                    if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
-                        read_wait.arm(&smp.session);
-                    }
-                    Poll::Pending
-                }
-                Err(error) => Poll::Ready(Err(error)),
-            })
-            .await;
+            return self.get_new_tds_packet_smp().await;
         }
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
-        let mut direct_budget = MAX_INLINE_FRAMES;
 
         loop {
-            if let Some(packet_size) = self.complete_tds_packet_if_available(
-                base_offset,
-                bytes_available,
-                &mut direct_budget,
-            )? {
+            if let Some(packet_size) =
+                self.complete_tds_packet_if_available(base_offset, bytes_available, None)?
+            {
                 return Ok(packet_size);
             }
 
@@ -5014,20 +5038,19 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(token) => match self
-                .wait_for_attention_ack(context, Some(token), deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.set_known_dead(),
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted token read"
-                    );
-                    self.set_known_dead();
+            Ok(token) => {
+                match Box::pin(self.wait_for_attention_ack(context, Some(token), deadline)).await {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted token read"
+                        );
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
@@ -5093,7 +5116,7 @@ impl NetworkTransport {
         // is consumed whole or nothing was consumed. It is discarded with the
         // rest of the cancelled response.
         match completed {
-            Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
+            Ok(_) => match Box::pin(self.wait_for_attention_ack(context, None, deadline)).await {
                 Ok(true) => {}
                 Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
@@ -5164,17 +5187,18 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(context, result, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.set_known_dead(),
-                Err(attention_error) => {
-                    debug!(?attention_error, "Failed to settle an interrupted row read");
-                    self.set_known_dead();
+            Ok(result) => {
+                match Box::pin(self.wait_for_attention_after_row_result(context, result, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(?attention_error, "Failed to settle an interrupted row read");
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted row read");
                 self.set_known_dead();
@@ -5222,20 +5246,21 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(header) => match self
-                .wait_for_attention_after_row_header(context, header, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.set_known_dead(),
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted row header"
-                    );
-                    self.set_known_dead();
+            Ok(header) => {
+                match Box::pin(self.wait_for_attention_after_row_header(context, header, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted row header"
+                        );
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
@@ -5284,9 +5309,12 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(&drain_context, result, deadline)
-                .await
+            Ok(result) => match Box::pin(self.wait_for_attention_after_row_result(
+                &drain_context,
+                result,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => self.set_known_dead(),
@@ -5342,9 +5370,12 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(_) => match self
-                .wait_for_attention_after_plp(&drain_context, plp_state, deadline)
-                .await
+            Ok(_) => match Box::pin(self.wait_for_attention_after_plp(
+                &drain_context,
+                plp_state,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => self.set_known_dead(),
