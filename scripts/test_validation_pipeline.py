@@ -3450,3 +3450,41 @@ function cargo {{ $args | Set-Content -LiteralPath '{args_file}' -Encoding utf8 
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert args_file.read_text(encoding="utf-8").splitlines() == expected_args
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_run_e2e_skip_build_hint_includes_e2e_feature_and_release_lto(tmp_path):
+    scripts_dir = tmp_path / "mssql-odbc" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "finalize-artifact.sh").write_text(
+        "#!/usr/bin/env bash\nexit 1\n",
+        encoding="utf-8", newline="\n",
+    )
+    run_e2e = (_ROOT / "mssql-odbc" / "tests" / "e2e" / "run_e2e.sh").read_text(encoding="utf-8")
+    start = run_e2e.index("build_rust_driver() {")
+    end = run_e2e.index("\n}\n", start) + 3
+    build_fn = run_e2e[start:end]
+    (tmp_path / "skip-build-hint.sh").write_text(
+        f"""set -euo pipefail
+ODBC_CRATE_DIR="$PWD/mssql-odbc"
+BUILD_DIR="$PWD/mssql-odbc/tests/e2e/build"
+BUILD_TYPE="release"
+SKIP_BUILD=1
+DRIVER_OVERRIDE=""
+COVERAGE=0
+{build_fn}
+build_rust_driver
+""",
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "./skip-build-hint.sh"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "mssql-odbc/tests/e2e/build_e2e.sh [--release]" in result.stderr
+    assert "cargo build -p mssqlodbc --features e2e-test-client-code-page" in result.stderr
+    assert (
+        "cargo rustc -p mssqlodbc --release --lib --crate-type cdylib "
+        "--features e2e-test-client-code-page"
+    ) in result.stderr

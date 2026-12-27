@@ -647,9 +647,10 @@ def test_odbc_perf_lab_bash_builds_both_legs_with_cdylib_lto(tmp_path):
 
     (tmp_path / "cand").mkdir()
     (tmp_path / "base").mkdir()
+    calls_file = tmp_path / "calls.bin"
     script = f"""set -euo pipefail
 cargo() {{
-    printf '%s|%s|%s\\n' "$PWD" "$CARGO_TARGET_DIR" "$*" >> "{(tmp_path / 'calls.txt').as_posix()}"
+    printf '%s\\0' "$#" "$PWD" "$CARGO_TARGET_DIR" "$@" >> "{calls_file.as_posix()}"
 }}
 {build_fn}
 build_driver "$PWD/cand" "$PWD/target-cand" "candidate"
@@ -660,16 +661,32 @@ build_driver "$PWD/base" "$PWD/target-base" "baseline"
         [BASH, "test-build.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    calls = (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
+    tokens = [token.decode("utf-8") for token in calls_file.read_bytes().split(b"\0")[:-1]]
+    calls = []
+    index = 0
+    while index < len(tokens):
+        argc = int(tokens[index])
+        cwd_seen = tokens[index + 1]
+        target_seen = tokens[index + 2]
+        argv = tokens[index + 3 : index + 3 + argc]
+        calls.append((cwd_seen, target_seen, argv))
+        index += 3 + argc
     assert len(calls) == 2
-    expected_args = "rustc --manifest-path mssql-odbc/Cargo.toml --release --lib --crate-type cdylib"
-    for line, src_name, target_name in zip(
+    expected_argv = [
+        "rustc",
+        "--manifest-path",
+        "mssql-odbc/Cargo.toml",
+        "--release",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
+    for (cwd_seen, target_seen, argv), src_name, target_name in zip(
         calls, ("cand", "base"), ("target-cand", "target-base")
     ):
-        cwd_seen, target_seen, args_seen = line.split("|", 2)
         assert cwd_seen.endswith(f"/{src_name}")
         assert target_seen.endswith(f"/{target_name}")
-        assert args_seen == expected_args
+        assert argv == expected_argv
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
@@ -684,15 +701,18 @@ def test_odbc_perf_lab_powershell_builds_both_legs_with_cdylib_lto(tmp_path):
     base = tmp_path / "base"
     cand.mkdir()
     base.mkdir()
-    calls_file = tmp_path / "calls.txt"
+    calls_file = tmp_path / "calls.jsonl"
     stdout = run_powershell(
         f"""
 $ErrorActionPreference = 'Stop'
 {functions}
 function cargo {{
     $global:LASTEXITCODE = 0
-    "$((Get-Location).Path)|$($env:CARGO_TARGET_DIR)|$($args -join ' ')" |
-        Add-Content -LiteralPath '{calls_file}' -Encoding utf8
+    [pscustomobject]@{{
+        cwd = (Get-Location).Path
+        target = $env:CARGO_TARGET_DIR
+        argv = @($args)
+    }} | ConvertTo-Json -Compress | Add-Content -LiteralPath '{calls_file}' -Encoding utf8
 }}
 $env:CARGO_TARGET_DIR = 'original-target'
 Build-Driver -SourceRoot '{cand}' -TargetDir '{tmp_path / "target-cand"}' -Label 'candidate'
@@ -701,15 +721,26 @@ Write-Output "RESTORED:$($env:CARGO_TARGET_DIR)"
 """
     )
     assert "RESTORED:original-target" in stdout
-    calls = calls_file.read_text(encoding="utf-8").splitlines()
+    calls = [
+        json.loads(line)
+        for line in calls_file.read_text(encoding="utf-8-sig").splitlines()
+        if line.strip()
+    ]
     assert len(calls) == 2
-    expected_args = r"rustc --manifest-path mssql-odbc\Cargo.toml --release --lib --crate-type cdylib"
-    for line, src_dir, target_dir in zip(
+    expected_argv = [
+        "rustc",
+        "--manifest-path",
+        r"mssql-odbc\Cargo.toml",
+        "--release",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
+    for call, src_dir, target_dir in zip(
         calls,
         (cand, base),
         (tmp_path / "target-cand", tmp_path / "target-base"),
     ):
-        cwd_seen, target_seen, args_seen = line.split("|", 2)
-        assert Path(cwd_seen).resolve() == src_dir.resolve()
-        assert Path(target_seen).resolve() == target_dir.resolve()
-        assert args_seen == expected_args
+        assert Path(call["cwd"]).resolve() == src_dir.resolve()
+        assert Path(call["target"]).resolve() == target_dir.resolve()
+        assert call["argv"] == expected_argv
