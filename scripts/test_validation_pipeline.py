@@ -3890,18 +3890,51 @@ def _collect_yaml_env_pairs(
                 out.append((k, "" if v is None else str(v)))
 
 
+_WHOLE_SCRIPT_EXPR_RE = re.compile(r"^\s*\$\{\{.*\}\}\s*$", re.S)
+_PARAM_EXPR_RE = re.compile(r"\$\{\{\s*parameters\.([A-Za-z0-9_]+)\s*\}\}")
+
+
+def _collect_yaml_param_defaults(node: object) -> dict[str, str]:
+    """Extract string `default:` values from a template's top-level `parameters:` list."""
+    defaults: dict[str, str] = {}
+    if isinstance(node, dict) and isinstance(node.get("parameters"), list):
+        for item in node["parameters"]:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                default = item.get("default")
+                if isinstance(default, str):
+                    defaults[item["name"]] = default
+    return defaults
+
+
+def _collect_nested_strings(node: object, out: list[str]) -> None:
+    """Recursively collect string literals from a template call-site `parameters:` mapping."""
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_nested_strings(item, out)
+    elif isinstance(node, dict):
+        for val in node.values():
+            _collect_nested_strings(val, out)
+
+
 def _extract_yaml_script_blocks(
     node: object,
     inherited_wd: str = "",
     inherited_env: list[tuple[str, str]] | None = None,
     inherited_is_ps1: bool = False,
+    param_defaults: dict[str, str] | None = None,
 ) -> list[tuple[str, str, bool, bool, list[tuple[str, str]]]]:
     """Extract `(label, script_text, is_ps1, in_odbc_wd, env_pairs)` from Azure YAML."""
+    if param_defaults is None:
+        param_defaults = _collect_yaml_param_defaults(node)
     env_pairs = list(inherited_env or [])
     blocks: list[tuple[str, str, bool, bool, list[tuple[str, str]]]] = []
     if isinstance(node, list):
         for item in node:
-            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1))
+            blocks.extend(
+                _extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1, param_defaults)
+            )
     elif isinstance(node, dict):
         wd = node.get("workingDirectory", inherited_wd)
         wd_str = wd if isinstance(wd, str) else inherited_wd
@@ -3915,14 +3948,26 @@ def _extract_yaml_script_blocks(
                 for env_key in ("variables", "env"):
                     if env_key in v:
                         _collect_yaml_env_pairs(v[env_key], env_pairs)
+        # Inspect template call-site `parameters:` string values so caller-supplied
+        # build commands cannot bypass the audit in a separate caller YAML.
+        if "template" in node and isinstance(node.get("parameters"), dict):
+            callsite_strings: list[str] = []
+            _collect_nested_strings(node["parameters"], callsite_strings)
+            for s in callsite_strings:
+                blocks.append(("template.parameters", s, "`\n" in s, in_odbc_wd, list(env_pairs)))
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
+                expanded = _PARAM_EXPR_RE.sub(
+                    lambda m: param_defaults.get(m.group(1), m.group(0)), val
+                )
                 key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
-                blocks.append((key, val, key_is_ps1, in_odbc_wd, list(env_pairs)))
+                blocks.append((key, expanded, key_is_ps1, in_odbc_wd, list(env_pairs)))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
-                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1))
+                blocks.extend(
+                    _extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1, param_defaults)
+                )
     return blocks
 
 
@@ -4300,6 +4345,13 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
             )
 
             for label, lines, is_ps1, in_odbc_wd, env_pairs in prepared:
+                if label in _YAML_SCRIPT_KEYS:
+                    raw_block = "\n".join(line for _, line in lines)
+                    if _WHOLE_SCRIPT_EXPR_RE.match(raw_block):
+                        violations.append(
+                            f"{rel_path} ({label}): unresolved whole-script template expression "
+                            f"({raw_block.strip()!r}); inline the build command or supply a verifiable default"
+                        )
                 if allowlisted_expected is not None:
                     for line_no, seg in _find_release_staging_copies(lines):
                         violations.append(
@@ -4316,7 +4368,10 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     excluded: list[str] = parsed["excluded_packages"]  # type: ignore[assignment]
                     manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
                     pkg_names = [_pkg_spec_name(p) for p in packages]
-                    explicit_odbc_excluded = "mssqlodbc" in [_pkg_spec_name(p) for p in excluded]
+                    # Only an exact bare `--exclude mssqlodbc` guarantees exclusion;
+                    # a versioned spec like `--exclude=mssqlodbc@0.0.1` can fail to
+                    # match while Cargo still builds `mssqlodbc`.
+                    explicit_odbc_excluded = "mssqlodbc" in excluded
                     explicit_odbc_pkg = "mssqlodbc" in pkg_names
                     explicit_other_pkg = bool(pkg_names) and not explicit_odbc_pkg
                     explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
@@ -4327,15 +4382,12 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     )
                     if explicit_odbc_pkg or explicit_odbc_manifest:
                         applies_to_odbc = True
+                    elif bool(parsed["is_workspace"]):
+                        applies_to_odbc = not explicit_odbc_excluded
                     elif explicit_odbc_excluded or explicit_other_pkg or explicit_non_odbc_crate_manifest:
                         applies_to_odbc = False
                     else:
-                        applies_to_odbc = (
-                            bool(parsed["is_workspace"])
-                            or file_stages_release
-                            or file_has_odbc_context
-                            or in_odbc_wd
-                        )
+                        applies_to_odbc = file_stages_release or file_has_odbc_context or in_odbc_wd
                     if not applies_to_odbc:
                         continue
 
@@ -5070,6 +5122,30 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             True,
         ),
         (
+            "scripts/workspace-release-with-member-manifest.sh",
+            'cargo build --workspace --release --manifest-path mssql-tds/Cargo.toml\n'
+            'cp -r target/release "$DROP_DIR/"\n',
+            True,
+        ),
+        (
+            "scripts/workspace-release-with-member-pkg.sh",
+            'cargo build --workspace --release -p mssql-tds\n'
+            'cp -r target/release "$DROP_DIR/"\n',
+            True,
+        ),
+        (
+            "scripts/workspace-release-versioned-exclude-mismatch.sh",
+            'cargo build --workspace --release --exclude=mssqlodbc@0.0.1\n'
+            'cp -r target/release "$DROP_DIR/"\n',
+            True,
+        ),
+        (
+            "scripts/member-only-release-valid.sh",
+            'cargo build --release -p mssql-tds\n'
+            'cp -r target/release "$DROP_DIR/"\n',
+            False,
+        ),
+        (
             "scripts/unpackaged-release-build-and-stage.sh",
             'cargo build --release\ncp -r target/release "$DROP_DIR/"\n',
             True,
@@ -5077,6 +5153,51 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
         (
             "scripts/workspace-release-excluding-odbc-valid.sh",
             'cargo build --workspace --release --exclude mssqlodbc\ncp -r target/release "$DROP_DIR/"\n',
+            False,
+        ),
+        (
+            ".pipeline/templates/param-script-bad-default.yml",
+            "parameters:\n"
+            "  - name: buildCommand\n"
+            "    type: string\n"
+            "    default: cargo build --release -p mssqlodbc\n"
+            "steps:\n"
+            "  - script: ${{ parameters.buildCommand }}\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/param-script-unresolved.yml",
+            "parameters:\n"
+            "  - name: buildCommand\n"
+            "    type: string\n"
+            "steps:\n"
+            "  - script: ${{ parameters.buildCommand }}\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/param-script-caller-bad.yml",
+            "steps:\n"
+            "  - template: build-odbc.yml\n"
+            "    parameters:\n"
+            "      buildCommand: cargo build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/param-script-good-default.yml",
+            "parameters:\n"
+            "  - name: buildCommand\n"
+            "    type: string\n"
+            "    default: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+            "steps:\n"
+            "  - script: ${{ parameters.buildCommand }}\n",
+            False,
+        ),
+        (
+            ".pipeline/templates/param-script-caller-good.yml",
+            "steps:\n"
+            "  - template: build-odbc.yml\n"
+            "    parameters:\n"
+            "      buildCommand: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
             False,
         ),
         (
