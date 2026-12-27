@@ -4233,36 +4233,63 @@ def _env_degrades_lto(env_map: dict[str, str]) -> str | None:
     return None
 
 
-def _update_script_env(tokens: list[str], env_map: dict[str, str]) -> None:
-    """Track bash (`export K=V` / `K=V`) and PowerShell (`$env:K='V'` / `$env:K = 'V'`) edits."""
+def _pop_env_ci(env_map: dict[str, str], name: str) -> None:
+    """Remove `name` from `env_map` case-insensitively (PowerShell Env: provider semantics)."""
+    low = name.lower()
+    for key in [k for k in env_map if k.lower() == low]:
+        env_map.pop(key, None)
+
+
+def _set_env_ci(env_map: dict[str, str], name: str, value: str) -> None:
+    """Set `name` in `env_map` case-insensitively (PowerShell Env: provider semantics)."""
+    _pop_env_ci(env_map, name)
+    env_map[name] = value
+
+
+def _update_script_env(tokens: list[str], env_map: dict[str, str], *, is_ps1: bool) -> None:
+    """Track shell-specific env mutations: POSIX `export`/`unset`/`K=V` vs PowerShell `$env:`/`Remove-Item Env:`."""
     if not tokens:
         return
-    if tokens[0] == "export":
-        for tok in tokens[1:]:
-            if _ENV_ASSIGN_RE.match(tok):
-                k, v = tok.split("=", 1)
-                env_map[k] = v
-    elif tokens[0] == "unset":
-        for tok in tokens[1:]:
-            env_map.pop(tok, None)
-    elif tokens[0].lower() in ("remove-item", "rm", "del"):
+    if not is_ps1:
+        if tokens[0] == "export":
+            for tok in tokens[1:]:
+                if _ENV_ASSIGN_RE.match(tok):
+                    k, v = tok.split("=", 1)
+                    env_map[k] = v
+        elif tokens[0] == "unset":
+            for tok in tokens[1:]:
+                env_map.pop(tok, None)
+        elif len(tokens) == 1 and _ENV_ASSIGN_RE.match(tokens[0]):
+            k, v = tokens[0].split("=", 1)
+            env_map[k] = v
+        return
+
+    first_low = tokens[0].lower()
+    if first_low in ("remove-item", "rm", "del", "ri", "clear-item", "cli"):
         for tok in tokens[1:]:
             if tok.lower().startswith("env:"):
-                env_map.pop(tok[4:], None)
-    elif len(tokens) == 1 and _ENV_ASSIGN_RE.match(tokens[0]):
-        k, v = tokens[0].split("=", 1)
-        env_map[k] = v
-    elif tokens[0].lower().startswith("$env:"):
+                _pop_env_ci(env_map, tok[4:])
+    elif first_low in ("set-item", "si"):
+        pos = [t for t in tokens[1:] if not t.startswith("-")]
+        if len(pos) >= 2 and pos[0].lower().startswith("env:"):
+            _set_env_ci(env_map, pos[0][4:], pos[1])
+    elif first_low.startswith("$env:"):
         rest = tokens[0][5:]
         if "=" in rest:
             k, v = rest.split("=", 1)
             tail = " ".join(tokens[1:])
-            env_map[k] = f"{v} {tail}".strip() if tail else v
+            val = f"{v} {tail}".strip() if tail else v
         elif len(tokens) >= 2 and tokens[1].startswith("="):
             k = rest
             v0 = tokens[1][1:]
             tail = " ".join(tokens[2:])
-            env_map[k] = f"{v0} {tail}".strip() if tail else v0
+            val = f"{v0} {tail}".strip() if tail else v0
+        else:
+            return
+        if val.lower() == "$null" or val == "":
+            _pop_env_ci(env_map, k)
+        else:
+            _set_env_ci(env_map, k, val)
 
 
 def _token_covers_allowlisted_release_driver(tok: str) -> bool:
@@ -4323,14 +4350,14 @@ def _unwrap_docker_run_args(
 
 
 def _unwrap_wrapped_commands(
-    tokens: list[str], env_map: dict[str, str], in_odbc_dir: bool
-) -> list[tuple[list[str], dict[str, str], bool]]:
-    """Return nested `(tokens, env_map, in_odbc_dir)` for shell and container wrappers."""
+    tokens: list[str], env_map: dict[str, str], in_odbc_dir: bool, *, is_ps1: bool
+) -> list[tuple[list[str], dict[str, str], bool, bool]]:
+    """Return nested `(tokens, env_map, in_odbc_dir, inner_is_ps1)` for shell/container wrappers."""
     inner_env = dict(env_map)
     idx = 0
     while idx < len(tokens):
         low = tokens[idx].lower()
-        if _ENV_ASSIGN_RE.match(tokens[idx]):
+        if not is_ps1 and _ENV_ASSIGN_RE.match(tokens[idx]):
             ek, ev = tokens[idx].split("=", 1)
             inner_env[ek] = ev
             idx += 1
@@ -4352,7 +4379,7 @@ def _unwrap_wrapped_commands(
             if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and tok.endswith("c")):
                 if j + 1 < len(rest):
                     return [
-                        (_tokenize_segment(seg), dict(inner_env), in_odbc_dir)
+                        (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, False)
                         for seg in _split_shell_segments(rest[j + 1])
                         if _tokenize_segment(seg)
                     ]
@@ -4366,7 +4393,7 @@ def _unwrap_wrapped_commands(
             if Path(tok).name.lower() == "docker-cargo-run.sh":
                 unwrapped = _unwrap_docker_run_args(rest[j + 1 :], inner_env, in_odbc_dir)
                 if unwrapped and unwrapped[0]:
-                    return [unwrapped]
+                    return [(*unwrapped, False)]
             return []
         return []
 
@@ -4377,7 +4404,7 @@ def _unwrap_wrapped_commands(
             if low_tok in ("-c", "-command", "-cmd") and j + 1 < len(rest):
                 body = " ".join(rest[j + 1 :])
                 return [
-                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir)
+                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, True)
                     for seg in _split_shell_segments(body)
                     if _tokenize_segment(seg)
                 ]
@@ -4389,7 +4416,7 @@ def _unwrap_wrapped_commands(
             if tok.lower() in ("/c", "/k") and j + 1 < len(rest):
                 body = " ".join(rest[j + 1 :])
                 return [
-                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir)
+                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, False)
                     for seg in _split_shell_segments(body)
                     if _tokenize_segment(seg)
                 ]
@@ -4397,7 +4424,7 @@ def _unwrap_wrapped_commands(
 
     if cmd == "docker-cargo-run.sh":
         unwrapped = _unwrap_docker_run_args(rest, inner_env, in_odbc_dir)
-        return [unwrapped] if unwrapped and unwrapped[0] else []
+        return [(*unwrapped, False)] if unwrapped and unwrapped[0] else []
 
     if cmd in ("docker", "docker.exe", "podman", "podman.exe"):
         j = 0
@@ -4408,7 +4435,7 @@ def _unwrap_wrapped_commands(
                 j += 1
         if j < len(rest) and rest[j] in ("run", "exec"):
             unwrapped = _unwrap_docker_run_args(rest[j + 1 :], inner_env, in_odbc_dir)
-            return [unwrapped] if unwrapped and unwrapped[0] else []
+            return [(*unwrapped, False)] if unwrapped and unwrapped[0] else []
         return []
 
     return []
@@ -4453,12 +4480,12 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
             allowlisted_expected = _ODBC_LTO_WORKSPACE_ALLOWLIST.get(rel_path)
             allowlisted_hits = 0
             all_block_lines = [
-                (label, _collapse_continuations(text, is_ps1=is_ps1), init_odbc, block_env)
+                (label, _collapse_continuations(text, is_ps1=is_ps1), is_ps1, init_odbc, block_env)
                 for label, text, is_ps1, init_odbc, block_env in script_blocks
             ]
             has_finalize = any(
                 _FINALIZE_CALL_RE.search(line)
-                for _, lines, _, _ in all_block_lines
+                for _, lines, _, _, _ in all_block_lines
                 for _, line in lines
             )
 
@@ -4470,18 +4497,25 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                 label: str,
                 line_no: int,
                 init_odbc: bool,
+                is_ps1: bool,
                 depth: int = 0,
             ) -> bool:
                 nonlocal allowlisted_hits
                 if not tokens or depth > 8:
                     return odbc_dir_state
                 first_low = tokens[0].lower()
-                if first_low in ("cd", "push-location", "set-location") and len(tokens) >= 2:
+                cd_cmds = (
+                    ("cd", "push-location", "pushd", "set-location", "sl", "chdir")
+                    if is_ps1
+                    else ("cd", "pushd")
+                )
+                pop_cmds = ("pop-location", "popd") if is_ps1 else ("popd",)
+                if first_low in cd_cmds and len(tokens) >= 2:
                     target = next((t for t in tokens[1:] if not t.startswith("-")), "")
                     return bool(_ODBC_DIR_TARGET_RE.search(target))
-                if first_low == "pop-location":
+                if first_low in pop_cmds:
                     return init_odbc
-                _update_script_env(tokens, env_state)
+                _update_script_env(tokens, env_state, is_ps1=is_ps1)
 
                 if allowlisted_expected is not None and _STAGE_COPY_CMD_RE.match(first_low):
                     if any(_token_covers_allowlisted_release_driver(t) for t in tokens[1:]):
@@ -4491,13 +4525,13 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                         )
                         return odbc_dir_state
 
-                nested = _unwrap_wrapped_commands(tokens, env_state, odbc_dir_state)
+                nested = _unwrap_wrapped_commands(tokens, env_state, odbc_dir_state, is_ps1=is_ps1)
                 if nested:
                     # Initialize env/cwd once per wrapped shell so inner `export`,
-                    # `unset`, and `cd` persist across subsequent segments.
+                    # `unset`, `Remove-Item Env:`, and `cd` persist across segments.
                     shared_env = dict(nested[0][1])
                     shared_odbc = nested[0][2]
-                    for inner_tokens, _, inner_odbc in nested:
+                    for inner_tokens, _, inner_odbc, inner_is_ps1 in nested:
                         shared_odbc = check_command(
                             inner_tokens,
                             shared_env,
@@ -4505,6 +4539,7 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                             label=label,
                             line_no=line_no,
                             init_odbc=inner_odbc,
+                            is_ps1=inner_is_ps1,
                             depth=depth + 1,
                         )
                     return odbc_dir_state
@@ -4573,7 +4608,7 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                         )
                 return odbc_dir_state
 
-            for label, lines, init_odbc, block_env in all_block_lines:
+            for label, lines, block_is_ps1, init_odbc, block_env in all_block_lines:
                 in_odbc_dir = init_odbc
                 cur_env = dict(block_env)
                 for line_no, text in lines:
@@ -4586,6 +4621,7 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                             label=label,
                             line_no=line_no,
                             init_odbc=init_odbc,
+                            is_ps1=block_is_ps1,
                         )
     return scanned, violations
 
@@ -5062,6 +5098,38 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             "scripts/wrapped-docker-inner-unset.sh",
             "docker run -e CARGO_PROFILE_RELEASE_LTO=off ubuntu:22.04 "
             "bash -c 'unset CARGO_PROFILE_RELEASE_LTO; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
+            False,
+        ),
+        (
+            "scripts/bash-rm-does-not-clear-env.sh",
+            "export CARGO_PROFILE_RELEASE_LTO=off; rm -f env:CARGO_PROFILE_RELEASE_LTO; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/ps-remove-item-clears-env.ps1",
+            "$env:CARGO_PROFILE_RELEASE_LTO='off'\n"
+            "Remove-Item Env:CARGO_PROFILE_RELEASE_LTO\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            "scripts/ps-rm-alias-clears-env.ps1",
+            "$env:CARGO_PROFILE_RELEASE_LTO='off'\n"
+            "rm Env:CARGO_PROFILE_RELEASE_LTO\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            "scripts/wrapped-rustflags-on-to-thin.sh",
+            "RUSTFLAGS=-Clto=on bash -c 'export RUSTFLAGS=\"-Clto=thin\"; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
+            True,
+        ),
+        (
+            "scripts/wrapped-rustflags-thin-to-on.sh",
+            "RUSTFLAGS=-Clto=thin bash -c 'export RUSTFLAGS=\"-Clto=on\"; "
             "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
             False,
         ),
