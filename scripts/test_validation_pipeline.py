@@ -3,6 +3,7 @@
 
 """Regression tests for validation pipeline builds, tests, and artifacts."""
 
+import fnmatch
 import importlib.util
 import json
 import os
@@ -3948,8 +3949,14 @@ def _extract_yaml_script_blocks(
                 for env_key in ("variables", "env"):
                     if env_key in v:
                         _collect_yaml_env_pairs(v[env_key], env_pairs)
-        # Inspect template call-site `parameters:` string values so caller-supplied
-        # build commands cannot bypass the audit in a separate caller YAML.
+        # Inspect top-level `parameters:` default strings and template call-site
+        # `parameters:` string values so caller-supplied build commands cannot
+        # bypass the audit across files.
+        if isinstance(node.get("parameters"), list):
+            for item in node["parameters"]:
+                if isinstance(item, dict) and isinstance(item.get("default"), str):
+                    default = item["default"]
+                    blocks.append(("parameters.default", default, "`\n" in default, in_odbc_wd, list(env_pairs)))
         if "template" in node and isinstance(node.get("parameters"), dict):
             callsite_strings: list[str] = []
             _collect_nested_strings(node["parameters"], callsite_strings)
@@ -3958,11 +3965,15 @@ def _extract_yaml_script_blocks(
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
-                expanded = _PARAM_EXPR_RE.sub(
-                    lambda m: param_defaults.get(m.group(1), m.group(0)), val
+                # Keep whole-script `${{ ... }}` expressions raw so they always fail closed
+                # even when a template defines a safe local default (a caller can override it).
+                body = (
+                    val
+                    if _WHOLE_SCRIPT_EXPR_RE.match(val)
+                    else _PARAM_EXPR_RE.sub(lambda m: param_defaults.get(m.group(1), m.group(0)), val)
                 )
                 key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
-                blocks.append((key, expanded, key_is_ps1, in_odbc_wd, list(env_pairs)))
+                blocks.append((key, body, key_is_ps1, in_odbc_wd, list(env_pairs)))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
                 blocks.extend(
@@ -4058,11 +4069,26 @@ def _read_cargo_tokens(
     buf: list[str] = []
     in_single = False
     in_double = False
+    in_escaped_double = False
     macro_depth = 0
     i = start
     n = len(line)
     while i < n:
         ch = line[i]
+        if in_escaped_double:
+            if ch == esc and i + 1 < n and line[i + 1] == '"':
+                in_escaped_double = False
+                i += 2
+                continue
+            if ch == esc and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch in stop_quotes:
+                break
+            buf.append(ch)
+            i += 1
+            continue
         if in_single:
             if ch == "'":
                 if is_ps1 and i + 1 < n and line[i + 1] == "'":
@@ -4108,6 +4134,10 @@ def _read_cargo_tokens(
             macro_depth -= 1
             buf.append(ch)
             i += 1
+            continue
+        if '"' in stop_quotes and ch == esc and i + 1 < n and line[i + 1] == '"':
+            in_escaped_double = True
+            i += 2
             continue
         if ch == "'":
             in_single = True
@@ -4164,6 +4194,26 @@ def _pkg_spec_name(spec: str) -> str:
     """Extract the crate name from a Cargo package spec (`name`, `name@ver`, `url#name@ver`)."""
     base = spec.rsplit("#", 1)[-1]
     return re.split(r"[@:]", base, maxsplit=1)[0]
+
+
+def _is_unresolved_selector(tok: str) -> bool:
+    """True when a `-p`/`--exclude`/`--manifest-path` token still contains shell quotes or `$`."""
+    return any(ch in tok for ch in ("$", '"', "'"))
+
+
+def _pkg_spec_matches_mssqlodbc(spec: str) -> bool:
+    """True when a Cargo `-p` package spec (literal, `@ver`, glob, or unresolved) can select `mssqlodbc`."""
+    name = _pkg_spec_name(spec)
+    if not name or _is_unresolved_selector(name):
+        return True
+    return name == "mssqlodbc" or fnmatch.fnmatchcase("mssqlodbc", name)
+
+
+def _exclude_spec_excludes_mssqlodbc(spec: str) -> bool:
+    """True only when a Cargo `--exclude` spec unambiguously excludes `mssqlodbc` (no `@ver` or `$`)."""
+    if not spec or "@" in spec or ":" in spec or "#" in spec or _is_unresolved_selector(spec):
+        return False
+    return spec == "mssqlodbc" or fnmatch.fnmatchcase("mssqlodbc", spec)
 
 
 def _is_workspace_root_manifest(manifest: str) -> bool:
@@ -4293,7 +4343,13 @@ def _find_release_staging_copies(lines: list[tuple[int, str]]) -> list[tuple[int
 
 
 def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
-    """Dialect-agnostic fail-closed audit for release `mssqlodbc` builds across pipeline/scripts/ODBC trees."""
+    """Dialect-agnostic fail-closed audit for release `mssqlodbc` builds across pipeline/scripts/ODBC trees.
+
+    Threat model: catches accidental un-LTO'd `mssqlodbc` release build invocations
+    in repository scripts and Azure Pipelines YAML; runtime compiler flags are
+    authoritatively verified by `RUSTC_WORKSPACE_WRAPPER` in
+    `.pipeline/scripts/containerized-odbc-swap-build.sh`.
+    """
     violations: list[str] = []
     scanned = 0
     for dirname in _ODBC_LTO_SCAN_DIRS:
@@ -4349,8 +4405,9 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     raw_block = "\n".join(line for _, line in lines)
                     if _WHOLE_SCRIPT_EXPR_RE.match(raw_block):
                         violations.append(
-                            f"{rel_path} ({label}): unresolved whole-script template expression "
-                            f"({raw_block.strip()!r}); inline the build command or supply a verifiable default"
+                            f"{rel_path} ({label}): whole-script template expression "
+                            f"({raw_block.strip()!r}) is forbidden; inline the build command "
+                            "so callers cannot substitute an un-LTO'd release build"
                         )
                 if allowlisted_expected is not None:
                     for line_no, seg in _find_release_staging_copies(lines):
@@ -4367,14 +4424,15 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     packages: list[str] = parsed["packages"]  # type: ignore[assignment]
                     excluded: list[str] = parsed["excluded_packages"]  # type: ignore[assignment]
                     manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
-                    pkg_names = [_pkg_spec_name(p) for p in packages]
-                    # Only an exact bare `--exclude mssqlodbc` guarantees exclusion;
-                    # a versioned spec like `--exclude=mssqlodbc@0.0.1` can fail to
-                    # match while Cargo still builds `mssqlodbc`.
-                    explicit_odbc_excluded = "mssqlodbc" in excluded
-                    explicit_odbc_pkg = "mssqlodbc" in pkg_names
-                    explicit_other_pkg = bool(pkg_names) and not explicit_odbc_pkg
-                    explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
+                    explicit_odbc_excluded = any(
+                        _exclude_spec_excludes_mssqlodbc(p) for p in excluded
+                    )
+                    explicit_odbc_pkg = any(_pkg_spec_matches_mssqlodbc(p) for p in packages)
+                    explicit_other_pkg = bool(packages) and not explicit_odbc_pkg
+                    explicit_odbc_manifest = any(
+                        _ODBC_MANIFEST_RE.search(m) or _is_unresolved_selector(m)
+                        for m in manifests
+                    )
                     explicit_non_odbc_crate_manifest = (
                         bool(manifests)
                         and not explicit_odbc_manifest
@@ -5156,6 +5214,32 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             False,
         ),
         (
+            "scripts/workspace-release-excluding-odbc-glob-valid.sh",
+            "cargo build --workspace --release --exclude 'mssqlodb*'\n"
+            'cp -r target/release "$DROP_DIR/"\n',
+            False,
+        ),
+        (
+            "scripts/pkg-glob-star-bypass.sh",
+            "cargo build --release -p 'mssqlodb*'\n",
+            True,
+        ),
+        (
+            "scripts/pkg-glob-bracket-bypass.sh",
+            "cargo build --release -p 'mssqlodb[c]'\n",
+            True,
+        ),
+        (
+            "scripts/escaped-quoted-pkg-in-bash-c.sh",
+            'bash -c "cargo build --release -p \\"mssqlodbc\\""\n',
+            True,
+        ),
+        (
+            "scripts/escaped-quoted-manifest-in-bash-c.sh",
+            'bash -c "cargo build --release --manifest-path \\"mssql-odbc/Cargo.toml\\""\n',
+            True,
+        ),
+        (
             ".pipeline/templates/param-script-bad-default.yml",
             "parameters:\n"
             "  - name: buildCommand\n"
@@ -5183,13 +5267,23 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             True,
         ),
         (
-            ".pipeline/templates/param-script-good-default.yml",
+            ".pipeline/templates/param-script-safe-default-still-rejected.yml",
             "parameters:\n"
             "  - name: buildCommand\n"
             "    type: string\n"
             "    default: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
             "steps:\n"
             "  - script: ${{ parameters.buildCommand }}\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/param-nonscript-target-valid.yml",
+            "parameters:\n"
+            "  - name: target\n"
+            "    type: string\n"
+            "    default: x86_64-unknown-linux-gnu\n"
+            "steps:\n"
+            '  - script: cargo rustc --release --target "${{ parameters.target }}" -p mssqlodbc --lib --crate-type cdylib\n',
             False,
         ),
         (
@@ -5408,4 +5502,83 @@ def test_unpublished_workspace_container_publication_audit_rejects_ancestor_path
     template_yaml, expect_violation
 ):
     violations = audit_unpublished_workspace_container_template(yaml.safe_load(template_yaml))
+    assert bool(violations) is expect_violation, violations
+
+
+@pytest.mark.parametrize(
+    ("files", "expect_violation"),
+    [
+        (
+            {
+                ".pipeline/caller.yml": (
+                    "parameters:\n"
+                    "  - name: buildCommand\n"
+                    "    type: string\n"
+                    "    default: cargo build --release -p mssqlodbc\n"
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                    "    parameters:\n"
+                    "      buildCommand: ${{ parameters.buildCommand }}\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "parameters:\n"
+                    "  - name: buildCommand\n"
+                    "    type: string\n"
+                    "    default: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+                    "steps:\n"
+                    "  - script: ${{ parameters.buildCommand }}\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".pipeline/caller.yml": (
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                    "    parameters:\n"
+                    "      buildCommand: cargo build --release\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "parameters:\n"
+                    "  - name: buildCommand\n"
+                    "    type: string\n"
+                    "    default: cargo rustc --release --lib --crate-type cdylib\n"
+                    "steps:\n"
+                    "  - script: ${{ parameters.buildCommand }}\n"
+                    "    workingDirectory: mssql-odbc\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".pipeline/caller.yml": (
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                    "    parameters:\n"
+                    "      targetTriple: x86_64-unknown-linux-gnu\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "parameters:\n"
+                    "  - name: targetTriple\n"
+                    "    type: string\n"
+                    "    default: x86_64-unknown-linux-gnu\n"
+                    "steps:\n"
+                    '  - script: cargo rustc --release --target "${{ parameters.targetTriple }}" -p mssqlodbc --lib --crate-type cdylib\n'
+                ),
+            },
+            False,
+        ),
+    ],
+)
+def test_mssqlodbc_release_lto_audit_blocks_two_file_template_script_overrides(
+    tmp_path, files, expect_violation
+):
+    for rel_path, content in files.items():
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+    scanned, violations = audit_mssqlodbc_release_lto_builds(tmp_path)
+    assert scanned == len(files)
     assert bool(violations) is expect_violation, violations
