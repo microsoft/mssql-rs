@@ -24,13 +24,9 @@ DROP_DIR="${ODBC_DROP_DIR:-/workspace/odbc-swap-drop}"
 rm -rf "$DROP_DIR"
 mkdir -p "$DROP_DIR"
 
-# Clean only mssqlodbc's release artifacts so Cargo always invokes rustc (never
-# skipping as Fresh) and the `-C lto` check below runs on every invocation.
-cargo clean --release -p mssqlodbc
-
-# Fail closed if an external rustc wrapper is already configured: an opaque
-# wrapper could append `-C lto=off` after our argv capture or displace our
-# RUSTC_WORKSPACE_WRAPPER.
+# Fail closed before invoking cargo if an external rustc wrapper is already
+# configured: an opaque wrapper could run during `cargo clean` probes, append
+# `-C lto=off` after our argv capture, or displace our RUSTC_WORKSPACE_WRAPPER.
 for wrapper_var in \
   RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER \
   RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
@@ -39,6 +35,10 @@ for wrapper_var in \
     exit 1
   fi
 done
+
+# Clean only mssqlodbc's release artifacts so Cargo always invokes rustc (never
+# skipping as Fresh) and the `-C lto` check below runs on every invocation.
+cargo clean --release -p mssqlodbc
 
 # Capture exact OS-level rustc argv via RUSTC_WORKSPACE_WRAPPER so quoted
 # values like `--cfg 'note="real -C lto value"'` can never split or spoof flags.

@@ -3570,7 +3570,7 @@ def test_containerized_odbc_swap_build_rejects_preexisting_rustc_wrappers(tmp_pa
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert f"pre-existing {wrapper_var}=/usr/bin/fake-wrapper" in result.stderr
-    assert "rustc" not in (tmp_path / "cargo-subcmds.txt").read_text(encoding="utf-8").splitlines()
+    assert not (tmp_path / "cargo-subcmds.txt").exists()
     assert not (tmp_path / "drop" / "mssqlodbc.so").exists()
 
 
@@ -3739,7 +3739,7 @@ _POSIX_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ash"})
 _PS_SHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
 _DIAGNOSTIC_CMDS = frozenset({"echo", "printf", "write-host", "write-output"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_YAML_SCRIPT_KEYS = ("script", "bash", "pwsh", "powershell", "inlineScript")
+_YAML_SCRIPT_KEYS = ("script", "bash", "pwsh", "powershell", "inlineScript", "Inline")
 _PUBLISH_TASK_PREFIXES = (
     "PublishPipelineArtifact@",
     "PublishBuildArtifacts@",
@@ -3764,6 +3764,48 @@ _RELEASE_DRIVER_PROBES = (
 _STAGE_COPY_CMD_RE = re.compile(r"^(?:cp|mv|install|tar|zip|copy-item|move-item)$", re.IGNORECASE)
 
 
+def _strip_unquoted_comment(line: str, *, is_ps1: bool) -> str:
+    """Strip a trailing `# ...` comment only when unquoted and unescaped."""
+    esc = "`" if is_ps1 else "\\"
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if is_ps1 and i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == esc and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == esc and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+        i += 1
+    return line
+
+
 def _collapse_continuations(text: str, *, is_ps1: bool) -> list[tuple[int, str]]:
     """Collapse shell (`\\`) or PowerShell (`` ` ``) line continuations, dropping comments."""
     continuation = "`" if is_ps1 else "\\"
@@ -3778,7 +3820,7 @@ def _collapse_continuations(text: str, *, is_ps1: bool) -> list[tuple[int, str]]
             start_no = line_no
         elif stripped.startswith("#"):
             continue
-        body = re.sub(r"(?<!\S)#.*$", "", raw).rstrip(" \t")
+        body = _strip_unquoted_comment(raw, is_ps1=is_ps1).rstrip(" \t")
         if body.endswith(continuation):
             buf = f"{buf} {body[:-1].rstrip()}".strip()
         else:
@@ -3910,19 +3952,43 @@ def _tokenize_segment(segment: str) -> list[str]:
     return tokens
 
 
+def _task_uses_powershell(node: dict[object, object], inherited_is_ps1: bool) -> bool:
+    """Resolve whether an Azure Pipelines task step executes PowerShell."""
+    task = node.get("task")
+    if not isinstance(task, str):
+        return inherited_is_ps1
+    task_low = task.lower()
+    if task_low.startswith(("powershell@", "azurepowershell@")):
+        return True
+    if task_low.startswith("azurecli@"):
+        inputs = node.get("inputs")
+        if isinstance(inputs, dict):
+            stype = str(inputs.get("scriptType", "")).lower()
+            if stype in ("ps", "pscore"):
+                return True
+        return False
+    if task_low.startswith(("bash@", "cmdline@", "shellscript@", "batchscript@")):
+        return False
+    return inherited_is_ps1
+
+
 def _extract_yaml_script_blocks(
-    node: object, inherited_wd: str = "", inherited_env: dict[str, str] | None = None
+    node: object,
+    inherited_wd: str = "",
+    inherited_env: dict[str, str] | None = None,
+    inherited_is_ps1: bool = False,
 ) -> list[tuple[str, str, bool, bool, dict[str, str]]]:
     """Extract `(label, script_text, is_ps1, initial_in_odbc_dir, env_map)` from Azure YAML."""
     env_map = dict(inherited_env or {})
     blocks: list[tuple[str, str, bool, bool, dict[str, str]]] = []
     if isinstance(node, list):
         for item in node:
-            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_map))
+            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_map, inherited_is_ps1))
     elif isinstance(node, dict):
         wd = node.get("workingDirectory", inherited_wd)
         wd_str = wd if isinstance(wd, str) else inherited_wd
         in_odbc_wd = bool(_ODBC_DIR_TARGET_RE.search(wd_str))
+        node_is_ps1 = _task_uses_powershell(node, inherited_is_ps1)
         raw_vars = node.get("variables")
         if isinstance(raw_vars, dict):
             for vk, vv in raw_vars.items():
@@ -3940,10 +4006,11 @@ def _extract_yaml_script_blocks(
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
-                blocks.append((key, val, key in ("pwsh", "powershell"), in_odbc_wd, dict(env_map)))
+                key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
+                blocks.append((key, val, key_is_ps1, in_odbc_wd, dict(env_map)))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
-                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_map))
+                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_map, node_is_ps1))
     return blocks
 
 
@@ -4178,6 +4245,10 @@ def _update_script_env(tokens: list[str], env_map: dict[str, str]) -> None:
     elif tokens[0] == "unset":
         for tok in tokens[1:]:
             env_map.pop(tok, None)
+    elif tokens[0].lower() in ("remove-item", "rm", "del"):
+        for tok in tokens[1:]:
+            if tok.lower().startswith("env:"):
+                env_map.pop(tok[4:], None)
     elif len(tokens) == 1 and _ENV_ASSIGN_RE.match(tokens[0]):
         k, v = tokens[0].split("=", 1)
         env_map[k] = v
@@ -4422,13 +4493,11 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
 
                 nested = _unwrap_wrapped_commands(tokens, env_state, odbc_dir_state)
                 if nested:
-                    # Preserve cd/env progression across chained segments inside `-c '...'`.
+                    # Initialize env/cwd once per wrapped shell so inner `export`,
+                    # `unset`, and `cd` persist across subsequent segments.
                     shared_env = dict(nested[0][1])
                     shared_odbc = nested[0][2]
-                    for inner_tokens, inner_env, inner_odbc in nested:
-                        shared_env.update(inner_env)
-                        if inner_odbc != odbc_dir_state:
-                            shared_odbc = inner_odbc
+                    for inner_tokens, _, inner_odbc in nested:
                         shared_odbc = check_command(
                             inner_tokens,
                             shared_env,
@@ -4622,13 +4691,14 @@ def audit_unpublished_workspace_container_template(template_data: object) -> lis
     """Verify a workspace-build template never publishes or stages `target/release` or `mssqlodbc`."""
     violations: list[str] = []
 
-    def walk(node: object) -> None:
+    def walk(node: object, inherited_is_ps1: bool = False) -> None:
         if isinstance(node, list):
             for item in node:
-                walk(item)
+                walk(item, inherited_is_ps1)
             return
         if not isinstance(node, dict):
             return
+        node_is_ps1 = _task_uses_powershell(node, inherited_is_ps1)
         # Azure Pipelines shorthand `- publish: <path>` step.
         shorthand_publish = node.get("publish")
         if isinstance(shorthand_publish, str):
@@ -4674,7 +4744,8 @@ def audit_unpublished_workspace_container_template(template_data: object) -> lis
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
-                for line_no, text in _collapse_continuations(val, is_ps1=key in ("pwsh", "powershell")):
+                key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
+                for line_no, text in _collapse_continuations(val, is_ps1=key_is_ps1):
                     low = text.lower().replace("\\", "/")
                     if "mssqlodbc.so" in low or "libmssqlodbc" in low or "target/release" in low:
                         violations.append(
@@ -4688,7 +4759,7 @@ def audit_unpublished_workspace_container_template(template_data: object) -> lis
                         )
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
-                walk(val)
+                walk(val, node_is_ps1)
 
     walk(template_data)
     return violations
@@ -4955,6 +5026,44 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             "scripts/echo-chained-bypass.sh",
             'echo "building" && cargo build --release -p mssqlodbc\n',
             True,
+        ),
+        (
+            "scripts/echo-quoted-hash-bypass.sh",
+            'echo "Building #1 release driver" && cargo build --release -p mssqlodbc\n',
+            True,
+        ),
+        (
+            ".pipeline/templates/powershell-task-backtick.yml",
+            "steps:\n  - task: PowerShell@2\n    inputs:\n      targetType: inline\n"
+            "      script: |\n        cargo build `\n          --release `\n          -p mssqlodbc\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/azurecli-pscore-backtick.yml",
+            "steps:\n  - task: AzureCLI@2\n    inputs:\n      scriptType: pscore\n"
+            "      inlineScript: |\n        cargo build `\n          --release `\n          -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/wrapped-docker-inner-export-off.sh",
+            "docker run -e CARGO_PROFILE_RELEASE_LTO=true ubuntu:22.04 "
+            "bash -c 'source ~/.cargo/env; export CARGO_PROFILE_RELEASE_LTO=off; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -v'\n",
+            True,
+        ),
+        (
+            "scripts/wrapped-docker-inner-export-true.sh",
+            "docker run -e CARGO_PROFILE_RELEASE_LTO=off ubuntu:22.04 "
+            "bash -c 'export CARGO_PROFILE_RELEASE_LTO=true; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
+            False,
+        ),
+        (
+            "scripts/wrapped-docker-inner-unset.sh",
+            "docker run -e CARGO_PROFILE_RELEASE_LTO=off ubuntu:22.04 "
+            "bash -c 'unset CARGO_PROFILE_RELEASE_LTO; "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
+            False,
         ),
         (
             "scripts/toolchain-prefix-bypass.sh",
