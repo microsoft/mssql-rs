@@ -3724,7 +3724,11 @@ _ODBC_CONTEXT_RE = re.compile(
 )
 _ODBC_MANIFEST_RE = re.compile(r"(?:^|[/\\])mssql-odbc[/\\]Cargo\.toml$", re.IGNORECASE)
 _CARGO_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z]:)?(?:[A-Za-z0-9_.~${}/\\-]*[/\\])?cargo(?:\.exe)?(?=\s)",
+    r"(?:"
+    r"'(?:[^'\r\n]*[/\\])?cargo(?:\.exe)?'"
+    r'|"(?:[^"\r\n]*[/\\])?cargo(?:\.exe)?"'
+    r"|(?<![A-Za-z0-9_.-])(?:[A-Za-z]:)?(?:[A-Za-z0-9_.~${}/\\-]*[/\\])?cargo(?:\.exe)?"
+    r")(?=\s)",
     re.IGNORECASE,
 )
 _CARGO_GLOBAL_VALUE_FLAGS = frozenset({"--color", "--config", "-Z", "-C"})
@@ -3768,7 +3772,9 @@ _RELEASE_DRIVER_PROBES = (
     "target/release/mssqlodbc.dll",
     "target/release/mssqlodbc.dylib",
 )
-_STAGE_COPY_CMD_RE = re.compile(r"^(?:cp|mv|install|tar|zip|copy-item|move-item)$", re.IGNORECASE)
+_STAGE_COPY_CMD_RE = re.compile(
+    r"^(?:cp|mv|install|tar|zip|rsync|copy-item|move-item)$", re.IGNORECASE
+)
 
 
 def _strip_unquoted_comment(line: str, *, is_ps1: bool) -> str:
@@ -3860,20 +3866,26 @@ def _task_uses_powershell(node: dict[object, object], inherited_is_ps1: bool) ->
     return inherited_is_ps1
 
 
-def _collect_yaml_env_pairs(node: object, out: list[tuple[str, str]]) -> None:
+def _collect_yaml_env_pairs(
+    node: object, out: list[tuple[str, str]], pending_name: str | None = None
+) -> None:
     """Recursively collect `(key, value)` pairs from Azure `env:`/`variables:` including `${{ if }}` arms."""
     if isinstance(node, list):
         for item in node:
-            if isinstance(item, dict) and isinstance(item.get("name"), str) and "value" in item:
-                out.append((item["name"], "" if item["value"] is None else str(item["value"])))
-            else:
-                _collect_yaml_env_pairs(item, out)
+            _collect_yaml_env_pairs(item, out, pending_name)
     elif isinstance(node, dict):
+        item_name = node.get("name")
+        active_name = item_name if isinstance(item_name, str) else pending_name
+        if active_name is not None and "value" in node:
+            val = node["value"]
+            out.append((active_name, "" if val is None else str(val)))
         for k, v in node.items():
             if not isinstance(k, str):
                 continue
+            if active_name is not None and k in ("name", "value", "readonly"):
+                continue
             if k.strip().startswith("${{") or isinstance(v, (dict, list)):
-                _collect_yaml_env_pairs(v, out)
+                _collect_yaml_env_pairs(v, out, active_name)
             else:
                 out.append((k, "" if v is None else str(v)))
 
@@ -4123,7 +4135,7 @@ def _is_workspace_root_manifest(manifest: str) -> bool:
 
 def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
     """Parse tokenized `cargo [global flags] (build|b|rustc) ...` arguments."""
-    if not tokens or Path(tokens[0]).name.lower() not in ("cargo", "cargo.exe"):
+    if not tokens or re.split(r"[/\\]", tokens[0])[-1].lower() not in ("cargo", "cargo.exe"):
         return None
     idx = 1
     while idx < len(tokens):
@@ -4140,7 +4152,9 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
         return None
     subcmd = tokens[idx]
     is_release = False
+    is_workspace = False
     packages: list[str] = []
+    excluded_packages: list[str] = []
     manifests: list[str] = []
     has_lib = False
     cargo_crate_types: list[str] = []
@@ -4160,6 +4174,13 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
                 if tokens[idx + 1] == "release":
                     is_release = True
                 idx += 1
+            elif tok in ("--workspace", "--all"):
+                is_workspace = True
+            elif tok == "--exclude" and idx + 1 < len(tokens):
+                excluded_packages.append(tokens[idx + 1])
+                idx += 1
+            elif tok.startswith("--exclude="):
+                excluded_packages.append(tok[10:])
             elif tok in ("-p", "--package") and idx + 1 < len(tokens):
                 packages.append(tokens[idx + 1])
                 idx += 1
@@ -4191,7 +4212,9 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
         "subcmd": subcmd,
         "tokens": tuple(tokens),
         "is_release": is_release,
+        "is_workspace": is_workspace,
         "packages": packages,
+        "excluded_packages": excluded_packages,
         "manifests": manifests,
         "has_lib": has_lib,
         "cargo_crate_types": cargo_crate_types,
@@ -4212,6 +4235,18 @@ def _token_covers_allowlisted_release_driver(tok: str) -> bool:
     return low in (".", "target", "target/release") or low.startswith("target/release/") or low.endswith("/target")
 
 
+def _find_release_staging_copies(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Return `(line_no, segment)` for copy/archive commands touching `target`, `target/release`, or `mssqlodbc`."""
+    hits: list[tuple[int, str]] = []
+    for line_no, text in lines:
+        for seg in re.split(r"[;&|\n]+", text):
+            parts = [p.strip("\"'") for p in seg.split()]
+            if parts and _STAGE_COPY_CMD_RE.match(parts[0]):
+                if any(_token_covers_allowlisted_release_driver(t) for t in parts[1:]):
+                    hits.append((line_no, seg.strip()))
+    return hits
+
+
 def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
     """Dialect-agnostic fail-closed audit for release `mssqlodbc` builds across pipeline/scripts/ODBC trees."""
     violations: list[str] = []
@@ -4230,13 +4265,14 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
             rel_path = path.relative_to(root).as_posix()
             is_odbc_dir = rel_parts[0] in ("mssql-odbc", "mssql-odbc-bench")
 
+            yaml_data: object = None
             if path.suffix.lower() in (".yml", ".yaml"):
                 try:
-                    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                    yaml_data = yaml.safe_load(path.read_text(encoding="utf-8"))
                 except yaml.YAMLError as err:
                     violations.append(f"{rel_path}: failed to parse YAML ({err})")
                     continue
-                script_blocks = _extract_yaml_script_blocks(data)
+                script_blocks = _extract_yaml_script_blocks(yaml_data)
             else:
                 script_blocks = [
                     (
@@ -4258,18 +4294,18 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                 in_odbc_wd or any(_ODBC_CONTEXT_RE.search(line) for _, line in lines)
                 for _, lines, _, in_odbc_wd, _ in prepared
             )
+            file_stages_release = (
+                (yaml_data is not None and bool(audit_unpublished_workspace_container_template(yaml_data)))
+                or any(_find_release_staging_copies(lines) for _, lines, _, _, _ in prepared)
+            )
 
             for label, lines, is_ps1, in_odbc_wd, env_pairs in prepared:
                 if allowlisted_expected is not None:
-                    for line_no, text in lines:
-                        for seg in re.split(r"[;&|\n]+", text):
-                            parts = [p.strip("\"'") for p in seg.split()]
-                            if parts and _STAGE_COPY_CMD_RE.match(parts[0]):
-                                if any(_token_covers_allowlisted_release_driver(t) for t in parts[1:]):
-                                    violations.append(
-                                        f"{rel_path}:{line_no}: allowlisted workspace check must not "
-                                        f"copy/stage target/ or release mssqlodbc artifacts ({seg.strip()!r})"
-                                    )
+                    for line_no, seg in _find_release_staging_copies(lines):
+                        violations.append(
+                            f"{rel_path}:{line_no}: allowlisted workspace check must not "
+                            f"copy/stage target/ or release mssqlodbc artifacts ({seg!r})"
+                        )
 
                 block_has_odbc_release = False
                 for line_no, tokens in _extract_cargo_commands(lines, is_ps1=is_ps1):
@@ -4277,8 +4313,10 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     if parsed is None or not parsed["is_release"]:
                         continue
                     packages: list[str] = parsed["packages"]  # type: ignore[assignment]
+                    excluded: list[str] = parsed["excluded_packages"]  # type: ignore[assignment]
                     manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
                     pkg_names = [_pkg_spec_name(p) for p in packages]
+                    explicit_odbc_excluded = "mssqlodbc" in [_pkg_spec_name(p) for p in excluded]
                     explicit_odbc_pkg = "mssqlodbc" in pkg_names
                     explicit_other_pkg = bool(pkg_names) and not explicit_odbc_pkg
                     explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
@@ -4289,10 +4327,15 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     )
                     if explicit_odbc_pkg or explicit_odbc_manifest:
                         applies_to_odbc = True
-                    elif explicit_other_pkg or explicit_non_odbc_crate_manifest:
+                    elif explicit_odbc_excluded or explicit_other_pkg or explicit_non_odbc_crate_manifest:
                         applies_to_odbc = False
                     else:
-                        applies_to_odbc = file_has_odbc_context or in_odbc_wd
+                        applies_to_odbc = (
+                            bool(parsed["is_workspace"])
+                            or file_stages_release
+                            or file_has_odbc_context
+                            or in_odbc_wd
+                        )
                     if not applies_to_odbc:
                         continue
 
@@ -4993,6 +5036,102 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
         (
             "scripts/ps-si-trailing-colon-value.ps1",
             "si -Path Env:RUSTFLAGS -Value: '-Clto=thin'\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/quoted-cargo-single.ps1",
+            "& 'cargo' build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/quoted-cargo-double-degraded.sh",
+            '"cargo" rustc --release -p mssqlodbc --lib --crate-type cdylib -- -Clto=thin\n',
+            True,
+        ),
+        (
+            "scripts/quoted-cargo-full-path-unix.sh",
+            '"/tmp/cargo" build --release -p mssqlodbc\n',
+            True,
+        ),
+        (
+            "scripts/quoted-cargo-path-with-spaces.ps1",
+            "& 'C:\\Program Files\\Rust\\bin\\cargo.exe' build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/quoted-cargo-valid.ps1",
+            "& 'cargo' rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            "scripts/workspace-release-build-and-stage.sh",
+            'cargo build --workspace --release\ncp -r target/release "$DROP_DIR/"\n',
+            True,
+        ),
+        (
+            "scripts/unpackaged-release-build-and-stage.sh",
+            'cargo build --release\ncp -r target/release "$DROP_DIR/"\n',
+            True,
+        ),
+        (
+            "scripts/workspace-release-excluding-odbc-valid.sh",
+            'cargo build --workspace --release --exclude mssqlodbc\ncp -r target/release "$DROP_DIR/"\n',
+            False,
+        ),
+        (
+            ".pipeline/templates/conditional-list-var-if-off.yml",
+            "variables:\n"
+            "  - name: CARGO_PROFILE_RELEASE_LTO\n"
+            "    ${{ if eq(parameters.fast, true) }}:\n"
+            "      value: 'off'\n"
+            "    ${{ else }}:\n"
+            "      value: 'true'\n"
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/conditional-list-var-else-off.yml",
+            "variables:\n"
+            "  - name: CARGO_PROFILE_RELEASE_LTO\n"
+            "    ${{ if eq(parameters.fast, true) }}:\n"
+            "      value: 'true'\n"
+            "    ${{ else }}:\n"
+            "      value: 'off'\n"
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/conditional-list-var-rustflags-thin.yml",
+            "variables:\n"
+            "  - name: RUSTFLAGS\n"
+            "    ${{ if eq(parameters.fast, true) }}:\n"
+            "      value: '-C lto=thin'\n"
+            "    ${{ else }}:\n"
+            "      value: '-C lto=fat'\n"
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/conditional-list-var-rustflags-valid.yml",
+            "variables:\n"
+            "  - name: CARGO_BUILD_RUSTFLAGS\n"
+            "    ${{ if eq(parameters.fast, true) }}:\n"
+            "      value: '-C lto=fat'\n"
+            "    ${{ else }}:\n"
+            "      value: '-C lto=on'\n"
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        # Intentional dialect-agnostic fail-closed trade-off: any non-full `lto=...`
+        # in a release-ODBC block is rejected regardless of shell env casing.
+        (
+            "scripts/posix-lowercase-rustflags-fail-closed.sh",
+            "export rustflags='-Clto=thin'\n"
             "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
             True,
         ),
