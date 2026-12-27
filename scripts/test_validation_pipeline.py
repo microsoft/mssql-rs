@@ -3348,37 +3348,79 @@ def test_mssqlodbc_release_lto_manifests_and_templates():
             None,
         ),
         (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -Clto=off -C lto`\n",
+            0,
+            0,
+            None,
+        ),
+        (
             "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C opt-level=3 -C codegen-units=1`\n",
             0,
             1,
-            "did not enable full LTO",
+            "effective LTO is 'unset'",
         ),
         (
             "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto=off`\n",
             0,
             1,
-            "did not enable full LTO",
+            "effective LTO is 'off'",
         ),
         (
             "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto=thin`\n",
             0,
             1,
-            "did not enable full LTO",
+            "effective LTO is 'thin'",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto -Clto=thin`\n",
+            0,
+            1,
+            "effective LTO is 'thin'",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto -C lto=off`\n",
+            0,
+            1,
+            "effective LTO is 'off'",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto --codegen lto=off`\n",
+            0,
+            1,
+            "effective LTO is 'off'",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto --codegen=lto=thin`\n",
+            0,
+            1,
+            "effective LTO is 'thin'",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib --crate-type staticlib -C lto`\n",
+            0,
+            1,
+            "included non-cdylib crate-type(s) (staticlib)",
         ),
         (
             "     Running `rustc --crate-name mssqlodbc --crate-type cdylib --crate-type rlib -C lto`\n",
             0,
             1,
-            "unexpectedly included rlib",
+            "included non-cdylib crate-type(s) (rlib)",
         ),
         (
             "     Running `rustc --crate-name mssqlodbc --crate-type=cdylib,rlib -C lto`\n",
             0,
             1,
-            "unexpectedly included rlib",
+            "included non-cdylib crate-type(s) (rlib)",
         ),
         (
             "     Running `rustc --crate-name mssqlodbc --crate-type staticlib -C lto`\n",
+            0,
+            1,
+            "included non-cdylib crate-type(s) (staticlib)",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc -C lto`\n",
             0,
             1,
             "did not emit --crate-type cdylib",
@@ -3591,58 +3633,49 @@ _ODBC_LTO_SCAN_EXTS = frozenset({".yml", ".yaml", ".sh", ".ps1"})
 _ODBC_LTO_SKIP_PARTS = frozenset({".git", "build", "target", "_deps"})
 # Sole unpublished workspace compile smoke check that invokes `cargo build
 # --frozen --release` alongside `finalize-artifact.sh release` without shipping
-# `mssqlodbc.so`.
+# `mssqlodbc.so` (exact single occurrence only).
 _ODBC_LTO_WORKSPACE_ALLOWLIST = {
-    ".pipeline/scripts/containerized-build.sh": "cargo build --frozen --release",
+    ".pipeline/scripts/containerized-build.sh": ("cargo", "build", "--frozen", "--release"),
 }
-_RELEASE_FLAG_RE = re.compile(r"(?:^|\s)(?:--release|--profile(?:=|\s+)['\"]?release['\"]?)(?=\s|$)")
-_TARGET_ODBC_RE = re.compile(
-    r"(?:^|\s)(?:(?:-p|--package)(?:=|\s+)['\"]?mssqlodbc['\"]?(?=\s|$)"
-    r"|--manifest-path(?:=|\s+)['\"]?[^\s'\"]*mssql-odbc[/\\]Cargo\.toml['\"]?(?=\s|$))"
-)
-_TARGET_OTHER_PKG_RE = re.compile(
-    r"(?:^|\s)(?:-p|--package)(?:=|\s+)['\"]?(?!mssqlodbc\b)[A-Za-z0-9_-]+['\"]?(?=\s|$)"
-)
-_LIB_FLAG_RE = re.compile(r"(?:^|\s)--lib(?=\s|$)")
-_CDYLIB_FLAG_RE = re.compile(r"(?:^|\s)--crate-type(?:=|\s+)['\"]?cdylib['\"]?(?=\s|$)")
-_RLIB_FLAG_RE = re.compile(
-    r"(?:^|\s)--crate-type(?:=|\s+)['\"]?(?:[^\s'\"]*,)?rlib(?:,[^\s'\"]*)?['\"]?(?=\s|$)"
-)
 _FINALIZE_CALL_RE = re.compile(r"finalize-artifact\.(?:sh|ps1)\b")
-_CARGO_CMD_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])cargo(?:\s+\+\S+)?\s+(build|b|rustc)\b"
-    r"(?:\$\([^)\r\n]*\)|\$\{[^}\r\n]*\}|[^;&|)}\r\n])*"
+_ODBC_MANIFEST_RE = re.compile(r"(?:^|[/\\])mssql-odbc[/\\]Cargo\.toml$", re.IGNORECASE)
+_ODBC_DIR_TARGET_RE = re.compile(
+    r"(?:(?:^|[/\\])mssql-odbc[/\\]?$|ODBC_CRATE_DIR|OdbcCrateDir)", re.IGNORECASE
 )
-_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
-_DIAGNOSTIC_ECHO_RE = re.compile(r"^(?:echo|printf|Write-Host|Write-Output)\b")
+_CARGO_GLOBAL_VALUE_FLAGS = frozenset({"--color", "--config", "-Z", "-C"})
+_CMD_PREFIXES = frozenset({
+    "env", "&", "!", "exec", "time", "sudo", "command", "if", "then", "else", "elif", "do",
+})
+_DIAGNOSTIC_CMDS = frozenset({"echo", "printf", "write-host", "write-output"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_YAML_SCRIPT_KEYS = ("script", "bash", "pwsh", "powershell", "inlineScript")
+_PUBLISH_TASK_PREFIXES = (
+    "PublishPipelineArtifact@",
+    "PublishBuildArtifacts@",
+    "CopyFiles@",
+    "ArchiveFiles@",
+    "UniversalPackages@",
+)
+_PUBLISH_PATH_INPUTS = ("targetPath", "path", "PathtoPublish", "SourceFolder", "rootFolderOrFile")
+_STAGE_COPY_CMD_RE = re.compile(r"^(?:cp|mv|install|tar|zip|copy-item|move-item)$", re.IGNORECASE)
 
 
-def _logical_non_comment_lines(path: Path) -> list[tuple[int, str]]:
-    """Return `(start_line_no, joined_text)` for non-comment logical lines.
-
-    Collapses shell (`\\`) and PowerShell (`` ` ``) line continuations so
-    multi-line `cargo build` / `cargo rustc` invocations cannot evade scanning.
-    """
-    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+def _collapse_continuations(text: str, *, is_ps1: bool) -> list[tuple[int, str]]:
+    """Collapse shell (`\\`) or PowerShell (`` ` ``) line continuations, dropping comments."""
+    continuation = "`" if is_ps1 else "\\"
     logical: list[tuple[int, str]] = []
-    continuation = "`" if path.suffix.lower() == ".ps1" else "\\"
     buf = ""
     start_no = 1
-    for line_no, raw in enumerate(raw_lines, start=1):
+    for line_no, raw in enumerate(text.splitlines(), start=1):
         stripped = raw.lstrip(" \t")
         if not buf:
             if not stripped or stripped.startswith("#"):
                 continue
             start_no = line_no
-        else:
-            if stripped.startswith("#"):
-                continue
-        # Strip standalone trailing comments (` # ...`) without touching `#` inside words.
+        elif stripped.startswith("#"):
+            continue
         body = re.sub(r"(?<!\S)#.*$", "", raw).rstrip(" \t")
         if body.endswith(continuation):
-            buf = f"{buf} {body[:-1].rstrip()}".strip()
-        elif path.suffix.lower() in {".yml", ".yaml"} and body.endswith("`"):
-            # PowerShell `pwsh:` blocks embedded inside Azure Pipelines YAML use backticks.
             buf = f"{buf} {body[:-1].rstrip()}".strip()
         else:
             joined = f"{buf} {body}".strip() if buf else body.strip()
@@ -3652,6 +3685,381 @@ def _logical_non_comment_lines(path: Path) -> list[tuple[int, str]]:
     if buf:
         logical.append((start_no, buf))
     return logical
+
+
+def _split_shell_segments(text: str) -> list[str]:
+    """Split a logical line on unquoted shell operators while keeping `$(...)` / `${...}` intact."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    macro_depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i : i + 2])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            macro_depth += 1
+            buf.append(text[i : i + 2])
+            i += 2
+            continue
+        if macro_depth > 0 and ch in ")}":
+            macro_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if macro_depth == 0:
+            if text[i : i + 2] in ("&&", "||"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            if ch in ";|{}()":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _tokenize_segment(segment: str) -> list[str]:
+    """Quote-aware tokenization that degrades cleanly on partial shell constructs."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "$", "`"):
+                buf.append(segment[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _extract_yaml_script_blocks(
+    node: object, inherited_wd: str = "", inherited_env: dict[str, str] | None = None
+) -> list[tuple[str, str, bool, bool, dict[str, str]]]:
+    """Extract `(label, script_text, is_ps1, initial_in_odbc_dir, env_map)` from Azure YAML."""
+    env_map = dict(inherited_env or {})
+    blocks: list[tuple[str, str, bool, bool, dict[str, str]]] = []
+    if isinstance(node, list):
+        for item in node:
+            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_map))
+    elif isinstance(node, dict):
+        wd = node.get("workingDirectory", inherited_wd)
+        wd_str = wd if isinstance(wd, str) else inherited_wd
+        in_odbc_wd = bool(_ODBC_DIR_TARGET_RE.search(wd_str))
+        raw_vars = node.get("variables")
+        if isinstance(raw_vars, dict):
+            for vk, vv in raw_vars.items():
+                if isinstance(vk, str) and vv is not None:
+                    env_map[vk] = str(vv)
+        elif isinstance(raw_vars, list):
+            for item in raw_vars:
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("value") is not None:
+                    env_map[item["name"]] = str(item["value"])
+        raw_env = node.get("env")
+        if isinstance(raw_env, dict):
+            for ek, ev in raw_env.items():
+                if isinstance(ek, str) and ev is not None:
+                    env_map[ek] = str(ev)
+        for key in _YAML_SCRIPT_KEYS:
+            val = node.get(key)
+            if isinstance(val, str):
+                blocks.append((key, val, key in ("pwsh", "powershell"), in_odbc_wd, dict(env_map)))
+        for key, val in node.items():
+            if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
+                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_map))
+    return blocks
+
+
+_FULL_LTO_VALUES = frozenset({"fat", "yes", "true", "y"})
+
+
+def _parse_lto_from_rustc_tokens(tokens: list[str]) -> str | None:
+    """Return effective LTO value from rustc-style tokens (`-C`/`--codegen`), or None if unset."""
+    effective: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i].strip("\"'")
+        if tok in ("-C", "--codegen") and i + 1 < len(tokens):
+            cval = tokens[i + 1].strip("\"'")
+            if cval == "lto":
+                effective = "fat"
+            elif cval.startswith("lto="):
+                effective = cval[4:].lower()
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            cval = tok[2:].strip("\"'")
+            if cval == "lto":
+                effective = "fat"
+            elif cval.startswith("lto="):
+                effective = cval[4:].lower()
+        elif tok.startswith("--codegen="):
+            cval = tok[10:].strip("\"'")
+            if cval == "lto":
+                effective = "fat"
+            elif cval.startswith("lto="):
+                effective = cval[4:].lower()
+        i += 1
+    return effective
+
+
+def _parse_cargo_config_lto(config_expr: str) -> str | None:
+    """Return LTO value if a Cargo `--config` expression sets `profile.release.lto`."""
+    match = re.match(
+        r"^\s*profile\.release\.lto\s*=\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$",
+        config_expr,
+    )
+    return match.group(1).lower() if match else None
+
+
+def _is_degraded_lto_value(val: str | None) -> bool:
+    return val is not None and val.lower() not in _FULL_LTO_VALUES
+
+
+def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
+    """Parse a tokenized command segment if it invokes `cargo [global flags] (build|b|rustc)`."""
+    inline_env: dict[str, str] = {}
+    idx = 0
+    while idx < len(tokens):
+        low = tokens[idx].lower()
+        if _ENV_ASSIGN_RE.match(tokens[idx]):
+            ek, ev = tokens[idx].split("=", 1)
+            inline_env[ek] = ev
+            idx += 1
+            continue
+        if low in _CMD_PREFIXES:
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+    if tokens[idx].lower() in _DIAGNOSTIC_CMDS:
+        return None
+    cmd_name = Path(tokens[idx]).name.lower()
+    if cmd_name not in ("cargo", "cargo.exe"):
+        return None
+
+    cargo_start = idx
+    idx += 1
+    config_lto_override: str | None = None
+    # Skip +toolchain and global Cargo flags before the subcommand.
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith("+"):
+            idx += 1
+            continue
+        if tok == "--config" and idx + 1 < len(tokens):
+            val = _parse_cargo_config_lto(tokens[idx + 1])
+            if val is not None:
+                config_lto_override = val
+            idx += 2
+            continue
+        if tok.startswith("--config="):
+            val = _parse_cargo_config_lto(tok[9:])
+            if val is not None:
+                config_lto_override = val
+            idx += 1
+            continue
+        if tok in _CARGO_GLOBAL_VALUE_FLAGS:
+            idx += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in _CARGO_GLOBAL_VALUE_FLAGS):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+    subcmd = tokens[idx]
+    if subcmd not in ("build", "b", "rustc"):
+        return None
+
+    is_release = False
+    packages: list[str] = []
+    manifests: list[str] = []
+    has_lib = False
+    crate_types: list[str] = []
+    after_double_dash_tokens: list[str] = []
+    after_double_dash = False
+    idx += 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if not after_double_dash:
+            if tok in ("-r", "--release", "--profile=release"):
+                is_release = True
+            elif tok == "--profile" and idx + 1 < len(tokens):
+                if tokens[idx + 1] == "release":
+                    is_release = True
+                idx += 1
+            elif tok == "--config" and idx + 1 < len(tokens):
+                val = _parse_cargo_config_lto(tokens[idx + 1])
+                if val is not None:
+                    config_lto_override = val
+                idx += 2
+                continue
+            elif tok.startswith("--config="):
+                val = _parse_cargo_config_lto(tok[9:])
+                if val is not None:
+                    config_lto_override = val
+            elif tok in ("-p", "--package") and idx + 1 < len(tokens):
+                packages.append(tokens[idx + 1])
+                idx += 1
+            elif tok.startswith("-p") and len(tok) > 2:
+                packages.append(tok[3:] if tok[2] == "=" else tok[2:])
+            elif tok.startswith("--package="):
+                packages.append(tok[10:])
+            elif tok == "--manifest-path" and idx + 1 < len(tokens):
+                manifests.append(tokens[idx + 1])
+                idx += 1
+            elif tok.startswith("--manifest-path="):
+                manifests.append(tok[16:])
+            elif tok == "--lib":
+                has_lib = True
+            elif tok == "--crate-type" and idx + 1 < len(tokens):
+                crate_types.extend(c for c in tokens[idx + 1].split(",") if c)
+                idx += 1
+            elif tok.startswith("--crate-type="):
+                crate_types.extend(c for c in tok[13:].split(",") if c)
+        else:
+            after_double_dash_tokens.append(tok)
+            if tok == "--crate-type" and idx + 1 < len(tokens):
+                crate_types.extend(c for c in tokens[idx + 1].split(",") if c)
+                idx += 1
+                after_double_dash_tokens.append(tokens[idx])
+                idx += 1
+                continue
+            elif tok.startswith("--crate-type="):
+                crate_types.extend(c for c in tok[13:].split(",") if c)
+        idx += 1
+
+    rustc_lto_override = _parse_lto_from_rustc_tokens(after_double_dash_tokens)
+    return {
+        "subcmd": subcmd,
+        "tokens": tuple(tokens[cargo_start:]),
+        "is_release": is_release,
+        "packages": packages,
+        "manifests": manifests,
+        "has_lib": has_lib,
+        "crate_types": crate_types,
+        "rustc_lto_override": rustc_lto_override,
+        "config_lto_override": config_lto_override,
+        "inline_env": inline_env,
+    }
+
+
+def _env_degrades_lto(env_map: dict[str, str]) -> str | None:
+    """Return a reason string if env vars disable/degrade full release LTO."""
+    lto_env = env_map.get("CARGO_PROFILE_RELEASE_LTO")
+    if lto_env is not None and _is_degraded_lto_value(lto_env.strip().strip("\"'")):
+        return f"CARGO_PROFILE_RELEASE_LTO={lto_env!r}"
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+        raw = env_map.get(key)
+        if not raw:
+            continue
+        parts = raw.split("\x1f") if key == "CARGO_ENCODED_RUSTFLAGS" else _tokenize_segment(raw)
+        eff = _parse_lto_from_rustc_tokens(parts)
+        if _is_degraded_lto_value(eff):
+            return f"{key} sets effective LTO={eff!r}"
+    return None
+
+
+def _update_script_env(tokens: list[str], env_map: dict[str, str]) -> None:
+    """Track simple bash (`export K=V` / `K=V`) and PowerShell (`$env:K = 'V'`) LTO env edits."""
+    if not tokens:
+        return
+    if tokens[0] == "export":
+        for tok in tokens[1:]:
+            if _ENV_ASSIGN_RE.match(tok):
+                k, v = tok.split("=", 1)
+                env_map[k] = v
+    elif tokens[0] == "unset":
+        for tok in tokens[1:]:
+            env_map.pop(tok, None)
+    elif len(tokens) == 1 and _ENV_ASSIGN_RE.match(tokens[0]):
+        k, v = tokens[0].split("=", 1)
+        env_map[k] = v
+    elif len(tokens) >= 3 and tokens[0].lower().startswith("$env:") and tokens[1] == "=":
+        k = tokens[0][5:]
+        env_map[k] = " ".join(tokens[2:])
 
 
 def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
@@ -3671,44 +4079,198 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
             scanned += 1
             rel_path = path.relative_to(root).as_posix()
             is_odbc_dir = rel_parts[0] in ("mssql-odbc", "mssql-odbc-bench")
-            lines = _logical_non_comment_lines(path)
-            has_finalize = any(_FINALIZE_CALL_RE.search(text) for _, text in lines)
-            for line_no, text in lines:
-                for segment in _SEGMENT_SPLIT_RE.split(text):
-                    segment = segment.strip()
-                    if not segment or _DIAGNOSTIC_ECHO_RE.match(segment):
-                        continue
-                    for match in _CARGO_CMD_RE.finditer(segment):
-                        subcmd = match.group(1)
-                        cmd = match.group(0).strip()
-                        if not _RELEASE_FLAG_RE.search(cmd):
+
+            if path.suffix.lower() in (".yml", ".yaml"):
+                try:
+                    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                except yaml.YAMLError as err:
+                    violations.append(f"{rel_path}: failed to parse YAML ({err})")
+                    continue
+                script_blocks = _extract_yaml_script_blocks(data)
+            else:
+                script_blocks = [
+                    (
+                        "file",
+                        path.read_text(encoding="utf-8", errors="replace"),
+                        path.suffix.lower() == ".ps1",
+                        False,
+                        {},
+                    )
+                ]
+
+            allowlisted_expected = _ODBC_LTO_WORKSPACE_ALLOWLIST.get(rel_path)
+            allowlisted_hits = 0
+            all_block_lines = [
+                (label, _collapse_continuations(text, is_ps1=is_ps1), init_odbc, block_env)
+                for label, text, is_ps1, init_odbc, block_env in script_blocks
+            ]
+            has_finalize = any(
+                _FINALIZE_CALL_RE.search(line)
+                for _, lines, _, _ in all_block_lines
+                for _, line in lines
+            )
+
+            for label, lines, init_odbc, block_env in all_block_lines:
+                in_odbc_dir = init_odbc
+                cur_env = dict(block_env)
+                for line_no, text in lines:
+                    for segment in _split_shell_segments(text):
+                        tokens = _tokenize_segment(segment)
+                        if not tokens:
                             continue
-                        targets_odbc = bool(_TARGET_ODBC_RE.search(cmd))
-                        targets_other = bool(_TARGET_OTHER_PKG_RE.search(cmd)) and not targets_odbc
-                        if targets_other:
+                        first_low = tokens[0].lower()
+                        if first_low in ("cd", "push-location", "set-location") and len(tokens) >= 2:
+                            target = next((t for t in tokens[1:] if not t.startswith("-")), "")
+                            in_odbc_dir = bool(_ODBC_DIR_TARGET_RE.search(target))
                             continue
-                        applies_to_odbc = targets_odbc or is_odbc_dir or has_finalize
-                        if not applies_to_odbc:
+                        if first_low == "pop-location":
+                            in_odbc_dir = init_odbc
                             continue
-                        if subcmd in ("build", "b"):
-                            allowed = _ODBC_LTO_WORKSPACE_ALLOWLIST.get(rel_path)
-                            if allowed is not None and cmd == allowed:
-                                continue
-                            violations.append(
-                                f"{rel_path}:{line_no}: unguarded release `cargo build` for mssqlodbc "
-                                f"({cmd!r}); use `cargo rustc --release --lib --crate-type cdylib`"
-                            )
-                        elif subcmd == "rustc":
-                            if (
-                                not _LIB_FLAG_RE.search(cmd)
-                                or not _CDYLIB_FLAG_RE.search(cmd)
-                                or _RLIB_FLAG_RE.search(cmd)
+                        _update_script_env(tokens, cur_env)
+
+                        if allowlisted_expected is not None and _STAGE_COPY_CMD_RE.match(first_low):
+                            if any(
+                                "mssqlodbc" in t.lower() or "target/release" in t.replace("\\", "/").lower()
+                                for t in tokens[1:]
                             ):
                                 violations.append(
-                                    f"{rel_path}:{line_no}: release `cargo rustc` for mssqlodbc must "
-                                    f"specify `--lib --crate-type cdylib` without `rlib` ({cmd!r})"
+                                    f"{rel_path}:{line_no}: allowlisted workspace check must not "
+                                    f"copy/stage release mssqlodbc artifacts ({segment!r})"
+                                )
+                                continue
+
+                        parsed = _parse_cargo_invocation(tokens)
+                        if parsed is None or not parsed["is_release"]:
+                            continue
+                        packages: list[str] = parsed["packages"]  # type: ignore[assignment]
+                        manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
+                        explicit_odbc_pkg = "mssqlodbc" in packages
+                        explicit_other_pkg = bool(packages) and not explicit_odbc_pkg
+                        explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
+                        explicit_other_manifest = bool(manifests) and not explicit_odbc_manifest
+                        if explicit_other_pkg or explicit_other_manifest:
+                            continue
+                        applies_to_odbc = (
+                            explicit_odbc_pkg
+                            or explicit_odbc_manifest
+                            or is_odbc_dir
+                            or in_odbc_dir
+                            or has_finalize
+                        )
+                        if not applies_to_odbc:
+                            continue
+
+                        subcmd = parsed["subcmd"]
+                        cmd_tokens = parsed["tokens"]
+                        effective_env = {**cur_env, **parsed["inline_env"]}  # type: ignore[arg-type]
+                        env_bad = _env_degrades_lto(effective_env)
+                        if subcmd in ("build", "b"):
+                            if allowlisted_expected is not None and cmd_tokens == allowlisted_expected and env_bad is None:
+                                allowlisted_hits += 1
+                                if allowlisted_hits > 1:
+                                    violations.append(
+                                        f"{rel_path}:{line_no}: duplicate allowlisted release "
+                                        f"`cargo build` ({segment!r}); only one occurrence is permitted"
+                                    )
+                                continue
+                            violations.append(
+                                f"{rel_path}:{line_no} ({label}): unguarded release `cargo build` "
+                                f"for mssqlodbc ({segment!r}); use `cargo rustc --release --lib --crate-type cdylib`"
+                            )
+                        elif subcmd == "rustc":
+                            crate_types: list[str] = parsed["crate_types"]  # type: ignore[assignment]
+                            bad_lto = (
+                                _is_degraded_lto_value(parsed["rustc_lto_override"])  # type: ignore[arg-type]
+                                or _is_degraded_lto_value(parsed["config_lto_override"])  # type: ignore[arg-type]
+                                or env_bad is not None
+                            )
+                            if not parsed["has_lib"] or set(crate_types) != {"cdylib"} or bad_lto:
+                                violations.append(
+                                    f"{rel_path}:{line_no} ({label}): release `cargo rustc` for "
+                                    f"mssqlodbc must specify `--lib` and exclusive `--crate-type cdylib` "
+                                    f"without degraded LTO ({segment!r}; env={env_bad})"
                                 )
     return scanned, violations
+
+
+def _normalize_ado_source_path(raw_path: str) -> str | None:
+    """Return a repo-relative POSIX path if `raw_path` points inside sources, else None."""
+    norm = raw_path.strip().replace("\\", "/")
+    for prefix in ("$(Build.SourcesDirectory)", "$(System.DefaultWorkingDirectory)"):
+        if norm == prefix:
+            return "."
+        if norm.startswith(prefix + "/"):
+            norm = norm[len(prefix) + 1 :]
+            break
+    else:
+        if norm.startswith("$(") or norm.startswith("/") or re.match(r"^[A-Za-z]:/", norm):
+            return None
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    return norm or "."
+
+
+def _path_covers_release_driver(rel_path: str) -> bool:
+    """True when `rel_path` is or is an ancestor/descendant of `target/release` or names mssqlodbc."""
+    low = rel_path.lower()
+    if "mssqlodbc" in low:
+        return True
+    return low in (".", "target", "target/release") or low.startswith("target/release/")
+
+
+def audit_unpublished_workspace_container_template(template_data: object) -> list[str]:
+    """Verify a workspace-build template never publishes or stages `target/release` or `mssqlodbc`."""
+    violations: list[str] = []
+
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        task = node.get("task")
+        if isinstance(task, str) and task.startswith(_PUBLISH_TASK_PREFIXES):
+            inputs = node.get("inputs") or {}
+            if isinstance(inputs, dict):
+                # Azure DevOps CopyFiles defaults omitted Contents to `**`.
+                contents = str(inputs.get("Contents", "**"))
+                for key in _PUBLISH_PATH_INPUTS:
+                    raw = inputs.get(key)
+                    if not isinstance(raw, str):
+                        continue
+                    rel = _normalize_ado_source_path(raw)
+                    if rel is not None and _path_covers_release_driver(rel):
+                        if task.startswith("CopyFiles@") and key == "SourceFolder":
+                            # CopyFiles from `.` or `target` is only unsafe if Contents can match
+                            # release/driver artifacts (wildcards or release/mssqlodbc patterns).
+                            if not re.search(r"(\*|release|mssqlodbc|\.so\b)", contents, re.I):
+                                continue
+                        violations.append(
+                            f"{task} input {key}={raw!r} covers target/release or mssqlodbc"
+                        )
+        for key in _YAML_SCRIPT_KEYS:
+            val = node.get(key)
+            if isinstance(val, str):
+                for line_no, text in _collapse_continuations(val, is_ps1=key in ("pwsh", "powershell")):
+                    low = text.lower().replace("\\", "/")
+                    if "mssqlodbc.so" in low or "libmssqlodbc" in low or "target/release" in low:
+                        violations.append(
+                            f"{key} line {line_no} references release driver path ({text!r})"
+                        )
+                    elif "artifactstagingdirectory" in low and re.search(
+                        r"(?:^|[\s/])target(?:$|[\s/\"'])", low
+                    ):
+                        violations.append(
+                            f"{key} line {line_no} stages target/ into ArtifactStagingDirectory ({text!r})"
+                        )
+        for key, val in node.items():
+            if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
+                walk(val)
+
+    walk(template_data)
+    return violations
 
 
 def test_repo_has_no_unguarded_mssqlodbc_release_builds():
@@ -3716,10 +4278,10 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
     assert scanned >= 50, f"Expected scanner to walk pipeline/scripts/ODBC trees, got {scanned}"
     assert violations == [], "\n".join(violations)
 
-    # Confirm the sole allowlisted unpublished workspace-build script is never published as a drop.
-    container_template = (_TEMPLATES / "build-template-container.yml").read_text(encoding="utf-8")
-    assert "mssqlodbc.so" not in container_template
-    assert "target/release" not in container_template
+    # Confirm the sole allowlisted unpublished workspace-build template never publishes target/release.
+    container_template = load_template("build-template-container.yml")
+    pub_violations = audit_unpublished_workspace_container_template(container_template)
+    assert pub_violations == [], "\n".join(pub_violations)
 
 
 @pytest.mark.parametrize(
@@ -3728,6 +4290,26 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
         (
             ".pipeline/templates/new-odbc.yml",
             "steps:\n  - script: |\n      cargo build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/folded-yaml-bypass.yml",
+            "steps:\n  - script: >-\n      cargo build\n      --release\n      -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/short-r-flag.sh",
+            "cargo build -r -p mssqlodbc\nbash mssql-odbc/scripts/finalize-artifact.sh release\n",
+            True,
+        ),
+        (
+            "scripts/global-locked-flag.sh",
+            "cargo --locked build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/cd-without-finalize.sh",
+            "cd mssql-odbc && cargo build --release && cp ../target/release/libmssqlodbc.so /drop/\n",
             True,
         ),
         (
@@ -3772,8 +4354,74 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             True,
         ),
         (
+            ".pipeline/scripts/poisoned-staticlib.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib --crate-type staticlib\n",
+            True,
+        ),
+        (
             ".pipeline/scripts/comma-rlib.sh",
             "cargo rustc --release -p mssqlodbc --lib --crate-type=cdylib,rlib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-rustc-arg.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -C lto=off\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-joined-thin.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -Clto=thin\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-false-no-n.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -C lto=false\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-no.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -Clto=no\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-n.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -C lto=n\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-codegen-spaced.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- --codegen lto=off\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-codegen-eq.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- --codegen=lto=thin\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-pos-then-off.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -- -C lto -C lto=off\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-cargo-config.sh",
+            "cargo --config 'profile.release.lto=\"thin\"' rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-inline-env.sh",
+            "CARGO_PROFILE_RELEASE_LTO=false cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/degraded-lto-export-rustflags.sh",
+            'export RUSTFLAGS="-C lto=thin"\ncargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n',
+            True,
+        ),
+        (
+            ".pipeline/templates/degraded-lto-yaml-env.yml",
+            "steps:\n  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+            "    env:\n      CARGO_PROFILE_RELEASE_LTO: off\n",
             True,
         ),
         (
@@ -3802,6 +4450,19 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             True,
         ),
         (
+            ".pipeline/scripts/containerized-build.sh",
+            "cargo build --frozen --release\ncargo build --frozen --release\n"
+            "bash mssql-odbc/scripts/finalize-artifact.sh release\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/containerized-build.sh",
+            "cargo build --frozen --release\n"
+            "bash mssql-odbc/scripts/finalize-artifact.sh release\n"
+            "cp target/release/mssqlodbc.so /workspace/drop/\n",
+            True,
+        ),
+        (
             ".pipeline/templates/macro-target-good.yml",
             'steps:\n  - script: |\n      cargo rustc --release --target "$(odbcTargetTriple)" -p mssqlodbc --lib --crate-type cdylib\n',
             False,
@@ -3814,6 +4475,12 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
         (
             "mssql-odbc/tests/e2e/valid-debug.sh",
             "cargo build --features e2e-test-client-code-page\n"
+            "bash mssql-odbc/scripts/finalize-artifact.sh debug\n",
+            False,
+        ),
+        (
+            "scripts/other-manifest-with-debug-finalizer.sh",
+            "cargo build --release --manifest-path mssql-tds-cli/Cargo.toml\n"
             "bash mssql-odbc/scripts/finalize-artifact.sh debug\n",
             False,
         ),
@@ -3838,4 +4505,40 @@ def test_mssqlodbc_release_lto_static_audit_catches_bypass_mutants(
     target.write_text(content, encoding="utf-8", newline="\n")
     scanned, violations = audit_mssqlodbc_release_lto_builds(tmp_path)
     assert scanned == 1
+    assert bool(violations) is expect_violation, violations
+
+
+@pytest.mark.parametrize(
+    ("template_yaml", "expect_violation"),
+    [
+        (
+            "steps:\n  - task: PublishPipelineArtifact@1\n    inputs:\n      targetPath: $(Build.SourcesDirectory)/target\n",
+            True,
+        ),
+        (
+            "steps:\n  - task: PublishPipelineArtifact@1\n    inputs:\n      targetPath: $(Build.SourcesDirectory)\n",
+            True,
+        ),
+        (
+            "steps:\n  - task: PublishPipelineArtifact@1\n    inputs:\n      targetPath: $(Build.SourcesDirectory)/target/release\n",
+            True,
+        ),
+        (
+            "steps:\n  - task: CopyFiles@2\n    inputs:\n      SourceFolder: $(Build.SourcesDirectory)/target\n      Contents: '**/*.so'\n",
+            True,
+        ),
+        (
+            "steps:\n  - script: |\n      cp $(Build.SourcesDirectory)/target/release/mssqlodbc.so $(Build.ArtifactStagingDirectory)/\n",
+            True,
+        ),
+        (
+            "steps:\n  - task: PublishPipelineArtifact@1\n    inputs:\n      targetPath: $(Build.SourcesDirectory)/target/cobertura.xml\n",
+            False,
+        ),
+    ],
+)
+def test_unpublished_workspace_container_publication_audit_rejects_ancestor_paths(
+    template_yaml, expect_violation
+):
+    violations = audit_unpublished_workspace_container_template(yaml.safe_load(template_yaml))
     assert bool(violations) is expect_violation, violations

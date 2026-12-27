@@ -37,22 +37,93 @@ if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 
-# Verify Cargo actually passed full LTO (`-C lto`) and only `cdylib` to rustc
-# for mssqlodbc (guards against rust-lang/cargo#4611 / #14612 regressions).
-RUSTC_LINE="$(grep -E 'Running `[^`]*--crate-name[[:space:]]+mssqlodbc([[:space:]`]|$)' "$BUILD_LOG" | tail -n 1 || true)"
+# Verify Cargo actually passed effective full LTO (`-C lto`) and exclusive
+# `cdylib` crate-type to rustc for mssqlodbc (guards against
+# rust-lang/cargo#4611 / #14612 and later RUSTFLAGS overrides).
+RUSTC_LINE="$(grep -E 'Running `[^`]*--crate-name([[:space:]]+|=)mssqlodbc([[:space:]`]|$)' "$BUILD_LOG" | tail -n 1 || true)"
 if [ -z "$RUSTC_LINE" ]; then
   echo "ERROR: could not find rustc invocation for --crate-name mssqlodbc in cargo -v output" >&2
   exit 1
 fi
-if ! printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])(-C[[:space:]]+lto|-Clto)([[:space:]`]|=(fat|yes|true)([[:space:]`]|$)|$)'; then
-  echo "ERROR: mssqlodbc release rustc invocation did not enable full LTO (-C lto): $RUSTC_LINE" >&2
+RUSTC_CMD="${RUSTC_LINE#*\`}"
+RUSTC_CMD="${RUSTC_CMD%\`*}"
+
+effective_lto=""
+has_cdylib=0
+other_crate_types=()
+read -r -a rustc_tokens <<< "$RUSTC_CMD"
+i=0
+while [ "$i" -lt "${#rustc_tokens[@]}" ]; do
+  tok="${rustc_tokens[$i]//\"/}"
+  tok="${tok//\'/}"
+  case "$tok" in
+    -C|--codegen)
+      i=$((i + 1))
+      if [ "$i" -lt "${#rustc_tokens[@]}" ]; then
+        cval="${rustc_tokens[$i]//\"/}"
+        cval="${cval//\'/}"
+        case "$cval" in
+          lto) effective_lto="fat" ;;
+          lto=*) effective_lto="${cval#lto=}" ;;
+        esac
+      fi
+      ;;
+    -C*)
+      cval="${tok#-C}"
+      case "$cval" in
+        lto) effective_lto="fat" ;;
+        lto=*) effective_lto="${cval#lto=}" ;;
+      esac
+      ;;
+    --codegen=*)
+      cval="${tok#--codegen=}"
+      case "$cval" in
+        lto) effective_lto="fat" ;;
+        lto=*) effective_lto="${cval#lto=}" ;;
+      esac
+      ;;
+    --crate-type)
+      i=$((i + 1))
+      if [ "$i" -lt "${#rustc_tokens[@]}" ]; then
+        ctval="${rustc_tokens[$i]//\"/}"
+        ctval="${ctval//\'/}"
+        IFS=',' read -r -a cts <<< "$ctval"
+        for ct in "${cts[@]}"; do
+          if [ "$ct" = "cdylib" ]; then
+            has_cdylib=1
+          elif [ -n "$ct" ]; then
+            other_crate_types+=("$ct")
+          fi
+        done
+      fi
+      ;;
+    --crate-type=*)
+      ctval="${tok#--crate-type=}"
+      IFS=',' read -r -a cts <<< "$ctval"
+      for ct in "${cts[@]}"; do
+        if [ "$ct" = "cdylib" ]; then
+          has_cdylib=1
+        elif [ -n "$ct" ]; then
+          other_crate_types+=("$ct")
+        fi
+      done
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+case "$effective_lto" in
+  fat|yes|true|y) ;;
+  *)
+    echo "ERROR: mssqlodbc release rustc effective LTO is '${effective_lto:-unset}', expected full LTO (-C lto): $RUSTC_LINE" >&2
+    exit 1
+    ;;
+esac
+if [ "${#other_crate_types[@]}" -gt 0 ]; then
+  echo "ERROR: mssqlodbc release rustc invocation included non-cdylib crate-type(s) (${other_crate_types[*]}): $RUSTC_LINE" >&2
   exit 1
 fi
-if printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])--crate-type([[:space:]]+|=)([^[:space:]`]*,)?rlib([,[:space:]`]|$)'; then
-  echo "ERROR: mssqlodbc release rustc invocation unexpectedly included rlib crate-type: $RUSTC_LINE" >&2
-  exit 1
-fi
-if ! printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])--crate-type([[:space:]]+|=)cdylib([[:space:]`]|$)'; then
+if [ "$has_cdylib" -ne 1 ]; then
   echo "ERROR: mssqlodbc release rustc invocation did not emit --crate-type cdylib: $RUSTC_LINE" >&2
   exit 1
 fi
