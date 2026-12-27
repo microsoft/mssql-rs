@@ -3739,7 +3739,7 @@ _FULL_LTO_VALUES = frozenset({"fat", "yes", "true", "y", "on"})
 # ignoring shell glob/parameter-expansion syntax like `lto=*)` and `${cval#lto=}`
 # and variable names like `effective_lto=...`.
 _ANSI_C_SEP_RE = re.compile(
-    r"\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\^.|c.)"
+    r"\x1f|\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\^.|c.)"
 )
 _LTO_VALUE_RE = re.compile(
     r"(?<![A-Za-z0-9_#])(?:-C\s*|--codegen(?:=|\s+))?lto\s*=\s*"
@@ -3751,7 +3751,8 @@ _PROFILE_LTO_MENTION_RE = re.compile(
     re.IGNORECASE,
 )
 _PROFILE_LTO_FULL_ASSIGN_RE = re.compile(
-    r"^\s*=\s*\\?['\"]?(fat|yes|true|y|on)\\?['\"]?(?=$|[\s;'\",&|)}\]`])",
+    r"^(?:\s*=\s*\\?['\"]?(?:fat|yes|true|y|on)\\?['\"]?(?=$|[\s;'\",&|)}\]`])"
+    r"|(?:;[^\]\r\n]*)?\](?:fat|yes|true|y|on)(?=$|['\";&|)}\]`\r\n]|\s*(?:&&|\|\||[;|&]|$)))",
     re.IGNORECASE,
 )
 _YAML_SCRIPT_KEYS = ("script", "bash", "pwsh", "powershell", "inlineScript", "Inline")
@@ -3950,30 +3951,26 @@ def _collect_nested_strings(node: object, out: list[str]) -> None:
 def _extract_yaml_script_blocks(
     node: object,
     inherited_wd: str = "",
-    inherited_env: list[tuple[str, str]] | None = None,
     inherited_is_ps1: bool = False,
 ) -> list[tuple[str, str, bool, bool, list[tuple[str, str]]]]:
     """Extract `(label, script_text, is_ps1, in_odbc_wd, env_pairs)` from Azure YAML."""
-    env_pairs = list(inherited_env or [])
     blocks: list[tuple[str, str, bool, bool, list[tuple[str, str]]]] = []
     if isinstance(node, list):
         for item in node:
-            blocks.extend(
-                _extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1)
-            )
+            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, inherited_is_ps1))
     elif isinstance(node, dict):
         wd = node.get("workingDirectory", inherited_wd)
         wd_str = wd if isinstance(wd, str) else inherited_wd
         in_odbc_wd = bool(_ODBC_CONTEXT_RE.search(wd_str))
         node_is_ps1 = _task_uses_powershell(node, inherited_is_ps1)
+        local_env: list[tuple[str, str]] = []
         for env_key in ("variables", "env"):
             if env_key in node:
-                _collect_yaml_env_pairs(node[env_key], env_pairs)
-        for k, v in node.items():
-            if isinstance(k, str) and k.strip().startswith("${{") and isinstance(v, dict):
-                for env_key in ("variables", "env"):
-                    if env_key in v:
-                        _collect_yaml_env_pairs(v[env_key], env_pairs)
+                _collect_yaml_env_pairs(node[env_key], local_env)
+        if local_env:
+            # Emit an env-only block so variable-only templates and delegating callers
+            # without inline script steps are still audited for degraded LTO settings.
+            blocks.append(("yaml.env", "", False, in_odbc_wd, local_env))
         # Inspect top-level `parameters:` default strings and template call-site
         # `parameters:` string values so caller-supplied build commands cannot
         # bypass the audit across files.
@@ -3981,23 +3978,21 @@ def _extract_yaml_script_blocks(
             for item in node["parameters"]:
                 if isinstance(item, dict) and isinstance(item.get("default"), str):
                     default = item["default"]
-                    blocks.append(("parameters.default", default, "`\n" in default, in_odbc_wd, list(env_pairs)))
+                    blocks.append(("parameters.default", default, "`\n" in default, in_odbc_wd, []))
         if "template" in node and isinstance(node.get("parameters"), dict):
             callsite_strings: list[str] = []
             _collect_nested_strings(node["parameters"], callsite_strings)
             for s in callsite_strings:
-                blocks.append(("template.parameters", s, "`\n" in s, in_odbc_wd, list(env_pairs)))
+                blocks.append(("template.parameters", s, "`\n" in s, in_odbc_wd, []))
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
                 # Keep template expressions raw so safe local defaults never mask caller overrides.
                 key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
-                blocks.append((key, val, key_is_ps1, in_odbc_wd, list(env_pairs)))
+                blocks.append((key, val, key_is_ps1, in_odbc_wd, []))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
-                blocks.extend(
-                    _extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1)
-                )
+                blocks.extend(_extract_yaml_script_blocks(val, wd_str, node_is_ps1))
     return blocks
 
 
@@ -4381,6 +4376,65 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
     }
 
 
+def _audit_cargo_config_toml_path(resolved: Path, cfg_label: str) -> list[str]:
+    """Audit one Cargo config TOML file for degraded release LTO settings."""
+    try:
+        data = tomllib.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        return [f"Cargo config {cfg_label!r} could not be parsed as TOML ({err})"]
+
+    reasons: list[str] = []
+
+    def _check_lto_val(val: object, key: str) -> None:
+        if not (val is True or (isinstance(val, str) and val.lower() == "fat")):
+            reasons.append(f"Cargo config {cfg_label!r} sets {key}={val!r} instead of full LTO")
+
+    def _check_rustflags(val: object, key: str) -> None:
+        if isinstance(val, list):
+            text = " ".join(str(x) for x in val)
+        elif isinstance(val, str):
+            text = val
+        else:
+            return
+        for reason in _find_degraded_lto_in_text(text):
+            reasons.append(f"Cargo config {cfg_label!r} ({key}): {reason}")
+
+    profile = data.get("profile")
+    if isinstance(profile, dict):
+        rel = profile.get("release")
+        if isinstance(rel, dict):
+            if "lto" in rel:
+                _check_lto_val(rel["lto"], "profile.release.lto")
+            pkgs = rel.get("package")
+            if isinstance(pkgs, dict):
+                for pkg_name, pkg_cfg in pkgs.items():
+                    if (
+                        isinstance(pkg_cfg, dict)
+                        and "lto" in pkg_cfg
+                        and (pkg_name == "mssqlodbc" or fnmatch.fnmatchcase("mssqlodbc", pkg_name))
+                    ):
+                        _check_lto_val(
+                            pkg_cfg["lto"], f"profile.release.package.{pkg_name}.lto"
+                        )
+    build_tbl = data.get("build")
+    if isinstance(build_tbl, dict) and "rustflags" in build_tbl:
+        _check_rustflags(build_tbl["rustflags"], "build.rustflags")
+    target_tbl = data.get("target")
+    if isinstance(target_tbl, dict):
+        for tgt, tgt_cfg in target_tbl.items():
+            if isinstance(tgt_cfg, dict) and "rustflags" in tgt_cfg:
+                _check_rustflags(tgt_cfg["rustflags"], f"target.{tgt}.rustflags")
+    env_tbl = data.get("env")
+    if isinstance(env_tbl, dict):
+        env_pairs = [
+            (k, v["value"] if isinstance(v, dict) and "value" in v else v)
+            for k, v in env_tbl.items()
+        ]
+        for reason in _find_degraded_lto_in_yaml_env(env_pairs):
+            reasons.append(f"Cargo config {cfg_label!r} (env): {reason}")
+    return reasons
+
+
 def _audit_cargo_config_file(
     raw_arg: str,
     script_path: Path,
@@ -4429,60 +4483,30 @@ def _audit_cargo_config_file(
     reasons: list[str] = []
     for resolved in existing:
         rel_cfg = resolved.relative_to(root_resolved).as_posix()
-        try:
-            data = tomllib.loads(resolved.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as err:
-            reasons.append(f"--config file {rel_cfg!r} could not be parsed as TOML ({err})")
-            continue
-
-        def _check_lto_val(val: object, key: str, cfg_label: str = rel_cfg) -> None:
-            if not (val is True or (isinstance(val, str) and val.lower() == "fat")):
-                reasons.append(f"--config {cfg_label!r} sets {key}={val!r} instead of full LTO")
-
-        def _check_rustflags(val: object, key: str, cfg_label: str = rel_cfg) -> None:
-            if isinstance(val, list):
-                text = " ".join(str(x) for x in val)
-            elif isinstance(val, str):
-                text = val
-            else:
-                return
-            for reason in _find_degraded_lto_in_text(text):
-                reasons.append(f"--config {cfg_label!r} ({key}): {reason}")
-
-        profile = data.get("profile")
-        if isinstance(profile, dict):
-            rel = profile.get("release")
-            if isinstance(rel, dict):
-                if "lto" in rel:
-                    _check_lto_val(rel["lto"], "profile.release.lto")
-                pkgs = rel.get("package")
-                if isinstance(pkgs, dict):
-                    for pkg_name, pkg_cfg in pkgs.items():
-                        if (
-                            isinstance(pkg_cfg, dict)
-                            and "lto" in pkg_cfg
-                            and (pkg_name == "mssqlodbc" or fnmatch.fnmatchcase("mssqlodbc", pkg_name))
-                        ):
-                            _check_lto_val(
-                                pkg_cfg["lto"], f"profile.release.package.{pkg_name}.lto"
-                            )
-        build_tbl = data.get("build")
-        if isinstance(build_tbl, dict) and "rustflags" in build_tbl:
-            _check_rustflags(build_tbl["rustflags"], "build.rustflags")
-        target_tbl = data.get("target")
-        if isinstance(target_tbl, dict):
-            for tgt, tgt_cfg in target_tbl.items():
-                if isinstance(tgt_cfg, dict) and "rustflags" in tgt_cfg:
-                    _check_rustflags(tgt_cfg["rustflags"], f"target.{tgt}.rustflags")
-        env_tbl = data.get("env")
-        if isinstance(env_tbl, dict):
-            env_pairs = [
-                (k, v["value"] if isinstance(v, dict) and "value" in v else v)
-                for k, v in env_tbl.items()
-            ]
-            for reason in _find_degraded_lto_in_yaml_env(env_pairs):
-                reasons.append(f"--config {rel_cfg!r} (env): {reason}")
+        reasons.extend(_audit_cargo_config_toml_path(resolved, rel_cfg))
     return reasons
+
+
+def _discover_implicit_cargo_configs(root: Path) -> list[Path]:
+    """Return auto-loaded `.cargo/config*` and CI `.cargo/config*.toml` files on mssqlodbc's ancestor chain."""
+    found: list[Path] = []
+    root_cargo = root / ".cargo"
+    if root_cargo.is_dir():
+        for path in sorted(root_cargo.iterdir()):
+            if path.is_file() and (path.name == "config" or fnmatch.fnmatchcase(path.name, "config*.toml")):
+                found.append(path)
+    for dirname in ("mssql-odbc", "mssql-odbc-bench"):
+        base = root / dirname
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.parent.name != ".cargo":
+                continue
+            if any(part in _ODBC_LTO_SKIP_PARTS for part in path.relative_to(root).parts):
+                continue
+            if path.name == "config" or fnmatch.fnmatchcase(path.name, "config*.toml"):
+                found.append(path)
+    return found
 
 
 def _has_disallowed_cargo_template_expr(tokens: list[str]) -> bool:
@@ -4561,6 +4585,11 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
     """
     violations: list[str] = []
     scanned = 0
+    for cfg_path in _discover_implicit_cargo_configs(root):
+        scanned += 1
+        rel_cfg = cfg_path.relative_to(root).as_posix()
+        for reason in _audit_cargo_config_toml_path(cfg_path, rel_cfg):
+            violations.append(f"{rel_cfg}: {reason}")
     for dirname in _ODBC_LTO_SCAN_DIRS:
         base = root / dirname
         if not base.is_dir():
@@ -5235,6 +5264,47 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             "  - script: echo '##vso[task.setvariable variable=CARGO_PROFILE_RELEASE_LTO]false'\n"
             "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
             True,
+        ),
+        (
+            ".pipeline/templates/cross-step-setvariable-profile-lto-true-valid.yml",
+            "steps:\n"
+            "  - script: echo '##vso[task.setvariable variable=CARGO_PROFILE_RELEASE_LTO]true'\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            ".pipeline/templates/cross-step-setvariable-profile-lto-attr-fat-valid.yml",
+            "steps:\n"
+            "  - script: echo '##vso[task.setvariable variable=CARGO_PROFILE_RELEASE_LTO;isOutput=true]fat'\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            ".pipeline/templates/variable-only-lto-off.yml",
+            "variables:\n"
+            "  CARGO_PROFILE_RELEASE_LTO: 'off'\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/variable-only-lto-true-valid.yml",
+            "variables:\n"
+            "  CARGO_PROFILE_RELEASE_LTO: 'true'\n",
+            False,
+        ),
+        (
+            ".cargo/config.toml",
+            "[profile.release]\nlto = false\n",
+            True,
+        ),
+        (
+            ".cargo/config.ci.toml",
+            '[profile.release]\nlto = "thin"\n',
+            True,
+        ),
+        (
+            ".cargo/config.toml",
+            '[profile.release]\nlto = "fat"\n',
+            False,
         ),
         (
             ".pipeline/scripts/valid-lto-on.sh",
@@ -6093,6 +6163,39 @@ def test_unpublished_workspace_container_publication_audit_rejects_ancestor_path
             },
             True,
         ),
+        (
+            {
+                ".pipeline/caller-vars-only.yml": (
+                    "variables:\n"
+                    "  CARGO_PROFILE_RELEASE_LTO: 'off'\n"
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "steps:\n"
+                    "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".cargo/config.toml": "[profile.release]\nlto = false\n",
+                "scripts/implicit-config-disabled.sh": (
+                    "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".cargo/config.toml": '[profile.release]\nlto = "fat"\n',
+                "scripts/implicit-config-full.sh": (
+                    "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+                ),
+            },
+            False,
+        ),
     ],
 )
 def test_mssqlodbc_release_lto_audit_blocks_two_file_template_script_overrides(
@@ -6104,7 +6207,13 @@ def test_mssqlodbc_release_lto_audit_blocks_two_file_template_script_overrides(
         target.write_text(content, encoding="utf-8", newline="\n")
     scanned, violations = audit_mssqlodbc_release_lto_builds(tmp_path)
     expected_scanned = sum(
-        1 for p in files if Path(p).suffix.lower() in (".sh", ".ps1", ".yml", ".yaml")
+        1
+        for p in files
+        if Path(p).suffix.lower() in (".sh", ".ps1", ".yml", ".yaml")
+        or (
+            Path(p).parent.name == ".cargo"
+            and (Path(p).name == "config" or fnmatch.fnmatchcase(Path(p).name, "config*.toml"))
+        )
     )
     assert scanned == expected_scanned
     assert bool(violations) is expect_violation, violations
