@@ -3738,8 +3738,11 @@ _FULL_LTO_VALUES = frozenset({"fat", "yes", "true", "y", "on"})
 # `build.rustflags=["-C","lto=..."]`, `profile.release.lto=...`, etc., while
 # ignoring shell glob/parameter-expansion syntax like `lto=*)` and `${cval#lto=}`
 # and variable names like `effective_lto=...`.
+_ANSI_C_SEP_RE = re.compile(
+    r"\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\^.|c.)"
+)
 _LTO_VALUE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_#])|\\x1[fF]|\\037)(?:-C\s*|--codegen(?:=|\s+))?lto\s*=\s*"
+    r"(?<![A-Za-z0-9_#])(?:-C\s*|--codegen(?:=|\s+))?lto\s*=\s*"
     r"(?:(?:\"\"|'')|\\?[\"']?([A-Za-z0-9_$-]+))",
     re.IGNORECASE,
 )
@@ -3892,19 +3895,6 @@ def _collect_yaml_env_pairs(
 
 
 _WHOLE_SCRIPT_EXPR_RE = re.compile(r"^\s*\$\{\{.*\}\}\s*$", re.S)
-_PARAM_EXPR_RE = re.compile(r"\$\{\{\s*parameters\.([A-Za-z0-9_]+)\s*\}\}")
-
-
-def _collect_yaml_param_defaults(node: object) -> dict[str, str]:
-    """Extract string `default:` values from a template's top-level `parameters:` list."""
-    defaults: dict[str, str] = {}
-    if isinstance(node, dict) and isinstance(node.get("parameters"), list):
-        for item in node["parameters"]:
-            if isinstance(item, dict) and isinstance(item.get("name"), str):
-                default = item.get("default")
-                if isinstance(default, str):
-                    defaults[item["name"]] = default
-    return defaults
 
 
 def _collect_nested_strings(node: object, out: list[str]) -> None:
@@ -3924,17 +3914,14 @@ def _extract_yaml_script_blocks(
     inherited_wd: str = "",
     inherited_env: list[tuple[str, str]] | None = None,
     inherited_is_ps1: bool = False,
-    param_defaults: dict[str, str] | None = None,
 ) -> list[tuple[str, str, bool, bool, list[tuple[str, str]]]]:
     """Extract `(label, script_text, is_ps1, in_odbc_wd, env_pairs)` from Azure YAML."""
-    if param_defaults is None:
-        param_defaults = _collect_yaml_param_defaults(node)
     env_pairs = list(inherited_env or [])
     blocks: list[tuple[str, str, bool, bool, list[tuple[str, str]]]] = []
     if isinstance(node, list):
         for item in node:
             blocks.extend(
-                _extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1, param_defaults)
+                _extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1)
             )
     elif isinstance(node, dict):
         wd = node.get("workingDirectory", inherited_wd)
@@ -3965,33 +3952,28 @@ def _extract_yaml_script_blocks(
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
-                # Keep whole-script `${{ ... }}` expressions raw so they always fail closed
-                # even when a template defines a safe local default (a caller can override it).
-                body = (
-                    val
-                    if _WHOLE_SCRIPT_EXPR_RE.match(val)
-                    else _PARAM_EXPR_RE.sub(lambda m: param_defaults.get(m.group(1), m.group(0)), val)
-                )
+                # Keep template expressions raw so safe local defaults never mask caller overrides.
                 key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
-                blocks.append((key, body, key_is_ps1, in_odbc_wd, list(env_pairs)))
+                blocks.append((key, val, key_is_ps1, in_odbc_wd, list(env_pairs)))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
                 blocks.extend(
-                    _extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1, param_defaults)
+                    _extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1)
                 )
     return blocks
 
 
 def _find_degraded_lto_in_text(text: str) -> list[str]:
     """Dialect-agnostic fail-closed check for any degraded LTO flag, env var, or Cargo config."""
+    normalized = _ANSI_C_SEP_RE.sub(" ", text)
     reasons: list[str] = []
-    for m in _LTO_VALUE_RE.finditer(text):
+    for m in _LTO_VALUE_RE.finditer(normalized):
         val = m.group(1)
         if val is None or val.lower() not in _FULL_LTO_VALUES:
             reasons.append(f"degraded LTO flag ({m.group(0).strip()!r})")
-    for m in _PROFILE_LTO_MENTION_RE.finditer(text):
-        if not _PROFILE_LTO_FULL_ASSIGN_RE.match(text[m.end() :]):
-            snippet = text[m.start() : m.end() + 24].splitlines()[0].strip()
+    for m in _PROFILE_LTO_MENTION_RE.finditer(normalized):
+        if not _PROFILE_LTO_FULL_ASSIGN_RE.match(normalized[m.end() :]):
+            snippet = normalized[m.start() : m.end() + 24].splitlines()[0].strip()
             reasons.append(f"non-full profile LTO setting ({snippet!r})")
     return reasons
 
@@ -4125,6 +4107,11 @@ def _read_cargo_tokens(
                 next_ch = line[i + 1] if i + 1 < n else ""
                 if prev_ch not in (">", "<") and next_ch != ">":
                     break
+        if line[i : i + 3] == "${{":
+            macro_depth += 2
+            buf.append("${{")
+            i += 3
+            continue
         if ch == "$" and i + 1 < n and line[i + 1] in "({":
             macro_depth += 1
             buf.append(line[i : i + 2])
@@ -4132,6 +4119,10 @@ def _read_cargo_tokens(
             continue
         if macro_depth > 0 and ch in ")}":
             macro_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if macro_depth > 0:
             buf.append(ch)
             i += 1
             continue
@@ -4317,13 +4308,25 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
     }
 
 
+def _has_disallowed_cargo_template_expr(tokens: list[str]) -> bool:
+    """True when a `cargo` invocation embeds `${{ ... }}` outside `--target`."""
+    for idx, tok in enumerate(tokens):
+        if "${{" not in tok:
+            continue
+        prev = tokens[idx - 1] if idx > 0 else ""
+        if prev == "--target" or tok.startswith("--target="):
+            continue
+        return True
+    return False
+
+
 def _token_covers_allowlisted_release_driver(tok: str) -> bool:
     """True when a copy/archive arg in an allowlisted workspace script covers target/release."""
     if tok.startswith("-"):
         return False
     norm = posixpath.normpath(tok.strip().replace("\\", "/"))
     low = norm.lower()
-    if "mssqlodbc" in low or "cargo_target_dir" in low:
+    if "mssqlodbc" in low or "cargo_target_dir" in low or low in ("/", "/workspace"):
         return True
     if low.startswith("/workspace/"):
         low = posixpath.normpath(low[len("/workspace/") :])
@@ -4331,14 +4334,38 @@ def _token_covers_allowlisted_release_driver(tok: str) -> bool:
 
 
 def _find_release_staging_copies(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Return `(line_no, segment)` for copy/archive commands touching `target`, `target/release`, or `mssqlodbc`."""
+    """Return `(line_no, segment)` for copy/archive commands whose source covers `target`, `/workspace`, or `mssqlodbc`."""
     hits: list[tuple[int, str]] = []
     for line_no, text in lines:
         for seg in re.split(r"[;&|\n]+", text):
             parts = [p.strip("\"'") for p in seg.split()]
-            if parts and _STAGE_COPY_CMD_RE.match(parts[0]):
-                if any(_token_covers_allowlisted_release_driver(t) for t in parts[1:]):
-                    hits.append((line_no, seg.strip()))
+            if not parts or not _STAGE_COPY_CMD_RE.match(parts[0]):
+                continue
+            cmd = parts[0].lower()
+            args = parts[1:]
+            if cmd in ("tar", "zip"):
+                sources = [a for a in args if not a.startswith("-")]
+            else:
+                has_explicit_dest = any(
+                    a in ("-t", "--target-directory")
+                    or a.startswith("--target-directory=")
+                    or a.lower() in ("-destination", "-dest")
+                    for a in args
+                )
+                sources = []
+                i = 0
+                while i < len(args):
+                    a = args[i]
+                    if a in ("-t", "--target-directory") or a.lower() in ("-destination", "-dest"):
+                        i += 2
+                        continue
+                    if not a.startswith("-"):
+                        sources.append(a)
+                    i += 1
+                if not has_explicit_dest and len(sources) >= 2:
+                    sources = sources[:-1]
+            if any(_token_covers_allowlisted_release_driver(t) for t in sources):
+                hits.append((line_no, seg.strip()))
     return hits
 
 
@@ -4400,6 +4427,7 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                 or any(_find_release_staging_copies(lines) for _, lines, _, _, _ in prepared)
             )
 
+            file_has_odbc_release = False
             for label, lines, is_ps1, in_odbc_wd, env_pairs in prepared:
                 if label in _YAML_SCRIPT_KEYS:
                     raw_block = "\n".join(line for _, line in lines)
@@ -4416,10 +4444,9 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                             f"copy/stage target/ or release mssqlodbc artifacts ({seg!r})"
                         )
 
-                block_has_odbc_release = False
                 for line_no, tokens in _extract_cargo_commands(lines, is_ps1=is_ps1):
                     parsed = _parse_cargo_invocation(tokens)
-                    if parsed is None or not parsed["is_release"]:
+                    if parsed is None:
                         continue
                     packages: list[str] = parsed["packages"]  # type: ignore[assignment]
                     excluded: list[str] = parsed["excluded_packages"]  # type: ignore[assignment]
@@ -4449,10 +4476,19 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                     if not applies_to_odbc:
                         continue
 
-                    block_has_odbc_release = True
+                    rendered = " ".join(tokens)
+                    if _has_disallowed_cargo_template_expr(tokens):
+                        violations.append(
+                            f"{rel_path}:{line_no} ({label}): parameterized Cargo flags/selectors "
+                            f"inside an mssqlodbc invocation are forbidden ({rendered!r})"
+                        )
+                        continue
+                    if not parsed["is_release"]:
+                        continue
+
+                    file_has_odbc_release = True
                     subcmd = parsed["subcmd"]
                     cmd_tokens = parsed["tokens"]
-                    rendered = " ".join(tokens)
                     if subcmd in ("build", "b"):
                         if allowlisted_expected is not None and cmd_tokens == allowlisted_expected:
                             allowlisted_hits += 1
@@ -4480,9 +4516,11 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                                 f"before `--` ({rendered!r})"
                             )
 
-                # Fail closed on any degraded LTO override anywhere in a block (or its YAML env/variables
-                # arms) that builds release mssqlodbc, regardless of shell syntax or branch order.
-                if block_has_odbc_release:
+            # Once any block in a file builds release mssqlodbc, fail closed on any
+            # degraded LTO override in EVERY block and YAML env/variables arm of that
+            # file (catches cross-step `##vso[task.setvariable]` propagation too).
+            if file_has_odbc_release:
+                for label, lines, _, _, env_pairs in prepared:
                     block_text = "\n".join(line for _, line in lines)
                     for reason in _find_degraded_lto_in_text(block_text):
                         violations.append(f"{rel_path} ({label}): {reason}")
@@ -4916,6 +4954,39 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             "cargo build --frozen --release\n"
             "bash mssql-odbc/scripts/finalize-artifact.sh release\n"
             "cp -a target/. /workspace/drop/\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/containerized-build.sh",
+            "cargo build --frozen --release\n"
+            "bash mssql-odbc/scripts/finalize-artifact.sh release\n"
+            "cp -r /workspace /drop/\n",
+            True,
+        ),
+        (
+            "scripts/encoded-rustflags-ctrl-escape.sh",
+            "CARGO_ENCODED_RUSTFLAGS=$'-C\\^_lto=off' "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/encoded-rustflags-unicode-escape.sh",
+            "CARGO_ENCODED_RUSTFLAGS=$'-C\\U0000001flto=off' "
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/cross-step-setvariable-lto-off.yml",
+            "steps:\n"
+            "  - script: echo '##vso[task.setvariable variable=RUSTFLAGS]-Clto=off'\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/cross-step-setvariable-profile-lto-false.yml",
+            "steps:\n"
+            "  - script: echo '##vso[task.setvariable variable=CARGO_PROFILE_RELEASE_LTO]false'\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
             True,
         ),
         (
@@ -5547,6 +5618,44 @@ def test_unpublished_workspace_container_publication_audit_rejects_ancestor_path
                     "steps:\n"
                     "  - script: ${{ parameters.buildCommand }}\n"
                     "    workingDirectory: mssql-odbc\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".pipeline/caller.yml": (
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                    "    parameters:\n"
+                    "      buildFlags: --release\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "parameters:\n"
+                    "  - name: buildFlags\n"
+                    "    type: string\n"
+                    "    default: ''\n"
+                    "steps:\n"
+                    "  - script: cargo build ${{ parameters.buildFlags }} -p mssqlodbc\n"
+                ),
+            },
+            True,
+        ),
+        (
+            {
+                ".pipeline/caller.yml": (
+                    "steps:\n"
+                    "  - template: templates/callee.yml\n"
+                    "    parameters:\n"
+                    "      crateType: rlib\n"
+                ),
+                ".pipeline/templates/callee.yml": (
+                    "parameters:\n"
+                    "  - name: crateType\n"
+                    "    type: string\n"
+                    "    default: cdylib\n"
+                    "steps:\n"
+                    "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type ${{ parameters.crateType }}\n"
                 ),
             },
             True,
