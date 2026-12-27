@@ -28,6 +28,18 @@ mkdir -p "$DROP_DIR"
 # skipping as Fresh) and the `-C lto` check below runs on every invocation.
 cargo clean --release -p mssqlodbc
 
+# Fail closed if an external rustc wrapper is already configured: an opaque
+# wrapper could append `-C lto=off` after our argv capture or displace our
+# RUSTC_WORKSPACE_WRAPPER.
+for wrapper_var in \
+  RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER \
+  RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER; do
+  if [ -n "${!wrapper_var:-}" ]; then
+    echo "ERROR: refusing to build with pre-existing ${wrapper_var}=${!wrapper_var}; unset it so the LTO argv guard observes final rustc flags" >&2
+    exit 1
+  fi
+done
+
 # Capture exact OS-level rustc argv via RUSTC_WORKSPACE_WRAPPER so quoted
 # values like `--cfg 'note="real -C lto value"'` can never split or spoof flags.
 WRAPPER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mssqlodbc-lto-wrapper.XXXXXX")"
@@ -56,16 +68,12 @@ done
 if [ "$is_mssqlodbc" -eq 1 ]; then
   printf '%s\0' "$#" "$@" >> "$MSSQLODBC_RUSTC_ARGV_FILE"
 fi
-if [ -n "${MSSQLODBC_ORIG_WORKSPACE_WRAPPER:-}" ]; then
-  exec "$MSSQLODBC_ORIG_WORKSPACE_WRAPPER" "$@"
-fi
 exec "$@"
 EOF
 chmod +x "$WRAPPER_SCRIPT"
 
 rc=0
 MSSQLODBC_RUSTC_ARGV_FILE="$ARGV_FILE" \
-MSSQLODBC_ORIG_WORKSPACE_WRAPPER="${RUSTC_WORKSPACE_WRAPPER:-}" \
 RUSTC_WORKSPACE_WRAPPER="$WRAPPER_SCRIPT" \
   cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -v || rc=$?
 if [ "$rc" -ne 0 ]; then
