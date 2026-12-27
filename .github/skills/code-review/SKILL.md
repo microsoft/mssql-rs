@@ -836,6 +836,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
   acknowledgment, and regressions for every case including real loopback `TcpStream` on a
   `current_thread` runtime with both idle and already-runnable drivers.
+- **Per-site build argv tests miss new unguarded release paths and Cargo silently dropping profile
+  flags.** When a crate relies on an explicit `cargo rustc` flag convention to keep a release
+  profile option active (for example, `lto = true` on a mixed `cdylib`+`rlib` manifest), ask
+  whether a repo-wide fail-closed static scanner catches any new or overlooked `cargo build
+  --release` path across pipeline, script, and crate trees, whether a PR-run CI job checks the
+  actual `cargo -v` `rustc` command line for the required flag (forcing a non-`Fresh` compile and
+  rejecting negated/degraded forms), and whether sibling build READMEs (such as test-harness
+  guides) were updated alongside the crate README.
 
 ## Reviewing Alongside Other Reviewers
 

@@ -24,7 +24,39 @@ DROP_DIR="${ODBC_DROP_DIR:-/workspace/odbc-swap-drop}"
 rm -rf "$DROP_DIR"
 mkdir -p "$DROP_DIR"
 
-cargo rustc --release -p mssqlodbc --lib --crate-type cdylib
+# Clean only mssqlodbc's release artifacts so Cargo always invokes rustc (never
+# skipping as Fresh) and the `-C lto` check below runs on every invocation.
+cargo clean --release -p mssqlodbc
+
+BUILD_LOG="$(mktemp "${TMPDIR:-/tmp}/mssqlodbc-lto-build.XXXXXX")"
+trap 'rm -f "$BUILD_LOG"' EXIT
+
+rc=0
+cargo rustc --release -p mssqlodbc --lib --crate-type cdylib -v 2>&1 | tee "$BUILD_LOG" >&2 || rc=$?
+if [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
+
+# Verify Cargo actually passed full LTO (`-C lto`) and only `cdylib` to rustc
+# for mssqlodbc (guards against rust-lang/cargo#4611 / #14612 regressions).
+RUSTC_LINE="$(grep -E 'Running `[^`]*--crate-name[[:space:]]+mssqlodbc([[:space:]`]|$)' "$BUILD_LOG" | tail -n 1 || true)"
+if [ -z "$RUSTC_LINE" ]; then
+  echo "ERROR: could not find rustc invocation for --crate-name mssqlodbc in cargo -v output" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])(-C[[:space:]]+lto|-Clto)([[:space:]`]|=(fat|yes|true)([[:space:]`]|$)|$)'; then
+  echo "ERROR: mssqlodbc release rustc invocation did not enable full LTO (-C lto): $RUSTC_LINE" >&2
+  exit 1
+fi
+if printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])--crate-type([[:space:]]+|=)([^[:space:]`]*,)?rlib([,[:space:]`]|$)'; then
+  echo "ERROR: mssqlodbc release rustc invocation unexpectedly included rlib crate-type: $RUSTC_LINE" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$RUSTC_LINE" | grep -Eq '(^|[[:space:]`])--crate-type([[:space:]]+|=)cdylib([[:space:]`]|$)'; then
+  echo "ERROR: mssqlodbc release rustc invocation did not emit --crate-type cdylib: $RUSTC_LINE" >&2
+  exit 1
+fi
+echo "Verified mssqlodbc release LTO rustc invocation: $RUSTC_LINE"
 
 DRIVER_PATH="$(bash mssql-odbc/scripts/finalize-artifact.sh release)"
 cp "$DRIVER_PATH" "$DROP_DIR/"

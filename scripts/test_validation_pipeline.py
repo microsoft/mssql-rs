@@ -3325,7 +3325,81 @@ def test_mssqlodbc_release_lto_manifests_and_templates():
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
-def test_containerized_odbc_swap_build_passes_cdylib_crate_type(tmp_path):
+@pytest.mark.parametrize(
+    ("rustc_line", "cargo_exit", "expected_exit", "expected_stderr"),
+    [
+        (
+            "     Running `rustc --crate-name build_script_build mssql-odbc/build.rs`\n"
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C opt-level=3 -C lto -C codegen-units=1`\n",
+            0,
+            0,
+            None,
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type=cdylib -C lto=fat`\n",
+            0,
+            0,
+            None,
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -Clto`\n",
+            0,
+            0,
+            None,
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C opt-level=3 -C codegen-units=1`\n",
+            0,
+            1,
+            "did not enable full LTO",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto=off`\n",
+            0,
+            1,
+            "did not enable full LTO",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto=thin`\n",
+            0,
+            1,
+            "did not enable full LTO",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib --crate-type rlib -C lto`\n",
+            0,
+            1,
+            "unexpectedly included rlib",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type=cdylib,rlib -C lto`\n",
+            0,
+            1,
+            "unexpectedly included rlib",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type staticlib -C lto`\n",
+            0,
+            1,
+            "did not emit --crate-type cdylib",
+        ),
+        (
+            "       Fresh mssqlodbc v0.1.0 (/workspace/mssql-odbc)\n",
+            0,
+            1,
+            "could not find rustc invocation for --crate-name mssqlodbc",
+        ),
+        (
+            "     Running `rustc --crate-name mssqlodbc --crate-type cdylib -C lto`\n",
+            42,
+            42,
+            None,
+        ),
+    ],
+)
+def test_containerized_odbc_swap_build_enforces_cdylib_and_live_lto(
+    tmp_path, rustc_line, cargo_exit, expected_exit, expected_stderr
+):
     script = (
         _ROOT / ".pipeline" / "scripts" / "containerized-odbc-swap-build.sh"
     ).read_text(encoding="utf-8").replace("source ~/.cargo/env", ":")
@@ -3335,24 +3409,46 @@ def test_containerized_odbc_swap_build_passes_cdylib_crate_type(tmp_path):
         '#!/usr/bin/env bash\n: > "$PWD/mssqlodbc.so"\nprintf \'%s\\n\' "$PWD/mssqlodbc.so"\n',
         encoding="utf-8", newline="\n",
     )
+    (tmp_path / "fake-rustc-stderr.txt").write_text(rustc_line, encoding="utf-8", newline="\n")
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "cargo").write_text(
-        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$CARGO_ARGS_FILE"\n',
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\0\' "$#" "$@" >> "$CARGO_CALLS_FILE"\n'
+        'if [ "$1" = "rustc" ]; then\n'
+        '  cat "$FAKE_RUSTC_STDERR" >&2\n'
+        '  exit "$FAKE_CARGO_EXIT"\n'
+        "fi\n",
         encoding="utf-8", newline="\n",
     )
     result = subprocess.run(
         [
             _BASH, "-c",
             'export PATH="$PWD/bin:$PATH"; export ODBC_DROP_DIR="$PWD/drop"; '
-            'export CARGO_ARGS_FILE="$PWD/cargo-args.txt"; chmod +x ./bin/cargo; '
-            "exec bash ./swap-build.sh",
+            'export CARGO_CALLS_FILE="$PWD/cargo-calls.bin"; '
+            'export FAKE_RUSTC_STDERR="$PWD/fake-rustc-stderr.txt"; '
+            f'export FAKE_CARGO_EXIT="{cargo_exit}"; '
+            "chmod +x ./bin/cargo; exec bash ./swap-build.sh",
         ],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (tmp_path / "cargo-args.txt").read_text(encoding="utf-8").splitlines() == [
-        "rustc", "--release", "-p", "mssqlodbc", "--lib", "--crate-type", "cdylib",
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_stderr is not None:
+        assert expected_stderr in result.stderr, result.stderr
+    tokens = [
+        tok.decode("utf-8")
+        for tok in (tmp_path / "cargo-calls.bin").read_bytes().split(b"\0")[:-1]
     ]
+    calls = []
+    idx = 0
+    while idx < len(tokens):
+        argc = int(tokens[idx])
+        calls.append(tokens[idx + 1 : idx + 1 + argc])
+        idx += 1 + argc
+    assert calls == [
+        ["clean", "--release", "-p", "mssqlodbc"],
+        ["rustc", "--release", "-p", "mssqlodbc", "--lib", "--crate-type", "cdylib", "-v"],
+    ]
+    assert (tmp_path / "drop" / "mssqlodbc.so").exists() is (expected_exit == 0)
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
@@ -3488,3 +3584,258 @@ build_rust_driver
         "cargo rustc -p mssqlodbc --release --lib --crate-type cdylib "
         "--features e2e-test-client-code-page"
     ) in result.stderr
+
+
+_ODBC_LTO_SCAN_DIRS = (".pipeline", "scripts", "mssql-odbc", "mssql-odbc-bench")
+_ODBC_LTO_SCAN_EXTS = frozenset({".yml", ".yaml", ".sh", ".ps1"})
+_ODBC_LTO_SKIP_PARTS = frozenset({".git", "build", "target", "_deps"})
+# Sole unpublished workspace compile smoke check that invokes `cargo build
+# --frozen --release` alongside `finalize-artifact.sh release` without shipping
+# `mssqlodbc.so`.
+_ODBC_LTO_WORKSPACE_ALLOWLIST = {
+    ".pipeline/scripts/containerized-build.sh": "cargo build --frozen --release",
+}
+_RELEASE_FLAG_RE = re.compile(r"(?:^|\s)(?:--release|--profile(?:=|\s+)['\"]?release['\"]?)(?=\s|$)")
+_TARGET_ODBC_RE = re.compile(
+    r"(?:^|\s)(?:(?:-p|--package)(?:=|\s+)['\"]?mssqlodbc['\"]?(?=\s|$)"
+    r"|--manifest-path(?:=|\s+)['\"]?[^\s'\"]*mssql-odbc[/\\]Cargo\.toml['\"]?(?=\s|$))"
+)
+_TARGET_OTHER_PKG_RE = re.compile(
+    r"(?:^|\s)(?:-p|--package)(?:=|\s+)['\"]?(?!mssqlodbc\b)[A-Za-z0-9_-]+['\"]?(?=\s|$)"
+)
+_LIB_FLAG_RE = re.compile(r"(?:^|\s)--lib(?=\s|$)")
+_CDYLIB_FLAG_RE = re.compile(r"(?:^|\s)--crate-type(?:=|\s+)['\"]?cdylib['\"]?(?=\s|$)")
+_RLIB_FLAG_RE = re.compile(
+    r"(?:^|\s)--crate-type(?:=|\s+)['\"]?(?:[^\s'\"]*,)?rlib(?:,[^\s'\"]*)?['\"]?(?=\s|$)"
+)
+_FINALIZE_CALL_RE = re.compile(r"finalize-artifact\.(?:sh|ps1)\b")
+_CARGO_CMD_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])cargo(?:\s+\+\S+)?\s+(build|b|rustc)\b"
+    r"(?:\$\([^)\r\n]*\)|\$\{[^}\r\n]*\}|[^;&|)}\r\n])*"
+)
+_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
+_DIAGNOSTIC_ECHO_RE = re.compile(r"^(?:echo|printf|Write-Host|Write-Output)\b")
+
+
+def _logical_non_comment_lines(path: Path) -> list[tuple[int, str]]:
+    """Return `(start_line_no, joined_text)` for non-comment logical lines.
+
+    Collapses shell (`\\`) and PowerShell (`` ` ``) line continuations so
+    multi-line `cargo build` / `cargo rustc` invocations cannot evade scanning.
+    """
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    logical: list[tuple[int, str]] = []
+    continuation = "`" if path.suffix.lower() == ".ps1" else "\\"
+    buf = ""
+    start_no = 1
+    for line_no, raw in enumerate(raw_lines, start=1):
+        stripped = raw.lstrip(" \t")
+        if not buf:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_no = line_no
+        else:
+            if stripped.startswith("#"):
+                continue
+        # Strip standalone trailing comments (` # ...`) without touching `#` inside words.
+        body = re.sub(r"(?<!\S)#.*$", "", raw).rstrip(" \t")
+        if body.endswith(continuation):
+            buf = f"{buf} {body[:-1].rstrip()}".strip()
+        elif path.suffix.lower() in {".yml", ".yaml"} and body.endswith("`"):
+            # PowerShell `pwsh:` blocks embedded inside Azure Pipelines YAML use backticks.
+            buf = f"{buf} {body[:-1].rstrip()}".strip()
+        else:
+            joined = f"{buf} {body}".strip() if buf else body.strip()
+            if joined:
+                logical.append((start_no, joined))
+            buf = ""
+    if buf:
+        logical.append((start_no, buf))
+    return logical
+
+
+def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
+    """Fail-closed scan for unguarded release `mssqlodbc` builds across pipeline/scripts/ODBC trees."""
+    violations: list[str] = []
+    scanned = 0
+    for dirname in _ODBC_LTO_SCAN_DIRS:
+        base = root / dirname
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in _ODBC_LTO_SCAN_EXTS:
+                continue
+            rel_parts = path.relative_to(root).parts
+            if any(part in _ODBC_LTO_SKIP_PARTS for part in rel_parts):
+                continue
+            scanned += 1
+            rel_path = path.relative_to(root).as_posix()
+            is_odbc_dir = rel_parts[0] in ("mssql-odbc", "mssql-odbc-bench")
+            lines = _logical_non_comment_lines(path)
+            has_finalize = any(_FINALIZE_CALL_RE.search(text) for _, text in lines)
+            for line_no, text in lines:
+                for segment in _SEGMENT_SPLIT_RE.split(text):
+                    segment = segment.strip()
+                    if not segment or _DIAGNOSTIC_ECHO_RE.match(segment):
+                        continue
+                    for match in _CARGO_CMD_RE.finditer(segment):
+                        subcmd = match.group(1)
+                        cmd = match.group(0).strip()
+                        if not _RELEASE_FLAG_RE.search(cmd):
+                            continue
+                        targets_odbc = bool(_TARGET_ODBC_RE.search(cmd))
+                        targets_other = bool(_TARGET_OTHER_PKG_RE.search(cmd)) and not targets_odbc
+                        if targets_other:
+                            continue
+                        applies_to_odbc = targets_odbc or is_odbc_dir or has_finalize
+                        if not applies_to_odbc:
+                            continue
+                        if subcmd in ("build", "b"):
+                            allowed = _ODBC_LTO_WORKSPACE_ALLOWLIST.get(rel_path)
+                            if allowed is not None and cmd == allowed:
+                                continue
+                            violations.append(
+                                f"{rel_path}:{line_no}: unguarded release `cargo build` for mssqlodbc "
+                                f"({cmd!r}); use `cargo rustc --release --lib --crate-type cdylib`"
+                            )
+                        elif subcmd == "rustc":
+                            if (
+                                not _LIB_FLAG_RE.search(cmd)
+                                or not _CDYLIB_FLAG_RE.search(cmd)
+                                or _RLIB_FLAG_RE.search(cmd)
+                            ):
+                                violations.append(
+                                    f"{rel_path}:{line_no}: release `cargo rustc` for mssqlodbc must "
+                                    f"specify `--lib --crate-type cdylib` without `rlib` ({cmd!r})"
+                                )
+    return scanned, violations
+
+
+def test_repo_has_no_unguarded_mssqlodbc_release_builds():
+    scanned, violations = audit_mssqlodbc_release_lto_builds(_ROOT)
+    assert scanned >= 50, f"Expected scanner to walk pipeline/scripts/ODBC trees, got {scanned}"
+    assert violations == [], "\n".join(violations)
+
+    # Confirm the sole allowlisted unpublished workspace-build script is never published as a drop.
+    container_template = (_TEMPLATES / "build-template-container.yml").read_text(encoding="utf-8")
+    assert "mssqlodbc.so" not in container_template
+    assert "target/release" not in container_template
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content", "expect_violation"),
+    [
+        (
+            ".pipeline/templates/new-odbc.yml",
+            "steps:\n  - script: |\n      cargo build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/new-odbc.sh",
+            "cargo build \\\n  --release \\\n  --manifest-path mssql-odbc/Cargo.toml\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/new-win-odbc.yml",
+            "steps:\n  - pwsh: |\n      cargo build --release `\n        --package mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/new-odbc.ps1",
+            "cargo build --profile=release `\n  -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/new-finalize.sh",
+            "cd mssql-odbc && cargo build --profile release\n"
+            "bash scripts/finalize-artifact.sh release\n",
+            True,
+        ),
+        (
+            "mssql-odbc/scripts/new-helper.sh",
+            "cargo build --release\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/missing-crate-type.sh",
+            "cargo rustc --release -p mssqlodbc --lib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/missing-lib.sh",
+            "cargo rustc --release -p mssqlodbc --crate-type cdylib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/poisoned-rlib.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib --crate-type rlib\n",
+            True,
+        ),
+        (
+            ".pipeline/scripts/comma-rlib.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type=cdylib,rlib\n",
+            True,
+        ),
+        (
+            "scripts/echo-chained-bypass.sh",
+            'echo "building" && cargo build --release -p mssqlodbc\n',
+            True,
+        ),
+        (
+            "scripts/toolchain-prefix-bypass.sh",
+            "cargo +1.99.1 build --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/alias-b-bypass.sh",
+            "cargo b --release -p mssqlodbc\n",
+            True,
+        ),
+        (
+            "scripts/ps-inline-block.ps1",
+            "Invoke-Native { cargo build --release -p mssqlodbc}\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/macro-target-bad.yml",
+            'steps:\n  - script: |\n      cargo build --release --target "$(odbcTargetTriple)" -p mssqlodbc\n',
+            True,
+        ),
+        (
+            ".pipeline/templates/macro-target-good.yml",
+            'steps:\n  - script: |\n      cargo rustc --release --target "$(odbcTargetTriple)" -p mssqlodbc --lib --crate-type cdylib\n',
+            False,
+        ),
+        (
+            ".pipeline/scripts/valid-lto.sh",
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            "mssql-odbc/tests/e2e/valid-debug.sh",
+            "cargo build --features e2e-test-client-code-page\n"
+            "bash mssql-odbc/scripts/finalize-artifact.sh debug\n",
+            False,
+        ),
+        (
+            "scripts/valid-workspace-check.sh",
+            "# cargo build --release -p mssqlodbc\n"
+            "cargo build --frozen --release\n",
+            False,
+        ),
+        (
+            ".pipeline/scripts/valid-other-crate.sh",
+            "cargo rustc -p mssql-sqlcmd --release --lib --crate-type staticlib\n",
+            False,
+        ),
+    ],
+)
+def test_mssqlodbc_release_lto_static_audit_catches_bypass_mutants(
+    tmp_path, rel_path, content, expect_violation
+):
+    target = tmp_path / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8", newline="\n")
+    scanned, violations = audit_mssqlodbc_release_lto_builds(tmp_path)
+    assert scanned == 1
+    assert bool(violations) is expect_violation, violations

@@ -267,7 +267,7 @@ Setup DML must account for zero affected rows: deleting from an empty table retu
 
 Both runners abort — locally and in CI — when:
 
-- `cargo build` or either `cmake` invocation exits non-zero.
+- the Rust driver build (`cargo build` / `cargo rustc`) or either `cmake` invocation exits non-zero.
 - A ctest leg executes zero tests. ctest exits `0` and prints
   `No tests were found!!!` in that case, which previously turned a broken CMake
   configure into a passing run reporting `0 parity`.
@@ -406,7 +406,7 @@ suite with `-Coverage`, publishes the report as `CoberturaCoverageOdbcE2E_Window
 and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 Both scripts:
-1. Build the Rust cdylib (`cargo build` from `mssql-odbc/`)
+1. Build the Rust cdylib from `mssql-odbc/` (`cargo build --features e2e-test-client-code-page` for debug, or `cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page` for release with full LTO)
 2. Register the driver with the platform's ODBC Driver Manager
 3. Configure and build the gtest executables via CMake
 4. Run all tests via CTest
@@ -490,7 +490,7 @@ Register the driver first (see [Driver Registration](#driver-registration)),
 then:
 
 ```bash
-cd mssql-odbc && cargo build
+cd mssql-odbc && cargo build --features e2e-test-client-code-page
 cd tests/e2e
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j$(nproc)
@@ -503,12 +503,16 @@ Register the driver first (see [Driver Registration](#driver-registration)),
 then:
 
 ```cmd
-cd mssql-odbc && cargo build
+cd mssql-odbc && cargo build --features e2e-test-client-code-page
 cd tests\e2e
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DODBC_E2E_FORCE_UNICODE=ON
 cmake --build build --config Debug
 cd build && ctest --output-on-failure -C Debug
 ```
+
+For a manual release driver build with full LTO, replace `cargo build` above
+with `cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page`
+and configure CMake with `-DODBC_E2E_RELEASE_DRIVER=ON`.
 
 ## Running Connected Tests
 
