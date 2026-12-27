@@ -3718,27 +3718,34 @@ _ODBC_LTO_SKIP_PARTS = frozenset({".git", "build", "target", "_deps"})
 _ODBC_LTO_WORKSPACE_ALLOWLIST = {
     ".pipeline/scripts/containerized-build.sh": ("cargo", "build", "--frozen", "--release"),
 }
-_FINALIZE_CALL_RE = re.compile(r"finalize-artifact\.(?:sh|ps1)\b")
+_ODBC_CONTEXT_RE = re.compile(
+    r"(?:mssql-odbc|mssqlodbc|ODBC_CRATE_DIR|OdbcCrateDir|finalize-artifact\.(?:sh|ps1))",
+    re.IGNORECASE,
+)
 _ODBC_MANIFEST_RE = re.compile(r"(?:^|[/\\])mssql-odbc[/\\]Cargo\.toml$", re.IGNORECASE)
-_ODBC_DIR_TARGET_RE = re.compile(
-    r"(?:(?:^|[/\\])mssql-odbc[/\\]?$|ODBC_CRATE_DIR|OdbcCrateDir)", re.IGNORECASE
+_CARGO_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z]:)?(?:[A-Za-z0-9_.~${}/\\-]*[/\\])?cargo(?:\.exe)?(?=\s)",
+    re.IGNORECASE,
 )
 _CARGO_GLOBAL_VALUE_FLAGS = frozenset({"--color", "--config", "-Z", "-C"})
-_CMD_PREFIXES = frozenset({
-    "env", "&", "!", "exec", "time", "sudo", "command", "if", "then", "else", "elif", "do",
-})
-_DOCKER_VALUE_FLAGS = frozenset({
-    "-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "-u", "--user",
-    "--name", "--network", "--net", "--network-alias", "-p", "--publish", "--platform",
-    "--entrypoint", "--mount", "--cpus", "--memory", "-m", "--add-host", "--hostname",
-    "-h", "--label", "-l", "--restart", "--cap-add", "--cap-drop", "--device", "--dns",
-    "--ipc", "--pid", "--shm-size", "--tmpfs", "--ulimit", "--log-driver", "--log-opt",
-    "--pull", "--cidfile", "--security-opt", "--stop-signal", "--stop-timeout", "--health-cmd",
-})
-_POSIX_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ash"})
-_PS_SHELLS = frozenset({"pwsh", "pwsh.exe", "powershell", "powershell.exe"})
-_DIAGNOSTIC_CMDS = frozenset({"echo", "printf", "write-host", "write-output"})
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_FULL_LTO_VALUES = frozenset({"fat", "yes", "true", "y", "on"})
+# Matches `-C lto=...`, `-Clto=...`, `--codegen lto=...`, `--codegen=lto=...`,
+# `build.rustflags=["-C","lto=..."]`, `profile.release.lto=...`, etc., while
+# ignoring shell glob/parameter-expansion syntax like `lto=*)` and `${cval#lto=}`
+# and variable names like `effective_lto=...`.
+_LTO_VALUE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_#])|\\x1[fF]|\\037)(?:-C\s*|--codegen(?:=|\s+))?lto\s*=\s*"
+    r"(?:(?:\"\"|'')|\\?[\"']?([A-Za-z0-9_$-]+))",
+    re.IGNORECASE,
+)
+_PROFILE_LTO_MENTION_RE = re.compile(
+    r"\b(?:CARGO_PROFILE_RELEASE_(?:PACKAGE_[A-Z0-9_]+_)?LTO|profile\.release(?:\.package\.[A-Za-z0-9_-]+)?\.lto)\b",
+    re.IGNORECASE,
+)
+_PROFILE_LTO_FULL_ASSIGN_RE = re.compile(
+    r"^\s*=\s*\\?['\"]?(fat|yes|true|y|on)\\?['\"]?(?=$|[\s;'\",&|)}\]`])",
+    re.IGNORECASE,
+)
 _YAML_SCRIPT_KEYS = ("script", "bash", "pwsh", "powershell", "inlineScript", "Inline")
 _PUBLISH_TASK_PREFIXES = (
     "PublishPipelineArtifact@",
@@ -3833,137 +3840,6 @@ def _collapse_continuations(text: str, *, is_ps1: bool) -> list[tuple[int, str]]
     return logical
 
 
-def _split_shell_segments(text: str) -> list[str]:
-    """Split a logical line on unquoted shell operators while keeping `$(...)` / `${...}` intact."""
-    segments: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    macro_depth = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < n:
-                buf.append(text[i : i + 2])
-                i += 2
-                continue
-            buf.append(ch)
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and text[i + 1] in "({":
-            macro_depth += 1
-            buf.append(text[i : i + 2])
-            i += 2
-            continue
-        if macro_depth > 0 and ch in ")}":
-            macro_depth -= 1
-            buf.append(ch)
-            i += 1
-            continue
-        if macro_depth == 0:
-            if text[i : i + 2] in ("&&", "||"):
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf = []
-                i += 2
-                continue
-            if ch == "&":
-                prev_ch = text[i - 1] if i > 0 else ""
-                next_ch = text[i + 1] if i + 1 < n else ""
-                # Keep shell redirections (`2>&1`, `>&2`, `<&3`, `&>`) intact;
-                # split on backgrounding `&` (and drop leading PowerShell `&` prefix).
-                if prev_ch not in (">", "<") and next_ch != ">":
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
-                    i += 1
-                    continue
-            if ch in ";|{}()":
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf = []
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    seg = "".join(buf).strip()
-    if seg:
-        segments.append(seg)
-    return segments
-
-
-def _tokenize_segment(segment: str) -> list[str]:
-    """Quote-aware tokenization that degrades cleanly on partial shell constructs."""
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(segment)
-    while i < n:
-        ch = segment[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
-            else:
-                buf.append(ch)
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < n and segment[i + 1] in ('"', "$", "`"):
-                buf.append(segment[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            else:
-                buf.append(ch)
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch.isspace():
-            if buf:
-                tokens.append("".join(buf))
-                buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if buf:
-        tokens.append("".join(buf))
-    return tokens
-
-
 def _task_uses_powershell(node: dict[object, object], inherited_is_ps1: bool) -> bool:
     """Resolve whether an Azure Pipelines task step executes PowerShell."""
     task = node.get("task")
@@ -3984,49 +3860,247 @@ def _task_uses_powershell(node: dict[object, object], inherited_is_ps1: bool) ->
     return inherited_is_ps1
 
 
+def _collect_yaml_env_pairs(node: object, out: list[tuple[str, str]]) -> None:
+    """Recursively collect `(key, value)` pairs from Azure `env:`/`variables:` including `${{ if }}` arms."""
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and "value" in item:
+                out.append((item["name"], "" if item["value"] is None else str(item["value"])))
+            else:
+                _collect_yaml_env_pairs(item, out)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if not isinstance(k, str):
+                continue
+            if k.strip().startswith("${{") or isinstance(v, (dict, list)):
+                _collect_yaml_env_pairs(v, out)
+            else:
+                out.append((k, "" if v is None else str(v)))
+
+
 def _extract_yaml_script_blocks(
     node: object,
     inherited_wd: str = "",
-    inherited_env: dict[str, str] | None = None,
+    inherited_env: list[tuple[str, str]] | None = None,
     inherited_is_ps1: bool = False,
-) -> list[tuple[str, str, bool, bool, dict[str, str]]]:
-    """Extract `(label, script_text, is_ps1, initial_in_odbc_dir, env_map)` from Azure YAML."""
-    env_map = dict(inherited_env or {})
-    blocks: list[tuple[str, str, bool, bool, dict[str, str]]] = []
+) -> list[tuple[str, str, bool, bool, list[tuple[str, str]]]]:
+    """Extract `(label, script_text, is_ps1, in_odbc_wd, env_pairs)` from Azure YAML."""
+    env_pairs = list(inherited_env or [])
+    blocks: list[tuple[str, str, bool, bool, list[tuple[str, str]]]] = []
     if isinstance(node, list):
         for item in node:
-            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_map, inherited_is_ps1))
+            blocks.extend(_extract_yaml_script_blocks(item, inherited_wd, env_pairs, inherited_is_ps1))
     elif isinstance(node, dict):
         wd = node.get("workingDirectory", inherited_wd)
         wd_str = wd if isinstance(wd, str) else inherited_wd
-        in_odbc_wd = bool(_ODBC_DIR_TARGET_RE.search(wd_str))
+        in_odbc_wd = bool(_ODBC_CONTEXT_RE.search(wd_str))
         node_is_ps1 = _task_uses_powershell(node, inherited_is_ps1)
-        raw_vars = node.get("variables")
-        if isinstance(raw_vars, dict):
-            for vk, vv in raw_vars.items():
-                if isinstance(vk, str) and vv is not None:
-                    env_map[vk] = str(vv)
-        elif isinstance(raw_vars, list):
-            for item in raw_vars:
-                if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("value") is not None:
-                    env_map[item["name"]] = str(item["value"])
-        raw_env = node.get("env")
-        if isinstance(raw_env, dict):
-            for ek, ev in raw_env.items():
-                if isinstance(ek, str) and ev is not None:
-                    env_map[ek] = str(ev)
+        for env_key in ("variables", "env"):
+            if env_key in node:
+                _collect_yaml_env_pairs(node[env_key], env_pairs)
+        for k, v in node.items():
+            if isinstance(k, str) and k.strip().startswith("${{") and isinstance(v, dict):
+                for env_key in ("variables", "env"):
+                    if env_key in v:
+                        _collect_yaml_env_pairs(v[env_key], env_pairs)
         for key in _YAML_SCRIPT_KEYS:
             val = node.get(key)
             if isinstance(val, str):
                 key_is_ps1 = key in ("pwsh", "powershell", "Inline") or node_is_ps1
-                blocks.append((key, val, key_is_ps1, in_odbc_wd, dict(env_map)))
+                blocks.append((key, val, key_is_ps1, in_odbc_wd, list(env_pairs)))
         for key, val in node.items():
             if key not in _YAML_SCRIPT_KEYS and isinstance(val, (dict, list)):
-                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_map, node_is_ps1))
+                blocks.extend(_extract_yaml_script_blocks(val, wd_str, env_pairs, node_is_ps1))
     return blocks
 
 
-_FULL_LTO_VALUES = frozenset({"fat", "yes", "true", "y", "on"})
+def _find_degraded_lto_in_text(text: str) -> list[str]:
+    """Dialect-agnostic fail-closed check for any degraded LTO flag, env var, or Cargo config."""
+    reasons: list[str] = []
+    for m in _LTO_VALUE_RE.finditer(text):
+        val = m.group(1)
+        if val is None or val.lower() not in _FULL_LTO_VALUES:
+            reasons.append(f"degraded LTO flag ({m.group(0).strip()!r})")
+    for m in _PROFILE_LTO_MENTION_RE.finditer(text):
+        if not _PROFILE_LTO_FULL_ASSIGN_RE.match(text[m.end() :]):
+            snippet = text[m.start() : m.end() + 24].splitlines()[0].strip()
+            reasons.append(f"non-full profile LTO setting ({snippet!r})")
+    return reasons
+
+
+def _find_degraded_lto_in_yaml_env(env_pairs: list[tuple[str, str]]) -> list[str]:
+    """Fail-closed check over all collected YAML `env:`/`variables:` pairs (all `${{ if }}` arms)."""
+    reasons: list[str] = []
+    for key, val in env_pairs:
+        k_low = key.lower()
+        if k_low.startswith("cargo_profile_release_") and k_low.endswith("_lto"):
+            if val.strip().strip("\"'").lower() not in _FULL_LTO_VALUES:
+                reasons.append(f"YAML env {key}={val!r}")
+        elif "rustflags" in k_low:
+            for reason in _find_degraded_lto_in_text(val):
+                reasons.append(f"YAML env {key}: {reason}")
+    return reasons
+
+
+def _advance_frame_stack(line: str, start: int, end: int, stack: list[str], *, is_ps1: bool) -> None:
+    """Advance enclosing quote / command-substitution frames across `line[start:end]`."""
+    esc = "`" if is_ps1 else "\\"
+    i = start
+    while i < end:
+        ch = line[i]
+        top = stack[-1] if stack else None
+        if top == "'":
+            if is_ps1 and i + 1 < end and line[i : i + 2] == "''":
+                i += 2
+                continue
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+        if top == '"':
+            if ch == esc and i + 1 < end:
+                i += 2
+                continue
+            if i + 1 < end and line[i : i + 2] == "$(":
+                stack.append("$(")
+                i += 2
+                continue
+            if ch == '"':
+                stack.pop()
+            i += 1
+            continue
+        if ch == esc and i + 1 < end:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            stack.append(ch)
+            i += 1
+            continue
+        if i + 1 < end and line[i : i + 2] == "$(":
+            stack.append("$(")
+            i += 2
+            continue
+        if not is_ps1 and ch == "`":
+            if top == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+            i += 1
+            continue
+        if ch == ")" and top == "$(":
+            stack.pop()
+        i += 1
+
+
+def _read_cargo_tokens(
+    line: str, start: int, stop_quotes: frozenset[str], *, is_ps1: bool
+) -> list[str]:
+    """Read and tokenize one `cargo ...` invocation starting at `start` up to its command boundary."""
+    esc = "`" if is_ps1 else "\\"
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    macro_depth = 0
+    i = start
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if is_ps1 and i + 1 < n and line[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == esc and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if macro_depth == 0:
+            if ch in stop_quotes:
+                break
+            if line[i : i + 2] in ("&&", "||"):
+                break
+            if ch in ";|(){}":
+                break
+            if not is_ps1 and ch == "`":
+                break
+            if ch == "&":
+                prev_ch = line[i - 1] if i > 0 else ""
+                next_ch = line[i + 1] if i + 1 < n else ""
+                if prev_ch not in (">", "<") and next_ch != ">":
+                    break
+        if ch == "$" and i + 1 < n and line[i + 1] in "({":
+            macro_depth += 1
+            buf.append(line[i : i + 2])
+            i += 2
+            continue
+        if macro_depth > 0 and ch in ")}":
+            macro_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == esc and i + 1 < n:
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _extract_cargo_commands(
+    lines: list[tuple[int, str]], *, is_ps1: bool
+) -> list[tuple[int, list[str]]]:
+    """Universally find every `cargo` command across unquoted code, `$(...)`, backticks, and `-c` strings."""
+    commands: list[tuple[int, list[str]]] = []
+    stack: list[str] = []
+    for line_no, line in lines:
+        cursor = 0
+        for match in _CARGO_TOKEN_RE.finditer(line):
+            start = match.start()
+            _advance_frame_stack(line, cursor, start, stack, is_ps1=is_ps1)
+            cursor = start
+            top = stack[-1] if stack else None
+            if top == "'":
+                stop_quotes = frozenset({"'"})
+            elif top == '"':
+                stop_quotes = frozenset({"'", '"'}) if start > 0 and line[start - 1] == "'" else frozenset({'"'})
+            else:
+                stop_quotes = frozenset()
+            tokens = _read_cargo_tokens(line, start, stop_quotes, is_ps1=is_ps1)
+            if tokens:
+                commands.append((line_no, tokens))
+        _advance_frame_stack(line, cursor, len(line), stack, is_ps1=is_ps1)
+    return commands
 
 
 def _pkg_spec_name(spec: str) -> str:
@@ -4047,116 +4121,30 @@ def _is_workspace_root_manifest(manifest: str) -> bool:
     return base in ("", ".", "workspace") or base.startswith("$")
 
 
-def _parse_lto_from_rustc_tokens(tokens: list[str]) -> str | None:
-    """Return effective LTO value from rustc-style tokens (`-C`/`--codegen`), or None if unset."""
-    effective: str | None = None
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i].strip("\"'")
-        if tok in ("-C", "--codegen") and i + 1 < len(tokens):
-            cval = tokens[i + 1].strip("\"'")
-            if cval == "lto":
-                effective = "fat"
-            elif cval.startswith("lto="):
-                effective = cval[4:].lower()
-            i += 2
-            continue
-        if tok.startswith("-C") and len(tok) > 2:
-            cval = tok[2:].strip("\"'")
-            if cval == "lto":
-                effective = "fat"
-            elif cval.startswith("lto="):
-                effective = cval[4:].lower()
-        elif tok.startswith("--codegen="):
-            cval = tok[10:].strip("\"'")
-            if cval == "lto":
-                effective = "fat"
-            elif cval.startswith("lto="):
-                effective = cval[4:].lower()
-        i += 1
-    return effective
-
-
-def _parse_cargo_config_lto(config_expr: str) -> str | None:
-    """Return LTO value if a Cargo `--config` expression sets `profile.release.lto`."""
-    match = re.match(
-        r"^\s*profile\.release\.lto\s*=\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$",
-        config_expr,
-    )
-    return match.group(1).lower() if match else None
-
-
-def _is_degraded_lto_value(val: str | None) -> bool:
-    return val is not None and val.lower() not in _FULL_LTO_VALUES
-
-
 def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
-    """Parse a tokenized command segment if it invokes `cargo [global flags] (build|b|rustc)`."""
-    inline_env: dict[str, str] = {}
-    idx = 0
-    while idx < len(tokens):
-        low = tokens[idx].lower()
-        if _ENV_ASSIGN_RE.match(tokens[idx]):
-            ek, ev = tokens[idx].split("=", 1)
-            inline_env[ek] = ev
-            idx += 1
-            continue
-        if low in _CMD_PREFIXES:
-            idx += 1
-            continue
-        break
-    if idx >= len(tokens):
+    """Parse tokenized `cargo [global flags] (build|b|rustc) ...` arguments."""
+    if not tokens or Path(tokens[0]).name.lower() not in ("cargo", "cargo.exe"):
         return None
-    if tokens[idx].lower() in _DIAGNOSTIC_CMDS:
-        return None
-    cmd_name = Path(tokens[idx]).name.lower()
-    if cmd_name not in ("cargo", "cargo.exe"):
-        return None
-
-    cargo_start = idx
-    idx += 1
-    config_lto_override: str | None = None
-    # Skip +toolchain and global Cargo flags before the subcommand.
+    idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
         if tok.startswith("+"):
             idx += 1
-            continue
-        if tok == "--config" and idx + 1 < len(tokens):
-            val = _parse_cargo_config_lto(tokens[idx + 1])
-            if val is not None:
-                config_lto_override = val
+        elif tok in _CARGO_GLOBAL_VALUE_FLAGS:
             idx += 2
-            continue
-        if tok.startswith("--config="):
-            val = _parse_cargo_config_lto(tok[9:])
-            if val is not None:
-                config_lto_override = val
+        elif any(tok.startswith(f"{flag}=") for flag in _CARGO_GLOBAL_VALUE_FLAGS) or tok.startswith("-"):
             idx += 1
-            continue
-        if tok in _CARGO_GLOBAL_VALUE_FLAGS:
-            idx += 2
-            continue
-        if any(tok.startswith(f"{flag}=") for flag in _CARGO_GLOBAL_VALUE_FLAGS):
-            idx += 1
-            continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        break
-    if idx >= len(tokens):
+        else:
+            break
+    if idx >= len(tokens) or tokens[idx] not in ("build", "b", "rustc"):
         return None
     subcmd = tokens[idx]
-    if subcmd not in ("build", "b", "rustc"):
-        return None
-
     is_release = False
     packages: list[str] = []
     manifests: list[str] = []
     has_lib = False
     cargo_crate_types: list[str] = []
     rustc_crate_types: list[str] = []
-    after_double_dash_tokens: list[str] = []
     after_double_dash = False
     idx += 1
     while idx < len(tokens):
@@ -4172,16 +4160,6 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
                 if tokens[idx + 1] == "release":
                     is_release = True
                 idx += 1
-            elif tok == "--config" and idx + 1 < len(tokens):
-                val = _parse_cargo_config_lto(tokens[idx + 1])
-                if val is not None:
-                    config_lto_override = val
-                idx += 2
-                continue
-            elif tok.startswith("--config="):
-                val = _parse_cargo_config_lto(tok[9:])
-                if val is not None:
-                    config_lto_override = val
             elif tok in ("-p", "--package") and idx + 1 < len(tokens):
                 packages.append(tokens[idx + 1])
                 idx += 1
@@ -4202,161 +4180,23 @@ def _parse_cargo_invocation(tokens: list[str]) -> dict[str, object] | None:
             elif tok.startswith("--crate-type="):
                 cargo_crate_types.extend(c for c in tok[13:].split(",") if c)
         else:
-            after_double_dash_tokens.append(tok)
             if tok == "--crate-type" and idx + 1 < len(tokens):
                 rustc_crate_types.extend(c for c in tokens[idx + 1].split(",") if c)
                 idx += 1
-                after_double_dash_tokens.append(tokens[idx])
-                idx += 1
-                continue
             elif tok.startswith("--crate-type="):
                 rustc_crate_types.extend(c for c in tok[13:].split(",") if c)
         idx += 1
 
-    rustc_lto_override = _parse_lto_from_rustc_tokens(after_double_dash_tokens)
     return {
         "subcmd": subcmd,
-        "tokens": tuple(tokens[cargo_start:]),
+        "tokens": tuple(tokens),
         "is_release": is_release,
         "packages": packages,
         "manifests": manifests,
         "has_lib": has_lib,
         "cargo_crate_types": cargo_crate_types,
         "rustc_crate_types": rustc_crate_types,
-        "rustc_lto_override": rustc_lto_override,
-        "config_lto_override": config_lto_override,
-        "inline_env": inline_env,
     }
-
-
-_PS_TRACKED_ENV_KEYS = {
-    "cargo_profile_release_lto": "CARGO_PROFILE_RELEASE_LTO",
-    "rustflags": "RUSTFLAGS",
-    "cargo_encoded_rustflags": "CARGO_ENCODED_RUSTFLAGS",
-}
-_PS_SET_ITEM_VALUE_PARAMS = frozenset({
-    "-erroraction", "-ea", "-warningaction", "-wa", "-errorvariable", "-ev",
-    "-outvariable", "-ov", "-filter", "-include", "-exclude", "-credential",
-})
-_PS_SET_ITEM_SWITCH_PARAMS = frozenset({
-    "-force", "-passthru", "-whatif", "-confirm", "-verbose", "-debug",
-})
-
-
-def _degraded_lto_in_pair(key: str, value: str, *, is_ps1: bool) -> str | None:
-    """Return a reason string if `(key, value)` disables or degrades full release LTO."""
-    canonical = _PS_TRACKED_ENV_KEYS.get(key.lower(), key) if is_ps1 else key
-    if canonical == "CARGO_PROFILE_RELEASE_LTO":
-        cleaned = value.strip().strip("\"'")
-        if _is_degraded_lto_value(cleaned):
-            return f"{canonical}={value!r}"
-    elif canonical in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS") and value:
-        parts = value.split("\x1f") if canonical == "CARGO_ENCODED_RUSTFLAGS" else _tokenize_segment(value)
-        eff = _parse_lto_from_rustc_tokens(parts)
-        if _is_degraded_lto_value(eff):
-            return f"{canonical} sets effective LTO={eff!r}"
-    return None
-
-
-def _degraded_lto_in_env_map(env_map: dict[str, str], *, is_ps1: bool) -> list[str]:
-    """Return all degraded LTO reasons found in `env_map`."""
-    reasons: list[str] = []
-    for k, v in env_map.items():
-        reason = _degraded_lto_in_pair(k, v, is_ps1=is_ps1)
-        if reason is not None:
-            reasons.append(reason)
-    return reasons
-
-
-def _parse_ps_set_item(args: list[str]) -> tuple[str | None, str | None]:
-    """Parse PowerShell `Set-Item` / `si` path and value, preserving `-`-prefixed values."""
-    path: str | None = None
-    value: str | None = None
-    positional: list[str] = []
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        low = tok.lower()
-        if low in ("-path", "-literalpath") and i + 1 < len(args):
-            path = args[i + 1]
-            i += 2
-            continue
-        if low.startswith(("-path:", "-literalpath:")):
-            path = tok.split(":", 1)[1]
-            i += 1
-            continue
-        if low == "-value" and i + 1 < len(args):
-            value = args[i + 1]
-            i += 2
-            continue
-        if low.startswith("-value:"):
-            value = tok.split(":", 1)[1]
-            i += 1
-            continue
-        if low in _PS_SET_ITEM_VALUE_PARAMS and i + 1 < len(args):
-            i += 2
-            continue
-        if low in _PS_SET_ITEM_SWITCH_PARAMS:
-            i += 1
-            continue
-        positional.append(tok)
-        i += 1
-    pos_iter = iter(positional)
-    if path is None:
-        path = next(pos_iter, None)
-    if value is None:
-        value = next(pos_iter, None)
-    return path, value
-
-
-def _detect_degraded_lto_taints(tokens: list[str], *, is_ps1: bool) -> list[str]:
-    """Monotonically detect any degraded LTO env assignment in `tokens` (never clears prior taints)."""
-    idx = 0
-    while idx < len(tokens) and tokens[idx].lower() in ("then", "else", "elif", "do", "env"):
-        idx += 1
-    rest_tokens = tokens[idx:]
-    if not rest_tokens:
-        return []
-    reasons: list[str] = []
-    if not is_ps1:
-        if rest_tokens[0] == "export":
-            for tok in rest_tokens[1:]:
-                if _ENV_ASSIGN_RE.match(tok):
-                    k, v = tok.split("=", 1)
-                    reason = _degraded_lto_in_pair(k, v, is_ps1=False)
-                    if reason is not None:
-                        reasons.append(reason)
-        elif len(rest_tokens) == 1 and _ENV_ASSIGN_RE.match(rest_tokens[0]):
-            k, v = rest_tokens[0].split("=", 1)
-            reason = _degraded_lto_in_pair(k, v, is_ps1=False)
-            if reason is not None:
-                reasons.append(reason)
-        return reasons
-
-    first_low = rest_tokens[0].lower()
-    if first_low in ("set-item", "si"):
-        target, val = _parse_ps_set_item(rest_tokens[1:])
-        if target is not None and val is not None and target.lower().startswith("env:"):
-            reason = _degraded_lto_in_pair(target[4:], val, is_ps1=True)
-            if reason is not None:
-                reasons.append(reason)
-    elif first_low.startswith("$env:"):
-        rest = rest_tokens[0][5:]
-        if "=" in rest:
-            k, v = rest.split("=", 1)
-            tail = " ".join(rest_tokens[1:])
-            val = f"{v} {tail}".strip() if tail else v
-        elif len(rest_tokens) >= 2 and rest_tokens[1].startswith("="):
-            k = rest
-            v0 = rest_tokens[1][1:]
-            tail = " ".join(rest_tokens[2:])
-            val = f"{v0} {tail}".strip() if tail else v0
-        else:
-            return []
-        reason = _degraded_lto_in_pair(k, val, is_ps1=True)
-        if reason is not None:
-            reasons.append(reason)
-    return reasons
 
 
 def _token_covers_allowlisted_release_driver(tok: str) -> bool:
@@ -4372,144 +4212,8 @@ def _token_covers_allowlisted_release_driver(tok: str) -> bool:
     return low in (".", "target", "target/release") or low.startswith("target/release/") or low.endswith("/target")
 
 
-def _unwrap_docker_run_args(
-    args: list[str], env_map: dict[str, str], in_odbc_dir: bool
-) -> tuple[list[str], dict[str, str], bool] | None:
-    """Parse docker/podman `run`/`exec` or `docker-cargo-run.sh` flags and return inner command."""
-    inner_env = dict(env_map)
-    inner_odbc = in_odbc_dir
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "--":
-            i += 1
-            break
-        if tok in ("-e", "--env") and i + 1 < len(args):
-            if "=" in args[i + 1]:
-                ek, ev = args[i + 1].split("=", 1)
-                inner_env[ek] = ev
-            i += 2
-            continue
-        if tok.startswith("--env=") and "=" in tok[6:]:
-            ek, ev = tok[6:].split("=", 1)
-            inner_env[ek] = ev
-            i += 1
-            continue
-        if tok in ("-w", "--workdir") and i + 1 < len(args):
-            inner_odbc = bool(_ODBC_DIR_TARGET_RE.search(args[i + 1]))
-            i += 2
-            continue
-        if tok.startswith("--workdir="):
-            inner_odbc = bool(_ODBC_DIR_TARGET_RE.search(tok[10:]))
-            i += 1
-            continue
-        if tok in _DOCKER_VALUE_FLAGS:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        # First positional argument is the image (run) or container (exec); command follows.
-        return args[i + 1 :], inner_env, inner_odbc
-    if i < len(args):
-        return args[i + 1 :], inner_env, inner_odbc
-    return None
-
-
-def _unwrap_wrapped_commands(
-    tokens: list[str], env_map: dict[str, str], in_odbc_dir: bool, *, is_ps1: bool
-) -> list[tuple[list[str], dict[str, str], bool, bool]]:
-    """Return nested `(tokens, env_map, in_odbc_dir, inner_is_ps1)` for shell/container wrappers."""
-    inner_env = dict(env_map)
-    idx = 0
-    while idx < len(tokens):
-        low = tokens[idx].lower()
-        if not is_ps1 and _ENV_ASSIGN_RE.match(tokens[idx]):
-            ek, ev = tokens[idx].split("=", 1)
-            inner_env[ek] = ev
-            idx += 1
-            continue
-        if low in _CMD_PREFIXES:
-            idx += 1
-            continue
-        break
-    if idx >= len(tokens):
-        return []
-    cmd = Path(tokens[idx]).name.lower()
-    rest = tokens[idx + 1 :]
-
-    if cmd in _POSIX_SHELLS:
-        # Handle `bash -c '<script>'` / `sh -lc '<script>'` and `bash .../docker-cargo-run.sh ...`.
-        j = 0
-        while j < len(rest):
-            tok = rest[j]
-            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and tok.endswith("c")):
-                if j + 1 < len(rest):
-                    return [
-                        (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, False)
-                        for seg in _split_shell_segments(rest[j + 1])
-                        if _tokenize_segment(seg)
-                    ]
-                return []
-            if tok == "-o" and j + 1 < len(rest):
-                j += 2
-                continue
-            if tok.startswith("-"):
-                j += 1
-                continue
-            if Path(tok).name.lower() == "docker-cargo-run.sh":
-                unwrapped = _unwrap_docker_run_args(rest[j + 1 :], inner_env, in_odbc_dir)
-                if unwrapped and unwrapped[0]:
-                    return [(*unwrapped, False)]
-            return []
-        return []
-
-    if cmd in _PS_SHELLS:
-        j = 0
-        while j < len(rest):
-            low_tok = rest[j].lower()
-            if low_tok in ("-c", "-command", "-cmd") and j + 1 < len(rest):
-                body = " ".join(rest[j + 1 :])
-                return [
-                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, True)
-                    for seg in _split_shell_segments(body)
-                    if _tokenize_segment(seg)
-                ]
-            j += 1
-        return []
-
-    if cmd in ("cmd", "cmd.exe"):
-        for j, tok in enumerate(rest):
-            if tok.lower() in ("/c", "/k") and j + 1 < len(rest):
-                body = " ".join(rest[j + 1 :])
-                return [
-                    (_tokenize_segment(seg), dict(inner_env), in_odbc_dir, False)
-                    for seg in _split_shell_segments(body)
-                    if _tokenize_segment(seg)
-                ]
-        return []
-
-    if cmd == "docker-cargo-run.sh":
-        unwrapped = _unwrap_docker_run_args(rest, inner_env, in_odbc_dir)
-        return [(*unwrapped, False)] if unwrapped and unwrapped[0] else []
-
-    if cmd in ("docker", "docker.exe", "podman", "podman.exe"):
-        j = 0
-        while j < len(rest) and rest[j].startswith("-"):
-            if rest[j] in ("-H", "--host", "--context", "--config", "-l", "--log-level"):
-                j += 2
-            else:
-                j += 1
-        if j < len(rest) and rest[j] in ("run", "exec"):
-            unwrapped = _unwrap_docker_run_args(rest[j + 1 :], inner_env, in_odbc_dir)
-            return [(*unwrapped, False)] if unwrapped and unwrapped[0] else []
-        return []
-
-    return []
-
-
 def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
-    """Fail-closed scan for unguarded release `mssqlodbc` builds across pipeline/scripts/ODBC trees."""
+    """Dialect-agnostic fail-closed audit for release `mssqlodbc` builds across pipeline/scripts/ODBC trees."""
     violations: list[str] = []
     scanned = 0
     for dirname in _ODBC_LTO_SCAN_DIRS:
@@ -4540,162 +4244,97 @@ def audit_mssqlodbc_release_lto_builds(root: Path) -> tuple[int, list[str]]:
                         path.read_text(encoding="utf-8", errors="replace"),
                         path.suffix.lower() == ".ps1",
                         False,
-                        {},
+                        [],
                     )
                 ]
 
             allowlisted_expected = _ODBC_LTO_WORKSPACE_ALLOWLIST.get(rel_path)
             allowlisted_hits = 0
-            all_block_lines = [
-                (label, _collapse_continuations(text, is_ps1=is_ps1), is_ps1, init_odbc, block_env)
-                for label, text, is_ps1, init_odbc, block_env in script_blocks
+            prepared = [
+                (label, _collapse_continuations(text, is_ps1=is_ps1), is_ps1, in_odbc_wd, env_pairs)
+                for label, text, is_ps1, in_odbc_wd, env_pairs in script_blocks
             ]
-            has_finalize = any(
-                _FINALIZE_CALL_RE.search(line)
-                for _, lines, _, _, _ in all_block_lines
-                for _, line in lines
+            file_has_odbc_context = is_odbc_dir or any(
+                in_odbc_wd or any(_ODBC_CONTEXT_RE.search(line) for _, line in lines)
+                for _, lines, _, in_odbc_wd, _ in prepared
             )
 
-            def check_command(
-                tokens: list[str],
-                taints: list[str],
-                odbc_dir_state: bool,
-                *,
-                label: str,
-                line_no: int,
-                init_odbc: bool,
-                is_ps1: bool,
-                depth: int = 0,
-            ) -> bool:
-                nonlocal allowlisted_hits
-                if not tokens or depth > 8:
-                    return odbc_dir_state
-                first_low = tokens[0].lower()
-                cd_cmds = (
-                    ("cd", "push-location", "pushd", "set-location", "sl", "chdir")
-                    if is_ps1
-                    else ("cd", "pushd")
-                )
-                pop_cmds = ("pop-location", "popd") if is_ps1 else ("popd",)
-                if first_low in cd_cmds and len(tokens) >= 2:
-                    target = next((t for t in tokens[1:] if not t.startswith("-")), "")
-                    return bool(_ODBC_DIR_TARGET_RE.search(target))
-                if first_low in pop_cmds:
-                    return init_odbc
-                taints.extend(_detect_degraded_lto_taints(tokens, is_ps1=is_ps1))
+            for label, lines, is_ps1, in_odbc_wd, env_pairs in prepared:
+                if allowlisted_expected is not None:
+                    for line_no, text in lines:
+                        for seg in re.split(r"[;&|\n]+", text):
+                            parts = [p.strip("\"'") for p in seg.split()]
+                            if parts and _STAGE_COPY_CMD_RE.match(parts[0]):
+                                if any(_token_covers_allowlisted_release_driver(t) for t in parts[1:]):
+                                    violations.append(
+                                        f"{rel_path}:{line_no}: allowlisted workspace check must not "
+                                        f"copy/stage target/ or release mssqlodbc artifacts ({seg.strip()!r})"
+                                    )
 
-                if allowlisted_expected is not None and _STAGE_COPY_CMD_RE.match(first_low):
-                    if any(_token_covers_allowlisted_release_driver(t) for t in tokens[1:]):
-                        violations.append(
-                            f"{rel_path}:{line_no}: allowlisted workspace check must not "
-                            f"copy/stage target/ or release mssqlodbc artifacts ({' '.join(tokens)!r})"
-                        )
-                        return odbc_dir_state
-
-                nested = _unwrap_wrapped_commands(tokens, {}, odbc_dir_state, is_ps1=is_ps1)
-                if nested:
-                    # Monotonic fail-closed taint: inherit outer taints plus any degraded
-                    # wrapper `-e` / inline env and accumulate across inner segments.
-                    shared_taints = list(taints)
-                    shared_taints.extend(
-                        _degraded_lto_in_env_map(nested[0][1], is_ps1=nested[0][3])
+                block_has_odbc_release = False
+                for line_no, tokens in _extract_cargo_commands(lines, is_ps1=is_ps1):
+                    parsed = _parse_cargo_invocation(tokens)
+                    if parsed is None or not parsed["is_release"]:
+                        continue
+                    packages: list[str] = parsed["packages"]  # type: ignore[assignment]
+                    manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
+                    pkg_names = [_pkg_spec_name(p) for p in packages]
+                    explicit_odbc_pkg = "mssqlodbc" in pkg_names
+                    explicit_other_pkg = bool(pkg_names) and not explicit_odbc_pkg
+                    explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
+                    explicit_non_odbc_crate_manifest = (
+                        bool(manifests)
+                        and not explicit_odbc_manifest
+                        and not any(_is_workspace_root_manifest(m) for m in manifests)
                     )
-                    shared_odbc = nested[0][2]
-                    for inner_tokens, _, inner_odbc, inner_is_ps1 in nested:
-                        shared_odbc = check_command(
-                            inner_tokens,
-                            shared_taints,
-                            shared_odbc,
-                            label=label,
-                            line_no=line_no,
-                            init_odbc=inner_odbc,
-                            is_ps1=inner_is_ps1,
-                            depth=depth + 1,
+                    if explicit_odbc_pkg or explicit_odbc_manifest:
+                        applies_to_odbc = True
+                    elif explicit_other_pkg or explicit_non_odbc_crate_manifest:
+                        applies_to_odbc = False
+                    else:
+                        applies_to_odbc = file_has_odbc_context or in_odbc_wd
+                    if not applies_to_odbc:
+                        continue
+
+                    block_has_odbc_release = True
+                    subcmd = parsed["subcmd"]
+                    cmd_tokens = parsed["tokens"]
+                    rendered = " ".join(tokens)
+                    if subcmd in ("build", "b"):
+                        if allowlisted_expected is not None and cmd_tokens == allowlisted_expected:
+                            allowlisted_hits += 1
+                            if allowlisted_hits > 1:
+                                violations.append(
+                                    f"{rel_path}:{line_no}: duplicate allowlisted release "
+                                    f"`cargo build` ({rendered!r}); only one occurrence is permitted"
+                                )
+                            continue
+                        violations.append(
+                            f"{rel_path}:{line_no} ({label}): unguarded release `cargo build` "
+                            f"for mssqlodbc ({rendered!r}); use `cargo rustc --release --lib --crate-type cdylib`"
                         )
-                    return odbc_dir_state
-
-                parsed = _parse_cargo_invocation(tokens)
-                if parsed is None or not parsed["is_release"]:
-                    return odbc_dir_state
-                packages: list[str] = parsed["packages"]  # type: ignore[assignment]
-                manifests: list[str] = parsed["manifests"]  # type: ignore[assignment]
-                pkg_names = [_pkg_spec_name(p) for p in packages]
-                explicit_odbc_pkg = "mssqlodbc" in pkg_names
-                explicit_other_pkg = bool(pkg_names) and not explicit_odbc_pkg
-                explicit_odbc_manifest = any(_ODBC_MANIFEST_RE.search(m) for m in manifests)
-                explicit_non_odbc_crate_manifest = (
-                    bool(manifests)
-                    and not explicit_odbc_manifest
-                    and not any(_is_workspace_root_manifest(m) for m in manifests)
-                )
-                if explicit_odbc_pkg or explicit_odbc_manifest:
-                    applies_to_odbc = True
-                elif explicit_other_pkg or explicit_non_odbc_crate_manifest:
-                    applies_to_odbc = False
-                else:
-                    applies_to_odbc = is_odbc_dir or odbc_dir_state or has_finalize
-                if not applies_to_odbc:
-                    return odbc_dir_state
-
-                subcmd = parsed["subcmd"]
-                cmd_tokens = parsed["tokens"]
-                inline_taints = _degraded_lto_in_env_map(
-                    parsed["inline_env"],  # type: ignore[arg-type]
-                    is_ps1=is_ps1,
-                )
-                all_taints = [*taints, *inline_taints]
-                rendered = " ".join(tokens)
-                if subcmd in ("build", "b"):
-                    if allowlisted_expected is not None and cmd_tokens == allowlisted_expected and not all_taints:
-                        allowlisted_hits += 1
-                        if allowlisted_hits > 1:
+                    elif subcmd == "rustc":
+                        cargo_cts: list[str] = parsed["cargo_crate_types"]  # type: ignore[assignment]
+                        rustc_cts: list[str] = parsed["rustc_crate_types"]  # type: ignore[assignment]
+                        if (
+                            not parsed["has_lib"]
+                            or set(cargo_cts) != {"cdylib"}
+                            or any(ct != "cdylib" for ct in rustc_cts)
+                        ):
                             violations.append(
-                                f"{rel_path}:{line_no}: duplicate allowlisted release "
-                                f"`cargo build` ({rendered!r}); only one occurrence is permitted"
+                                f"{rel_path}:{line_no} ({label}): release `cargo rustc` for "
+                                f"mssqlodbc must specify `--lib` and exclusive Cargo `--crate-type cdylib` "
+                                f"before `--` ({rendered!r})"
                             )
-                        return odbc_dir_state
-                    violations.append(
-                        f"{rel_path}:{line_no} ({label}): unguarded release `cargo build` "
-                        f"for mssqlodbc ({rendered!r}); use `cargo rustc --release --lib --crate-type cdylib`"
-                    )
-                elif subcmd == "rustc":
-                    cargo_cts: list[str] = parsed["cargo_crate_types"]  # type: ignore[assignment]
-                    rustc_cts: list[str] = parsed["rustc_crate_types"]  # type: ignore[assignment]
-                    bad_lto = (
-                        _is_degraded_lto_value(parsed["rustc_lto_override"])  # type: ignore[arg-type]
-                        or _is_degraded_lto_value(parsed["config_lto_override"])  # type: ignore[arg-type]
-                        or bool(all_taints)
-                    )
-                    # `--crate-type cdylib` must be passed to Cargo before `--`;
-                    # any non-cdylib crate-type before or after `--` is rejected.
-                    if (
-                        not parsed["has_lib"]
-                        or set(cargo_cts) != {"cdylib"}
-                        or any(ct != "cdylib" for ct in rustc_cts)
-                        or bad_lto
-                    ):
-                        violations.append(
-                            f"{rel_path}:{line_no} ({label}): release `cargo rustc` for "
-                            f"mssqlodbc must specify `--lib` and exclusive Cargo `--crate-type cdylib` "
-                            f"before `--` without degraded LTO ({rendered!r}; taints={all_taints})"
-                        )
-                return odbc_dir_state
 
-            for label, lines, block_is_ps1, init_odbc, block_env in all_block_lines:
-                in_odbc_dir = init_odbc
-                block_taints = _degraded_lto_in_env_map(block_env, is_ps1=block_is_ps1)
-                for line_no, text in lines:
-                    for segment in _split_shell_segments(text):
-                        tokens = _tokenize_segment(segment)
-                        in_odbc_dir = check_command(
-                            tokens,
-                            block_taints,
-                            in_odbc_dir,
-                            label=label,
-                            line_no=line_no,
-                            init_odbc=init_odbc,
-                            is_ps1=block_is_ps1,
-                        )
+                # Fail closed on any degraded LTO override anywhere in a block (or its YAML env/variables
+                # arms) that builds release mssqlodbc, regardless of shell syntax or branch order.
+                if block_has_odbc_release:
+                    block_text = "\n".join(line for _, line in lines)
+                    for reason in _find_degraded_lto_in_text(block_text):
+                        violations.append(f"{rel_path} ({label}): {reason}")
+                    for reason in _find_degraded_lto_in_yaml_env(env_pairs):
+                        violations.append(f"{rel_path} ({label}): {reason}")
     return scanned, violations
 
 
@@ -5242,10 +4881,120 @@ def test_repo_has_no_unguarded_mssqlodbc_release_builds():
             False,
         ),
         (
-            "scripts/posix-lowercase-rustflags-ignored.sh",
-            "export rustflags='-Clto=thin'\n"
+            "scripts/cmdsub-unquoted.sh",
+            "artifact=$(cargo build --release -p mssqlodbc)\n",
+            True,
+        ),
+        (
+            "scripts/cmdsub-double-quoted.sh",
+            'artifact="$(cargo build --release -p mssqlodbc)"\n',
+            True,
+        ),
+        (
+            "scripts/multiline-bash-c-single-cd.sh",
+            "bash -c 'cd mssql-odbc\ncargo build --release'\n",
+            True,
+        ),
+        (
+            "scripts/multiline-bash-c-double-cd.sh",
+            'bash -c "cd mssql-odbc\ncargo build --release"\n',
+            True,
+        ),
+        (
+            "scripts/multiline-bash-c-single-lto-off.sh",
+            "bash -c 'export CARGO_PROFILE_RELEASE_LTO=off\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib'\n",
+            True,
+        ),
+        (
+            "scripts/multiline-bash-c-double-lto-off.sh",
+            'bash -c "export CARGO_PROFILE_RELEASE_LTO=off\n'
+            'cargo rustc --release -p mssqlodbc --lib --crate-type cdylib"\n',
+            True,
+        ),
+        (
+            ".pipeline/templates/conditional-yaml-env-lto-off.yml",
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n"
+            "    env:\n"
+            "      ${{ if eq(parameters.fast, true) }}:\n"
+            "        CARGO_PROFILE_RELEASE_LTO: off\n",
+            True,
+        ),
+        (
+            ".pipeline/templates/conditional-yaml-vars-lto-off.yml",
+            "variables:\n"
+            "  ${{ if eq(parameters.fast, true) }}:\n"
+            "    CARGO_PROFILE_RELEASE_LTO: thin\n"
+            "steps:\n"
+            "  - script: cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/config-build-rustflags-array-off.sh",
+            "cargo --config 'build.rustflags=[\"-C\",\"lto=off\"]' "
+            "rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/config-target-rustflags-array-thin.sh",
+            "cargo --config 'target.x86_64-unknown-linux-gnu.rustflags=[\"-C\",\"lto=thin\"]' "
+            "rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/config-build-rustflags-array-fat-valid.sh",
+            "cargo --config 'build.rustflags=[\"-C\",\"lto=fat\"]' "
+            "rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            False,
+        ),
+        (
+            "scripts/cargo-build-rustflags-off.sh",
+            'CARGO_BUILD_RUSTFLAGS="-C lto=off" '
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/cargo-target-rustflags-thin.sh",
+            'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clto=thin" '
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/cargo-build-rustflags-fat-valid.sh",
+            'CARGO_BUILD_RUSTFLAGS="-C lto=fat" '
             "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
             False,
+        ),
+        (
+            "scripts/ps-rustflags-plus-eq-spaced.ps1",
+            "$env:RUSTFLAGS += ' -Clto=off'\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/ps-rustflags-plus-eq-nospace.ps1",
+            "$env:RUSTFLAGS+='-Clto=off'\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/ps-lowercase-profile-lto-off.ps1",
+            "$env:cargo_profile_release_lto='off'\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/ps-set-item-reversed-value-path.ps1",
+            "Set-Item -Value off -Path Env:CARGO_PROFILE_RELEASE_LTO\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
+        ),
+        (
+            "scripts/ps-si-trailing-colon-value.ps1",
+            "si -Path Env:RUSTFLAGS -Value: '-Clto=thin'\n"
+            "cargo rustc --release -p mssqlodbc --lib --crate-type cdylib\n",
+            True,
         ),
         (
             "scripts/wrapped-rustflags-on-to-thin.sh",
