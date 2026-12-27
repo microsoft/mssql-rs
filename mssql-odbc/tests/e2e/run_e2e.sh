@@ -329,7 +329,7 @@ build_rust_driver() {
         (
             cd "$ODBC_CRATE_DIR"
             if [ "$BUILD_TYPE" = "release" ]; then
-                cargo build --release --features e2e-test-client-code-page
+                cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page
             else
                 cargo build --features e2e-test-client-code-page
             fi
@@ -349,7 +349,7 @@ build_rust_driver() {
         # a stale driver, since `cargo build` never refreshes that copy.
         if ! RUST_DRIVER_PATH="$(bash "$ODBC_CRATE_DIR/scripts/finalize-artifact.sh" "$BUILD_TYPE")"; then
             echo "Error: could not finalize the driver for --skip-build" >&2
-            echo "Hint: run 'cargo build' (add --release for release), or pass --driver=PATH" >&2
+            echo "Hint: run 'cargo build -p mssqlodbc' (or 'cargo rustc -p mssqlodbc --release --lib --crate-type cdylib' for release), or pass --driver=PATH" >&2
             exit 1
         fi
     fi

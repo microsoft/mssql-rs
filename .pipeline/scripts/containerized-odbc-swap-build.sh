@@ -24,7 +24,7 @@ DROP_DIR="${ODBC_DROP_DIR:-/workspace/odbc-swap-drop}"
 rm -rf "$DROP_DIR"
 mkdir -p "$DROP_DIR"
 
-cargo build --release -p mssqlodbc
+cargo rustc --release -p mssqlodbc --lib --crate-type cdylib
 
 DRIVER_PATH="$(bash mssql-odbc/scripts/finalize-artifact.sh release)"
 cp "$DRIVER_PATH" "$DROP_DIR/"

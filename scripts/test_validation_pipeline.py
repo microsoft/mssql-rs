@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3253,8 +3254,8 @@ def test_macos_builds_set_a_supported_deployment_target():
     assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in setup["bash"]
     assert "task.setvariable variable=MACOSX_DEPLOYMENT_TARGET" in setup["bash"]
     odbc = load_template("build-odbc-macos-template.yml")["steps"]
-    build = next(step for step in odbc if "cargo build" in step.get("script", ""))
-    assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("cargo build")
+    build = next(step for step in odbc if "cargo rustc" in step.get("script", ""))
+    assert build["script"].index("export MACOSX_DEPLOYMENT_TARGET") < build["script"].index("cargo rustc")
     assert "${MACOSX_DEPLOYMENT_TARGET:-10.15}" in build["script"]
     sqlcmd = (_ROOT / ".pipeline" / "scripts" / "build-mssql-sqlcmd-native.sh").read_text()
     assert '*-apple-darwin*) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-10.15}"' in sqlcmd
@@ -3287,3 +3288,165 @@ def test_macos_python_build_preserves_supported_deployment_targets(deployment_ta
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
+
+
+def test_mssqlodbc_release_lto_manifests_and_templates():
+    root_manifest = tomllib.loads((_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    assert root_manifest["profile"]["release"]["lto"] is True
+    assert root_manifest["profile"]["release"]["package"]["mssqlodbc"]["codegen-units"] == 1
+
+    odbc_manifest = tomllib.loads(
+        (_ROOT / "mssql-odbc" / "Cargo.toml").read_text(encoding="utf-8")
+    )
+    assert odbc_manifest["lib"]["crate-type"] == ["cdylib", "rlib"]
+
+    win_steps = load_template("build-odbc-windows-template.yml")["steps"]
+    win_build = next(
+        line.strip()
+        for step in win_steps
+        for line in step.get("pwsh", "").splitlines()
+        if line.strip().startswith("cargo ")
+    )
+    assert shlex.split(win_build) == [
+        "cargo", "rustc", "--release", "--package", "mssqlodbc", "--lib", "--crate-type", "cdylib",
+    ]
+
+    mac_steps = load_template("build-odbc-macos-template.yml")["steps"]
+    mac_build = next(
+        line.strip()
+        for step in mac_steps
+        for line in step.get("script", "").splitlines()
+        if line.strip().startswith("cargo ")
+    )
+    assert shlex.split(mac_build) == [
+        "cargo", "rustc", "--release", "--target", "$(odbcTargetTriple)",
+        "--package", "mssqlodbc", "--lib", "--crate-type", "cdylib",
+    ]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_containerized_odbc_swap_build_passes_cdylib_crate_type(tmp_path):
+    script = (
+        _ROOT / ".pipeline" / "scripts" / "containerized-odbc-swap-build.sh"
+    ).read_text(encoding="utf-8").replace("source ~/.cargo/env", ":")
+    (tmp_path / "swap-build.sh").write_text(script, encoding="utf-8", newline="\n")
+    (tmp_path / "mssql-odbc" / "scripts").mkdir(parents=True)
+    (tmp_path / "mssql-odbc" / "scripts" / "finalize-artifact.sh").write_text(
+        '#!/usr/bin/env bash\n: > "$PWD/mssqlodbc.so"\nprintf \'%s\\n\' "$PWD/mssqlodbc.so"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "cargo").write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$CARGO_ARGS_FILE"\n',
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [
+            _BASH, "-c",
+            'export PATH="$PWD/bin:$PATH"; export ODBC_DROP_DIR="$PWD/drop"; '
+            'export CARGO_ARGS_FILE="$PWD/cargo-args.txt"; chmod +x ./bin/cargo; '
+            "exec bash ./swap-build.sh",
+        ],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "cargo-args.txt").read_text(encoding="utf-8").splitlines() == [
+        "rustc", "--release", "-p", "mssqlodbc", "--lib", "--crate-type", "cdylib",
+    ]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(
+    ("release", "expected_args"),
+    [
+        (True, ["rustc", "--release", "--lib", "--crate-type", "cdylib", "--features", "e2e-test-client-code-page"]),
+        (False, ["build", "--features", "e2e-test-client-code-page"]),
+    ],
+)
+def test_odbc_e2e_bash_scripts_use_cdylib_crate_type_for_release(tmp_path, release, expected_args):
+    e2e_dir = tmp_path / "mssql-odbc" / "tests" / "e2e"
+    scripts_dir = tmp_path / "mssql-odbc" / "scripts"
+    e2e_dir.mkdir(parents=True)
+    scripts_dir.mkdir(parents=True)
+    shutil.copy2(_ROOT / "mssql-odbc" / "tests" / "e2e" / "build_e2e.sh", e2e_dir / "build_e2e.sh")
+    (scripts_dir / "finalize-artifact.sh").write_text(
+        '#!/usr/bin/env bash\n: > "$PWD/fake-driver.so"\nprintf \'%s\\n\' "$PWD/fake-driver.so"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "cargo").write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$CARGO_ARGS_FILE"\n',
+        encoding="utf-8", newline="\n",
+    )
+    (tmp_path / "bin" / "cmake").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+
+    flag = "--release" if release else ""
+    build_res = subprocess.run(
+        [
+            _BASH, "-c",
+            f'export PATH="$PWD/bin:$PATH"; export CARGO_ARGS_FILE="$PWD/build-e2e-args.txt"; '
+            f'chmod +x ./bin/cargo ./bin/cmake; exec bash ./mssql-odbc/tests/e2e/build_e2e.sh {flag}',
+        ],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert build_res.returncode == 0, build_res.stdout + build_res.stderr
+    assert (tmp_path / "build-e2e-args.txt").read_text(encoding="utf-8").splitlines() == expected_args
+
+    run_e2e = (_ROOT / "mssql-odbc" / "tests" / "e2e" / "run_e2e.sh").read_text(encoding="utf-8")
+    start = run_e2e.index("build_rust_driver() {")
+    end = run_e2e.index("\n}\n", start) + 3
+    build_fn = run_e2e[start:end]
+    build_type = "release" if release else "debug"
+    (tmp_path / "run-e2e-driver.sh").write_text(
+        f"""set -euo pipefail
+ODBC_CRATE_DIR="$PWD/mssql-odbc"
+BUILD_DIR="$PWD/mssql-odbc/tests/e2e/build"
+BUILD_TYPE="{build_type}"
+SKIP_BUILD=0
+DRIVER_OVERRIDE=""
+COVERAGE=0
+{build_fn}
+build_rust_driver
+""",
+        encoding="utf-8", newline="\n",
+    )
+    run_res = subprocess.run(
+        [
+            _BASH, "-c",
+            'export PATH="$PWD/bin:$PATH"; export CARGO_ARGS_FILE="$PWD/run-e2e-args.txt"; '
+            "exec bash ./run-e2e-driver.sh",
+        ],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert run_res.returncode == 0, run_res.stdout + run_res.stderr
+    assert (tmp_path / "run-e2e-args.txt").read_text(encoding="utf-8").splitlines() == expected_args
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+@pytest.mark.parametrize(
+    ("release", "expected_args"),
+    [
+        (True, ["rustc", "--release", "--lib", "--crate-type", "cdylib", "--features", "e2e-test-client-code-page"]),
+        (False, ["build", "--features", "e2e-test-client-code-page"]),
+    ],
+)
+def test_windows_e2e_runner_uses_cdylib_crate_type_for_release(tmp_path, release, expected_args):
+    source = _WINDOWS_E2E.read_text(encoding="utf-8")
+    anchor = source.index('Write-Host "=== Building mssql-odbc ($BuildType) ==="')
+    start = source.index("if ($Release) {", anchor)
+    end = source.index("} finally {", start)
+    block = source[start:end]
+    args_file = tmp_path / "cargo-args.txt"
+    command = f"""
+$ErrorActionPreference = 'Stop'
+$Release = {'$true' if release else '$false'}
+function Invoke-Checked([string]$Label, [scriptblock]$Body) {{ & $Body }}
+function cargo {{ $args | Set-Content -LiteralPath '{args_file}' -Encoding utf8 }}
+{block}
+"""
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert args_file.read_text(encoding="utf-8").splitlines() == expected_args

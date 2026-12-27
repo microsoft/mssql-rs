@@ -527,6 +527,14 @@ harness is introduced. This PR changes no production driver files, so its first
 candidate and baseline have identical `mssql-odbc` and `mssql-tds` sources.
 Future baseline advances are reviewed changes to `baseline-commit.txt`.
 
+Both Rust legs build with `cargo rustc --release --lib --crate-type cdylib` so
+Cargo enables `[profile.release] lto = true` on both candidate and pinned
+baseline despite `mssqlodbc` declaring `["cdylib", "rlib"]`. Applying LTO to
+both legs keeps the 5% candidate-vs-baseline regression gate apples-to-apples
+(shifting pinned-baseline absolute wall times relative to pre-LTO historical
+runs), while shipped LTO gains remain visible against the pinned Microsoft ODBC
+reference leg.
+
 ### Gate and confirmation
 
 The default regression threshold is **5%** (`1.05`), matching the fixed-baseline
