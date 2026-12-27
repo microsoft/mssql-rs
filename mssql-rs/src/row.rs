@@ -50,8 +50,8 @@ impl RowSchema {
     }
 }
 
-/// UTF-8 text of a row's string-like columns in one buffer, so a row costs two
-/// allocations however many string columns it has.
+/// UTF-8 text of a row's string-like columns in one buffer plus a range table,
+/// so a row costs two allocations however many string columns it has.
 #[derive(Debug, Clone)]
 struct DecodedText {
     text: String,
@@ -105,9 +105,12 @@ impl DecodedText {
 ///
 /// Text values (UTF-8, code-page and Unicode strings, XML, JSON) are kept as
 /// received from the wire and decoded to UTF-8 on the first read of any
-/// string-like column of the row, which decodes every string-like column of
-/// that row into one cached buffer. Rows whose text columns are never read,
-/// and reads of non-text columns, never transcode or allocate it.
+/// string-like column of the row via `&str`, `cells()` or serde, which decodes
+/// every string-like column of that row into a cache (a shared buffer plus a
+/// range table). Owned `String`/`serde_json::Value` reads decode only their
+/// own column. Rows whose text is never read, and native reads of non-text
+/// columns, never build the cache; `try_get_compat` converts the whole row and
+/// does.
 #[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<RowSchema>,
@@ -267,7 +270,12 @@ impl Row {
             index: idx,
             count: self.values.len(),
         })?;
-        Ok(T::from_sql_with_str(value, self.str_at(idx)))
+        let decoded = if T::USES_DECODED_TEXT {
+            self.str_at(idx)
+        } else {
+            None
+        };
+        Ok(T::from_sql_with_str(value, decoded))
     }
 
     fn resolve_name_ci(&self, name: &str) -> Result<usize> {
@@ -429,6 +437,12 @@ impl ColumnIndex for &str {
 
 /// Trait for extracting a Rust type from a `ColumnValues` cell.
 pub trait FromSql<'a>: Sized {
+    /// Whether `from_sql_with_str` reads the row's decoded-text cache. Targets
+    /// that decode from the wire bytes themselves leave it `false` so reading
+    /// them never builds the cache.
+    #[doc(hidden)]
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self>;
 
     /// Extract with an optional pre-decoded string (used for &str borrowing).
@@ -440,6 +454,8 @@ pub trait FromSql<'a>: Sized {
 
 // Option<T>: NULL → Some(None), value → Some(Some(v))
 impl<'a, T: FromSql<'a>> FromSql<'a> for Option<T> {
+    const USES_DECODED_TEXT: bool = T::USES_DECODED_TEXT;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Null => Some(None),
@@ -547,6 +563,8 @@ impl<'a> FromSql<'a> for serde_json::Value {
 }
 
 impl<'a> FromSql<'a> for &'a str {
+    const USES_DECODED_TEXT: bool = true;
+
     fn from_sql(_val: &'a ColumnValues) -> Option<Self> {
         // Can't borrow from ColumnValues directly (UTF-16 internal).
         // Use from_sql_with_str path via Row::get() instead.
@@ -1788,6 +1806,13 @@ mod tests {
         );
         assert_eq!(row.get::<i32, _>("n"), Some(5));
         assert_eq!(row.get::<&str, _>("n"), None);
+        assert!(row.decoded_strings.get().is_none());
+
+        assert_eq!(row.get::<String, _>("s").as_deref(), Some("héllo"));
+        assert_eq!(
+            row.get::<Option<String>, _>("s"),
+            Some(Some("héllo".into()))
+        );
         assert!(row.decoded_strings.get().is_none());
 
         assert_eq!(row.get::<&str, _>("s"), Some("héllo"));

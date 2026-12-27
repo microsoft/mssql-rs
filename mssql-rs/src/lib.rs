@@ -81,10 +81,11 @@
 //! - TCP transport is handled internally — no `TcpStream` boilerplate
 //! - `row.get::<&str, _>("col")` works. Text columns (Unicode and code-page
 //!   `VARCHAR`/`NVARCHAR`, UTF-8, XML, JSON) are kept as received and decoded to UTF-8 the
-//!   first time any of them is read in that row, which decodes every text column of the
-//!   row at once. `Row::get`/`try_get` (and the `_ci` variants), `Row::cells`/iteration,
-//!   `Row::try_get_compat` and the `serde` deserializer can trigger it; reading
-//!   non-text columns and `raw_value` never do.
+//!   first time `&str` is read from any of them in that row, which decodes every text column
+//!   of the row at once. `Row::get::<&str, _>`/`try_get` (and `_ci`), `Row::cells`/iteration,
+//!   `Row::try_get_compat` (any target type) and the `serde` deserializer can trigger it.
+//!   Owned `String`/`serde_json::Value` reads decode only their own column, and reads of
+//!   non-text columns and `raw_value` never decode.
 //! - Connection pooling via [`TdsManager`] + [`deadpool`] with native session resets
 
 mod batch;

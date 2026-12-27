@@ -180,13 +180,19 @@ single large row is materialized before it is delivered.
 
 A row keeps text columns (Unicode and code-page `VARCHAR`/`NVARCHAR`, UTF-8,
 XML and JSON) as received from the wire and does not transcode them when it is
-built, so rows whose text is never read pay no decoding cost. The first read of
-any text column in a row (`get`/`try_get` and their `_ci` variants, `cells()` or
-iteration, `try_get_compat`, or the `serde` deserializer) decodes every text
-column of that row to UTF-8 into one cached buffer, so a row costs one extra
-allocation however many text columns it has. Reading non-text columns or using
-`raw_value` does not decode. A `String` read also triggers it and then makes its own owned copy. After a first text read, a row holds both the wire bytes and
-the UTF-8 text.
+built, so rows whose text is never read pay no decoding cost. The first
+`&str` read of a text column (`get::<&str, _>`/`try_get` and their `_ci`
+variants), `cells()` or iteration, or the `serde` deserializer decodes every
+text column of that row to UTF-8 into a cache of two allocations (one shared
+`String` and one range table), however many text columns the row has. Owned
+`String` and `serde_json::Value` reads decode only their own column and do not
+build the cache. Reading non-text columns natively, or `raw_value`, never
+decodes.
+
+The no-decode guarantee is for native typed access only. `try_get_compat`
+converts the whole row to compat values, so it builds the cache (and the compat
+values) even when only an integer is read. After a first `&str` read, a row
+holds both the wire bytes and the UTF-8 text.
 
 ## Spatial values
 
