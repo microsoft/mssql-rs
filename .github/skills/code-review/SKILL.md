@@ -354,7 +354,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   omitted control at the wire and through bindings that expose both forms. If the operation can
   release an active resource, verify its identity survives rejection before releasing it normally.
   For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
-  name-sensitive operation and a wrong-name control.
+  name-sensitive operation and a wrong-name control. When a zero-length opaque payload is
+  itself a different server operation in reference drivers (for example, leaving rather than
+  joining), check that the public docs name that meaning and that the empty-case wire test
+  states it.
 - **A length bound can come from the prefix width instead of the receiver.** Does the bound
   match what the server accepts, and can an allowed count equal an in-band flag that the
   receiver checks at the same position? Test the server limit and limit + 1 against live SQL
