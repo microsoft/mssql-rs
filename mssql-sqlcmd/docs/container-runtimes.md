@@ -29,17 +29,25 @@ A request is `auto`, a name (`docker`, `podman`) or an address.
 | a name | The runtime that says it is that, wherever it is found. |
 | an address | The runtime there: `npipe:////./pipe/podman-machine-default`, `unix:///run/user/1000/podman/podman.sock`, `tcp://127.0.0.1:2375`. Any runtime with the Docker Engine API works this way, known or not. |
 
-With `auto`, the first that applies is used, and nothing after it is looked at:
+With `auto`, the first that applies is the choice:
 
 1. What the user's own settings name: the `DOCKER_HOST` environment variable,
    else the current Docker context (`DOCKER_CONTEXT`, else `currentContext` in
-   `~/.docker/config.json`, read from the context store).
-2. The first runtime found at the addresses engines listen on by default, in the
-   order Docker, Podman: on Windows the pipes `dockerDesktopLinuxEngine`,
-   `docker_engine` and `podman-machine-default`; on Linux and macOS the sockets
-   that exist (on macOS, the Podman machines' API sockets too: each is
-   `<machine>-api.sock` in `$TMPDIR/podman`, or `/tmp/podman` when `TMPDIR` is
-   not set).
+   `~/.docker/config.json`, read from the context store). When it works, it is
+   the choice and nothing else can decide it.
+2. Failing that, the first runtime found at the addresses engines listen on by
+   default, in the order Docker, Podman: on Windows the pipes
+   `dockerDesktopLinuxEngine`, `docker_engine` and `podman-machine-default`; on
+   Linux and macOS the sockets that exist (on macOS, the Podman machines' API
+   sockets too: each is `<machine>-api.sock` in `$TMPDIR/podman`, or
+   `/tmp/podman` when `TMPDIR` is not set).
+
+The runtime the settings name is asked what it is once, and opened. The others
+are looked at after that only so that they can be told about (`Also found: ...`,
+or the list in the error when the configured one is down), never to decide.
+Every runtime that is looked for is asked at the same time, so runtimes that do
+not answer cost one time limit between them, not one each: 5 seconds when one
+may be the choice, 2 seconds when it is only being listed.
 
 What answers at an address says what it is: the `Server` header of
 `GET /version` is `Docker/...` for Docker and `Libpod/...` for Podman. The name
