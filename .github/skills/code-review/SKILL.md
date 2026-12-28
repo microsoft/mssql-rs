@@ -880,6 +880,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
   acknowledgment, and regressions for every case including real loopback `TcpStream` on a
   `current_thread` runtime with both idle and already-runnable drivers.
+- **Per-site build argv tests miss new unguarded release paths and Cargo/RUSTFLAGS overriding
+  profile flags.** When a crate relies on an explicit `cargo rustc` flag convention to keep a
+  release profile option active (for example, `lto = true` on a mixed `cdylib`+`rlib` manifest),
+  ask whether a small dialect-agnostic fail-closed static scanner parses YAML (including `${{ if
+  }}` env/variable arms), universally scans every `cargo` invocation (including `$(...)` and
+  multiline `-c` strings, checking pre-`--` `--crate-type`, allowlist counts, and publish paths),
+  and fails closed on any non-full LTO setting without emulating shell grammar, whether a PR-run
+  CI job captures exact OS-level `rustc` argv via `RUSTC_WORKSPACE_WRAPPER` (failing closed if a
+  wrapper is already set, forcing a non-`Fresh` compile, and walking tokens left-to-right for
+  effective last-flag full LTO and exclusive crate-type output), and whether sibling build READMEs
+  (such as test-harness guides) were updated alongside the crate README.
 
 ## Reviewing Alongside Other Reviewers
 
