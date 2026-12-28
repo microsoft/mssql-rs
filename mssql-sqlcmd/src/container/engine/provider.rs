@@ -4,7 +4,11 @@
 //! The adapter family for every engine that speaks the Docker Engine API.
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::Poll;
+use std::time::Duration;
 
 use super::super::error::ContainerError;
 use super::super::provider::{
@@ -15,6 +19,7 @@ use super::endpoint::Endpoint;
 use super::info::EngineInfo;
 use super::locate::{Host, SystemHost, configured, well_known};
 use super::runtime::{BackgroundRuntime, EngineRuntime};
+use super::transport::Transport;
 
 /// The adapter's name in sqlconfig.
 pub const PROVIDER_ID: &str = "engine";
@@ -105,11 +110,11 @@ impl<H: Host> EngineProvider<H> {
         }
     }
 
-    /// The daemon id of the engine at `endpoint`, if it gives one.
-    fn daemon_id(&self, endpoint: &Endpoint) -> Option<String> {
+    /// The daemon id of the engine at `endpoint`, if it gives one within `limit`.
+    fn daemon_id(&self, endpoint: &Endpoint, limit: Duration) -> Option<String> {
         let runtime = self.runtime().ok()?;
         let transport = self.host.transport(endpoint);
-        runtime.block_on(client::daemon_id(&*transport))
+        runtime.block_on(client::daemon_id(&*transport, limit))
     }
 
     /// Whether the engine at `endpoint`, which answered as `who`, is one that
@@ -117,7 +122,13 @@ impl<H: Host> EngineProvider<H> {
     /// the same daemon. Two daemons that answer alike, as a rootful and a
     /// rootless Podman do, are two runtimes, so an engine that does not give an
     /// id, or whose id is not the other's, is not taken for it.
-    fn is_found_already(&self, found: &mut Found, endpoint: &Endpoint, who: &Identity) -> bool {
+    fn is_found_already(
+        &self,
+        found: &mut Found,
+        endpoint: &Endpoint,
+        who: &Identity,
+        limit: Duration,
+    ) -> bool {
         let twins: Vec<usize> = found
             .engines
             .iter()
@@ -128,63 +139,154 @@ impl<H: Host> EngineProvider<H> {
         if twins.is_empty() {
             return false;
         }
-        let Some(id) = self.daemon_id(endpoint) else {
+        let Some(id) = self.daemon_id(endpoint, limit) else {
             return false;
         };
         twins.into_iter().any(|twin| {
             let known = &mut found.engines[twin];
             let other = known
                 .id
-                .get_or_insert_with(|| self.daemon_id(&known.endpoint));
+                .get_or_insert_with(|| self.daemon_id(&known.endpoint, limit));
             other.as_deref() == Some(id.as_str())
         })
     }
 
-    /// Asks the engine at `endpoint` what it is and adds it to `found`, unless
-    /// an engine was already asked at the same address, or answers as the same
-    /// daemon as one already found at another: the first address found is the
-    /// one kept, which is the user's own setting when there is one. What a
-    /// runtime is is where it is, and the name and version a daemon gives only
-    /// label it.
-    fn add(&self, found: &mut Found, endpoint: &Endpoint, origin: Origin) {
-        let endpoint = self.canonical(endpoint);
+    /// The candidate for a setting that points nowhere, which is still the
+    /// user's choice and is reported as one.
+    fn unusable_setting(source: String, reason: String) -> Candidate {
+        Candidate {
+            destination: Destination {
+                provider: PROVIDER_ID.to_string(),
+                address: source.clone(),
+            },
+            origin: Origin::Configured(source),
+            state: Err(reason),
+        }
+    }
+
+    /// Asks every engine in `asked` what it is, all at once on the one runtime,
+    /// so that engines that do not answer take one time limit between them and
+    /// not one each. The answers are in the order of `asked`.
+    fn probe_together(&self, asked: &[Asked], limit: Duration) -> Vec<Result<Identity, String>> {
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => return asked.iter().map(|_| Err(error.to_string())).collect(),
+        };
+        let transports: Vec<Option<Box<dyn Transport>>> = asked
+            .iter()
+            .map(|asked| {
+                asked
+                    .answer
+                    .is_none()
+                    .then(|| self.host.transport(&asked.endpoint))
+            })
+            .collect();
+        let mut probes: Vec<Probe<'_>> = Vec::with_capacity(asked.len());
+        for (asked, transport) in asked.iter().zip(&transports) {
+            probes.push(match (&asked.answer, transport) {
+                (Some(answer), _) => Box::pin(std::future::ready(answer.clone())),
+                (None, Some(transport)) => Box::pin(async move {
+                    client::probe_within(&**transport, limit)
+                        .await
+                        .map(|info| info.identity)
+                        .map_err(|error| error.to_string())
+                }),
+                (None, None) => unreachable!("an engine that is not answered is probed"),
+            });
+        }
+        runtime.block_on(all(probes))
+    }
+
+    /// The engines to look at, in the order they are preferred: the one the
+    /// user's settings name, then the usual places. An address that was
+    /// already listed, as one runtime is reached however it was written, is
+    /// not listed again. `answered` is the answer already had from the engine
+    /// the settings name.
+    fn engines_to_ask(&self, found: &mut Found, answered: Option<&Candidate>) -> Vec<Asked> {
+        let mut asked: Vec<Asked> = Vec::new();
+        if let Some(setting) = configured(&self.host) {
+            match setting.endpoint {
+                Ok(endpoint) => self.consider(
+                    found,
+                    &mut asked,
+                    &endpoint,
+                    Origin::Configured(setting.source),
+                    answered.map(|candidate| candidate.state.clone()),
+                ),
+                Err(reason) => found
+                    .candidates
+                    .push(Self::unusable_setting(setting.source, reason)),
+            }
+        }
+        for endpoint in well_known(&self.host) {
+            self.consider(found, &mut asked, &endpoint, Origin::Detected, None);
+        }
+        asked
+    }
+
+    /// Adds `engine` to `asked` unless its address was listed already.
+    fn consider(
+        &self,
+        found: &mut Found,
+        asked: &mut Vec<Asked>,
+        engine: &Endpoint,
+        origin: Origin,
+        answer: Option<Result<Identity, String>>,
+    ) {
+        let endpoint = self.canonical(engine);
         let identity = endpoint.identity();
         if found.addresses.contains(&identity) {
             return;
         }
         found.addresses.push(identity);
-        let candidate = self.candidate(&endpoint, origin);
-        if let Ok(who) = &candidate.state
-            && self.is_found_already(found, &endpoint, who)
-        {
-            return;
-        }
-        found.engines.push(Engine {
-            candidate: found.candidates.len(),
+        asked.push(Asked {
             endpoint,
-            id: None,
+            origin,
+            answer,
         });
-        found.candidates.push(candidate);
     }
-    /// Adds what the user's settings name, if they name anything, to `found`.
-    fn add_configured(&self, found: &mut Found) {
-        let Some(setting) = configured(&self.host) else {
-            return;
-        };
-        match setting.endpoint {
-            Ok(endpoint) => self.add(found, &endpoint, Origin::Configured(setting.source)),
-            // A setting that points nowhere is still the user's choice, and
-            // is reported as one.
-            Err(reason) => found.candidates.push(Candidate {
-                destination: Destination {
-                    provider: PROVIDER_ID.to_string(),
-                    address: setting.source.clone(),
-                },
-                origin: Origin::Configured(setting.source),
-                state: Err(reason),
-            }),
+}
+
+/// An engine to ask what it is.
+struct Asked {
+    endpoint: Endpoint,
+    origin: Origin,
+    /// What it already said, when it was asked before.
+    answer: Option<Result<Identity, String>>,
+}
+
+/// A question to an engine, on its way to an answer.
+type Probe<'a> = Pin<Box<dyn Future<Output = Result<Identity, String>> + 'a>>;
+
+/// What every one of `futures` comes to, in their order, with all of them
+/// polled together.
+async fn all<'a, T>(futures: Vec<Pin<Box<dyn Future<Output = T> + 'a>>>) -> Vec<T> {
+    let mut running: Vec<Option<Pin<Box<dyn Future<Output = T> + 'a>>>> =
+        futures.into_iter().map(Some).collect();
+    let mut done: Vec<Option<T>> = running.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        let mut waiting = false;
+        for (future, output) in running.iter_mut().zip(done.iter_mut()) {
+            if let Some(pending) = future {
+                match pending.as_mut().poll(context) {
+                    Poll::Ready(value) => {
+                        *output = Some(value);
+                        *future = None;
+                    }
+                    Poll::Pending => waiting = true,
+                }
+            }
         }
-    }
+        if waiting {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    done.into_iter()
+        .map(|output| output.expect("every future finished"))
+        .collect()
 }
 
 /// What a discovery has found so far.
@@ -216,18 +318,55 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
     }
 
     fn discover(&self) -> Vec<Candidate> {
+        self.discover_after(None, None)
+    }
+
+    /// Looks at the engines the settings name and the usual places hold: the
+    /// addresses are settled first, with no request made, then every engine
+    /// that is left is asked what it is at once, and last, in the order they
+    /// were listed, the ones that answer as an engine already found at another
+    /// address, and say they are the same daemon, are dropped. The first
+    /// address found is the one kept, which is the user's own setting when
+    /// there is one. What a runtime is is where it is, and the name and
+    /// version a daemon gives only label it.
+    fn discover_after(
+        &self,
+        configured: Option<&Candidate>,
+        within: Option<Duration>,
+    ) -> Vec<Candidate> {
+        let limit = within.unwrap_or(client::PROBE_TIMEOUT);
         let mut found = Found::default();
-        self.add_configured(&mut found);
-        for endpoint in well_known(&self.host) {
-            self.add(&mut found, &endpoint, Origin::Detected);
+        let asked = self.engines_to_ask(&mut found, configured);
+        let answers = self.probe_together(&asked, limit);
+        for (asked, state) in asked.into_iter().zip(answers) {
+            if let Ok(who) = &state
+                && self.is_found_already(&mut found, &asked.endpoint, who, limit)
+            {
+                continue;
+            }
+            found.engines.push(Engine {
+                candidate: found.candidates.len(),
+                endpoint: asked.endpoint.clone(),
+                id: None,
+            });
+            found.candidates.push(Candidate {
+                destination: Self::destination(&asked.endpoint),
+                origin: asked.origin,
+                state,
+            });
         }
         found.candidates
     }
 
     fn configured(&self) -> Option<Candidate> {
-        let mut found = Found::default();
-        self.add_configured(&mut found);
-        found.candidates.pop()
+        let setting = configured(&self.host)?;
+        Some(match setting.endpoint {
+            Ok(endpoint) => self.candidate(
+                &self.canonical(&endpoint),
+                Origin::Configured(setting.source),
+            ),
+            Err(reason) => Self::unusable_setting(setting.source, reason),
+        })
     }
 
     fn candidate_at(&self, address: &str) -> Option<Result<Candidate, AddressRefused>> {
@@ -275,7 +414,7 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
 mod tests {
     use super::super::locate::HostOs;
     use super::super::locate::tests::FakeHost;
-    use super::super::testing::Script;
+    use super::super::testing::{Script, ScriptedTransport};
     use super::*;
 
     fn version_script(server: &str, body: &str) -> Script {
@@ -318,6 +457,193 @@ mod tests {
 
     fn info(id: &str) -> Script {
         Script::json(200, &format!(r#"{{"ID":"{id}","Name":"host"}}"#))
+    }
+
+    /// A provider whose runtime has a paused clock, which moves on when
+    /// everything waits, so that time limits cost no time.
+    fn on_paused_clock(host: FakeHost) -> EngineProvider<FakeHost> {
+        let provider = EngineProvider::with_host(host);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        *provider.runtime.borrow_mut() = Some(Rc::new(BackgroundRuntime::new(runtime)));
+        provider
+    }
+
+    /// An engine that accepts a connection and never answers.
+    fn stalled() -> Script {
+        Script::bytes(b"").then_hang()
+    }
+
+    /// How much of the provider's clock `work` takes.
+    fn took(provider: &EngineProvider<FakeHost>, work: impl FnOnce()) -> Duration {
+        let runtime = provider.runtime().unwrap();
+        let start = runtime.block_on(async { tokio::time::Instant::now() });
+        work();
+        runtime.block_on(async { tokio::time::Instant::now() }) - start
+    }
+
+    fn connections_to(provider: &EngineProvider<FakeHost>, pipe: &str) -> usize {
+        provider
+            .host
+            .engines
+            .borrow()
+            .iter()
+            .find(|(address, _)| address.contains(pipe))
+            .map_or(0, |(_, transport)| transport.requests().len())
+    }
+
+    #[test]
+    fn engines_that_do_not_answer_take_one_time_limit_between_them() {
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/extra")
+            .engine("npipe:////./pipe/extra", vec![stalled()])
+            .engine("npipe:////./pipe/dockerDesktopLinuxEngine", vec![stalled()])
+            .engine("npipe:////./pipe/docker_engine", vec![stalled()])
+            .engine("npipe:////./pipe/podman-machine-default", vec![stalled()]);
+        let provider = on_paused_clock(host);
+        let mut found = Vec::new();
+        let taken = took(&provider, || found = provider.discover());
+        // Four that never answer: one limit, not four.
+        assert!(
+            taken >= client::PROBE_TIMEOUT && taken < client::PROBE_TIMEOUT * 2,
+            "{taken:?}"
+        );
+        // Every one is reported, in the order it was looked for.
+        assert_eq!(
+            found
+                .iter()
+                .map(|candidate| candidate.destination.address.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "npipe:////./pipe/extra",
+                "npipe:////./pipe/dockerdesktoplinuxengine",
+                "npipe:////./pipe/docker_engine",
+                "npipe:////./pipe/podman-machine-default"
+            ]
+        );
+        assert!(found.iter().all(|candidate| candidate.state.is_err()));
+        assert!(matches!(found[0].origin, Origin::Configured(_)));
+
+        // A listing that only reports what else is there is given less.
+        let provider = on_paused_clock(
+            FakeHost::new(HostOs::Windows)
+                .engine("npipe:////./pipe/docker_engine", vec![stalled()])
+                .engine("npipe:////./pipe/podman-machine-default", vec![stalled()]),
+        );
+        let limit = Duration::from_secs(2);
+        let taken = took(&provider, || {
+            provider.discover_after(None, Some(limit));
+        });
+        assert!(taken >= limit && taken < limit * 2, "{taken:?}");
+    }
+
+    #[test]
+    fn a_stalled_engine_does_not_change_what_the_others_are_found_to_be() {
+        // Docker Desktop is at two addresses and says it is one daemon; a
+        // third engine stalls; Podman answers. The twin is still dropped, and
+        // the first address, the user's own, is the one kept.
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/dockerDesktopLinuxEngine")
+            .engine(
+                "npipe:////./pipe/dockerDesktopLinuxEngine",
+                vec![docker(), info("A7K2")],
+            )
+            .engine(
+                "npipe:////./pipe/docker_engine",
+                vec![docker(), info("A7K2")],
+            )
+            .engine("npipe:////./pipe/podman-machine-default", vec![stalled()]);
+        let found = on_paused_clock(host).discover();
+        assert_eq!(
+            found
+                .iter()
+                .map(|candidate| candidate.destination.address.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "npipe:////./pipe/dockerdesktoplinuxengine",
+                "npipe:////./pipe/podman-machine-default"
+            ]
+        );
+        assert!(found[0].state.is_ok() && found[1].state.is_err());
+    }
+
+    #[test]
+    fn the_engine_the_settings_name_is_not_asked_again_once_it_has_answered() {
+        // No script is left for a second question to the configured engine.
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/docker_engine")
+            .engine("npipe:////./pipe/podman-machine-default", vec![podman()]);
+        let provider = EngineProvider::with_host(host);
+        let known = provider.configured().unwrap();
+        assert!(known.state.is_err());
+        let found = provider.discover_after(Some(&known), None);
+        assert_eq!(found[0].state, known.state);
+        assert_eq!(connections_to(&provider, "docker_engine"), 0);
+
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/docker_engine")
+            .engine("npipe:////./pipe/docker_engine", vec![docker()]);
+        let provider = EngineProvider::with_host(host);
+        let known = provider.configured().unwrap();
+        assert!(known.state.is_ok());
+        assert_eq!(connections_to(&provider, "docker_engine"), 1);
+        let found = provider.discover_after(Some(&known), None);
+        assert_eq!(found[0].state, known.state);
+        assert_eq!(connections_to(&provider, "docker_engine"), 1);
+    }
+
+    /// The transport of the engine at `pipe`, to count the connections made.
+    fn transport_of(provider: &EngineProvider<FakeHost>, pipe: &str) -> ScriptedTransport {
+        provider
+            .host
+            .engines
+            .borrow()
+            .iter()
+            .find(|(address, _)| address.contains(pipe))
+            .map(|(_, transport)| transport.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn choosing_automatically_asks_the_configured_engine_once_to_choose_and_once_to_open() {
+        use super::super::super::select::{RuntimeCatalog, RuntimeRequest, SelectError};
+
+        let host = |script: fn() -> Script| {
+            FakeHost::new(HostOs::Windows)
+                .var("DOCKER_HOST", "npipe:////./pipe/docker_engine")
+                .engine(
+                    "npipe:////./pipe/docker_engine",
+                    vec![script(), script(), script()],
+                )
+                .engine("npipe:////./pipe/podman-machine-default", vec![podman()])
+        };
+
+        // Working: asked about, then opened, and not asked again to list the
+        // others, one of which is Podman.
+        let provider = EngineProvider::with_host(host(docker));
+        let docker_engine = transport_of(&provider, "docker_engine");
+        let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
+        let selected = catalog.select(&RuntimeRequest::Auto).ok().unwrap();
+        assert_eq!(selected.identity.name, "docker");
+        assert_eq!(selected.others.len(), 1);
+        assert_eq!(selected.others[0].identity.name, "podman");
+        assert_eq!(docker_engine.requests().len(), 2);
+
+        // Down: asked once, and the others are still listed.
+        let down = || Script::json(500, r#"{"message":"engine is stopped"}"#);
+        let provider = EngineProvider::with_host(host(down));
+        let docker_engine = transport_of(&provider, "docker_engine");
+        let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
+        let Err(SelectError::ConfiguredUnreachable { alternatives, .. }) =
+            catalog.select(&RuntimeRequest::Auto)
+        else {
+            panic!("expected the configured engine to be reported");
+        };
+        assert_eq!(alternatives.len(), 1);
+        assert_eq!(docker_engine.requests().len(), 1);
     }
 
     /// The addresses found, in order.
