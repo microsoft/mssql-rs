@@ -11,6 +11,7 @@
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
+#include "odbc_sql_server_types.h"
 
 #include <cstdlib>
 #include <optional>
@@ -1049,8 +1050,8 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
 // The SQLPutData counterpart: a streamed value whose total length ends part-way
 // through a UTF-16 unit. Measured on msodbcsql 18: the half unit is dropped and
 // the session is kept. Sending it instead makes the server reject the RPC as a
-// malformed TDS stream (42000) and close the connection. Single mode only,
-// because a closed connection would cascade into tests that share it.
+// malformed TDS stream (42000/8028), failing the statement. Single mode only,
+// so the session check's temporary table belongs to this test's connection.
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsFloored,
                   odbc_concurrency::kSingle) {
     ExpectOddStreamedWideValueIsFloored(0, {5});
@@ -1059,6 +1060,28 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsFloore
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFloored,
                   odbc_concurrency::kSingle) {
     ExpectOddStreamedWideValueIsFloored(10, {5});
+}
+
+// xml also streams UTF-16 untranscoded. Measured on msodbcsql 18: the half unit
+// is dropped. Sending it fails the statement with 42000/9420, an XML parse error.
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToXmlIsFloored,
+                  odbc_concurrency::kSingle) {
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS nvarchar(max)) AS v"), SQL_HANDLE_STMT, stmt_);
+    SQLWCHAR xml[] = {'<', 'a', '/', '>', '<'};
+    SQLCHAR token = 0;
+    SQLLEN ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR, SQL_SS_XML, 0, 0,
+                                   &token, 0, &ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_SQL_OK(SQLPutData(stmt_, xml, 9), SQL_HANDLE_STMT, stmt_);
+    SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
+    ASSERT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("<a/>", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
 // AB#52277: the same odd total split part-way through a unit, so the half unit
