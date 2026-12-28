@@ -102,6 +102,8 @@ def test_live_default_credential_keys_by_exact_token_and_closes_each_credential(
             )
             session = await scalar(first, physical)
             login = await scalar(first, "SELECT SUSER_SNAME()")
+            # SERIALIZABLE first, so READ COMMITTED on reuse proves the reset.
+            assert await scalar(first, isolation) == 4
             await scalar(first, "CREATE TABLE #pool_default_boundary(n int); SELECT 1")
             await first.close()
 
