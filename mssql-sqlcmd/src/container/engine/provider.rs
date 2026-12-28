@@ -28,6 +28,10 @@ pub const PROVIDER_ID: &str = "engine";
 /// its address.
 const NAMES: &[&str] = &["docker", "podman"];
 
+/// The longest Unix socket path that connects wherever sqlcmd runs: macOS and
+/// the BSDs hold 104 bytes, the terminator included, Linux 108.
+const SOCKET_PATH_LIMIT: usize = 103;
+
 pub struct EngineProvider<H: Host = SystemHost> {
     host: H,
     runtime: RefCell<Option<Rc<BackgroundRuntime>>>,
@@ -87,7 +91,8 @@ impl<H: Host> EngineProvider<H> {
 
     /// `endpoint` as one runtime is reached however it was written: a socket
     /// by the path its links lead to, and a pipe or a host without the case
-    /// it was typed in, which neither Windows nor DNS tells apart.
+    /// it was typed in, which neither Windows nor DNS tells apart. This is what
+    /// tells whether two addresses are one runtime.
     fn canonical(&self, endpoint: &Endpoint) -> Endpoint {
         match endpoint {
             Endpoint::Unix(path) => Endpoint::Unix(self.host.resolve(path)),
@@ -97,6 +102,20 @@ impl<H: Host> EngineProvider<H> {
                 port: *port,
             },
         }
+    }
+
+    /// The address to connect to and to keep for going back: the canonical one,
+    /// except a socket whose resolved path is too long to connect to, when the
+    /// path it was given by, a link that is shorter, is the one that works.
+    fn connectable(&self, endpoint: &Endpoint) -> Endpoint {
+        let canonical = self.canonical(endpoint);
+        if let (Endpoint::Unix(given), Endpoint::Unix(resolved)) = (endpoint, &canonical)
+            && resolved.as_os_str().len() > SOCKET_PATH_LIMIT
+            && given.as_os_str().len() <= SOCKET_PATH_LIMIT
+        {
+            return endpoint.clone();
+        }
+        canonical
     }
 
     fn candidate(&self, endpoint: &Endpoint, origin: Origin) -> Candidate {
@@ -110,44 +129,55 @@ impl<H: Host> EngineProvider<H> {
         }
     }
 
-    /// The daemon id of the engine at `endpoint`, if it gives one within `limit`.
-    fn daemon_id(&self, endpoint: &Endpoint, limit: Duration) -> Option<String> {
-        let runtime = self.runtime().ok()?;
-        let transport = self.host.transport(endpoint);
-        runtime.block_on(client::daemon_id(&*transport, limit))
+    /// The daemon id of each engine in `asked` that may be one that is listed
+    /// at another address too: it answered as `states` say, alike. They are
+    /// asked all together, under one time limit between them, and an engine
+    /// that does not give one in time has none.
+    fn daemon_ids(
+        &self,
+        asked: &[Asked],
+        states: &[Result<Identity, String>],
+        limit: Duration,
+    ) -> Vec<Option<String>> {
+        let may_have_a_twin = |index: usize| {
+            states[index].as_ref().is_ok_and(|who| {
+                states
+                    .iter()
+                    .enumerate()
+                    .any(|(other, state)| other != index && state.as_ref() == Ok(who))
+            })
+        };
+        let Ok(runtime) = self.runtime() else {
+            return asked.iter().map(|_| None).collect();
+        };
+        let transports: Vec<Option<Box<dyn Transport>>> = (0..asked.len())
+            .map(|index| {
+                may_have_a_twin(index).then(|| self.host.transport(&asked[index].endpoint))
+            })
+            .collect();
+        let mut ids: Vec<Pin<Box<dyn Future<Output = Option<String>> + '_>>> =
+            Vec::with_capacity(asked.len());
+        for transport in &transports {
+            ids.push(match transport {
+                Some(transport) => Box::pin(client::daemon_id(&**transport, limit)),
+                None => Box::pin(std::future::ready(None)),
+            });
+        }
+        runtime.block_on(all(ids))
     }
 
-    /// Whether the engine at `endpoint`, which answered as `who`, is one that
+    /// Whether an engine that answered as `who` and gave `id` is one that
     /// `found` has already: it answered alike at another address and says it is
     /// the same daemon. Two daemons that answer alike, as a rootful and a
     /// rootless Podman do, are two runtimes, so an engine that does not give an
     /// id, or whose id is not the other's, is not taken for it.
-    fn is_found_already(
-        &self,
-        found: &mut Found,
-        endpoint: &Endpoint,
-        who: &Identity,
-        limit: Duration,
-    ) -> bool {
-        let twins: Vec<usize> = found
-            .engines
-            .iter()
-            .enumerate()
-            .filter(|(_, engine)| found.candidates[engine.candidate].state.as_ref() == Ok(who))
-            .map(|(index, _)| index)
-            .collect();
-        if twins.is_empty() {
-            return false;
-        }
-        let Some(id) = self.daemon_id(endpoint, limit) else {
+    fn is_found_already(found: &Found, who: &Identity, id: Option<&str>) -> bool {
+        let Some(id) = id else {
             return false;
         };
-        twins.into_iter().any(|twin| {
-            let known = &mut found.engines[twin];
-            let other = known
-                .id
-                .get_or_insert_with(|| self.daemon_id(&known.endpoint, limit));
-            other.as_deref() == Some(id.as_str())
+        found.engines.iter().any(|engine| {
+            found.candidates[engine.candidate].state.as_ref() == Ok(who)
+                && engine.id.as_deref() == Some(id)
         })
     }
 
@@ -233,8 +263,8 @@ impl<H: Host> EngineProvider<H> {
         origin: Origin,
         answer: Option<Result<Identity, String>>,
     ) {
-        let endpoint = self.canonical(engine);
-        let identity = endpoint.identity();
+        let endpoint = self.connectable(engine);
+        let identity = self.canonical(engine).identity();
         if found.addresses.contains(&identity) {
             return;
         }
@@ -303,9 +333,8 @@ struct Found {
 struct Engine {
     /// Its place among the candidates.
     candidate: usize,
-    endpoint: Endpoint,
-    /// The daemon id, once asked: `Some(None)` is an engine that gave none.
-    id: Option<Option<String>>,
+    /// The daemon id, when it gave one.
+    id: Option<String>,
 }
 
 impl<H: Host> RuntimeProvider for EngineProvider<H> {
@@ -323,7 +352,8 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
 
     /// Looks at the engines the settings name and the usual places hold: the
     /// addresses are settled first, with no request made, then every engine
-    /// that is left is asked what it is at once, and last, in the order they
+    /// that is left is asked what it is at once, then the daemon ids of those
+    /// that answered alike are asked for at once, and last, in the order they
     /// were listed, the ones that answer as an engine already found at another
     /// address, and say they are the same daemon, are dropped. The first
     /// address found is the one kept, which is the user's own setting when
@@ -337,17 +367,17 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
         let limit = within.unwrap_or(client::PROBE_TIMEOUT);
         let mut found = Found::default();
         let asked = self.engines_to_ask(&mut found, configured);
-        let answers = self.probe_together(&asked, limit);
-        for (asked, state) in asked.into_iter().zip(answers) {
+        let states = self.probe_together(&asked, limit);
+        let ids = self.daemon_ids(&asked, &states, limit);
+        for ((asked, state), id) in asked.into_iter().zip(states).zip(ids) {
             if let Ok(who) = &state
-                && self.is_found_already(&mut found, &asked.endpoint, who, limit)
+                && Self::is_found_already(&found, who, id.as_deref())
             {
                 continue;
             }
             found.engines.push(Engine {
                 candidate: found.candidates.len(),
-                endpoint: asked.endpoint.clone(),
-                id: None,
+                id,
             });
             found.candidates.push(Candidate {
                 destination: Self::destination(&asked.endpoint),
@@ -362,7 +392,7 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
         let setting = configured(&self.host)?;
         Some(match setting.endpoint {
             Ok(endpoint) => self.candidate(
-                &self.canonical(&endpoint),
+                &self.connectable(&endpoint),
                 Origin::Configured(setting.source),
             ),
             Err(reason) => Self::unusable_setting(setting.source, reason),
@@ -378,7 +408,7 @@ impl<H: Host> RuntimeProvider for EngineProvider<H> {
         }
         Some(match Endpoint::parse(address) {
             Ok(endpoint) => Ok(self.candidate(
-                &self.canonical(&endpoint),
+                &self.connectable(&endpoint),
                 Origin::Configured("--runtime".to_string()),
             )),
             Err(error) => Err(AddressRefused(error.to_string())),
@@ -605,6 +635,66 @@ mod tests {
             .find(|(address, _)| address.contains(pipe))
             .map(|(_, transport)| transport.clone())
             .unwrap()
+    }
+
+    #[test]
+    fn daemon_ids_of_engines_that_answer_alike_are_asked_for_under_one_time_limit() {
+        // Three engines answer /version at once and alike, and none answers
+        // /info: the wait is one limit, not one each, and none is taken for
+        // another's twin.
+        let stalled_info = || vec![docker(), stalled()];
+        let host = FakeHost::new(HostOs::Windows)
+            .var("DOCKER_HOST", "npipe:////./pipe/extra")
+            .engine("npipe:////./pipe/extra", stalled_info())
+            .engine("npipe:////./pipe/dockerDesktopLinuxEngine", stalled_info())
+            .engine("npipe:////./pipe/docker_engine", stalled_info());
+        let provider = on_paused_clock(host);
+        let limit = Duration::from_secs(2);
+        let mut found = Vec::new();
+        let taken = took(&provider, || {
+            found = provider.discover_after(None, Some(limit));
+        });
+        assert!(taken >= limit && taken < limit * 2, "{taken:?}");
+        assert_eq!(found.iter().filter(|c| c.state.is_ok()).count(), 3);
+    }
+
+    #[test]
+    fn a_short_link_to_a_socket_with_a_path_too_long_to_connect_to_is_kept_as_it_was_given() {
+        let long = format!("/var/lib/{}/docker.sock", "d".repeat(120));
+        let host = FakeHost::new(HostOs::Linux)
+            .var("DOCKER_HOST", "unix:///run/alias.sock")
+            .link("/run/alias.sock", &long)
+            .link("/var/run/docker.sock", &long)
+            .socket("/var/run/docker.sock")
+            .engine("unix:///run/alias.sock", vec![docker()]);
+        let provider = EngineProvider::with_host(host);
+        // Discovery connects through the link, and the same socket at another
+        // link is the same runtime, so it is listed once.
+        let found = provider.discover();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].destination.address, "unix:///run/alias.sock");
+        assert!(found[0].state.is_ok());
+
+        // So does an address that is typed.
+        let host = FakeHost::new(HostOs::Linux)
+            .link("/run/alias.sock", &long)
+            .engine("unix:///run/alias.sock", vec![docker()]);
+        let candidate = EngineProvider::with_host(host)
+            .candidate_at("unix:///run/alias.sock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.destination.address, "unix:///run/alias.sock");
+        assert!(candidate.state.is_ok());
+
+        // A path that is short is resolved as ever.
+        let host = FakeHost::new(HostOs::Linux)
+            .link("/run/alias.sock", "/var/run/docker.sock")
+            .engine("unix:///var/run/docker.sock", vec![docker()]);
+        let candidate = EngineProvider::with_host(host)
+            .candidate_at("unix:///run/alias.sock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.destination.address, "unix:///var/run/docker.sock");
     }
 
     #[test]

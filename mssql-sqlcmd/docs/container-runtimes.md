@@ -63,7 +63,10 @@ alike at two addresses, as a rootful and a rootless Podman do, are two runtimes;
 so is a Podman machine's engine reached on both the default Docker pipe and its
 own, unless the two say they are one daemon (see below). A destination (the
 provider and the address) is what is kept to go back to the same runtime, and
-the address in it is this canonical one.
+the address in it is this canonical one, except for a socket whose resolved path
+is too long to connect to (over 103 bytes): then it is the path it was given by,
+a shorter link that connects, and the resolved path is only used to tell that
+two addresses are one runtime.
 
 Discovery has one exception to the address being the identity. Two different
 canonical addresses that answer with the same reported identity and the same
