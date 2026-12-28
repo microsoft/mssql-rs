@@ -54,6 +54,8 @@ impl IsolationLevel {
 }
 
 /// SQL Server's identifier limit for savepoint names (error 103 beyond it).
+/// Mirrors `mssql-tds`'s private transaction-name limit so invalid names fail
+/// before the unread-result drain; a unit test pins the two together.
 const MAX_SAVEPOINT_NAME_UTF16_UNITS: usize = 32;
 
 /// Rejects names before any I/O. `TM_SAVE_XACT` requires a nonempty name
@@ -947,7 +949,7 @@ mod tests {
         use mssql_tds::error::Error as TdsError;
         use mssql_tds::test_client_support::{
             ScriptedToken, col_metadata, done_no_more, done_select_no_more, int_columns, sql_error,
-            tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
+            tds_client_from_tokens, tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
         };
         use std::sync::Mutex;
         use std::sync::atomic::AtomicUsize;
@@ -1025,6 +1027,23 @@ mod tests {
                 assert!(
                     is_usage_error(&validate_savepoint_name(invalid)),
                     "{invalid}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn facade_limit_matches_the_native_limit() {
+            for units in [
+                MAX_SAVEPOINT_NAME_UTF16_UNITS,
+                MAX_SAVEPOINT_NAME_UTF16_UNITS + 1,
+            ] {
+                let name = "x".repeat(units);
+                let mut native = tds_client_from_tokens(vec![done_no_more()]);
+                let native_ok = native.save_transaction(name.clone()).await.is_ok();
+                assert_eq!(
+                    validate_savepoint_name(&name).is_ok(),
+                    native_ok,
+                    "{units} units"
                 );
             }
         }
