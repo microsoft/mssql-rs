@@ -1783,21 +1783,16 @@ impl NetworkTransport {
                 "enable_ssl called on transport without SslHandler".to_string(),
             )
         })?;
-        // Take ownership of the stream temporarily
-        let base_stream = match self.stream.take() {
-            Some(TransportIo::Direct(shared)) => shared.into_inner()?,
-            Some(TransportIo::Smp(smp)) => {
-                self.stream = Some(TransportIo::Smp(smp));
-                return Err(crate::error::Error::ImplementationError(
-                    "enable_ssl called without a direct stream".to_string(),
-                ));
-            }
-            None => {
-                return Err(crate::error::Error::ImplementationError(
-                    "enable_ssl called without a direct stream".to_string(),
-                ));
-            }
+        // Take ownership of the direct stream temporarily
+        let Some(TransportIo::Direct(shared)) = self
+            .stream
+            .take_if(|io| matches!(io, TransportIo::Direct(_)))
+        else {
+            return Err(crate::error::Error::ImplementationError(
+                "enable_ssl called without a direct stream".to_string(),
+            ));
         };
+        let base_stream = shared.into_inner()?;
         let base_stream: Box<dyn Stream> = Box::new(ReadAheadStream::new(base_stream));
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
@@ -1847,20 +1842,15 @@ impl NetworkTransport {
 
     async fn disable_ssl_internal(&mut self) -> TdsResult<()> {
         // Take the current encrypted TLS stream
-        let encrypted_stream = match self.stream.take() {
-            Some(TransportIo::Direct(shared)) => shared.into_inner()?,
-            Some(TransportIo::Smp(smp)) => {
-                self.stream = Some(TransportIo::Smp(smp));
-                return Err(crate::error::Error::ImplementationError(
-                    "disable_ssl called but direct stream is not available".to_string(),
-                ));
-            }
-            None => {
-                return Err(crate::error::Error::ImplementationError(
-                    "disable_ssl called but direct stream is not available".to_string(),
-                ));
-            }
+        let Some(TransportIo::Direct(shared)) = self
+            .stream
+            .take_if(|io| matches!(io, TransportIo::Direct(_)))
+        else {
+            return Err(crate::error::Error::ImplementationError(
+                "disable_ssl called but direct stream is not available".to_string(),
+            ));
         };
+        let encrypted_stream = shared.into_inner()?;
 
         // Extract the underlying stream from the ExtractableStream wrapper.
         // We use mem::forget on the TLS stream to avoid sending TLS close_notify,

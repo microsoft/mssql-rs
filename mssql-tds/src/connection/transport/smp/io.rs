@@ -544,6 +544,15 @@ pub(crate) enum InlineWrite {
     NotNow,
 }
 
+/// Call-site deadline, cancellation, and receive-drain gating shared by
+/// [`write_inline`] and queued sends.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteGate<'a> {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) cancel: Option<&'a CancelHandle>,
+    pub(crate) require_drained: bool,
+}
+
 /// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
 /// without MARS does, instead of handing it to the driver task. The transport
 /// asks for it for a request's `EOM` packet and the first packets of a message;
@@ -561,15 +570,6 @@ pub(crate) enum InlineWrite {
 /// failure is left for it to publish; the sender waits for either through the
 /// task, which is woken for it.
 ///
-/// Call-site deadline, cancellation, and receive-drain gating shared by
-/// [`write_inline`] and queued sends.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct WriteGate<'a> {
-    pub(crate) deadline: Option<Instant>,
-    pub(crate) cancel: Option<&'a CancelHandle>,
-    pub(crate) require_drained: bool,
-}
-
 /// With `gate.require_drained`, a session holding received payload bytes,
 /// queued or still in the read buffer, is not written before any credit is
 /// reserved (see [`holds_payload_for`] for what passes unseen).

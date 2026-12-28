@@ -44,9 +44,9 @@ pub(super) struct SmpTransportIo {
     /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
     /// request's first packet when it stamps it; the send then fails and the
     /// transport is dead, so a call means queued, not written.
-    pub(super) on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Packets of the current response framed so far without `EOM`.
-    pub(super) unended_packets: u32,
+    unended_packets: u32,
 }
 
 /// Packets a response runs to before it counts as streamed and the connection
@@ -297,7 +297,7 @@ impl SmpRequestFacts {
 /// one after it: SQL Server grants credit two packets per `ACK`
 /// (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.3.1`), and a sender that
 /// waits for it has nothing to overlap with the task's write.
-pub(super) const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
+const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 
 /// How an `[MC-SMP]` session that a request used is settled before it is cached
 /// again, decided from transport facts alone, so it also works once the parser
@@ -422,10 +422,6 @@ impl NetworkTransport {
             ..
         } = smp.as_mut();
         let packet = CommittedPacket::from_bytes(data);
-        // The response cannot start before the EOM packet, so only it waits
-        // for the wire; a failed earlier write kills the transport, which this
-        // EOM send or the next read reports. A request's first packet waits
-        // too, as the driver may still refuse it when it stamps it.
         let inline = packet.is_eom
             || self.smp_request.sent_packets < SMP_INLINE_PACKETS
             || self.smp_request.window_bound;
@@ -448,6 +444,11 @@ impl NetworkTransport {
                 deadline,
                 None,
                 SendOptions {
+                    // The response cannot start before the EOM packet, so only it
+                    // waits for the wire; a failed earlier write kills the
+                    // transport, which this EOM send or the next read reports. A
+                    // request's first packet waits too, as the driver may still
+                    // refuse it when it stamps it.
                     await_write: message_start || packet.is_eom,
                     inline,
                     require_drained: message_start,

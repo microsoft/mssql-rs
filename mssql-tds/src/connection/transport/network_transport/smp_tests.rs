@@ -4130,6 +4130,11 @@ async fn smp_transport_helpers_and_error_guards() {
         parked.disable_ssl_internal().await,
         Err(crate::error::Error::ImplementationError(_))
     ));
+    assert!(matches!(
+        transport.disable_ssl_internal().await,
+        Err(crate::error::Error::ImplementationError(_))
+    ));
+    assert!(transport.smp_session().is_some());
 
     // `set_on_reset_enqueued` fires on ResetConnection and ResetConnectionSkipTran,
     // not on plain packets, and stops after being cleared.
@@ -4152,6 +4157,9 @@ async fn smp_transport_helpers_and_error_guards() {
     skip_tran_pkt[1] |= PacketStatusFlags::ResetConnectionSkipTran as u8;
     transport.send(&skip_tran_pkt).await.unwrap();
     assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
+    // `begin_packet_send` clears an unconsumed `send_committed` flag.
+    transport.begin_packet_send();
+    assert!(!transport.take_last_send_committed());
 
     // Plain packet does not fire the hook.
     transport.send(&tabular_packet(b"c", false)).await.unwrap();
@@ -4323,9 +4331,9 @@ async fn each_active_request_fact_alone_retires_the_connection_instead_of_a_fin(
 /// Dropping an EOM send future after the frame committed to `SmpDriver` but
 /// while awaiting wire flush must still leave every per-message fact reconciled
 /// (including clearing `window_bound` and `sent_packets`, marking
-/// `smp_send_committed`, `smp_response_owed`, `!smp_mid_message`, and
-/// `reset_dispatched`). An ATTENTION packet must never promote
-/// `pending_bulk_load_preamble` into `awaiting_bulk_load`.
+/// `smp_request.send_committed`, `smp_request.response_owed`,
+/// `!smp_request.mid_message`, and `reset_dispatched`). An ATTENTION packet
+/// must never promote `pending_bulk_load_preamble` into `awaiting_bulk_load`.
 #[tokio::test(start_paused = true)]
 async fn dropped_eom_send_reconciles_facts_and_attention_never_arms_bulk_load() {
     // 1. Attention packet with `pending_bulk_load_preamble` armed.
@@ -5561,7 +5569,7 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
         assert!(!mux.is_dead());
     }
 
-    // 7. Pre-drain `Discard` and `smp_mid_message` with a separate queued DATA
+    // 7. Pre-drain `Discard` and `smp_request.mid_message` with a separate queued DATA
     // frame: must classify as `Close` (not `Discard`) and `Unsettleable` (not
     // `Withdrawal`), respectively.
     {
@@ -7611,4 +7619,128 @@ async fn multi_packet_smp_reads_yield_cooperatively_to_siblings_and_deadlines() 
         sibling.await.unwrap();
         server_ack.await.unwrap();
     }
+}
+
+/// Both live (`from_smp_session`) and parked (`from_smp_template_parked`) SMP
+/// transports preserve every negotiated setting from `SmpTransportTemplate`.
+#[tokio::test(start_paused = true)]
+async fn a_smp_transport_keeps_every_setting_of_its_template() {
+    let (client, _server) = duplex(1024);
+    let mux = SmpMultiplexer::start(Box::new(client), INITIAL_SMP_WINDOW);
+    let session = mux.open_session().unwrap();
+    let template = SmpTransportTemplate {
+        encryption: Some(NegotiatedEncryptionSetting::Mandatory),
+        packet_size: 8192,
+        encryption_setting: EncryptionSetting::Strict,
+        use_tds74_tls_wrapping: true,
+        column_encryption_supported: true,
+        data_classification_version: Some(DataClassificationVersion::Version2),
+    };
+
+    for (label, transport) in [
+        (
+            "live",
+            NetworkTransport::from_smp_session(session, &template),
+        ),
+        (
+            "parked",
+            NetworkTransport::from_smp_template_parked(&template),
+        ),
+    ] {
+        let got = transport.smp_transport_template();
+        assert_eq!(got.encryption, template.encryption, "{label}: encryption");
+        assert_eq!(
+            got.packet_size, template.packet_size,
+            "{label}: packet_size"
+        );
+        assert_eq!(
+            got.encryption_setting, template.encryption_setting,
+            "{label}: encryption_setting"
+        );
+        assert_eq!(
+            got.use_tds74_tls_wrapping, template.use_tds74_tls_wrapping,
+            "{label}: use_tds74_tls_wrapping"
+        );
+        assert_eq!(
+            got.column_encryption_supported, template.column_encryption_supported,
+            "{label}: column_encryption_supported"
+        );
+        assert_eq!(
+            got.data_classification_version, template.data_classification_version,
+            "{label}: data_classification_version"
+        );
+    }
+}
+
+/// `pending_bulk_load_preamble` arms `awaiting_bulk_load` once on a non-ignored
+/// non-ATTENTION EOM packet, is consumed without arming on `EOM | IGNORE`, and
+/// a `BulkLoad` packet clears `awaiting_bulk_load`.
+#[tokio::test(start_paused = true)]
+async fn smp_bulk_load_preamble_arms_once_and_bulk_load_clears_it() {
+    let (mut transport, mut server) = create_smp_network_transport(512).await;
+
+    // 1. Non-ignored EOM packet promotes `pending_bulk_load_preamble` once.
+    transport.set_pending_bulk_load_preamble(true);
+    let mut preamble = tabular_packet(b"p", true);
+    preamble[0] = PacketType::SqlBatch as u8;
+    transport.send(&preamble).await.unwrap();
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    assert!(transport.awaiting_bulk_load());
+
+    // Finish the preamble's response so another request can start cleanly.
+    let done = tabular_packet(&done_token(0x0000), true);
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, done.len(), 1, 8).unwrap(),
+        &done,
+    )
+    .await;
+    transport
+        .receive_token(&ParserContext::None(()), None, None)
+        .await
+        .unwrap();
+
+    // 2. Sending a BulkLoad packet clears `awaiting_bulk_load`.
+    let mut bulk = tabular_packet(b"b", true);
+    bulk[0] = PacketType::BulkLoad as u8;
+    transport.send(&bulk).await.unwrap();
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    assert!(!transport.awaiting_bulk_load());
+
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, done.len(), 2, 12).unwrap(),
+        &done,
+    )
+    .await;
+    transport
+        .receive_token(&ParserContext::None(()), None, None)
+        .await
+        .unwrap();
+
+    // 3. Preamble flag was consumed once: a later EOM packet does not re-arm it.
+    transport.send(&preamble).await.unwrap();
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    assert!(!transport.awaiting_bulk_load());
+
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, done.len(), 3, 16).unwrap(),
+        &done,
+    )
+    .await;
+    transport
+        .receive_token(&ParserContext::None(()), None, None)
+        .await
+        .unwrap();
+
+    // 4. An ignored EOM packet consumes `pending_bulk_load_preamble` without arming.
+    transport.set_pending_bulk_load_preamble(true);
+    let mut ignored = tabular_packet(b"x", true);
+    ignored[0] = PacketType::SqlBatch as u8;
+    ignored[1] |= PacketStatusFlags::Ignore as u8;
+    transport.send(&ignored).await.unwrap();
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    assert!(!transport.awaiting_bulk_load());
+    assert!(!transport.smp_request.pending_bulk_load_preamble);
 }
