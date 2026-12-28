@@ -99,6 +99,24 @@ async def wait_for_peer_close(sock):
         pass
 
 
+async def wait_for_provider_calls(provider, count, tasks, timeout=10):
+    """Waits for provider calls, failing fast with a task's error instead of hanging."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while len(provider.scopes) < count:
+        failed = next(
+            (task for task in tasks if task.done() and (task.cancelled() or task.exception())),
+            None,
+        )
+        if failed is not None or loop.time() >= deadline:
+            for task in tasks:
+                task.cancel()
+            if failed is not None:
+                failed.result()
+            pytest.fail(f"provider reached {len(provider.scopes)} of {count} calls")
+        await asyncio.sleep(0.01)
+
+
 def received_tokens(server):
     return [info.access_token for info in server.get_connections()]
 
@@ -583,8 +601,11 @@ def test_concurrent_same_token_connects_respect_max_size_and_reuse(context, serv
                 completed.append(index)
 
             tasks = [asyncio.create_task(borrow(index)) for index in range(3)]
-            while len(provider.scopes) < 4:
-                await asyncio.sleep(0.01)
+            try:
+                await wait_for_provider_calls(provider, 4, tasks)
+            except BaseException:
+                await holder.close()
+                raise
             assert completed == []
             active_sessions -= 1
             await holder.close()
