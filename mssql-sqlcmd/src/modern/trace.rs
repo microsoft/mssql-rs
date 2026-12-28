@@ -108,17 +108,17 @@ impl Visit for FieldPrinter<'_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            return self.print(field, value);
-        }
-        // `field = ?value` of a string is Debug text with its quotes escaped:
-        // read the string back, mask it, and quote it again. What is not a
-        // string and still has escapes in it, which hide where a quoted secret
-        // ends, is hidden whole when it names a password.
+        // `field = ?value` of a string, and a message that is one, is Debug
+        // text with its quotes escaped: read the string back, mask it, and
+        // quote it again. What is not a string and still has an escaped quote
+        // in it, which hides where a quoted secret ends, is hidden whole when
+        // it names a password.
         let text = format!("{value:?}");
         match unescape_debug_string(&text) {
             Some(raw) => self.print(field, &mask_secrets(&raw)),
-            None if text.contains('\\') && names_a_password(&text) => self.print(field, &Hidden),
+            None if text.contains("\\\"") && names_a_password(&text) => {
+                self.print(field, &Hidden);
+            }
             None => self.print(field, &Plain(&text)),
         }
     }
@@ -332,6 +332,22 @@ mod tests {
             tracing::trace!(port = ?Some(1433), "connecting");
         });
         assert_eq!(plain, "TRACE: connecting port=Some(1433)\n");
+    }
+
+    #[test]
+    fn passwords_in_a_debug_formatted_message_are_masked_whole() {
+        let connection = String::from(r#"PWD="first SECRET_SUFFIX";UID=sa"#);
+        let text = printed(Verbosity::TRACE, || {
+            tracing::trace!("connecting: {connection:?}");
+            tracing::trace!(message = ?connection);
+        });
+        assert!(!text.contains("SECRET_SUFFIX"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // A message with a backslash or a quote and no password is left alone.
+        let plain = printed(Verbosity::TRACE, || {
+            tracing::trace!(r"path C:\temp and {:?}", "quoted");
+        });
+        assert_eq!(plain, "TRACE: path C:\\temp and \"quoted\"\n");
     }
 
     #[test]
