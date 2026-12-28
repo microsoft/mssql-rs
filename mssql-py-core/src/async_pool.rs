@@ -513,26 +513,17 @@ pub(crate) fn connect<'py>(
         crate::async_connection::validate_custom_token_context(options)?;
     }
     let options = options.copy()?;
-    // Recovery settings partition the key; omission keeps the direct defaults.
-    for (field, range) in [
-        ("connect_retry_count", 0..=255),
-        ("connect_retry_interval", 1..=60),
-    ] {
-        if let Some(value) = options.get_item(field)?
-            && (value.is_instance_of::<PyBool>()
-                || !value
-                    .extract::<u32>()
-                    .is_ok_and(|value| range.contains(&value)))
-        {
-            return Err(InterfaceError::new_err(format!("Invalid {field}")));
-        }
-    }
-    // Only SQL password sessions recover: recovering an Entra or exact-token
-    // session would need a fresh credential, so their omitted count means 0.
+    // Retry settings keep the direct defaults and are range-checked by
+    // connection_key. Only SQL password sessions recover: recovering an Entra
+    // or exact-token session would need a fresh credential, so their omitted
+    // count means 0.
     if token_provider.is_some() || entra_tenant.is_some() || managed_identity_tenant.is_some() {
         match options.get_item("connect_retry_count")? {
             None => options.set_item("connect_retry_count", 0)?,
-            Some(value) if value.extract::<u32>()? != 0 => {
+            Some(value)
+                if !value.is_instance_of::<PyBool>()
+                    && value.extract::<u32>().is_ok_and(|count| count != 0) =>
+            {
                 return Err(InterfaceError::new_err(
                     "Pooled Entra and token_provider connections require connect_retry_count=0",
                 ));

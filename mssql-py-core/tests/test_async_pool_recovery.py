@@ -165,7 +165,7 @@ def test_invalid_recovery_settings_fail_before_io(option, disabled):
         async with pool() as manager:
             if disabled:
                 manager.disable()
-            with pytest.raises(core.InterfaceError, match="Invalid connect_retry"):
+            with pytest.raises(core.InterfaceError, match="Invalid or unsupported pooled"):
                 await connect(
                     {
                         "server": "127.0.0.1,1",
