@@ -393,16 +393,21 @@ async fn advance_error_aborts_pending_prepare_capture() {
 /// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
 #[tokio::test]
 async fn drain_ending_on_either_error_flag_aborts_pending_prepare_capture() {
-    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
-        let mut client = create_test_client_with_tokens(vec![Tokens::Done(DoneToken {
-            status: flag,
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
             cur_cmd: CurrentCommand::Select,
             row_count: 0,
-        })]);
-        client.pending_capture = Some(sid(1));
+        })
+    };
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for tokens in [vec![done(flag)], vec![int_col_metadata(1), done(flag)]] {
+            let mut client = create_test_client_with_tokens(tokens);
+            client.pending_capture = Some(sid(1));
 
-        assert!(client.drain_stream().await.unwrap().is_empty(), "{flag:?}");
-        assert!(client.pending_capture.is_none(), "{flag:?}");
+            assert!(client.drain_stream().await.unwrap().is_empty(), "{flag:?}");
+            assert!(client.pending_capture.is_none(), "{flag:?}");
+        }
     }
 }
 

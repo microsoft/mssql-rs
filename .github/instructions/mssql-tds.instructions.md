@@ -307,10 +307,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
 - A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
   `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error).
-  `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. *Audit question:*
-  can a severe-error DONE with no ERROR token complete the request as success? *Required test
+  `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. A helper that
+  consumes a DONE returns the token (or its error flags) to its caller, never a reduced value
+  such as "batch ended", or the caller cannot apply the failure check. *Audit question:*
+  can a severe-error DONE with no ERROR token complete the request as success? Audit every site
+  that consumes a DONE-family token, not only `has_error()` callers. *Required test
   shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
-  exact failure, and falsify with an ERROR-only mutant.
+  exact failure, and falsify with an ERROR-only mutant; repeat with the DONE ending a row-returning
+  result set when the path drains one.
 - A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
   even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
   `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,

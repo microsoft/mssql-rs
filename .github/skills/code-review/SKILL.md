@@ -387,7 +387,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   fixture for each DONE kind.
 - **Does a DONE-family failure check see `DONE_SRVERROR`?** A check on `DoneStatus::ERROR`
   alone completes a severe-error DONE with no ERROR token as success; use `has_error()`, which
-  covers both. Require a no-ERROR-token fixture for each flag (also after `DONE_MORE`), and an
+  covers both. A helper that swallows the DONE and returns only "ended" hides both flags, so
+  enumerate every DONE-consuming site, not just `has_error()` callers. Require a no-ERROR-token
+  fixture for each flag (also after `DONE_MORE`, and on the DONE ending a drained row set), and an
   ERROR-only mutant. Then ask whether the connection outlives it: `DONE_SRVERROR` breaks the session
   (SqlClient `TryProcessDone`), so require a not-reusable assertion per token reader.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,

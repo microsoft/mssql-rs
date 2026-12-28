@@ -239,10 +239,13 @@ impl TdsClient {
                     // A row-returning result set began. Consume its rows via the
                     // row-decoding path; the trailing DONE tells us whether the
                     // batch continues.
-                    let batch_ended = self
+                    let done = self
                         .drain_result_set_rows(colmetadata, &mut collected_errors)
                         .await?;
-                    if batch_ended {
+                    if !done.has_more() {
+                        if !collected_errors.is_empty() || done.has_error() {
+                            self.abort_pending_prepare_capture();
+                        }
                         break;
                     }
                 }
@@ -253,8 +256,8 @@ impl TdsClient {
     }
 
     /// Consumes every ROW/NBCROW token of one result set (given its
-    /// `metadata`), discarding the decoded values, and returns `true` when the
-    /// result set's DONE token terminates the batch (no MORE flag).
+    /// `metadata`), discarding the decoded values, and returns the DONE token
+    /// that ends it, so the caller sees both its MORE flag and its error flags.
     ///
     /// Rows are read with [`ColumnPolicy::SkipAll`] into a [`DiscardRowWriter`],
     /// so `receive_row_into` fully consumes each row — including PLP payloads —
@@ -263,7 +266,7 @@ impl TdsClient {
         &mut self,
         metadata: Arc<ColMetadataToken>,
         collected_errors: &mut Vec<SqlErrorInfo>,
-    ) -> TdsResult<bool> {
+    ) -> TdsResult<DoneToken> {
         // Rows are skipped, so no cell decryptor is resolved: encrypted columns
         // are consumed as raw ciphertext bytes without decoding. Resolving a
         // decryptor here would add key-store round trips and decryption
@@ -317,7 +320,7 @@ impl TdsClient {
                                 ?done,
                                 discarded_rows, "Draining DONE token ending result set"
                             );
-                            return Ok(!done.has_more());
+                            return Ok(done);
                         }
                         Tokens::ColMetadata(_) => {
                             return Err(crate::error::Error::ProtocolError(

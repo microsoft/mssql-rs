@@ -520,13 +520,27 @@ async fn prepared_batch_preserves_an_early_batch_aborting_error() {
 #[tokio::test]
 async fn prepared_batch_rejects_either_error_flag_without_an_error_token() {
     for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
-        for leading in [Vec::new(), vec![batch_done_in_proc(1)]] {
-            let mut tokens = leading;
-            tokens.push(Tokens::DoneProc(DoneToken {
-                status: flag,
+        let failed = |status| {
+            Tokens::DoneProc(DoneToken {
+                status,
                 cur_cmd: CurrentCommand::None,
                 row_count: 0,
-            }));
+            })
+        };
+        let row_set_done = Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::MORE | flag,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        });
+        for tokens in [
+            vec![failed(flag)],
+            vec![batch_done_in_proc(1), failed(flag)],
+            vec![
+                empty_col_metadata(),
+                row_set_done,
+                batch_done_proc(false, false),
+            ],
+        ] {
             let (mut client, _) = create_capturing_client(tokens);
             let statement_id = client.register_prepared_handle_for_test(42);
 

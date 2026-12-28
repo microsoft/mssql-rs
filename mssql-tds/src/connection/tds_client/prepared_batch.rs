@@ -226,7 +226,15 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    if self.drain_result_set_rows(metadata, &mut errors).await? {
+                    let done = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    if done.has_error() && errors.is_empty() {
+                        self.transport.mark_known_dead();
+                        return Err(crate::error::Error::ProtocolError(
+                            "Server reported an error for a batched RPC without an ERROR token"
+                                .to_string(),
+                        ));
+                    }
+                    if !done.has_more() {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);
                         results.push(PreparedBatchRowResult {
                             row_index: current_index,
