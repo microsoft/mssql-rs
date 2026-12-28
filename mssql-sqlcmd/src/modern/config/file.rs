@@ -78,7 +78,8 @@ impl ConfigFile {
 
     /// Applies `change` to what the file holds now and saves the result. Other
     /// sqlcmd processes wait their turn, so none of them loses its change to
-    /// another's. When `change` fails, nothing is saved.
+    /// another's. When `change` or the save fails, nothing is saved and
+    /// [`config`](Self::config) holds what the file did.
     pub fn update<T, E: From<ConfigError>>(
         &mut self,
         change: impl FnOnce(&mut SqlConfig) -> Result<T, E>,
@@ -87,9 +88,19 @@ impl ConfigFile {
             path: self.path.clone(),
             source,
         })?;
-        self.config = read_config(&self.path)?;
-        let value = change(&mut self.config)?;
-        self.save()?;
+        let loaded = read_config(&self.path)?;
+        self.config = loaded.clone();
+        let value = match change(&mut self.config) {
+            Ok(value) => value,
+            Err(error) => {
+                self.config = loaded;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.save() {
+            self.config = loaded;
+            return Err(error.into());
+        }
         Ok(value)
     }
 
@@ -445,6 +456,44 @@ mod tests {
             *ConfigFile::open(&path).unwrap().config(),
             SqlConfig::default()
         );
+    }
+
+    #[test]
+    fn a_change_that_mutates_and_then_fails_leaves_the_loaded_config_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        file.update(|config| config.add_container_context(context()))
+            .unwrap();
+        let saved = file.config().clone();
+        let error = file
+            .update(|config| {
+                config.contexts.clear();
+                config.current_context = "gone".to_string();
+                Err::<(), _>(ConfigError::MissingValue("test"))
+            })
+            .unwrap_err();
+        assert!(matches!(error, ConfigError::MissingValue(_)), "{error}");
+        assert_eq!(*file.config(), saved);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_loaded_config_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        let before = file.config().clone();
+        let in_the_way = path.clone();
+        let error = file
+            .update(|config| {
+                // Nothing can be moved over a folder, so the save fails.
+                fs::remove_file(&in_the_way).unwrap();
+                fs::create_dir(&in_the_way).unwrap();
+                config.add_container_context(context())
+            })
+            .unwrap_err();
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert_eq!(*file.config(), before);
     }
 
     #[test]

@@ -14,9 +14,11 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::{FilterExt, LevelFilter, Targets, filter_fn};
-use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer, debug_fn};
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::{self as subscriber_fmt, FmtContext, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -51,13 +53,7 @@ pub(super) fn printing_events_to<T>(
         .event_format(Line)
         // The message of an event, then its other fields as `name=value`:
         // the driver reports some events as nothing but fields.
-        .fmt_fields(debug_fn(|writer, field, value| {
-            if field.name() == "message" {
-                write!(writer, "{value:?}")
-            } else {
-                write!(writer, " {}={value:?}", field.name())
-            }
-        }))
+        .fmt_fields(Fields)
         .with_writer(Sink(Arc::new(Mutex::new(Box::new(writer)))))
         .with_filter(
             // Info and above are for the commands' own output.
@@ -68,6 +64,52 @@ pub(super) fn printing_events_to<T>(
     // Installed for `work` only, never as the process's subscriber: this
     // library lives inside another program.
     tracing::subscriber::with_default(Registry::default().with(printer), work)
+}
+
+/// The message of an event, then its other fields as `name=value`. A string
+/// field has its secrets masked before it is written as Debug text: once its
+/// quotes are escaped (`\"`), a masker reading the line can no longer tell
+/// where a quoted value in it ends.
+struct Fields;
+
+impl<'writer> FormatFields<'writer> for Fields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut printer = FieldPrinter {
+            writer,
+            result: Ok(()),
+        };
+        fields.record(&mut printer);
+        printer.result
+    }
+}
+
+struct FieldPrinter<'writer> {
+    writer: Writer<'writer>,
+    result: fmt::Result,
+}
+
+impl FieldPrinter<'_> {
+    fn print(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if self.result.is_err() {
+            return;
+        }
+        self.result = if field.name() == "message" {
+            write!(self.writer, "{value:?}")
+        } else {
+            write!(self.writer, " {}={value:?}", field.name())
+        };
+    }
+}
+
+impl Visit for FieldPrinter<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let masked = mask_secrets(value);
+        self.print(field, &masked);
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.print(field, value);
+    }
 }
 
 /// `TRACE: message` or `DEBUG: message`, with no time, target or colour.
@@ -184,6 +226,22 @@ mod tests {
             tracing::trace!(target: "mssql_tds::connect", "not ours");
         });
         assert_eq!(text, "");
+    }
+
+    #[test]
+    fn passwords_in_a_structured_field_are_masked_whole() {
+        let text = printed(Verbosity::TRACE, || {
+            tracing::trace!(
+                connection = r#"PWD="first SECRET_SUFFIX";UID=sa"#,
+                "connecting"
+            );
+            tracing::trace!(connection = "PWD={a b;c};UID=sa", "connecting");
+        });
+        assert!(!text.contains("SECRET_SUFFIX"), "{text}");
+        assert!(!text.contains("a b"), "{text}");
+        assert!(!text.contains("c}"), "{text}");
+        assert!(text.contains("UID=sa"), "{text}");
+        assert!(text.starts_with("TRACE: connecting connection="), "{text}");
     }
 
     #[test]
