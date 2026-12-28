@@ -96,6 +96,8 @@
 //   68. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
 //   69. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
 //   70. ConnectRetryAttributesAreNotSettable             - HY092 after connect
+//   71. SpidGetterMatchesServerSession                   - @@SPID, 4-byte value and length-only
+//                                                       read, HY092 on set, preserves active fetch
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"

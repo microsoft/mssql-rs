@@ -61,7 +61,8 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_ATTR_AUTOCOMMIT` | ✅ | ✅ | |
 | `SQL_ATTR_TXN_ISOLATION` / `SQL_COPT_SS_TXN_ISOLATION` | ✅ | ✅ | |
 | `SQL_ATTR_RESET_CONNECTION` / `SQL_COPT_SS_RESET_CONNECTION` | ✅ | — | |
-| `SQL_ATTR_CONNECTION_DEAD` | — | ✅ | |
+| `SQL_ATTR_CONNECTION_DEAD` | — | ✅ | cached verdict |
+| `SQL_COPT_SS_CONNECTION_DEAD` | — | ✅ | forced socket probe; see [deviation 55](parity-deviations.md) |
 | `SQL_COPT_SS_ACCESS_TOKEN` | ✅ | — | pre-connect only |
 | `SQL_ATTR_ANSI_APP` | ✅ no-op | ✗ `HYC00` | deliberate |
 | `SQL_ATTR_QUERY_TIMEOUT` | ✅ fan-out | ✗ `HY092` | write-only on a connection |
