@@ -104,6 +104,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parked drain before dispatch, a parked write, or a pending reply after dispatch, not only
      with calls that start a command. For a parked drain, assert both connection retirement and
      that the new request never reaches the peer.
+     When a read failure retires a connection, test that retirement also prevents every
+     follow-up request path from using the still-open transport; "known dead" alone is not a
+     guard if a sender writes before checking liveness. Use a real local transport with a
+     trailing valid response token, then try each direct-send follow-up path.
      Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
      when post-`.await` logic reconciles a side effect the callee may have committed before
      returning `Pending`, cross external poll-then-drop before and after commit across every send

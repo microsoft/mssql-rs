@@ -12,6 +12,7 @@ include!("tests/reconnect.rs");
 include!("tests/prepared_execution.rs");
 include!("tests/result_counts.rs");
 include!("tests/response_drain.rs");
+include!("tests/transaction_response.rs");
 include!("tests/streamed_write.rs");
 include!("tests/streamed_execution.rs");
 
