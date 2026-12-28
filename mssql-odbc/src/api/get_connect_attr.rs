@@ -29,7 +29,12 @@ use crate::api::odbc_types::{
     SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer,
     SqlReturn, SqlSmallInt,
 };
-use crate::api::util::write_if_some;
+use crate::api::odbc_types::{
+    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN,
+    SQL_NO_TOTAL, SqlWChar,
+};
+use crate::api::util::{write_if_some, write_wide_attr};
+use crate::connection::connection_string_parser::DEFAULT_APPLICATION_INTENT_ATTR;
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::dbc::ConnectionState;
 use crate::handles::{DbcHandle, HandleType, handle_from_raw};
@@ -57,9 +62,8 @@ unsafe fn write_u32_attr(value_ptr: SqlPointer, string_length_ptr: *mut SqlInteg
 /// # Safety
 /// - `connection_handle` must be a valid `DbcHandle` from `SQLAllocHandle`.
 /// - `value_ptr`, when non-null, must be writable for `buffer_length` bytes for
-///   current catalog or client connection ID, or for one value of the requested
-///   fixed-width attribute type otherwise. A client connection ID request with
-///   `SQL_NO_TOTAL` requires a 74-byte output buffer.
+///   string attributes, or for one value of the requested fixed-width attribute.
+///   Where supported, `SQL_NO_TOTAL` requires room for the entire string and NUL.
 /// - `string_length_ptr`, when non-null, must be writable for one `SqlInteger`.
 pub(crate) unsafe fn sql_get_connect_attr_w(
     connection_handle: SqlHandle,
@@ -93,10 +97,8 @@ pub(crate) unsafe fn sql_get_connect_attr_w(
 
 /// # Safety
 /// `connection_handle` must be null or point to a live `DbcHandle`.
-/// `value_ptr`, when non-null, must be writable for `buffer_length` bytes for
-/// current catalog or client connection ID, or for one fixed-width attribute
-/// value otherwise. `SQL_NO_TOTAL` requires a 74-byte client connection ID
-/// buffer. `string_length_ptr` must be null or writable for one `SqlInteger`.
+/// `value_ptr` and `string_length_ptr` must satisfy the same requirements as
+/// [`sql_get_connect_attr_w`].
 unsafe fn sql_get_connect_attr_w_impl(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -126,8 +128,7 @@ fn sql_get_connect_attr_w_safe(
     buffer_length: SqlInteger,
     string_length_ptr: *mut SqlInteger,
 ) -> SqlReturn {
-    // The only character attribute: it does its own locking and writes a
-    // length-delimited buffer rather than a fixed-width integer.
+    // CURRENT_CATALOG does its own locking and can consult the server.
     //
     // SAFETY: the caller guarantees `value_ptr` is null or writable for
     // `buffer_length` bytes, and `string_length_ptr` is null or writable for one
@@ -146,6 +147,47 @@ fn sql_get_connect_attr_w_safe(
     free_errors(&mut state);
 
     match attribute {
+        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT => {
+            let settings = if state.connection_state == ConnectionState::Connected {
+                state.effective_vendor_settings.as_ref()
+            } else {
+                None
+            }
+            .unwrap_or(&state.vendor_overrides);
+            let value = if attribute == SQL_COPT_SS_SERVER_SPN {
+                settings.server_spn.as_deref().unwrap_or_default()
+            } else {
+                settings
+                    .application_intent
+                    .as_deref()
+                    .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR)
+            }
+            .to_owned();
+            let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
+                ((value.encode_utf16().count() + 1) * size_of::<SqlWChar>()) as SqlInteger
+            } else {
+                buffer_length
+            };
+            unsafe {
+                write_wide_attr(
+                    &mut *state,
+                    value_ptr.cast(),
+                    buffer_length,
+                    string_length_ptr,
+                    &value,
+                )
+            }
+        }
+        SQL_COPT_SS_AUTHENTICATION => {
+            unsafe {
+                write_u32_attr(
+                    value_ptr,
+                    string_length_ptr,
+                    state.vendor_overrides.authentication.value,
+                );
+            }
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_VECTOR_TYPE_SUPPORT => {
             use mssql_tds::connection::client_context::VectorVersion;
             let version = (state.connection_state == ConnectionState::Connected)
@@ -453,8 +495,8 @@ mod tests {
     use super::*;
     use crate::api::odbc_types::{
         DEFAULT_PACKET_SIZE, SQL_ATTR_ANSI_APP, SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_QUERY_TIMEOUT,
-        SQL_CD_FALSE, SQL_CD_TRUE, SQL_MODE_READ_WRITE, SQL_TXN_READ_COMMITTED,
-        SQL_TXN_SS_SNAPSHOT,
+        SQL_CD_FALSE, SQL_CD_TRUE, SQL_MODE_READ_WRITE, SQL_SUCCESS_WITH_INFO,
+        SQL_TXN_READ_COMMITTED, SQL_TXN_SS_SNAPSHOT,
     };
     use crate::api::set_connect_attr::sql_set_connect_attr_w;
     use crate::handles::dbc::{ConnectRetrySettings, VendorConnOverrides};
@@ -771,6 +813,98 @@ mod tests {
     }
 
     #[test]
+    fn vendor_character_attributes_report_bytes_and_truncation() {
+        let h = TestHandles::with_env_dbc();
+        let attribute = SQL_COPT_SS_APPLICATION_INTENT;
+        let input: Vec<u16> = "rEaDoNlY and ignored suffix".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                sql_set_connect_attr_w(h.dbc, attribute, input.as_ptr().cast_mut().cast(), 16)
+            },
+            SQL_SUCCESS
+        );
+        let mut bytes = -1;
+        let mut out = [0u16; 9];
+        for (capacity, expected, text) in [
+            (8, SQL_SUCCESS_WITH_INFO, "rEa"),
+            (18, SQL_SUCCESS, "rEaDoNlY"),
+        ] {
+            assert_eq!(
+                unsafe {
+                    sql_get_connect_attr_w(
+                        h.dbc,
+                        attribute,
+                        out.as_mut_ptr().cast(),
+                        capacity,
+                        &mut bytes,
+                    )
+                },
+                expected
+            );
+            assert_eq!(bytes, 16);
+            assert_eq!(
+                String::from_utf16_lossy(&out[..out.iter().position(|&n| n == 0).unwrap()]),
+                text
+            );
+        }
+        // msodbcsql's fCopyStrToBuffer path treats SQL_NO_TOTAL as room for the
+        // whole string and NUL (`sqlcmisc.cpp`); other negative lengths have
+        // no room, and a null buffer is a length query.
+        for (value, capacity, expected, text) in [
+            (
+                out.as_mut_ptr(),
+                SQL_NO_TOTAL as SqlInteger,
+                SQL_SUCCESS,
+                "rEaDoNlY",
+            ),
+            (out.as_mut_ptr(), -2, SQL_SUCCESS_WITH_INFO, ""),
+            (std::ptr::null_mut(), 0, SQL_SUCCESS, ""),
+        ] {
+            out = [0; 9];
+            bytes = -1;
+            assert_eq!(
+                unsafe {
+                    sql_get_connect_attr_w(h.dbc, attribute, value.cast(), capacity, &mut bytes)
+                },
+                expected
+            );
+            assert_eq!(bytes, 16);
+            assert_eq!(
+                String::from_utf16_lossy(&out[..out.iter().position(|&n| n == 0).unwrap()]),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_authentication_reset_retains_readback_but_disables_override() {
+        let h = TestHandles::with_env_dbc();
+        let attribute = SQL_COPT_SS_AUTHENTICATION;
+        assert_eq!(get_u32(h.dbc, attribute), 0);
+        for mode in [1, 2, 3, 4, 6, 7] {
+            assert_eq!(
+                unsafe { sql_set_connect_attr_w(h.dbc, attribute, mode as SqlPointer, 0) },
+                SQL_SUCCESS
+            );
+            assert_eq!(get_u32(h.dbc, attribute), mode as u32);
+        }
+        assert_eq!(
+            unsafe { sql_set_connect_attr_w(h.dbc, attribute, 5usize as SqlPointer, 0) },
+            SQL_SUCCESS
+        );
+        assert_eq!(get_u32(h.dbc, attribute), 7);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert!(
+            !dbc.inner
+                .lock()
+                .unwrap()
+                .vendor_overrides
+                .authentication
+                .explicit
+        );
+    }
+
+    #[test]
     fn every_attribute_the_set_side_accepts_can_be_read_back() {
         // The set side reported success for these, so the get side must not
         // answer HYC00 for a value it has just accepted.
@@ -1034,8 +1168,7 @@ mod tests {
                 trust_server_certificate: Some(1),
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(1),
-                long_as_max: None,
-                vector_type_support: None,
+                ..VendorConnOverrides::default()
             });
             state.connection_state = ConnectionState::Connected;
         }
@@ -1050,6 +1183,41 @@ mod tests {
             "a disconnected reusable handle reports its explicit override or default"
         );
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_TNIR), 0);
+
+        let get_text = |attribute| {
+            let mut out = [0u16; 64];
+            let mut bytes = -1;
+            let rc = unsafe {
+                sql_get_connect_attr_w(
+                    h.dbc,
+                    attribute,
+                    out.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&out) as SqlInteger,
+                    &mut bytes,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            String::from_utf16_lossy(&out[..bytes as usize / 2])
+        };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.vendor_overrides.application_intent = Some("rEaDoNlY".into());
+            state.effective_vendor_settings = Some(VendorConnOverrides {
+                server_spn: Some("MSSQLSvc/keyword.example".into()),
+                application_intent: Some("rEaDoNlY".into()),
+                ..VendorConnOverrides::default()
+            });
+            state.connection_state = ConnectionState::Connected;
+        }
+        assert_eq!(get_text(SQL_COPT_SS_SERVER_SPN), "MSSQLSvc/keyword.example");
+        assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
+        assert_eq!(
+            get_text(SQL_COPT_SS_SERVER_SPN),
+            "",
+            "a keyword-only SPN is not retained after disconnect"
+        );
+        assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
     }
 
     #[test]
