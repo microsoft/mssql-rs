@@ -37,7 +37,14 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
    function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
-   bytes, or an independent external oracle.
+   bytes, or an independent external oracle. A **differential test** (fast path vs established
+   path) turns into this smell when a later change routes the established path through the fast
+   path's new helper: both sides then share that helper's logic, including its pointer and offset
+   arithmetic. Audit question: does the baseline still reach any code the candidate does not, for
+   each property the test claims to pin? *Fix:* pin the shared part with literal expected bytes,
+   lengths and untouched sentinels, at a nonzero row and displacement for delivery code. *Falsify:*
+   mutate the shared helper (for example drop an offset term) and confirm the literal test fails
+   while the differential test still passes.
 2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
    *Fix:* pair with a fixed-bytes test pinning exact wire bytes
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).
@@ -52,7 +59,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
-   accept an invalid input and confirm the test fails for that mutation. Likewise, asserting only
+   accept an invalid input and confirm the test fails for that mutation.
+   When the contract requires a specific error variant, `is_err()` accepts unrelated failures.
+   *Audit question:* could a timeout, protocol error, or I/O error satisfy a test that promises
+   `ConnectionClosed` (or another named variant)? *Required test shape:* assert the exact variant
+   with `matches!` and make an alternate error variant fail the test. Likewise, asserting only
    one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
    leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
    full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean

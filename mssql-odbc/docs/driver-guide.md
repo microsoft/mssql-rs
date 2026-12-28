@@ -489,6 +489,40 @@ that assumed UTF-8 on a non-UTF-8 system should use wide retrieval or decode
 with the client encoding. Input `SQL_C_CHAR` parameters still use UTF-8 pending
 AB#47565; this change affects retrieval only.
 
+## Exact numerics as text
+
+A `decimal`, `numeric`, `money` or `smallmoney` value delivered as
+`SQL_C_CHAR` or `SQL_C_WCHAR` to a bound column or a procedure output parameter
+(including a `sql_variant` holding one) is shortened the way msodbcsql shortens
+it when the buffer is too small:
+
+- Trailing fractional zeros are dropped, then a trailing decimal point, only as
+  far as the buffer needs. If the value then fits, the call succeeds without a
+  warning and the indicator reports the shortened length (`12.3400` into a
+  6-byte buffer is `12.34`, length 5).
+- Otherwise the value is truncated with `01004` and the full length reported.
+  A `decimal` prefix never ends in a decimal point; `money` may (`12.`).
+- If the integer digits cannot fit, the conversion fails with `22003` and the
+  buffer is not written. For a `decimal`, that is when no fractional digit
+  remains to cut; for `money`, when the digits before the point do not fit.
+  A buffer of one character or less is always `22003`.
+- A value below one in a 2-character buffer (3 when negative) is delivered as
+  `0`.
+
+`tinyint`, `smallint`, `int`, `bigint` and `bit` have no fraction to give up:
+the value fits whole or the conversion fails with `22003`, on both targets.
+`real` and `float` keep plain `01004` truncation; their text differs from
+msodbcsql's before any truncation (AB#52369).
+
+`SQL_C_WCHAR` applies the same rules in UTF-16 units, with the indicator in
+bytes. One difference from msodbcsql is deliberate: a `decimal` or `numeric`
+whose integer digits do not fit a `SQL_C_WCHAR` buffer reports `22003` here,
+where msodbcsql returns `SQL_SUCCESS` with the digits cut off (see
+[parity deviation 58](parity-deviations.md)). `SQLGetData` still truncates
+these values without the zero stripping and reports `01004` until AB#52304.
+So does a narrow client code page that does not encode digits as ASCII, such
+as UTF-32LE.
+
 ## Temporal character literals
 
 Character parameters and character-column fetches accept `YYYY/MM/DD` dates

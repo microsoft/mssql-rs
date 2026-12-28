@@ -27,7 +27,7 @@
 //! Driver 18 for SQL Server`, and counts as recognized when the probe returned
 //! anything other than `HY092`. `docs/attributes_plan.md` §8 documents the
 //! harness and how to reproduce the measurement. Attribute 1406 comes from
-//! msodbcsql master rather than retail (parity registry entry 58).
+//! msodbcsql master rather than retail (parity registry entry 59).
 //!
 //! Two properties of the measured data drive the shape of this table:
 //!

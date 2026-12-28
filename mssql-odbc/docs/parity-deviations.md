@@ -1981,7 +1981,38 @@ msodbcsql build is measured.
     `tests/e2e/tests/output_params_test.cpp`; see
     [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128).
 
-58. **Registered application ID follows msodbcsql master ahead of retail.**
+58. **A `decimal` or `numeric` whose integer digits do not fit a `SQL_C_WCHAR`
+    buffer reports `22003`.** msodbcsql truncates these values to text by
+    stripping trailing fractional zeros and then the decimal point before
+    reporting `01004`, and reports `22003` when only integer digits are left
+    and they do not fit (`ConvertToChar` and `SizeToFit` in
+    `odbc/sqlccnvt.cpp`). This driver follows those rules for bound columns
+    and procedure output parameters delivered as `SQL_C_CHAR` or `SQL_C_WCHAR`
+    (`fit_text` in `src/conversion/numeric_text.rs`), with one exception.
+    Through `SQL_C_WCHAR`, msodbcsql returns `SQL_SUCCESS` with only the
+    leading digits that fit and their byte length:
+    `CAST(12345 AS DECIMAL(10,0))` into a 6-byte buffer arrives as `12` with
+    indicator 4, where the same value into a 3-byte `SQL_C_CHAR` buffer is
+    `22003`. This driver reports `22003`
+    for both targets, because a success that silently drops integer digits
+    hands the application a wrong number with nothing to signal it.
+    Measured against msodbcsql 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`):
+    188 of 4,032 bound and `SQLGetData` cases and 20 of 252 output-parameter
+    cases, all of this shape; every other case matches `fit_text`.
+    `ConvertToWChar` narrows through
+    `ConvertToChar`, but the caller that turns its `22003` into success was
+    not traced, so the measurement is the evidence here. Pinned by
+    `bound_row_writer_truncates_exact_numerics_like_msodbcsql` and the e2e
+    `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`,
+    which asserts each driver's result. The diagnostic is the record msodbcsql
+    posts for `SQL_C_CHAR`: `[22003]`, native 0, `Numeric value out of range`.
+    Signed off by Theekshna Kotian (product owner) on 2026-12-28 (option A in
+    the PR #1197 discussion). Bound fetch follows these rules since
+    [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
+    `SQLGetData` still reports every truncation as `01004` until
+    [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).
+
+59. **Registered application ID follows msodbcsql master ahead of retail.**
     The Windows x64 standalone drivers 18.6.2.1 (`SQL_DRIVER_VER=18.06.0002`)
     and 18.7.1.1 (`18.07.0001`) returned `HY092` for direct pre-connect
     `SQLGetConnectAttrW` and `SQLSetConnectAttrW` calls with attribute 1406.

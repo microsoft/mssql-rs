@@ -34,8 +34,11 @@ impl TdsClient {
             || (!self.liveness_poll_skipped() && self.transport.is_connection_dead())
     }
 
-    /// Forced liveness probe: the cached dead verdict, else a non-blocking
+    /// Forced liveness probe: the cached dead verdict of
+    /// [`is_connection_dead`](Self::is_connection_dead), else a non-blocking
     /// socket poll that ignores [`ClientContext::liveness_check_interval`].
+    /// The cached verdict includes an abandoned transaction-manager response,
+    /// whose unread tokens make a healthy-looking socket unusable.
     /// Backs msodbcsql's `SQL_COPT_SS_CONNECTION_DEAD`, which calls
     /// `CheckConnection(force = true)`.
     ///
@@ -55,10 +58,11 @@ impl TdsClient {
     /// and, with recovery off, the next request is still sent and fails as it
     /// does there. Recovery clears the verdict with the old transport.
     pub fn probe_connection_dead(&mut self) -> bool {
-        if !self.transport.connection_known_dead() && !self.probe_found_dead {
-            self.probe_found_dead = self.transport.is_connection_dead();
+        if self.is_connection_dead() || self.probe_found_dead {
+            return true;
         }
-        self.transport.connection_known_dead() || self.probe_found_dead
+        self.probe_found_dead = self.transport.is_connection_dead();
+        self.probe_found_dead
     }
 
     fn liveness_poll_skipped(&self) -> bool {
