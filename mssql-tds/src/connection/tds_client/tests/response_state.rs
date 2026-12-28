@@ -312,12 +312,21 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
         Save,
         DtcAddress,
     }
+    // Each leading DONE leaves the response unfinished: MORE, a DONEINPROC
+    // even with MORE clear, and RPC_IN_BATCH on DONE or DONEPROC.
+    let unfinished: [(fn() -> TokenType, DoneStatus); 4] = [
+        (|| TokenType::Done, DoneStatus::MORE),
+        (|| TokenType::DoneInProc, DoneStatus::empty()),
+        (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
+        (|| TokenType::DoneProc, DoneStatus::RPC_IN_BATCH),
+    ];
     for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
-        for next_request in [Next::Save, Next::DtcAddress] {
-            let case = format!("{flag:?} {next_request:?}");
+        for (kind, status) in unfinished {
+            for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{:?} {status:?} {flag:?} {next_request:?}", kind());
             let tokens = [
-                done_bytes((DoneStatus::MORE | flag).bits()),
-                done_bytes(DoneStatus::empty().bits()),
+                tail_done_bytes(kind(), status | flag),
+                tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
             ]
             .concat();
             let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
@@ -339,6 +348,7 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
                 matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
                 "{case}: the follow-up read the rejected bulk load's final DONE: {next:?}"
             );
+            }
         }
     }
 }

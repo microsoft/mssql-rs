@@ -303,17 +303,20 @@ impl TdsClient {
 
         loop {
             let token = self.next_response_token(&parser_context).await?;
+            let in_proc = matches!(token, Tokens::DoneInProc(_));
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!("Done token: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
-                        if done.has_more() {
-                            // The rest of the response is unread. Drop the stream,
-                            // not just the dead flag: `save_transaction` and
-                            // `get_dtc_address` send without checking it and would
-                            // read those tokens as their own reply.
+                        if in_proc || !done.ends_response() {
+                            // The rest of the response is unread: a DONEINPROC never
+                            // ends one, nor does MORE or RPC_IN_BATCH (MS-TDS
+                            // 2.2.7.6-2.2.7.8). Drop the stream, not just the dead
+                            // flag: `save_transaction` and `get_dtc_address` send
+                            // without checking it and would read those tokens as
+                            // their own reply.
                             self.transport.abort_transport();
                         }
                         return Err(crate::error::Error::ProtocolError(

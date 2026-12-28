@@ -330,9 +330,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early
   return that stops mid-response abort the transport, including rejections made newly reachable
-  by widening a shared predicate such as `has_error()`? *Required test shape:* over a real duplex
+  by widening a shared predicate such as `has_error()`? Does it judge "response ended" from the
+  token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
+  not from MORE alone? *Required test shape:* over a real duplex
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
-  the liveness check fails with `ConnectionClosed`; falsify with a dead-flag-only mutant.
+  the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
+  with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
