@@ -74,6 +74,8 @@ const TYPED_PLP_CHUNK_BYTES: usize = 8 * 1024;
 /// is still measured in bytes. For a fixed-width target it must be writable for
 /// the full size of `target_type`, even when `buffer_length` is zero or smaller.
 /// `strlen_or_ind_ptr`, when non-null, must be writable for one `SqlLen`.
+// Hot export; see `ffi_entry!`.
+#[inline(always)]
 pub(crate) unsafe fn sql_get_data(
     statement_handle: SqlHandle,
     column_number: SqlUSmallInt,

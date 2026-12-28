@@ -534,31 +534,52 @@ pub(crate) fn close_trace_file() {
 }
 
 pub(crate) fn init_tracing() {
-    if crate::handles::process_is_shutting_down() {
+    init_tracing_once(
+        &INIT_TRACING,
+        crate::handles::process_is_shutting_down,
+        install_tracing,
+    );
+}
+
+/// Every FFI call runs this, so the completed case must stay one load. The
+/// loader probe guards only the initialization: a `call_once` during
+/// `DLL_PROCESS_DETACH` could wait forever on a `Once` left RUNNING by a thread
+/// the loader terminated, or start installing a sink mid-teardown. A completed
+/// `Once` does neither (its check is the same acquire load `call_once` begins
+/// with), so it skips the probe, which costs an `ntdll` call on Windows.
+/// Incomplete and poisoned states still consult it.
+#[inline(always)]
+fn init_tracing_once(
+    once: &Once,
+    process_is_shutting_down: impl FnOnce() -> bool,
+    install: impl FnOnce(),
+) {
+    if once.is_completed() || process_is_shutting_down() {
+        return;
+    }
+    once.call_once(install);
+}
+
+fn install_tracing() {
+    let enabled = std::env::var(ENV_TRACE)
+        .map(|value| value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if !enabled {
         return;
     }
 
-    INIT_TRACING.call_once(|| {
-        let enabled = std::env::var(ENV_TRACE)
-            .map(|value| value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let trace_dir = std::env::var_os(ENV_TRACE_DIR);
+    let result = match trace_dir {
+        Some(dir) => init_file_tracing(dir),
+        None => init_stderr_tracing(),
+    };
 
-        if !enabled {
-            return;
-        }
-
-        let trace_dir = std::env::var_os(ENV_TRACE_DIR);
-        let result = match trace_dir {
-            Some(dir) => init_file_tracing(dir),
-            None => init_stderr_tracing(),
-        };
-
-        if let Err(error) = result {
-            report(format_args!("[mssql-odbc] ERROR: {error}"));
-        } else {
-            mssql_tds::trace_context::enable();
-        }
-    });
+    if let Err(error) = result {
+        report(format_args!("[mssql-odbc] ERROR: {error}"));
+    } else {
+        mssql_tds::trace_context::enable();
+    }
 }
 
 pub(crate) fn starts_execution(api: &str) -> bool {
@@ -919,6 +940,31 @@ mod tests {
         let _ = remove_dir_all(&path);
         std::fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn completed_init_skips_the_shutdown_probe() {
+        let once = Once::new();
+        let probes = Cell::new(0);
+        let installs = Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            false
+        };
+
+        init_tracing_once(&once, probe, || installs.set(installs.get() + 1));
+        init_tracing_once(&once, probe, || installs.set(installs.get() + 1));
+
+        assert_eq!((probes.get(), installs.get()), (1, 1));
+    }
+
+    #[test]
+    fn shutdown_probe_still_blocks_the_first_init() {
+        let once = Once::new();
+
+        init_tracing_once(&once, || true, || panic!("installed during shutdown"));
+
+        assert!(!once.is_completed());
     }
 
     #[test]

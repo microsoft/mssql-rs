@@ -30,6 +30,8 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// other output pointer, when non-null, must be writable for one value of its
 /// pointed-to type.
 #[allow(clippy::too_many_arguments)]
+// Hot export; see `ffi_entry!`.
+#[inline(always)]
 pub(crate) unsafe fn sql_describe_col_w(
     statement_handle: SqlHandle,
     column_number: SqlUSmallInt,
