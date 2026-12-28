@@ -35,7 +35,7 @@ fn prepared_execute(c: &mut Criterion) {
     // measurement isolates the `sp_execute` round-trip and row decode.
     let statement = rt.block_on(async {
         let decls = vec![RpcParameter::new(
-            Some("@id".to_string()),
+            Some("@id".into()),
             StatusFlags::NONE,
             SqlType::Int(None),
         )];
@@ -49,7 +49,7 @@ fn prepared_execute(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let params = vec![RpcParameter::new(
-                    Some("@id".to_string()),
+                    Some("@id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(42)),
                 )];
@@ -88,7 +88,7 @@ fn prepared_prepexec(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let params = vec![RpcParameter::new(
-                    Some("@id".to_string()),
+                    Some("@id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(42)),
                 )];
@@ -203,7 +203,7 @@ fn prepared_params(c: &mut Criterion) {
         let params: Vec<RpcParameter> = (0..workload.count)
             .map(|index| {
                 RpcParameter::new(
-                    Some(format!("@P{}", index + 1)),
+                    Some(format!("@P{}", index + 1).into()),
                     StatusFlags::NONE,
                     (workload.value)(index),
                 )

@@ -127,12 +127,18 @@ pub(crate) fn validate_public_target(
     scope: &str,
     sts_url: &str,
 ) -> PyResult<String> {
+    validate_public_scope(scope)?;
+    public_tenant(py, sts_url)
+}
+
+/// The scope half of [`validate_public_target`], for callers with no FEDAUTHINFO authority yet.
+pub(crate) fn validate_public_scope(scope: &str) -> PyResult<()> {
     if scope != "https://database.windows.net/.default" {
         return Err(PyValueError::new_err(
-            "Built-in async Entra authentication supports only the Azure Public SQL scope",
+            "This async Entra authentication mode supports only the Azure Public SQL scope",
         ));
     }
-    public_tenant(py, sts_url)
+    Ok(())
 }
 
 fn public_tenant(py: Python<'_>, sts_url: &str) -> PyResult<String> {

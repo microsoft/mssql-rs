@@ -27,7 +27,7 @@ fn parameterized_sp_executesql(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let params = vec![RpcParameter::new(
-                    Some("@id".to_string()),
+                    Some("@id".into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(42)),
                 )];
@@ -104,13 +104,9 @@ fn stored_procedure_output(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let params = vec![
+                    RpcParameter::new(Some("@x".into()), StatusFlags::NONE, SqlType::Int(Some(21))),
                     RpcParameter::new(
-                        Some("@x".to_string()),
-                        StatusFlags::NONE,
-                        SqlType::Int(Some(21)),
-                    ),
-                    RpcParameter::new(
-                        Some("@y".to_string()),
+                        Some("@y".into()),
                         StatusFlags::BY_REF_VALUE,
                         SqlType::Int(None),
                     ),
