@@ -305,6 +305,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   ends the response? *Required test shape:* for each DONE kind, put a non-`MORE` intermediate
   (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
   assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
+- A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
+  `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error), not
+  `has_error()` alone. *Audit question:* can a severe-error DONE with no ERROR token complete the
+  request as success? *Required test shape:* drive each error flag, alone and after a `DONE_MORE`,
+  with no ERROR token, assert the exact failure, and falsify with an ERROR-only mutant.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

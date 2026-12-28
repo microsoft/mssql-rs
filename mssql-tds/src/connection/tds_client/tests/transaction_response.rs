@@ -176,11 +176,20 @@ async fn transaction_response_retires_on_decode_failure() {
 
 #[tokio::test]
 async fn transaction_response_retires_on_done_error_without_diagnostics() {
-    assert_transaction_response_retires(
+    let server_error = DoneStatus::SERVER_ERROR.bits();
+    let mut after_more = done_bytes(DoneStatus::MORE.bits());
+    after_more.extend(done_bytes(server_error));
+    for tokens in [
         done_bytes(DONE_ERROR_FINAL),
-        "Server reported error in DONE token without preceding ERROR token",
-    )
-    .await;
+        done_bytes(server_error),
+        after_more,
+    ] {
+        assert_transaction_response_retires(
+            tokens,
+            "Server reported error in DONE token without preceding ERROR token",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
