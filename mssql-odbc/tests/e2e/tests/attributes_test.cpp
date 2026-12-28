@@ -96,10 +96,10 @@
 //   68. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
 //   69. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
 //   70. ConnectRetryAttributesAreNotSettable             - HY092 after connect
-//   71. ServerSpnAttributeOutranksTheKeyword             - attribute wins on connected
-//                                                          readback; connected set is HY011
-//   72. ApplicationIntentAttributeOutranksTheKeyword     - attribute wins and keeps spelling
-//                                                          on connected readback; connected set is HY011
+//   71. ServerSpnAttributeOutranksTheKeyword             - connected default, precedence,
+//                                                          and HY011 on a connected set
+//   72. ApplicationIntentAttributeOutranksTheKeyword     - connected default, precedence and
+//                                                          spelling; connected set is HY011
 //   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
 //                                                          after connect
 
@@ -2380,9 +2380,10 @@ void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expect
 void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
                                const std::string& attr_value,
                                const std::string& keyword,
-                               const std::string& keyword_value) {
-    for (const auto& c : {std::pair{true, false}, std::pair{false, true},
-                          std::pair{true, true}}) {
+                               const std::string& keyword_value,
+                               const std::string& default_value) {
+    for (const auto& c : {std::pair{false, false}, std::pair{true, false},
+                          std::pair{false, true}, std::pair{true, true}}) {
         const auto [set_attribute, set_keyword] = c;
         SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute
                                        << " keyword=" << set_keyword);
@@ -2398,7 +2399,9 @@ void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
         const SQLRETURN connected = ConnectWith(dbc, set_keyword ? keyword : "");
         EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
         if (SQL_SUCCEEDED(connected)) {
-            ExpectWideAttr(dbc, attribute, set_attribute ? attr_value : keyword_value);
+            const auto& expected =
+                set_attribute ? attr_value : (set_keyword ? keyword_value : default_value);
+            ExpectWideAttr(dbc, attribute, expected);
             EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attribute, input.data(), input_bytes));
             EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
             EXPECT_SQL_OK(SQLDisconnect(dbc), SQL_HANDLE_DBC, dbc);
@@ -2416,7 +2419,7 @@ TEST_F(AttributesTest, ServerSpnAttributeOutranksTheKeyword) {
     }
     CheckStringLoginAttribute(env_, SQL_COPT_SS_SERVER_SPN, "MSSQLSvc/attribute.example:1433",
                               "ServerSPN=MSSQLSvc/keyword.example:1433;",
-                              "MSSQLSvc/keyword.example:1433");
+                              "MSSQLSvc/keyword.example:1433", "");
 }
 
 TEST_F(AttributesTest, ApplicationIntentAttributeOutranksTheKeyword) {
@@ -2425,7 +2428,7 @@ TEST_F(AttributesTest, ApplicationIntentAttributeOutranksTheKeyword) {
         GTEST_SKIP() << "Requires a connection string without a preexisting ApplicationIntent";
     }
     CheckStringLoginAttribute(env_, SQL_COPT_SS_APPLICATION_INTENT, "rEaDoNlY",
-                              "ApplicationIntent=ReadWrite;", "ReadWrite");
+                              "ApplicationIntent=ReadWrite;", "ReadWrite", "READWRITE");
 }
 
 TEST_F(AttributesTest, AuthenticationAttributeOutranksTheKeyword) {

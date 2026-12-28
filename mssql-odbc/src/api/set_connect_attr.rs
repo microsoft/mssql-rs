@@ -42,7 +42,7 @@ use crate::connection::connection_string_parser::{
     APPLICATION_INTENT_VALUES, DEFAULT_APPLICATION_INTENT_ATTR,
 };
 use crate::error::{free_errors, post_sql_error};
-use crate::handles::dbc::{AuthenticationAttr, ConnectionState};
+use crate::handles::dbc::{AuthenticationAttr, ConnectionState, DbcState};
 use crate::handles::{DbcHandle, HandleType, StmtHandle, handle_from_raw};
 
 /// Largest login timeout the driver accepts, in seconds.
@@ -394,85 +394,14 @@ unsafe fn sql_set_connect_attr_w_impl(
             state.vendor_overrides.vector_type_support = Some(version);
             SQL_SUCCESS
         }
-        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_AUTHENTICATION => {
-            if state.connection_state != ConnectionState::Disconnected {
-                post_sql_error(
-                    &mut state,
-                    SQLSTATE_HY011,
-                    0,
-                    "Attribute must be set before connecting",
-                );
-                return SQL_ERROR;
-            }
-            if attribute == SQL_COPT_SS_AUTHENTICATION {
-                let value = value_ptr as usize;
-                let auth = &mut state.vendor_overrides.authentication;
-                match value {
-                    value if value == SQL_AU_RESET as usize => auth.explicit = false,
-                    value if value <= SQL_AU_AD_SPA as usize => {
-                        *auth = AuthenticationAttr {
-                            value: value as u32,
-                            explicit: true,
-                        };
-                    }
-                    _ => {
-                        post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
-                        return SQL_ERROR;
-                    }
-                }
-                return SQL_SUCCESS;
-            }
-
-            // Native normalizes StringLength for APPLICATION_INTENT only; SERVER_SPN
-            // is always read up to its NUL terminator, whatever the length says.
-            if attribute == SQL_COPT_SS_APPLICATION_INTENT
-                && !value_ptr.is_null()
-                && string_length < 0
-                && string_length != SqlInteger::from(SQL_NTS)
-                && !(cfg!(not(windows)) && string_length == i32::from(SQL_NTS) * 2)
-            {
-                post_diag(&mut state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
-                return SQL_ERROR;
-            }
-            if attribute == SQL_COPT_SS_SERVER_SPN {
-                let spn = &mut state.vendor_overrides.server_spn;
-                if value_ptr.is_null() {
-                    *spn = Some(String::new());
-                } else if let Some(value) =
-                    unsafe { read_bounded_conn_attr(value_ptr, SqlInteger::from(SQL_NTS), MAX_SPN) }
-                {
-                    *spn = Some(value);
-                } else {
-                    if let Some(previous) = spn {
-                        previous.clear();
-                    }
-                    post_diag(&mut state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
-                    return SQL_ERROR;
-                }
-            } else {
-                let intent = &mut state.vendor_overrides.application_intent;
-                if value_ptr.is_null() {
-                    *intent = Some(DEFAULT_APPLICATION_INTENT_ATTR.to_owned());
-                } else {
-                    *intent = unsafe {
-                        read_bounded_conn_attr(
-                            value_ptr,
-                            string_length,
-                            DEFAULT_APPLICATION_INTENT_ATTR.len(),
-                        )
-                    }
-                    .filter(|value| {
-                        APPLICATION_INTENT_VALUES
-                            .iter()
-                            .any(|valid| value.eq_ignore_ascii_case(valid))
-                    });
-                    if intent.is_none() {
-                        post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
-                        return SQL_ERROR;
-                    }
-                }
-            }
-            SQL_SUCCESS
+        SQL_COPT_SS_AUTHENTICATION => set_authentication(&mut state, value_ptr as usize),
+        SQL_COPT_SS_SERVER_SPN => {
+            // SAFETY: the wide setter contract requires a NUL-terminated SPN.
+            unsafe { set_server_spn(&mut state, value_ptr) }
+        }
+        SQL_COPT_SS_APPLICATION_INTENT => {
+            // SAFETY: the caller supplies the wide buffer described by string_length.
+            unsafe { set_application_intent(&mut state, value_ptr, string_length) }
         }
         // The attribute forms of Encrypt / TrustServerCertificate /
         // Trusted_Connection. All three are pre-connect only (measured: HY011
@@ -756,8 +685,103 @@ fn normalize_encrypt(value: u64) -> u32 {
 }
 
 /// # Safety
+/// `value_ptr` must be null or a readable NUL-terminated wide string.
+unsafe fn set_server_spn(state: &mut DbcState, value_ptr: SqlPointer) -> SqlReturn {
+    if state.connection_state != ConnectionState::Disconnected {
+        post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+        return SQL_ERROR;
+    }
+
+    let spn = &mut state.vendor_overrides.server_spn;
+    if value_ptr.is_null() {
+        *spn = Some(String::new());
+    } else if let Some(value) =
+        unsafe { read_bounded_conn_attr(value_ptr, SqlInteger::from(SQL_NTS), MAX_SPN) }
+    {
+        *spn = Some(value);
+    } else {
+        if let Some(previous) = spn {
+            previous.clear();
+        }
+        post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+        return SQL_ERROR;
+    }
+    SQL_SUCCESS
+}
+
+fn set_authentication(state: &mut DbcState, value: usize) -> SqlReturn {
+    if state.connection_state != ConnectionState::Disconnected {
+        post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+        return SQL_ERROR;
+    }
+
+    let auth = &mut state.vendor_overrides.authentication;
+    match value {
+        value if value == SQL_AU_RESET as usize => auth.explicit = false,
+        value if value <= SQL_AU_AD_SPA as usize => {
+            *auth = AuthenticationAttr {
+                value: value as u32,
+                explicit: true,
+            };
+        }
+        _ => {
+            post_diag(state, ERR_INVALID_ATTRIBUTE_VALUE);
+            return SQL_ERROR;
+        }
+    }
+    SQL_SUCCESS
+}
+
+/// # Safety
+/// For non-null input and a valid length, the pointer must be readable through
+/// the supplied byte length or the NUL terminator for a length sentinel.
+unsafe fn set_application_intent(
+    state: &mut DbcState,
+    value_ptr: SqlPointer,
+    string_length: SqlInteger,
+) -> SqlReturn {
+    // msodbcsql normalizes the length before rejecting connected sets
+    // (`sqlcmisc.cpp:1657-1688`, then `:2637-2641`).
+    if !value_ptr.is_null()
+        && string_length < 0
+        && string_length != SqlInteger::from(SQL_NTS)
+        && !(cfg!(not(windows)) && string_length == SqlInteger::from(SQL_NTS) * 2)
+    {
+        post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+        return SQL_ERROR;
+    }
+    if state.connection_state != ConnectionState::Disconnected {
+        post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+        return SQL_ERROR;
+    }
+
+    let intent = &mut state.vendor_overrides.application_intent;
+    if value_ptr.is_null() {
+        *intent = Some(DEFAULT_APPLICATION_INTENT_ATTR.to_owned());
+    } else {
+        *intent = unsafe {
+            read_bounded_conn_attr(
+                value_ptr,
+                string_length,
+                DEFAULT_APPLICATION_INTENT_ATTR.len(),
+            )
+        }
+        .filter(|value| {
+            APPLICATION_INTENT_VALUES
+                .iter()
+                .any(|valid| value.eq_ignore_ascii_case(valid))
+        });
+        if intent.is_none() {
+            post_diag(state, ERR_INVALID_ATTRIBUTE_VALUE);
+            return SQL_ERROR;
+        }
+    }
+    SQL_SUCCESS
+}
+
+/// # Safety
 /// The pointer must be readable through the supplied byte length or NUL
-/// terminator (when the length is SQL_NTS).
+/// terminator (for a length sentinel).
 unsafe fn read_bounded_conn_attr(
     value_ptr: SqlPointer,
     string_length: SqlInteger,
@@ -2277,21 +2301,104 @@ mod tests {
                 Some("MSSQLSvc/hostXYZ")
             );
         }
+    }
+
+    #[test]
+    fn application_intent_invalid_length_precedes_connection_state() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let mut intent: Vec<u16> = "ReadOnly".encode_utf16().chain([0]).collect();
+        let input = intent.as_mut_ptr().cast();
+        let attribute = SQL_COPT_SS_APPLICATION_INTENT;
         assert_eq!(
-            unsafe {
-                sql_set_connect_attr_w(
-                    h.dbc,
-                    SQL_COPT_SS_APPLICATION_INTENT,
-                    intent.as_mut_ptr().cast(),
-                    -5,
-                )
-            },
+            unsafe { sql_set_connect_attr_w(h.dbc, attribute, input, i32::from(SQL_NTS)) },
+            SQL_SUCCESS
+        );
+        for connection_state in [ConnectionState::Disconnected, ConnectionState::Connected] {
+            dbc.inner.lock().unwrap().connection_state = connection_state;
+            for length in [-5, SQL_IS_POINTER] {
+                assert_eq!(
+                    unsafe { sql_set_connect_attr_w(h.dbc, attribute, input, length) },
+                    SQL_ERROR
+                );
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_HY090);
+                assert_eq!(
+                    state.vendor_overrides.application_intent.as_deref(),
+                    Some("ReadOnly")
+                );
+            }
+        }
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
+        assert_eq!(
+            unsafe { sql_set_connect_attr_w(h.dbc, attribute, input, 14) },
             SQL_ERROR
         );
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_HY024);
+        assert_eq!(state.vendor_overrides.application_intent, None);
+    }
+
+    #[test]
+    fn null_vendor_string_sets_explicit_default_regardless_of_length() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        for (attr, text, expected) in [
+            (SQL_COPT_SS_SERVER_SPN, "MSSQLSvc/host", ""),
+            (
+                SQL_COPT_SS_APPLICATION_INTENT,
+                "ReadOnly",
+                DEFAULT_APPLICATION_INTENT_ATTR,
+            ),
+        ] {
+            let mut input: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr_w(
+                        h.dbc,
+                        attr,
+                        input.as_mut_ptr().cast(),
+                        i32::from(SQL_NTS),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { sql_set_connect_attr_w(h.dbc, attr, std::ptr::null_mut(), -5) },
+                SQL_SUCCESS
+            );
+            let state = dbc.inner.lock().unwrap();
+            let value = if attr == SQL_COPT_SS_SERVER_SPN {
+                state.vendor_overrides.server_spn.as_deref()
+            } else {
+                state.vendor_overrides.application_intent.as_deref()
+            };
+            assert_eq!(value, Some(expected));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn doubled_nts_is_recognized_only_by_the_wide_intent_setter() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut input: Vec<u16> = "ReadOnly".encode_utf16().chain([0]).collect();
+        let ptr = input.as_mut_ptr().cast();
+        let attr = SQL_COPT_SS_APPLICATION_INTENT;
+        let length = i32::from(SQL_NTS) * 2;
         assert_eq!(
-            dbc.inner.lock().unwrap().diag_records()[0].sql_state,
-            SQLSTATE_HY090
+            unsafe { sql_set_connect_attr_w(h.dbc, attr, ptr, length) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_set_connect_attr(h.dbc, attr, ptr, length) },
+            SQL_ERROR
+        );
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_HY090);
+        assert_eq!(
+            state.vendor_overrides.application_intent.as_deref(),
+            Some("ReadOnly")
         );
     }
 
@@ -2382,6 +2489,24 @@ mod tests {
                     SQLSTATE_HY090
                 );
             }
+        }
+        // Exactly the byte ceiling (both forms) reaches the state check,
+        // unlike a string one byte longer.
+        nts[MAX_REPLAY_BYTES] = 0;
+        for (value, length) in [
+            (oversized.as_mut_ptr(), MAX_REPLAY_BYTES as SqlInteger),
+            (nts.as_mut_ptr(), SqlInteger::from(SQL_NTS)),
+        ] {
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr(h.dbc, SQL_COPT_SS_SERVER_SPN, value.cast(), length)
+                },
+                SQL_ERROR
+            );
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                SQLSTATE_HY011
+            );
         }
         dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
     }

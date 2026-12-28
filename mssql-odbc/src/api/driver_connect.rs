@@ -988,13 +988,13 @@ mod tests {
     }
 
     #[test]
-    fn authentication_reset_restores_keyword_precedence_at_login() {
+    fn authentication_readback_preserves_override_until_reset() {
         use crate::api::exports::{
             SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
         };
         use crate::api::odbc_types::{
-            SQL_AU_AD_PASSWORD, SQL_AU_PASSWORD, SQL_AU_RESET, SQL_COPT_SS_AUTHENTICATION,
-            SqlInteger, SqlPointer,
+            SQL_AU_NONE, SQL_AU_PASSWORD, SQL_AU_RESET, SQL_COPT_SS_AUTHENTICATION, SqlInteger,
+            SqlPointer,
         };
         use mssql_mock_tds::MockTdsServer;
 
@@ -1021,41 +1021,47 @@ mod tests {
         ];
         let attr = SQL_COPT_SS_AUTHENTICATION;
         for set in setters {
-            let handles = TestHandles::with_env_dbc();
-            for value in [SQL_AU_AD_PASSWORD, SQL_AU_RESET] {
+            for (reset, expected) in [(false, SQL_AU_NONE), (true, SQL_AU_PASSWORD)] {
+                let handles = TestHandles::with_env_dbc();
                 assert_eq!(
-                    unsafe { set(handles.dbc, attr, value as usize as SqlPointer, 0) },
+                    unsafe { set(handles.dbc, attr, SQL_AU_NONE as usize as SqlPointer, 0) },
                     SQL_SUCCESS
                 );
-            }
-            let result = unsafe {
-                SQLDriverConnectW(
-                    handles.dbc,
-                    std::ptr::null_mut(),
-                    input.as_ptr(),
-                    SQL_NTS,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    SQL_DRIVER_NOPROMPT,
-                )
-            };
-            assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
-            let mut value = u32::MAX;
-            assert_eq!(
-                unsafe {
-                    SQLGetConnectAttrW(
+                if reset {
+                    assert_eq!(
+                        unsafe { set(handles.dbc, attr, SQL_AU_RESET as usize as SqlPointer, 0) },
+                        SQL_SUCCESS
+                    );
+                }
+                let result = unsafe {
+                    SQLDriverConnectW(
                         handles.dbc,
-                        attr,
-                        (&mut value as *mut u32).cast(),
-                        size_of::<u32>() as SqlInteger,
                         std::ptr::null_mut(),
+                        input.as_ptr(),
+                        SQL_NTS,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        SQL_DRIVER_NOPROMPT,
                     )
-                },
-                SQL_SUCCESS
-            );
-            assert_eq!(value, SQL_AU_PASSWORD);
-            assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+                };
+                assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
+                let mut value = u32::MAX;
+                assert_eq!(
+                    unsafe {
+                        SQLGetConnectAttrW(
+                            handles.dbc,
+                            attr,
+                            (&mut value as *mut u32).cast(),
+                            size_of::<u32>() as SqlInteger,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(value, expected, "reset={reset}");
+                assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+            }
         }
         shutdown.send(()).unwrap();
         runtime.block_on(server_task).unwrap().unwrap();
@@ -1076,21 +1082,34 @@ mod tests {
             let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
             (address, connections, shutdown, task)
         });
-        for (attribute, keyword, read_only) in [
-            (None, "", false),
-            (None, "ApplicationIntent=ReadOnly;", true),
-            (Some("rEaDoNlY"), "ApplicationIntent=ReadWrite;", true),
-            (Some("ReadWrite"), "ApplicationIntent=ReadOnly;", false),
+        for (attributes, keyword, read_only) in [
+            (&[][..], "", false),
+            (&[], "ApplicationIntent=ReadOnly;", true),
+            (
+                &[("rEaDoNlY", SQL_SUCCESS)],
+                "ApplicationIntent=ReadWrite;",
+                true,
+            ),
+            (
+                &[("ReadWrite", SQL_SUCCESS)],
+                "ApplicationIntent=ReadOnly;",
+                false,
+            ),
+            (
+                &[("ReadWrite", SQL_SUCCESS), ("Read", SQL_ERROR)],
+                "ApplicationIntent=ReadOnly;",
+                true,
+            ),
         ] {
             let handles = TestHandles::with_env_dbc();
-            if let Some(value) = attribute {
+            for &(value, expected) in attributes {
                 let mut value: Vec<u16> = value.encode_utf16().chain([0]).collect();
                 let bytes = ((value.len() - 1) * size_of::<u16>()) as SqlInteger;
                 let attr = SQL_COPT_SS_APPLICATION_INTENT;
                 let set = unsafe {
                     SQLSetConnectAttrW(handles.dbc, attr, value.as_mut_ptr().cast(), bytes)
                 };
-                assert_eq!(set, SQL_SUCCESS);
+                assert_eq!(set, expected);
             }
             let input: Vec<u16> = cs(&format!(
                 "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;{keyword}",
@@ -1118,7 +1137,10 @@ mod tests {
                 let id = *store.all().last_key_value().unwrap().0;
                 store.login_details(id).unwrap().read_only_intent
             });
-            assert_eq!(sent, read_only, "attribute={attribute:?} keyword={keyword}");
+            assert_eq!(
+                sent, read_only,
+                "attributes={attributes:?} keyword={keyword}"
+            );
             assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
         }
         shutdown.send(()).unwrap();

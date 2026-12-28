@@ -86,8 +86,12 @@ their measured not-implemented diagnostic; an unknown identifier returns `HY092`
 The Server SPN and application-intent getters return the stored spelling,
 including the resolved keyword while connected. With neither set, they return
 an empty string and `READWRITE`, respectively. Disconnect clears keyword-derived
-strings but preserves attributes set explicitly. All three setters return
-`HY011` after connecting.
+strings but preserves attributes set explicitly. Connected sets return
+`HY011` once any entry-point length checks have passed. The wide intent
+setter checks a non-null input's length before the state check
+(`sqlcmisc.cpp:1657-1688`, `:2637-2641`). A direct Windows msodbcsql
+18.07.0001 probe returned `HY090` for `-5` and `SQL_IS_POINTER` in both
+states, and `HY011` for a valid-length connected set.
 
 On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
 same entry point without identifying the encoding. When the bytes are valid UTF-8
@@ -636,12 +640,9 @@ single source of truth shared by the mssql-tds `EncryptionOptions` builder and
 the value reported back through `SQLGetConnectAttr`, pinned by a unit test, so
 the two cannot drift.
 
-**Deliberately not routed:** `APPLICATION_INTENT`, `MULTISUBNET_FAILOVER`,
-`SERVER_SPN`, `AUTHENTICATION` and the rest of the vendor band have S1 sweep
-return codes but no *confirmed routing*. They are
-left to S5b rather than wired up on the assumption that they behave like the
-three above — which the `CURRENT_CATALOG` contrast shows is not safe.
-(`MULTISUBNET_FAILOVER` was routed later in AB#49293; `TNIR` accepts off only.)
+**Follow-up routing:** `MULTISUBNET_FAILOVER` was routed in AB#49293, and
+`APPLICATION_INTENT`, `SERVER_SPN`, and `AUTHENTICATION` in AB#52140. See S5b
+for the remaining attributes. `TNIR` accepts off only.
 `CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
 treats both as get-only (`HY092` on set) and reports the live connection's
 values, so they shipped as getters under AB#52141 (§2).
