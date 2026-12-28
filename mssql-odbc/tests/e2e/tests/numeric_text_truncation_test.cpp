@@ -1,13 +1,15 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
-// numeric_text_truncation_test.cpp  –  E2E parity for decimal, numeric, money
-// and smallmoney delivered into a bound SQL_C_CHAR or SQL_C_WCHAR buffer that
-// is too small for the whole value (AB#52262).
+// numeric_text_truncation_test.cpp  –  E2E parity for decimal, numeric, money,
+// smallmoney, the integers and bit delivered into a bound SQL_C_CHAR or
+// SQL_C_WCHAR buffer, or a procedure output parameter, that is too small for
+// the whole value (AB#52262).
 //
 // msodbcsql does not simply cut the text off. It first drops trailing
 // fractional zeros and then a trailing decimal point, which may make the value
 // fit (SQL_SUCCESS); it reports 22003 when the integer digits cannot fit; and
-// it delivers "0" for a sub-one value in the smallest buffers. The rules are
-// listed with `fit_text` in mssql-odbc/src/conversion/numeric_text.rs.
+// it delivers "0" for a sub-one value in the smallest buffers. An integer fits
+// whole or is 22003. The rules are listed with `fit_text` in
+// mssql-odbc/src/conversion/numeric_text.rs.
 //
 // Tests and expected outcomes:
 //   1. BoundDecimalToCharTruncatesLikeMsodbcsql - zero-strip fit, prefix with
@@ -25,6 +27,17 @@
 //   6. OutputParameterDecimalTruncatesLikeMsodbcsql - procedure output
 //      parameters follow the same rules: zero-strip fit, 01004 prefix, 22003;
 //      both legs.
+//   7. IntegersAndBitFitWholeOrAreOutOfRange      - tinyint, smallint, int,
+//      bigint and bit: exact fit succeeds, one character short is 22003, on
+//      both targets and through an output parameter (not bit); both legs.
+//   8. IntegerDigitsExactlyFillingTheBuffer       - the shapes of msodbcsql's
+//      own CursorsODBC tests 99-101: the fraction is cut with 01004; both legs.
+//   9. VariantAndDefaultTargetDecimalsTruncateTheSameWay - a sql_variant
+//      decimal, and SQL_C_DEFAULT on a decimal column; both legs.
+//  10. BlockFetchReportsTheOutOfRangeRowOnly       - a 22003 row in a 3-row
+//      rowset is SQL_ROW_ERROR while its neighbours are delivered; both legs.
+//  11. RangeEndsTruncateLikeMsodbcsql              - money's maximum and
+//      numeric(38,38); both legs.
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -85,17 +98,48 @@ protected:
         SQLFreeStmt(stmt_, SQL_UNBIND);
     }
 
-    // The NUL-terminated text in `buf`, narrowed from UTF-16 for SQL_C_WCHAR.
-    static std::string DeliveredText(SQLSMALLINT target, const unsigned char* buf) {
+    // The terminated text in `buf`, narrowed from UTF-16 for SQL_C_WCHAR. A
+    // missing terminator fails the test instead of reading past the buffer.
+    static std::string DeliveredText(SQLSMALLINT target, const unsigned char (&buf)[64]) {
+        const size_t unit = target == SQL_C_WCHAR ? 2 : 1;
         std::string text;
-        if (target == SQL_C_WCHAR) {
-            for (const unsigned char* unit = buf; unit[0] != 0 || unit[1] != 0; unit += 2) {
-                text.push_back(static_cast<char>(unit[0] | (unit[1] << 8)));
+        for (size_t i = 0; i + unit <= sizeof(buf); i += unit) {
+            const unsigned value = unit == 2 ? (buf[i] | (buf[i + 1] << 8)) : buf[i];
+            if (value == 0) {
+                return text;
             }
-        } else {
-            text = reinterpret_cast<const char*>(buf);
+            text.push_back(static_cast<char>(value));
         }
+        ADD_FAILURE() << "no terminator within the buffer";
         return text;
+    }
+
+    // Writes `value` back through a procedure output parameter of `sql_type`.
+    void CheckOutput(const std::string& sql_type, SQLSMALLINT param_type, const char* value,
+                     SQLSMALLINT target, SQLLEN buffer_length, SQLRETURN expected_rc,
+                     const char* sqlstate, const char* text, SQLLEN indicator) {
+        SCOPED_TRACE(sql_type + " " + value + " into " + std::to_string(buffer_length));
+        ExecDirect("IF OBJECT_ID('tempdb..#number_out') IS NOT NULL DROP PROCEDURE #number_out");
+        ASSERT_SQL_OK(ExecDirect("CREATE PROCEDURE #number_out @p " + sql_type +
+                                 " OUTPUT AS SET @p = " + value),
+                      SQL_HANDLE_STMT, stmt_);
+        unsigned char buf[64];
+        std::memset(buf, 0xA5, sizeof(buf));
+        SQLLEN ind = -12345;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, target, param_type, 18, 4, buf,
+                                       buffer_length, &ind),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLRETURN rc = ExecDirect("{call #number_out(?)}");
+        EXPECT_EQ(expected_rc, rc);
+        if (sqlstate[0] != '\0') {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, sqlstate);
+        }
+        if (rc != SQL_ERROR) {
+            EXPECT_EQ(text, DeliveredText(target, buf));
+            EXPECT_EQ(indicator, ind);
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
     }
 };
 
@@ -206,7 +250,7 @@ ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, WcharDecimalIntegerOverflowIsOu
 // Procedure output parameters are written back by the same conversion. The
 // procedure is per connection, so the default modes (no shared DBC) apply.
 ODBC_TEST_F(NumericTextTruncationLiveTest, OutputParameterDecimalTruncatesLikeMsodbcsql) {
-    struct OutputCase {
+    const struct {
         const char* value;
         SQLSMALLINT target;
         SQLLEN buffer_length;
@@ -214,8 +258,7 @@ ODBC_TEST_F(NumericTextTruncationLiveTest, OutputParameterDecimalTruncatesLikeMs
         const char* sqlstate;
         const char* text;
         SQLLEN indicator;
-    };
-    const OutputCase cases[] = {
+    } cases[] = {
         {"12.3400", SQL_C_CHAR, 6, SQL_SUCCESS, "", "12.34", 5},
         {"12.3400", SQL_C_CHAR, 4, SQL_SUCCESS_WITH_INFO, "01004", "12", 7},
         {"1234567.0000", SQL_C_CHAR, 7, SQL_ERROR, "22003", "", 0},
@@ -224,28 +267,127 @@ ODBC_TEST_F(NumericTextTruncationLiveTest, OutputParameterDecimalTruncatesLikeMs
         {"12.3400", SQL_C_WCHAR, 8, SQL_SUCCESS_WITH_INFO, "01004", "12", 14},
     };
     for (const auto& c : cases) {
-        SCOPED_TRACE(std::string(c.value) + " into " + std::to_string(c.buffer_length));
-        ExecDirect("IF OBJECT_ID('tempdb..#numeric_out') IS NOT NULL DROP PROCEDURE #numeric_out");
-        ASSERT_SQL_OK(ExecDirect(std::string("CREATE PROCEDURE #numeric_out @p DECIMAL(18,4) "
-                                             "OUTPUT AS SET @p = ") +
-                                 c.value),
-                      SQL_HANDLE_STMT, stmt_);
-        unsigned char buf[32];
-        std::memset(buf, 0xA5, sizeof(buf));
-        SQLLEN ind = -12345;
-        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, c.target, SQL_DECIMAL, 18, 4,
-                                       buf, c.buffer_length, &ind),
-                      SQL_HANDLE_STMT, stmt_);
-        SQLRETURN rc = ExecDirect("{call #numeric_out(?)}");
-        EXPECT_EQ(c.rc, rc);
-        if (c.sqlstate[0] != '\0') {
-            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, c.sqlstate);
-        }
-        if (rc != SQL_ERROR) {
-            EXPECT_EQ(c.text, DeliveredText(c.target, buf));
-            EXPECT_EQ(c.indicator, ind);
-        }
-        SQLFreeStmt(stmt_, SQL_CLOSE);
-        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
+        CheckOutput("DECIMAL(18,4)", SQL_DECIMAL, c.value, c.target, c.buffer_length, c.rc,
+                    c.sqlstate, c.text, c.indicator);
     }
+}
+
+// An integer has no fraction to give up: it fits whole or is 22003, through
+// SQL_C_WCHAR as well (unlike a decimal, see entry 58).
+ODBC_TEST_F(NumericTextTruncationLiveTest, IntegersAndBitFitWholeOrAreOutOfRange) {
+    const struct {
+        const char* type;
+        SQLSMALLINT param_type;
+        const char* value;
+    } values[] = {
+        {"TINYINT", SQL_TINYINT, "200"},
+        {"SMALLINT", SQL_SMALLINT, "-12345"},
+        {"INT", SQL_INTEGER, "12345"},
+        {"BIGINT", SQL_BIGINT, "-1234567890123"},
+        {"BIT", SQL_BIT, "1"},
+    };
+    for (const auto& v : values) {
+        const std::string sql = std::string("SELECT CAST(") + v.value + " AS " + v.type + ")";
+        const SQLLEN length = static_cast<SQLLEN>(std::strlen(v.value));
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            const SQLLEN unit = target == SQL_C_WCHAR ? 2 : 1;
+            CheckBound(target, {sql.c_str(), (length + 1) * unit, SQL_SUCCESS, "", v.value,
+                                length * unit});
+            CheckBound(target, {sql.c_str(), length * unit, SQL_ERROR, "22003", "", 0});
+            // A character C type for an SQL_BIT parameter is not in this
+            // driver's parameter conversion matrix yet (HYC00 at bind).
+            if (v.param_type == SQL_BIT) {
+                continue;
+            }
+            CheckOutput(v.type, v.param_type, v.value, target, (length + 1) * unit, SQL_SUCCESS,
+                        "", v.value, length * unit);
+            CheckOutput(v.type, v.param_type, v.value, target, length * unit, SQL_ERROR, "22003",
+                        "", 0);
+        }
+    }
+}
+
+// msodbcsql's CursorsODBC tests 99-101 pin this boundary: the integer digits
+// exactly fill the buffer, so only the fraction is cut.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, IntegerDigitsExactlyFillingTheBuffer,
+                  odbc_concurrency::kAllModes) {
+    const struct {
+        const char* sql;
+        SQLLEN characters;
+        const char* text;
+        SQLLEN length;
+    } cases[] = {
+        {"SELECT CAST(10000.3333 AS NUMERIC(10,4))", 6, "10000", 10},
+        {"SELECT CAST(100000.3333 AS DECIMAL(10,4))", 7, "100000", 11},
+        {"SELECT CAST(76.5432 AS MONEY)", 3, "76", 7},
+    };
+    for (const auto& c : cases) {
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            const SQLLEN unit = target == SQL_C_WCHAR ? 2 : 1;
+            CheckBound(target, {c.sql, c.characters * unit, SQL_SUCCESS_WITH_INFO, "01004",
+                                c.text, c.length * unit});
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest,
+                  VariantAndDefaultTargetDecimalsTruncateTheSameWay,
+                  odbc_concurrency::kAllModes) {
+    const char* variant = "SELECT CAST(CAST(12.3400 AS DECIMAL(18,4)) AS SQL_VARIANT)";
+    CheckBound(SQL_C_CHAR, {variant, 6, SQL_SUCCESS, "", "12.34", 5});
+    CheckBound(SQL_C_CHAR, {variant, 4, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+    CheckBound(SQL_C_WCHAR, {variant, 8, SQL_SUCCESS_WITH_INFO, "01004", "12", 14});
+    // SQL_C_DEFAULT resolves a decimal column to SQL_C_CHAR.
+    const char* decimal = "SELECT CAST(12.3400 AS DECIMAL(18,4))";
+    CheckBound(SQL_C_DEFAULT, {decimal, 6, SQL_SUCCESS, "", "12.34", 5});
+    CheckBound(SQL_C_DEFAULT, {decimal, 4, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+}
+
+ODBC_TEST_F(NumericTextTruncationLiveTest, BlockFetchReportsTheOutOfRangeRowOnly) {
+    ASSERT_SQL_OK(ExecDirect("SELECT v FROM (VALUES (1, CAST(1.5 AS DECIMAL(18,4))), "
+                             "(2, CAST(1234567 AS DECIMAL(18,4))), "
+                             "(3, CAST(2.25 AS DECIMAL(18,4)))) AS t(o, v) ORDER BY o"),
+                  SQL_HANDLE_STMT, stmt_);
+    char text[3][7];
+    std::memset(text, 0x5A, sizeof(text));
+    SQLLEN ind[3] = {-7, -7, -7};
+    SQLUSMALLINT status[3] = {0xFFFF, 0xFFFF, 0xFFFF};
+    SQLULEN fetched = 99;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE, reinterpret_cast<SQLPOINTER>(3),
+                                 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status, 0), SQL_HANDLE_STMT,
+                  stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0), SQL_HANDLE_STMT,
+                  stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, text, sizeof(text[0]), ind), SQL_HANDLE_STMT,
+                  stmt_);
+
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22003");
+    EXPECT_EQ(3u, fetched);
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[0]);
+    EXPECT_EQ(SQL_ROW_ERROR, status[1]) << "1234567 does not fit six characters";
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[2]);
+    EXPECT_STREQ("1.5000", text[0]);
+    EXPECT_STREQ("2.2500", text[2]);
+    EXPECT_EQ(6, ind[0]);
+    EXPECT_EQ(6, ind[2]);
+    SQLCloseCursor(stmt_);
+}
+
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, RangeEndsTruncateLikeMsodbcsql,
+                  odbc_concurrency::kAllModes) {
+    const char* money = "SELECT CAST(922337203685477.5807 AS MONEY)";
+    CheckBound(SQL_C_CHAR, {money, 21, SQL_SUCCESS, "", "922337203685477.5807", 20});
+    CheckBound(SQL_C_CHAR,
+               {money, 20, SQL_SUCCESS_WITH_INFO, "01004", "922337203685477.580", 20});
+    CheckBound(SQL_C_CHAR, {money, 16, SQL_SUCCESS_WITH_INFO, "01004", "922337203685477", 20});
+    CheckBound(SQL_C_CHAR, {money, 15, SQL_ERROR, "22003", "", 0});
+    const char* numeric = "SELECT CAST(0.12345678901234567890123456789012345678 AS NUMERIC(38,38))";
+    CheckBound(SQL_C_CHAR,
+               {numeric, 40, SQL_SUCCESS, "", ".12345678901234567890123456789012345678", 39});
+    CheckBound(SQL_C_CHAR, {numeric, 39, SQL_SUCCESS_WITH_INFO, "01004",
+                            ".1234567890123456789012345678901234567", 39});
+    CheckBound(SQL_C_CHAR, {numeric, 2, SQL_SUCCESS_WITH_INFO, "01004", "0", 39});
 }
