@@ -153,7 +153,10 @@ can arrive after a non-fatal ERROR token or with no ERROR token at all.
 `DONE_SRVERROR`, whether or not ERROR tokens preceded it, with the note "the server will always break
 the connection in this case". It skips that branch on `RunBehavior.Clean` runs (`Clean` = 5, which
 `Attention` = 13 also contains): the attention settlement in `ProcessAttention` and the reader-close
-drain in `DrainData`. This rests on reference-driver source, not a live SQL Server capture.
+drain in `DrainData`. Live on SQL Server 2025 (17.x), a sysadmin's `RAISERROR('...', 20, 1) WITH LOG`
+returns ERROR 50000 (class 20), ERROR 2745 (class 16), ERROR 596 (class 21), then
+`DONE(ERROR | SRVERROR)`, and the server closes the session; class 18 returns only `DONE(ERROR)`. No
+reproducible statement sent the flag without ERROR tokens, so that case is pinned with injected tokens.
 
 **Resolution (what we do).** `DoneToken::has_error()` treats `DONE_SRVERROR` as a failure like
 `DONE_ERROR`, and every token reader marks the transport known-dead on a DONE, DONEPROC or
@@ -170,7 +173,8 @@ recovery is disarmed for that connection where SqlClient would keep it.
 **Pinned by.** `done_token_has_error_reads_both_error_flags`,
 `a_server_error_done_retires_the_connection_on_every_read_path`,
 `a_server_error_done_ending_a_row_set_retires_the_connection` and
-`completing_a_failed_row_set_accepts_an_error_flagged_done_proc` in `mssql-tds`.
+`completing_a_failed_row_set_accepts_an_error_flagged_done_proc` in `mssql-tds`, and live by
+`test_server_error_done_fails_and_retires_the_connection`.
 
 ## MS-TDS 2.2.7.7 — Token after a procedure call's `EXEC` `DONEINPROC`
 
