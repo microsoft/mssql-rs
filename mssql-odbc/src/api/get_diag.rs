@@ -282,7 +282,9 @@ unsafe fn handle_record_field(
             unsafe { write_if_some(diag_info_ptr as *mut SqlInteger, rec.native_error) };
             SQL_SUCCESS
         }
-        // Scoped to statement handles per spec, as is SQL_DIAG_COLUMN_NUMBER.
+        // Refused on other handle types, as msodbcsql refuses both fields there
+        // through the Windows Driver Manager (measured on 18.7.1.1 and the
+        // `feature/DriverBugFixes` build: `SQL_ERROR`, nothing written).
         // Only a record that names its value carries a row: per-set
         // attribution of server messages is not plumbed through `TdsError`
         // yet (microsoft/mssql-rs#541), so those report "not associated with a
@@ -1173,9 +1175,9 @@ mod tests {
 
     #[test]
     fn diag_field_row_number_refused_on_non_stmt_handles() {
-        // SQL_DIAG_ROW_NUMBER (like its sibling SQL_DIAG_COLUMN_NUMBER) is
-        // scoped to statement handles by spec; every other handle type falls
-        // through to the unsupported-identifier path.
+        // msodbcsql refuses SQL_DIAG_ROW_NUMBER and SQL_DIAG_COLUMN_NUMBER on
+        // every handle type but a statement (measured through the Windows
+        // Driver Manager); they fall through to the unsupported-identifier path.
         let env = alloc_env();
         push_diag(env, *b"HY024", 0, "some error");
 
