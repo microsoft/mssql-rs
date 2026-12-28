@@ -1601,6 +1601,7 @@ fn fill_rowset(
     // re-derive which branch was taken or assume the helper's closure ran:
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
+    let mut output_rc = Ok(SQL_SUCCESS);
     let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
         if fetch_error.is_some() {
             let lease_return = if batch_continues {
@@ -1633,6 +1634,19 @@ fn fill_rowset(
             else {
                 return SQL_ERROR;
             };
+            // msodbcsql reads past a full rowset only once its bound columns are
+            // read; unbound rows, like a row left for SQLGetData, leave the
+            // outputs to the next fetch (measured on 18.07.0001). A binding
+            // past this result's last column is skipped by the fill loop and
+            // counts as unbound here too (measured with a column 2 binding left
+            // from a wider result).
+            let read_the_done = rows_filled < row_budget
+                || bindings.iter().any(|binding| {
+                    (1..=column_count).contains(&usize::from(binding.column_number))
+                });
+            if delivery != RowDelivery::Buffered && read_the_done && !outcome.2 {
+                output_rc = super::output_params::deliver_pending_output_params(stmt);
+            }
             outcome
         } else {
             if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
@@ -1708,7 +1722,11 @@ fn fill_rowset(
         debug!("SQLFetchScroll: end of rowset");
         // A parameter set that completed with an error and no status array to
         // carry it fails the fetch that read its DONE, as msodbcsql's OnDone does.
-        return if array_failed { SQL_ERROR } else { SQL_NO_DATA };
+        return if array_failed || matches!(output_rc, Ok(SQL_ERROR) | Err(())) {
+            SQL_ERROR
+        } else {
+            SQL_NO_DATA
+        };
     }
 
     // Mixed SQLGetData access is only well defined when the rowset holds a
@@ -1738,8 +1756,15 @@ fn fill_rowset(
     // failed: a block fetch demotes a row error to SQL_SUCCESS_WITH_INFO and
     // leaves the detail in the row status array, while a single-row fetch lets
     // the error stand (`sqlccurs.cpp`, gated on dwRowSize > 1).
-    if worst.issue().is_some() {
-        if row_array_size == 1 && matches!(worst, RowOutcome::Error(_)) {
+    // An output conversion follows the same rule as a row issue: msodbcsql
+    // returns `22018` as SQL_ERROR from a single-row fetch and demotes it on a
+    // block fetch (measured on 18.07.0001).
+    let Ok(output_rc) = output_rc else {
+        return SQL_ERROR;
+    };
+    if worst.issue().is_some() || output_rc != SQL_SUCCESS {
+        if row_array_size == 1 && (matches!(worst, RowOutcome::Error(_)) || output_rc == SQL_ERROR)
+        {
             return SQL_ERROR;
         }
         return SQL_SUCCESS_WITH_INFO;
@@ -1894,6 +1919,16 @@ fn finish_exhausted_fetch(
             SQL_NO_DATA
         };
         (rc, deferred_array_update)
+    };
+    // Outputs a buffered row left parked are read with the set's DONE here.
+    let rc = if rc == SQL_NO_DATA
+        && matches!(
+            super::output_params::deliver_pending_output_params(stmt),
+            Ok(SQL_ERROR) | Err(())
+        ) {
+        SQL_ERROR
+    } else {
+        rc
     };
     // msodbcsql reads the set's DONE on this fetch when the previous call left
     // it unread (an unbound row on the wire, or an ERROR token after the row).
@@ -7434,6 +7469,181 @@ mod tests {
         );
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(stmt.inner.lock().unwrap().result_set_exhausted);
+    }
+
+    #[test]
+    fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
+        for row_count in 0..=2 {
+            for poison_ipd in [false, true] {
+                for stale_binding in [false, true] {
+                    for returned in [true, false] {
+                        assert_unbound_fetch_output_failure(
+                            row_count,
+                            poison_ipd,
+                            stale_binding,
+                            returned,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `stale_binding` binds column 2 of this one-column result, as left over
+    /// from a wider one: the fill loop skips it, so the rowset is still unbound.
+    /// Without a `returned` value the batch has nothing to write, so even an
+    /// unreadable IPD leaves the fetch clean.
+    fn assert_unbound_fetch_output_failure(
+        row_count: usize,
+        poison_ipd: bool,
+        stale_binding: bool,
+        returned: bool,
+    ) {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            done_in_proc_more, done_proc_no_more, return_value,
+            tds_client_from_int_rows_with_trailing_tokens,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let has_rows = row_count != 0;
+        if has_rows {
+            set_row_array_size(&h, 2);
+        }
+        let mut stale = [-7_i32; 2];
+        let mut stale_lengths: [SqlLen; 2] = [-7; 2];
+        if stale_binding {
+            bind_ok(
+                h.stmt,
+                2,
+                SQL_C_SLONG,
+                stale.as_mut_ptr().cast(),
+                4,
+                &mut stale_lengths[0],
+            );
+        }
+        let mut value = -1_i32;
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_OUTPUT,
+                    SQL_C_SLONG,
+                    SQL_VARCHAR,
+                    8,
+                    0,
+                    std::ptr::from_mut(&mut value).cast(),
+                    4,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.column_metadata = int_columns(1);
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut tail = vec![
+            done_in_proc_more(),
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: "@P1".to_owned(),
+                value: ColumnValues::String(SqlString::new(
+                    b"invalid".to_vec(),
+                    EncodingType::Utf8,
+                )),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_proc_no_more(),
+        ];
+        if !returned {
+            tail.remove(1);
+        }
+        let mut client = if has_rows {
+            tds_client_from_int_rows_with_trailing_tokens(vec![vec![1]; row_count], tail)
+        } else {
+            tds_client_from_tokens(std::iter::once(col_metadata_empty()).chain(tail).collect())
+        };
+        dbc.runtime
+            .block_on(client.execute("SELECT 1 WHERE 1=0;".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        if row_count == 2 {
+            assert_eq!(
+                unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.rows_returned, 2);
+            assert!(state.result_set_exhausted);
+            assert_eq!(state.pending_output_params.is_some(), returned);
+            assert!(state.diag_records.is_empty());
+        }
+        let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(stmt.ipd) };
+        if poison_ipd {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = ipd.inner.lock().unwrap();
+                    panic!("poison the IPD lock");
+                }))
+                .is_err()
+            );
+        }
+        let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+        if poison_ipd {
+            ipd.inner.clear_poison();
+        }
+        if !returned {
+            assert_eq!(
+                rc,
+                if row_count == 1 {
+                    SQL_SUCCESS
+                } else {
+                    SQL_NO_DATA
+                }
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert!(state.diag_records.is_empty());
+            assert!(state.pending_output_params.is_none());
+            return;
+        }
+        assert_eq!(
+            rc,
+            if row_count == 1 && !poison_ipd {
+                SQL_SUCCESS_WITH_INFO
+            } else {
+                SQL_ERROR
+            },
+            "row_count={row_count}, poison_ipd={poison_ipd}"
+        );
+        assert_eq!((value, indicator), (-1, if poison_ipd { -1 } else { 0 }));
+        assert_eq!((stale, stale_lengths), ([-7; 2], [-7; 2]));
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            if poison_ipd { *b"HY000" } else { *b"22018" }
+        );
+        assert!(state.pending_output_params.is_none());
     }
 
     #[test]

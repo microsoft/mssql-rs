@@ -82,6 +82,15 @@ impl ConnectionWire {
         self.client.as_deref()
     }
 
+    /// Forces a non-consuming liveness probe of the parked client, even while a
+    /// statement holds the wire reserved for unread results. `None` while a
+    /// lease is out, since the client is then not here to probe.
+    pub(crate) fn probe_parked_client(&mut self) -> Option<bool> {
+        self.client
+            .as_deref_mut()
+            .map(TdsClient::probe_connection_dead)
+    }
+
     pub(crate) fn statement_owner(&self) -> Option<*mut c_void> {
         match self.owner {
             Some(WireOwner::Statement(handle)) => Some(handle),

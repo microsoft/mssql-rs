@@ -22,6 +22,7 @@ fn pool() -> Arc<PerKeyPool<()>> {
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap()
 }
@@ -115,6 +116,7 @@ async fn assigned_reclamation_preserves_idle_age_or_destroys_ineligible_payloads
             1,
             Arc::default(),
             tokio::runtime::Handle::current().id(),
+            Weak::new(),
         )
         .unwrap();
         let make_control = || {
@@ -149,7 +151,7 @@ async fn assigned_reclamation_preserves_idle_age_or_destroys_ineligible_payloads
             tokio::time::advance(Duration::from_secs(10)).await;
         }
         cancel.cancel();
-        let retirement = pool.refresh(Instant::now(), close, false).unwrap();
+        let retirement = pool.refresh(Instant::now(), close, false, false).unwrap();
         assert_eq!(retirement.slots.len(), if close { 2 } else { 1 });
         assert_eq!(retirement.clients.len(), usize::from(expire || close));
         retirement.finish().unwrap();
@@ -275,7 +277,7 @@ async fn assigned_retirement_after_closure(reenable: bool) {
             .is_pending()
     );
     cancel.cancel();
-    let retirement = pool.refresh(Instant::now(), false, false).unwrap();
+    let retirement = pool.refresh(Instant::now(), false, false, false).unwrap();
     assert_eq!(retirement.slots.len(), 1);
     assert!(retirement.clients.is_empty());
     barrier.finish().unwrap();
@@ -403,6 +405,7 @@ async fn dropping_an_assigned_request_reclaims_stale_clients_without_cancelling_
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let parent = CancellationToken::new();
@@ -457,6 +460,7 @@ async fn claim_checks_idle_expiry_even_without_an_admission_sweep() {
             1,
             Arc::default(),
             tokio::runtime::Handle::current().id(),
+            Weak::new(),
         )
         .unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
@@ -498,6 +502,7 @@ async fn claim_time_discard_consumes_the_original_acquisition_budget() {
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -617,6 +622,7 @@ async fn closing_retirement_rejects_claimed_work_before_delivering_cancellation(
         1,
         Arc::default(),
         tokio::runtime::Handle::current().id(),
+        Weak::new(),
     )
     .unwrap();
     let dropped = Arc::new(AtomicUsize::new(0));
