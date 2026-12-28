@@ -230,6 +230,10 @@ impl PyAsyncConnection {
     /// lookup and is reused for any physical miss; no other identity is tried.
     /// An integer `expires_on` is checked against the pool's refresh margin; a
     /// missing or `None` value means unknown expiry with no refresh promise.
+    /// Pooled reuse requires the provider to cache and return the identical
+    /// token until it rotates. A provider that returns a fresh token on every
+    /// call logs in on every connect, and each new token retires the idle
+    /// clients of the previous one, with no error or warning.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]

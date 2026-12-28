@@ -308,6 +308,13 @@ fails closed with `TokenExpired`. A missing or `None` `expires_on` is explicit
 with the driver's controlled `TypeError` cause. Rotation opens a new physical session in
 the same family; sessions are never reused across tokens.
 
+Pooled reuse is a caller contract: the provider must cache and return the
+identical token string until it rotates, as the Azure Identity SDK cache does.
+A provider that mints a fresh token per call, or a wrapper that bypasses the
+SDK cache, misses on every connect. Each new token also retires the previous
+generation's idle clients, so the pool silently degrades to one physical login
+per checkout with no error or warning.
+
 Provider failures chain the same sanitized `RuntimeError` used for managed
 identity, never the provider's message, traceback, nested chain or notes, and
 there is no fallback to another identity or an unpooled connect after

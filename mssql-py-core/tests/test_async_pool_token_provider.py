@@ -203,6 +203,23 @@ def test_rotation_opens_a_new_session_and_never_reuses_across_tokens(context, se
     asyncio.run(run())
 
 
+def test_non_caching_provider_logs_in_on_every_connect(context, server):
+    async def run():
+        tokens = [f"pooled-provider-token-fresh-{index}-0000000000" for index in range(4)]
+        provider = Provider(tokens=tokens)
+        async with provider_pool() as active:
+            for _ in tokens:
+                connection = await pooled_connect(context, active, provider)
+                await select_one(connection)
+                await connection.close()
+
+        assert provider.scopes == [SCOPE] * len(tokens)
+        assert server.connection_count() == len(tokens)
+        assert received_tokens(server) == tokens
+
+    asyncio.run(run())
+
+
 def test_known_and_unknown_expiry_are_separate_keys(context, server):
     async def run():
         unknown = Provider(expires_in=None)
