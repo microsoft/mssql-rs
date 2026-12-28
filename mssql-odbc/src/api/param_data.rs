@@ -2930,13 +2930,14 @@ mod tests {
             let _guard = stmt.inner.lock().unwrap();
             panic!("poison the stmt lock");
         }));
-        assert_eq!(post_odd_wide_input_warnings(stmt, SQL_SUCCESS), SQL_ERROR);
+        let posted = post_odd_wide_input_warnings(stmt, SQL_SUCCESS);
+        let needing_data = post_odd_wide_input_warnings(stmt, SQL_NEED_DATA);
+        stmt.inner.clear_poison();
+        assert_eq!(posted, SQL_ERROR);
         assert_eq!(
-            post_odd_wide_input_warnings(stmt, SQL_NEED_DATA),
-            SQL_NEED_DATA,
+            needing_data, SQL_NEED_DATA,
             "a call still needing data does not touch the statement"
         );
-        stmt.inner.clear_poison();
     }
 
     /// msodbcsql's `PostOddWideInput`: a call still needing data or executing

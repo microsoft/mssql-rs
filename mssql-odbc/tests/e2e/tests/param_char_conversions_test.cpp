@@ -1053,11 +1053,20 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
 // the session is kept. Sending it instead makes the server reject the RPC as a
 // malformed TDS stream (42000/8028), failing the statement. Single mode only,
 // so the session check's temporary table belongs to this test's connection.
+//
+// Benefits-from-mock-tds: this and the three streamed tests below assert only
+// the stored value and that the session survived, so they cannot see the PLP
+// chunks the fix is about. A byte-level mock TDS server could assert that every
+// chunk is a whole number of UTF-16 code units and that the half unit never
+// reaches the wire; that is pinned meanwhile by `streamed_wide_payload` in
+// `a_streamed_wide_value_sends_only_whole_code_units` (`src/api/param_data.rs`).
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInOnePieceIsFloored,
                   odbc_concurrency::kSingle) {
     ExpectOddStreamedWideValueIsFloored(0, {5});
 }
 
+// Benefits-from-mock-tds: as above; the bounded path holds the split unit in
+// `DaeLengthLimit::fit_chunk` rather than `whole_wide_units`.
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFloored,
                   odbc_concurrency::kSingle) {
     ExpectOddStreamedWideValueIsFloored(10, {5});
@@ -1065,6 +1074,8 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToBoundedWideIsFlo
 
 // xml also streams UTF-16 untranscoded. Measured on msodbcsql 18: the half unit
 // is dropped. Sending it fails the statement with 42000/9420, an XML parse error.
+//
+// Benefits-from-mock-tds: as above, for the xml PLP stream.
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToXmlIsFloored,
                   odbc_concurrency::kSingle) {
     ASSERT_SQL_OK(Prepare("SELECT CAST(? AS nvarchar(max)) AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1090,6 +1101,10 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToXmlIsFloored,
 // dropped. Retail msodbcsql 18.7.1.1 loses a byte of every odd piece instead
 // (msodbcsql bug 50590, fixed on its feature/DriverBugFixes branch) and stores
 // `a\u6300`, so the comparison leg skips.
+//
+// Benefits-from-mock-tds: as above; a mock server could also assert where each
+// split unit is rejoined, which the pieces cases of
+// `a_streamed_wide_value_sends_only_whole_code_units` pin meanwhile.
 ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInSplitPiecesIsFloored,
                   odbc_concurrency::kSingle) {
     SKIP_IF_COMPARING_MSODBCSQL();

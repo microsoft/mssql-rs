@@ -943,9 +943,10 @@ reach for reasons unrelated to mssql-python.
 | 8 | server reports fewer sets than `PARAMSET_SIZE` with no error | `SQL_SUCCESS_WITH_INFO` and `01000` naming the reported count; msodbcsql returns `SQL_SUCCESS`; no known server behaviour produces it | n/a - not consumer-gated | AB#47945 |
 | 9 | `SQL_DIAG_ROW_NUMBER` on a diagnostic raised during array execution | always `SQL_NO_ROW_NUMBER` - no per-set attribution is plumbed through `post_tds_error` yet, so a batch with several failing sets reports several records with no mapping back to the row that produced each one | No - the array errors surface, but `AppendDiagRecords` reads records with `SQLGetDiagRecW` and its only `SQLGetDiagFieldW` call asks for `SQL_DIAG_SQLSTATE`, so the missing attribution is never observed | microsoft/mssql-rs#541 |
 
-`SQL_DIAG_ROW_NUMBER` is implemented and correctly reports
-`SQL_NO_ROW_NUMBER` for every non-array diagnostic (there is no row to
-report); only the array-execution row-attribution is deferred.
+`SQL_DIAG_ROW_NUMBER` is implemented. It reports row 1 for the odd-length
+`SQL_C_WCHAR` warning and `SQL_NO_ROW_NUMBER` for every other record;
+msodbcsql also reports row 1 for a scalar execute's server messages
+(microsoft/mssql-rs#541). Only the array-execution row-attribution is deferred.
 
 `SQL_PARAM_ARRAY_ROW_COUNTS` and `SQL_PARAM_ARRAY_SELECTS` (`SQLGetInfo`) are
 both implemented: `SQL_PARC_NO_BATCH` (one rolled-up `SQLRowCount`, matching
