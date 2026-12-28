@@ -2438,7 +2438,7 @@ impl NetworkTransport {
     /// `Pending`, so the next poll or read resumes it and dropping the poller in
     /// between loses nothing. Without `wait` (the synchronous probe) an `[MC-SMP]`
     /// session registers nothing for `Pending`.
-    pub(super) fn poll_new_tds_packet(
+    fn poll_new_tds_packet(
         &mut self,
         context: &mut Context<'_>,
         wait: bool,
@@ -2549,7 +2549,7 @@ impl NetworkTransport {
         ))
     }
 
-    pub(super) async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
+    async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
             return self.get_new_tds_packet_smp().await;
         }

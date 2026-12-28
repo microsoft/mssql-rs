@@ -469,9 +469,11 @@ impl NetworkTransport {
             }
             Err(err) => {
                 // A refused request start is rolled back while the shared
-                // connection is alive; any closed or refused send marks this
-                // transport dead; a pre-commit deadline expiry leaves a
-                // healthy session alive.
+                // connection is alive (a shared failure reports the same error
+                // kinds but keeps its facts); the reset hook's call is not
+                // undone, and a sender dropped once queued stays recorded as
+                // sent. Any closed or refused send marks this transport dead; a
+                // pre-commit deadline expiry leaves a healthy session alive.
                 let refused = message_start
                     && !session.is_dead()
                     && matches!(
