@@ -57,4 +57,6 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
   reference source.
 - Every cited `MS-TDS` / `MC-SMP` section number is verified against
   `docs/protocols/.local/section-index.md` (when present) or the official specification.
+- A comment that names a specific ledger entry quotes its heading exactly as written in
+  `docs/protocols/spec-ambiguities.md`, so a text search for the quoted name finds the entry.
 - Comments stay concise and explain *why* rather than restating Rust syntax.

@@ -11,6 +11,7 @@ pub(crate) type PoolResult<T> = Result<T, PoolError>;
 /// Timeout diagnostic labels, not independent stage budgets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AcquireStage {
+    ResolveToken,
     Admission,
     Wait,
     Open,
@@ -171,6 +172,7 @@ mod tests {
             assert_eq!(format!("{error:?}"), error.to_string());
         }
         for stage in [
+            AcquireStage::ResolveToken,
             AcquireStage::Admission,
             AcquireStage::Wait,
             AcquireStage::Open,

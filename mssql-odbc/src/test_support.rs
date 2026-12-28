@@ -424,6 +424,38 @@ pub(crate) struct MockServer {
 }
 
 impl MockServer {
+    /// Starts a mock server with its registry configured before any clients log in.
+    pub(crate) fn start(configure: impl FnOnce(&mut mssql_mock_tds::QueryRegistry)) -> Self {
+        let server_runtime =
+            tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (address, shutdown_tx, server_handle, query_registry, connection_store) =
+            server_runtime.block_on(async {
+                let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    .await
+                    .expect("failed to start mock server");
+                let address = server.local_addr();
+                let registry = server.query_registry();
+                let connections = server.connection_store();
+                {
+                    let mut registry = registry.lock().await;
+                    configure(&mut registry);
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let handle = tokio::spawn(async move {
+                    let _ = server.run_with_shutdown(rx).await;
+                });
+                (address, tx, handle, registry, connections)
+            });
+        Self {
+            address,
+            shutdown_tx: Some(shutdown_tx),
+            server_handle: Some(server_handle),
+            server_runtime,
+            query_registry,
+            connection_store,
+        }
+    }
+
     pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
         self.address
     }
@@ -438,6 +470,19 @@ impl MockServer {
     pub(crate) fn register_query(&self, query: &str, response: mssql_mock_tds::QueryResponse) {
         self.server_runtime.block_on(async {
             self.query_registry.lock().await.register(query, response);
+        });
+    }
+
+    pub(crate) fn register_result_sets(
+        &self,
+        query: &str,
+        result_sets: Vec<mssql_mock_tds::ResultSetResponse>,
+    ) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .register_result_sets(query, result_sets);
         });
     }
 
@@ -709,44 +754,29 @@ fn connect_mock_server_configured(
     json_ack: Option<Vec<u8>>,
     relay: bool,
 ) -> MockServer {
-    use crate::handles::dbc::ConnectionState;
-    use mssql_mock_tds::MockTdsServer;
-    use mssql_tds::connection::client_context::ClientContext;
+    let server = MockServer::start(|registry| {
+        registry.set_json_ack(json_ack);
+        registry.register_with_trailing_info(query, response, trailing_info);
+    });
+    let client_addr = if relay {
+        start_packet_relay(&server.server_runtime, server.local_addr())
+    } else {
+        server.local_addr()
+    };
+    connect_mock_client(dbc, client_addr, Default::default());
+    server
+}
+
+/// Installs a real mock-server connection on a DBC with the given client settings.
+pub(crate) fn connect_mock_client(
+    dbc: &DbcHandle,
+    client_addr: std::net::SocketAddr,
+    mut context: mssql_tds::connection::client_context::ClientContext,
+) {
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
     use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
-    use std::time::Duration;
-
-    let server_runtime =
-        tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
-    let (server_addr, shutdown_tx, server_handle, query_registry, connection_store) =
-        server_runtime.block_on(async {
-            let server = MockTdsServer::new("127.0.0.1:0")
-                .await
-                .expect("failed to start mock server");
-            let addr = server.local_addr();
-            let registry = server.query_registry();
-            let connections = server.connection_store();
-            registry.lock().await.set_json_ack(json_ack);
-            registry
-                .lock()
-                .await
-                .register_with_trailing_info(query, response, trailing_info);
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let handle = tokio::spawn(async move {
-                let _ = server.run_with_shutdown(rx).await;
-            });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            (addr, tx, handle, registry, connections)
-        });
-
-    let client_addr = if relay {
-        start_packet_relay(&server_runtime, server_addr)
-    } else {
-        server_addr
-    };
 
     let datasource = format!("tcp:{},{}", client_addr.ip(), client_addr.port());
-    let mut context = ClientContext::default();
     context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
     context.user_name = "sa".to_string();
     context.password = "unused-by-the-mock-server".to_string();
@@ -764,18 +794,7 @@ fn connect_mock_server_configured(
         .block_on(provider.create_client(context, &datasource, None))
         .expect("mock client failed to connect");
 
-    {
-        let mut state = dbc.inner.lock().unwrap();
-        state.wire.put_client_for_test(client);
-        state.connection_state = ConnectionState::Connected;
-    }
-
-    MockServer {
-        address: server_addr,
-        shutdown_tx: Some(shutdown_tx),
-        server_handle: Some(server_handle),
-        server_runtime,
-        query_registry,
-        connection_store,
-    }
+    let mut state = dbc.inner.lock().unwrap();
+    state.wire.put_client_for_test(client);
+    state.connection_state = ConnectionState::Connected;
 }

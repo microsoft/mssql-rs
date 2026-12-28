@@ -3007,6 +3007,42 @@ mod tests {
         );
     }
 
+    /// Unlike the per-borrower caches above, the case-sensitive collation flag
+    /// survives a pooled reset: msodbcsql reuses the same DBC and never clears
+    /// it, so a pooled connection that once used a `_CS_` database still
+    /// answers `SQL_IC_SENSITIVE` (measured with retail 18.7.1.1).
+    #[test]
+    fn reset_connection_keeps_the_case_sensitive_collation_flag() {
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_tokens(vec![]);
+        // Latin1_General_CS_AS: fIgnoreCase clear.
+        client.set_database_collation_for_test(
+            SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
+        );
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.case_sensitive_collation_seen = true;
+        }
+
+        assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
+
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.case_sensitive_collation_seen);
+        assert!(
+            state
+                .wire
+                .client()
+                .is_some_and(|client| client.case_sensitive_collation_seen())
+        );
+    }
+
     #[test]
     fn unacknowledged_reset_poisons_client_on_the_carrying_request() {
         // The carrying request is where a failed reset surfaces, and `TdsClient`
