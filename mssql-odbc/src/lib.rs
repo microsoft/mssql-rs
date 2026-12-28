@@ -35,8 +35,9 @@ pub(crate) use tracing_init::init_tracing;
 /// a thunk that calls it; on Windows x64 that thunk adds an EH frame and a
 /// 16-byte copy of the 8-byte stack arguments, which defeats store forwarding
 /// (3-11 ns per call). Inlining every wrapper measured 1-4% slower on the
-/// GetData rows, so only the hot set is pinned. The Windows perf lab checks the
-/// pinned exports with `mssql-odbc-bench/perf-lab/check-hot-exports.ps1`.
+/// GetData rows, so only the hot set is pinned. The Windows perf lab
+/// (`mssql-odbc-bench/perf-lab/run-benchmarks.ps1`) rejects a candidate driver
+/// whose pinned export is a thunk.
 macro_rules! ffi_entry {
     ($name:literal, $handle:expr, $entry:expr, $body:expr $(,)?) => {{
         if ::mssql_tds::trace_context::enabled() {

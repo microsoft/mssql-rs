@@ -633,3 +633,207 @@ Remove-Item -LiteralPath $backup -Recurse -Force
     ), stdout
     assert "TDS:original tds" in stdout
     assert "BACKUP:original workspace" in stdout
+
+
+# dumpbin /disasm:nobytes output from real release mssqlodbc.dll builds. The thunks
+# continue into the unwind funclet that follows them, so the classifier must stop
+# at the first `ret`.
+GETDATA_THUNK = """\
+  00000001806F9860: push        rbp
+  00000001806F9861: sub         rsp,40h
+  00000001806F9865: lea         rbp,[rsp+40h]
+  00000001806F986A: mov         qword ptr [rbp-8],0FFFFFFFFFFFFFFFEh
+  00000001806F9872: movaps      xmm0,xmmword ptr [rbp+30h]
+  00000001806F9876: movups      xmmword ptr [rsp+20h],xmm0
+  00000001806F987B: call        00000001805FA690
+  00000001806F9880: nop
+  00000001806F9881: add         rsp,40h
+  00000001806F9885: pop         rbp
+  00000001806F9886: ret
+  00000001806F9887: nop         word ptr [rax+rax+0000000000000000h]
+  00000001806F9890: mov         qword ptr [rsp+10h],rdx
+  00000001806F9895: push        rbp
+  00000001806F9896: sub         rsp,30h
+  00000001806F989A: lea         rbp,[rdx+40h]
+  00000001806F989E: call        0000000180C38BFF
+  00000001806F98A3: ud2
+"""
+# Seven stack arguments put the call past the tenth instruction.
+DESCRIBE_COL_THUNK = """\
+  00000001806F9400: push        rbp
+  00000001806F9401: sub         rsp,50h
+  00000001806F9405: lea         rbp,[rsp+50h]
+  00000001806F940A: mov         qword ptr [rbp-8],0FFFFFFFFFFFFFFFEh
+  00000001806F9412: movaps      xmm0,xmmword ptr [rbp+30h]
+  00000001806F9416: movaps      xmm1,xmmword ptr [rbp+40h]
+  00000001806F941A: mov         rax,qword ptr [rbp+50h]
+  00000001806F941E: mov         qword ptr [rsp+40h],rax
+  00000001806F9423: movups      xmmword ptr [rsp+30h],xmm1
+  00000001806F9428: movups      xmmword ptr [rsp+20h],xmm0
+  00000001806F942D: call        00000001805E4CF0
+  00000001806F9432: nop
+  00000001806F9433: add         rsp,50h
+  00000001806F9437: pop         rbp
+  00000001806F9438: ret
+"""
+TAIL_CALL_THUNK = """\
+  0000000180012340: mov         rcx,qword ptr [rcx]
+  0000000180012343: jmp         0000000180045670
+"""
+GETDATA_BODY = """\
+  00000001803B3C30: push        rbp
+  00000001803B3C31: push        r15
+  00000001803B3C33: push        r14
+  00000001803B3C35: push        rsi
+  00000001803B3C36: push        rdi
+  00000001803B3C37: push        rbx
+  00000001803B3C38: sub         rsp,1C8h
+  00000001803B3C3F: lea         rbp,[rsp+0000000000000080h]
+  00000001803B3C47: mov         qword ptr [rbp+0000000000000138h],0FFFFFFFFFFFFFFFEh
+  00000001803B3C52: mov         rax,qword ptr [rbp+00000000000001A8h]
+  00000001803B3C59: mov         r10,qword ptr [rbp+00000000000001A0h]
+  00000001803B3C60: mov         qword ptr [rbp+0000000000000100h],rcx
+  00000001803B3C67: mov         word ptr [rbp+0000000000000134h],dx
+  00000001803B3C6E: mov         word ptr [rbp+0000000000000132h],r8w
+  00000001803B3C76: mov         qword ptr [rbp+00000000000000F8h],r9
+  00000001803B3C7D: mov         qword ptr [rbp+00000000000000F0h],r10
+  00000001803B3C84: mov         qword ptr [rbp+00000000000000E8h],rax
+  00000001803B3C8B: mov         rax,qword ptr [0000000180FBDAB8h]
+  00000001803B3C92: movzx       eax,byte ptr [rax]
+  00000001803B3C95: test        al,al
+  00000001803B3C97: jne         00000001803B42C3
+  00000001803B3C9D: mov         eax,dword ptr [0000000180FBC2D8h]
+  00000001803B3CA3: test        eax,eax
+  00000001803B3CA5: je          00000001803B3CBF
+  00000001803B3CA7: call        qword ptr [0000000180C39540h]
+"""
+
+
+def classify_export(disassembly):
+    function = powershell_functions(ODBC_LAB_SCRIPT, "Test-ThunkDisassembly")
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{function}
+$lines = @'
+Dump of file mssqlodbc.dll
+
+File Type: DLL
+{disassembly}
+'@ -split "`r?`n"
+try {{ Write-Output "RESULT:$(Test-ThunkDisassembly -Lines $lines)" }}
+catch {{ Write-Output "ERROR:$($_.Exception.Message)" }}
+"""
+    )
+    return next(line for line in stdout if line.startswith(("RESULT:", "ERROR:")))
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize(
+    ("disassembly", "expected"),
+    [
+        (GETDATA_THUNK, "RESULT:True"),
+        (DESCRIBE_COL_THUNK, "RESULT:True"),
+        (TAIL_CALL_THUNK, "RESULT:True"),
+        (GETDATA_BODY, "RESULT:False"),
+        (
+            "  0000000180012340: push        rbp\n  0000000180012341: mov         rbp,rsp\n",
+            "ERROR:Neither a branch nor a return found in the disassembled export",
+        ),
+    ],
+)
+def test_hot_export_classifier_separates_thunks_from_bodies(disassembly, expected):
+    assert classify_export(disassembly) == expected
+
+
+def test_pinned_hot_exports_match_the_inline_always_wrappers():
+    source = ODBC_LAB_SCRIPT.read_text(encoding="utf-8")
+    listed = re.search(r"\$script:PinnedHotExports = @\((.*?)\)", source, re.S)
+    assert listed, "PinnedHotExports not found"
+    pinned = set(re.findall(r"'(SQL\w+)'", listed.group(1)))
+
+    api = ROOT / "mssql-odbc" / "src" / "api"
+    inlined = set()
+    for path in api.glob("*.rs"):
+        inlined.update(
+            re.findall(
+                r"^#\[inline\(always\)\]\npub\(crate\) unsafe fn \w+\([^{]*\{\s*"
+                r'crate::ffi_entry!\(\s*"(SQL\w+)"',
+                path.read_text(encoding="utf-8"),
+                re.M,
+            )
+        )
+    exported = set(
+        re.findall(
+            r'pub unsafe extern "C" fn (SQL\w+)\(',
+            (api / "exports.rs").read_text(encoding="utf-8"),
+        )
+    )
+
+    assert len(pinned) == 8, pinned
+    assert pinned == inlined
+    assert pinned <= exported, pinned - exported
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize(
+    ("candidate_thunks", "baseline_thunks", "expected"),
+    [
+        ([], ["SQLGetData", "SQLFetch"], "RESULT:passed"),
+        (["SQLFetch"], [], "ERROR:Candidate driver has thunked hot exports: SQLFetch"),
+    ],
+)
+def test_runner_gates_only_the_candidate_on_thunked_hot_exports(
+    tmp_path, candidate_thunks, baseline_thunks, expected
+):
+    source = ODBC_LAB_SCRIPT.read_text(encoding="utf-8")
+    start = source.index("    # A thunked hot export costs")
+    block = source[
+        start : source.index("    $CandidateState = Save-DriverRegistration", start)
+    ]
+
+    def names(thunks):
+        return ", ".join(f"'{name}'" for name in thunks)
+
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+$script:PinnedHotExports = @('SQLGetData', 'SQLFetch')
+$script:thunks = @{{
+    'candidate.dll' = @({names(candidate_thunks)})
+    'baseline.dll' = @({names(baseline_thunks)})
+}}
+$script:queried = @()
+function Find-Dumpbin {{ 'stub-dumpbin.exe' }}
+function Get-HotExportState {{
+    param($Dumpbin, $Driver, $Names)
+    $script:queried += "$Dumpbin|$Driver|$($Names -join ',')"
+    $state = [ordered]@{{}}
+    foreach ($name in $Names) {{ $state[$name] = $script:thunks[$Driver] -contains $name }}
+    return $state
+}}
+$CandidateDriver = 'candidate.dll'
+$BaselineDriver = 'baseline.dll'
+$ResultsDir = '{tmp_path}'
+try {{
+{block}
+    Write-Output 'RESULT:passed'
+}} catch {{ Write-Output "ERROR:$($_.Exception.Message)" }}
+$script:queried | ForEach-Object {{ Write-Output "QUERIED:$_" }}
+"""
+    )
+    assert expected in stdout, stdout
+    assert [line for line in stdout if line.startswith("QUERIED:")] == [
+        "QUERIED:stub-dumpbin.exe|candidate.dll|SQLGetData,SQLFetch",
+        "QUERIED:stub-dumpbin.exe|baseline.dll|SQLGetData,SQLFetch",
+    ]
+    report = (tmp_path / "hot-exports.txt").read_text(encoding="utf-8-sig").split()
+    assert report == [
+        word
+        for arm, thunks in (
+            ("candidate", candidate_thunks),
+            ("baseline", baseline_thunks),
+        )
+        for name in ("SQLGetData", "SQLFetch")
+        for word in (arm, name, "THUNK" if name in thunks else "BODY")
+    ]

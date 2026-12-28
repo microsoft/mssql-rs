@@ -405,6 +405,84 @@ function Get-DriverArtifact {
     throw "cdylib target name not found in $manifest"
 }
 
+function Find-Dumpbin {
+    # `-latest` alone can select a Visual Studio-based product without the C++
+    # tools; SQL Server Management Studio registers as one.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $found = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+        if ($found) {
+            return $found
+        }
+    }
+    $command = Get-Command dumpbin -ErrorAction SilentlyContinue
+    if ($command) {
+        return $command.Source
+    }
+    throw 'dumpbin not found; the MSVC tools that linked the driver provide it'
+}
+
+function Test-ThunkDisassembly {
+    # Every ffi_entry body branches on whether tracing is enabled before it can
+    # return, while a thunk runs straight through its call to `ret` (or tail-calls
+    # with `jmp`). Keying on control flow rather than the frame or argument-copy
+    # shape keeps the check valid across register allocation and prologue changes.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines)
+
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^\s*[0-9A-Fa-f]{8,16}:\s+([a-z]\w*)') {
+            continue
+        }
+        $mnemonic = $Matches[1]
+        if ($mnemonic -eq 'ret' -or $mnemonic -eq 'jmp') {
+            return $true
+        }
+        if ($mnemonic -match '^j') {
+            return $false
+        }
+    }
+    throw 'Neither a branch nor a return found in the disassembled export'
+}
+
+function Get-HotExportState {
+    # Maps each export name to $true when the export is a thunk.
+    param(
+        [Parameter(Mandatory)][string]$Dumpbin,
+        [Parameter(Mandatory)][string]$Driver,
+        [Parameter(Mandatory)][string[]]$Names
+    )
+
+    $headers = Invoke-Native { & $Dumpbin /nologo /headers $Driver }
+    $baseLine = $headers | Where-Object { $_ -match '^\s*([0-9A-Fa-f]+) image base' } |
+        Select-Object -First 1
+    if (-not $baseLine) {
+        throw "Image base not found in $Driver"
+    }
+    $null = $baseLine -match '^\s*([0-9A-Fa-f]+) image base'
+    $imageBase = [Convert]::ToUInt64($Matches[1], 16)
+
+    $rvas = @{}
+    foreach ($line in (Invoke-Native { & $Dumpbin /nologo /exports $Driver })) {
+        if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+([0-9A-Fa-f]{8})\s+(\w+)\s*$') {
+            $rvas[$Matches[2]] = [Convert]::ToUInt64($Matches[1], 16)
+        }
+    }
+
+    $state = [ordered]@{}
+    foreach ($name in $Names) {
+        if (-not $rvas.ContainsKey($name)) {
+            throw "Export $name not found in $Driver"
+        }
+        $start = $imageBase + $rvas[$name]
+        $range = '/range:0x{0:X},0x{1:X}' -f $start, ($start + 0x200)
+        $lines = Invoke-Native { & $Dumpbin /nologo /disasm:nobytes $range $Driver }
+        $state[$name] = Test-ThunkDisassembly -Lines $lines
+    }
+    return $state
+}
+
 function Find-Sqlcmd {
     $command = Get-Command sqlcmd -ErrorAction SilentlyContinue
     if ($command) {
@@ -594,6 +672,12 @@ $BaselineTargetDir = Join-Path $RepoRoot 'target\odbc-baseline'
 $CandidateDriverName = 'MSSQL Rust ODBC Perf Candidate'
 $script:BaselineDriverName = 'MSSQL Rust ODBC Perf Baseline'
 $script:MicrosoftDriverName = 'ODBC Driver 18 for SQL Server'
+# Exports whose ffi_entry wrapper is #[inline(always)] (see `ffi_entry!` in
+# mssql-odbc/src/lib.rs); scripts/test_perf_lab_runner.py keeps the two in sync.
+$script:PinnedHotExports = @(
+    'SQLColAttributeW', 'SQLDescribeColW', 'SQLExecDirectW', 'SQLExecute',
+    'SQLFetch', 'SQLFetchScroll', 'SQLGetData', 'SQLNumResultCols'
+)
 $script:NumpyVersion = '2.2.6'
 $script:ScipyVersion = '1.15.3'
 
@@ -810,6 +894,27 @@ try {
         if (-not (Test-Path -LiteralPath $requiredFile)) {
             throw "Expected build output not found: $requiredFile"
         }
+    }
+
+    # A thunked hot export costs 3-11 ns per call and flips with unrelated code
+    # changes, which swamps the per-call deltas this lab resolves. The baseline is
+    # recorded but not gated: it may predate the pinning.
+    $Dumpbin = Find-Dumpbin
+    $hotExportReport = foreach ($arm in @(
+            @('candidate', $CandidateDriver),
+            @('baseline', $BaselineDriver)
+        )) {
+        $state = Get-HotExportState -Dumpbin $Dumpbin -Driver $arm[1] -Names $script:PinnedHotExports
+        foreach ($name in $state.Keys) {
+            '{0} {1} {2}' -f $arm[0], $name, $(if ($state[$name]) { 'THUNK' } else { 'BODY' })
+        }
+    }
+    $hotExportReport | Set-Content -Path (Join-Path $ResultsDir 'hot-exports.txt') -Encoding utf8
+    $hotExportReport | ForEach-Object { Write-Host "    $_" }
+    $candidateThunks = @($hotExportReport | Where-Object { $_ -match '^candidate (\w+) THUNK$' } |
+        ForEach-Object { ($_ -split ' ')[1] })
+    if ($candidateThunks) {
+        throw "Candidate driver has thunked hot exports: $($candidateThunks -join ', ')"
     }
 
     $CandidateState = Save-DriverRegistration -Name $CandidateDriverName
