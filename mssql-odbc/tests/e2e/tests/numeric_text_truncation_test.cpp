@@ -114,6 +114,17 @@ protected:
         return text;
     }
 
+    // The terminated text in a narrow buffer; like `DeliveredText`, a missing
+    // terminator fails the test instead of reading past the buffer.
+    template <size_t N>
+    static std::string NarrowText(const char (&buf)[N]) {
+        const size_t length = strnlen(buf, N);
+        if (length == N) {
+            ADD_FAILURE() << "no terminator within the buffer";
+        }
+        return std::string(buf, length);
+    }
+
     // Writes `value` back through a procedure output parameter of `sql_type`.
     void CheckOutput(const std::string& sql_type, SQLSMALLINT param_type, const char* value,
                      SQLSMALLINT target, SQLLEN buffer_length, SQLRETURN expected_rc,
@@ -215,7 +226,7 @@ ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, PartiallyBoundDecimalTruncatesL
     SQLLEN ind = -12345;
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, buf, 6, &ind), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-    EXPECT_STREQ("12.34", buf);
+    EXPECT_EQ("12.34", NarrowText(buf));
     EXPECT_EQ(5, ind);
 
     SQLINTEGER value = 0;
@@ -369,8 +380,8 @@ ODBC_TEST_F(NumericTextTruncationLiveTest, BlockFetchReportsTheOutOfRangeRowOnly
     EXPECT_EQ(SQL_ROW_SUCCESS, status[0]);
     EXPECT_EQ(SQL_ROW_ERROR, status[1]) << "1234567 does not fit six characters";
     EXPECT_EQ(SQL_ROW_SUCCESS, status[2]);
-    EXPECT_STREQ("1.5000", text[0]);
-    EXPECT_STREQ("2.2500", text[2]);
+    EXPECT_EQ("1.5000", NarrowText(text[0]));
+    EXPECT_EQ("2.2500", NarrowText(text[2]));
     EXPECT_EQ(6, ind[0]);
     EXPECT_EQ(6, ind[2]);
     SQLCloseCursor(stmt_);

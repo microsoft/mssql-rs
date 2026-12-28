@@ -743,6 +743,11 @@ on; these guarantees were verified against msodbcsql's behavior.
   run. Round-trip latency differs across CI legs (the Linux ARM legs use a
   shared remote SQL host), so a count that passes against a local container
   fails there; see `BusyWait` in `shared_connection_busy_test.cpp`.
+- Read a character buffer the driver filled only within its size (`strnlen`, or
+  a scan bounded by the array), and fail the test when no terminator is found.
+  A regression can leave a sentinel-filled buffer unterminated, and then
+  `EXPECT_STREQ`, `strlen` or gtest's failure printer reads past it. Apply this
+  to every comparison in the file, not only the one a finding names.
 - Write new behavioral e2e tests with `ODBC_TEST_F` (from
   `odbc_concurrent_test.h`) instead of `TEST_F`. The body is unchanged; the macro
   also runs it across threads (`/CrossThread`, `/SharedEnv`, `/SharedStmt`), so
