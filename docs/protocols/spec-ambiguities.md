@@ -157,6 +157,10 @@ drain in `DrainData`. Live on SQL Server 2025 (17.x), a sysadmin's `RAISERROR('.
 returns ERROR 50000 (class 20), ERROR 2745 (class 16), ERROR 596 (class 21), then
 `DONE(ERROR | SRVERROR)`, and the server closes the session; class 18 returns only `DONE(ERROR)`. No
 reproducible statement sent the flag without ERROR tokens, so that case is pinned with injected tokens.
+msodbcsql reads a different signal: its `OnMessage` in `sqlctokn.cpp` marks the connection dead for an ERROR
+token of class `MINFATALERR` (20) or higher, and `DONE_SRVERROR` only fails the statement. This comes from
+a review of that source, which was not checked here. Because the server sent the flag only with a class-20+
+ERROR, the two signals agree in the cases observed.
 
 **Resolution (what we do).** `DoneToken::has_error()` treats `DONE_SRVERROR` as a failure like
 `DONE_ERROR`, and every token reader marks the transport known-dead on a DONE, DONEPROC or
