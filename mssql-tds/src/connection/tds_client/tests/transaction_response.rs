@@ -368,3 +368,89 @@ async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
         Err(Error::ConnectionClosed(_))
     ));
 }
+
+#[tokio::test]
+async fn transaction_send_deadline_gates_the_write_but_not_the_drain_through_final_done() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, mut peer) =
+        transaction_client_over_live_peer(&done_bytes(DoneStatus::MORE.bits())).await;
+
+    // Refused before its first write: no bytes reach the peer and no response
+    // is left pending, so the drained connection stays usable.
+    let expired = ExecuteOptions::new()
+        .timeout_secs(30)
+        .deadline(std::time::Instant::now());
+    let error = client
+        .commit_transaction_with_options(None, None, expired)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::TimeoutError(_)), "{error:?}");
+    assert!(!client.is_connection_dead());
+    let mut unsent = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), peer.read(&mut unsent))
+            .await
+            .is_err(),
+        "a request refused by its deadline reached the peer"
+    );
+
+    // Admitted before its deadline: the deadline passes while the drain waits
+    // past DONE_MORE, and the response is still read through its final DONE.
+    let final_done = TestPacketBuilder::new(PacketType::TabularResult)
+        .append_bytes(&done_bytes(DONE_FINAL))
+        .build();
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        peer.write_all(&final_done).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    client
+        .commit_transaction_with_options(
+            None,
+            None,
+            ExecuteOptions::new().timeout_secs(30).deadline(deadline),
+        )
+        .await
+        .unwrap();
+    assert!(std::time::Instant::now() >= deadline);
+    assert!(!client.is_connection_dead());
+    assert!(client.is_session_recovery_enabled());
+}
+
+#[tokio::test]
+async fn begin_after_abandoned_transaction_response_refuses_recovery_within_its_deadline() {
+    let (mut client, _peer) =
+        transaction_client_over_live_peer(&done_bytes(DoneStatus::MORE.bits())).await;
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    context.connect_retry_count = 1;
+    client.recovery_context.client_context = Some(Box::new(context));
+    assert!(client.recovery_allowed());
+
+    let pending = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.save_transaction("point".into()),
+    )
+    .await;
+    assert!(pending.is_err(), "the read after DONE_MORE must still be pending");
+
+    // BEGIN is the one transaction request that may recover. The abandoned
+    // response must disable recovery rather than reconnect under the deadline.
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.begin_transaction_with_options(
+            TransactionIsolationLevel::NoChange,
+            None,
+            ExecuteOptions::new()
+                .timeout_secs(30)
+                .deadline(std::time::Instant::now() + Duration::from_secs(10)),
+        ),
+    )
+    .await
+    .expect("BEGIN read the abandoned response")
+    .unwrap_err();
+    assert!(matches!(error, Error::ConnectionClosed(_)), "{error:?}");
+    assert_eq!(client.connection_recovery_count(), 0);
+    assert!(!client.recovery_allowed());
+    assert!(client.transport.connection_known_dead());
+}
