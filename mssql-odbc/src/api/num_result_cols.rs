@@ -18,8 +18,6 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// # Safety
 /// `statement_handle` must be a valid STMT handle or null.
 /// `column_count_ptr`, when non-null, must be writable for one `SqlSmallInt`.
-// Hot export; see `ffi_entry!`.
-#[inline(always)]
 pub(crate) unsafe fn sql_num_result_cols(
     statement_handle: SqlHandle,
     column_count_ptr: *mut SqlSmallInt,

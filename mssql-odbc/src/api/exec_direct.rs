@@ -47,8 +47,6 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 ///   pointed-to signed byte offset, which may be negative, so every allocation
 ///   must cover that displaced range. The offset pointer itself must remain
 ///   readable for one `SqlLen`.
-// Hot export; see `ffi_entry!`.
-#[inline(always)]
 pub(crate) unsafe fn sql_exec_direct_w(
     statement_handle: SqlHandle,
     statement_text: *const SqlWChar,

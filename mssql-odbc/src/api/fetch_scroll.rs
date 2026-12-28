@@ -272,8 +272,6 @@ impl RowWriter for BufferedGetDataRow {
 /// `SQL_ATTR_ROW_STATUS_PTR` for `SQL_ATTR_ROW_ARRAY_SIZE` `SqlUSmallInt`
 /// values, and `SQL_ATTR_ROW_BIND_OFFSET_PTR` must be readable for one
 /// `SqlULen`, whenever those attributes are non-null.
-// Hot export; see `ffi_entry!`.
-#[inline(always)]
 pub(crate) unsafe fn sql_fetch_scroll(
     statement_handle: SqlHandle,
     fetch_orientation: SqlSmallInt,

@@ -52,8 +52,6 @@ use crate::handles::{DescHandle, HandleType, StmtHandle, handle_from_raw};
 /// byte offset, which may be negative, so every allocation must cover that
 /// displaced range. The offset pointer itself must remain readable for one
 /// `SqlLen`.
-// Hot export; see `ffi_entry!`.
-#[inline(always)]
 pub(crate) unsafe fn sql_execute(statement_handle: SqlHandle) -> SqlReturn {
     crate::ffi_entry!(
         "SQLExecute",

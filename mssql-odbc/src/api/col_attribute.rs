@@ -73,8 +73,6 @@ fn report_connection_case_sensitivity(metadata: &mut [ColumnMetadata], case_sens
 /// `buffer_length` bytes. `string_length_ptr` and `numeric_attribute_ptr`, when
 /// non-null, must each be writable for one value of their pointed-to type.
 #[allow(clippy::too_many_arguments)]
-// Hot export; see `ffi_entry!`.
-#[inline(always)]
 pub(crate) unsafe fn sql_col_attribute_w(
     statement_handle: SqlHandle,
     column_number: SqlUSmallInt,
