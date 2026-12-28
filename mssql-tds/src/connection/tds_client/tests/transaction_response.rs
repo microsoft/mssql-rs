@@ -414,6 +414,27 @@ async fn non_begin_requests_reject_known_dead_connection_before_sending() {
     }
 }
 
+// A batch read to its end leaves its cancel handle and remaining timeout set;
+// a transaction request must not read its response under them.
+#[tokio::test]
+async fn non_begin_requests_ignore_a_finished_batch_cancel_and_timeout() {
+    for request in NonBeginRequest::ALL {
+        let (mut client, _) = create_capturing_client(vec![done_no_more()]);
+        let cancellation = CancelHandle::new();
+        client.cancel_handle = Some(cancellation.child_handle());
+        cancellation.cancel();
+        let result = request.send(&mut client).await;
+        assert!(result.is_ok(), "{request:?} with stale cancel: {result:?}");
+        assert!(client.cancel_handle.is_none(), "{request:?}");
+
+        let (mut client, _) = create_capturing_client(vec![done_no_more()]);
+        client.remaining_request_timeout = Some(Duration::ZERO);
+        let result = request.send(&mut client).await;
+        assert!(result.is_ok(), "{request:?} with stale timeout: {result:?}");
+        assert!(client.remaining_request_timeout.is_none(), "{request:?}");
+    }
+}
+
 #[tokio::test]
 async fn non_begin_request_send_failure_retires_transport() {
     for request in NonBeginRequest::ALL {

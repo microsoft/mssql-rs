@@ -108,7 +108,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   so an external future drop leaves every state field and transport hook accurate even without a
   caller-side detach step. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
-  with the next request's entry. Test the release with an exit-kind matrix — success, a server
+  with the next request's entry. A public request API that sends without its family's shared
+  entry helper skips that reset and inherits the finished request's cancel handle and remaining
+  timeout. *Audit question:* does every sibling API in the request family go through the shared
+  entry? *Required test shape:* leave an already-cancelled cancel handle and a zero remaining
+  timeout from a completed request, then assert each sibling succeeds and clears both. Test the
+  release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
   For post-`.await` commit reconciliation, test external future drop (poll to `Pending`, then drop
