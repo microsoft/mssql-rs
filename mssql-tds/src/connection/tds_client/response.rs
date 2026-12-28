@@ -252,6 +252,10 @@ impl TdsClient {
                     info!(?done.status);
                     saw_error_done |= done.has_error();
                     if !done.has_more() {
+                        // Only the terminal DONE disarms the capture: an
+                        // sp_prepexec whose statement fails at run time still
+                        // returns a valid @handle after its DONEINPROC(MORE |
+                        // ERROR) (observed on SQL Server 2025).
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
                         }
