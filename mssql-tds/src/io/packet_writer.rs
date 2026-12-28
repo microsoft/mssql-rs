@@ -245,12 +245,14 @@ impl SuspendedMessage {
     }
 }
 
+const TDS_PACKET_HEADER_SIZE: usize = 8;
+
 impl<'a> PacketWriter<'a> {
     pub(crate) fn set_operation_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.operation_deadline = deadline.map(Instant::from_std);
     }
 
-    pub(crate) const PACKET_HEADER_SIZE: usize = 8;
+    pub(crate) const PACKET_HEADER_SIZE: usize = TDS_PACKET_HEADER_SIZE;
 
     pub(crate) fn new(
         packet_type: PacketType,
@@ -765,16 +767,15 @@ impl<'a> PacketWriter<'a> {
         Ok(())
     }
 
-    pub(crate) fn build_header<W: WriteBytesExt>(
-        writer: &mut W,
+    /// Encodes an 8-byte TDS packet header (`MS-TDS 2.2.3.1`) onto the stack.
+    pub(crate) fn header_bytes(
+        packet_type: u8,
         packet_length: usize,
-        packet_type: PacketType,
         packet_id: u8,
         is_last_packet: bool,
         is_ignore_packet: bool,
         reset_mode: ResetConnectionMode,
-    ) -> TdsResult<()> {
-        let _ = WriteBytesExt::write_u8(writer, packet_type as u8);
+    ) -> [u8; TDS_PACKET_HEADER_SIZE] {
         let mut status = match is_last_packet {
             true => match is_ignore_packet {
                 true => PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8,
@@ -788,14 +789,40 @@ impl<'a> PacketWriter<'a> {
         // on the first packet of a Batch/RPC/Transaction Manager message.
         status |= u8::from(reset_mode);
 
-        let _ = WriteBytesExt::write_u8(writer, status);
+        let len = (packet_length as u16).to_be_bytes();
+        [packet_type, status, len[0], len[1], 0, 0, packet_id, 0]
+    }
 
-        let _ = WriteBytesExt::write_u16::<BigEndian>(writer, packet_length as u16);
+    /// Encodes the header-only TDS `ATTENTION` packet (`MS-TDS 2.2.1.7`).
+    pub(crate) fn attention_header() -> [u8; TDS_PACKET_HEADER_SIZE] {
+        Self::header_bytes(
+            PacketType::Attention as u8,
+            Self::PACKET_HEADER_SIZE,
+            1,
+            true,
+            false,
+            ResetConnectionMode::None,
+        )
+    }
 
-        let _ = WriteBytesExt::write_u16::<BigEndian>(writer, 0);
-
-        let _ = WriteBytesExt::write_u8(writer, packet_id);
-        Ok(WriteBytesExt::write_u8(writer, 0)?)
+    pub(crate) fn build_header<W: WriteBytesExt>(
+        writer: &mut W,
+        packet_length: usize,
+        packet_type: PacketType,
+        packet_id: u8,
+        is_last_packet: bool,
+        is_ignore_packet: bool,
+        reset_mode: ResetConnectionMode,
+    ) -> TdsResult<()> {
+        let header = Self::header_bytes(
+            packet_type as u8,
+            packet_length,
+            packet_id,
+            is_last_packet,
+            is_ignore_packet,
+            reset_mode,
+        );
+        Ok(writer.write_all(&header)?)
     }
 
     #[cfg(test)]

@@ -561,23 +561,31 @@ pub(crate) enum InlineWrite {
 /// failure is left for it to publish; the sender waits for either through the
 /// task, which is woken for it.
 ///
-/// With `require_drained`, a session holding received payload bytes, queued or
-/// still in the read buffer, is not written, before any credit is reserved.
-/// Only a holder of the stream, which this one is, reads or dispatches frames,
-/// so the check sees every byte read before the commit; bytes still in the
-/// socket pass unseen, like bytes in flight, and so does a frame whose header
-/// has not yet named it ([`holds_payload_for`]).
-#[allow(clippy::too_many_arguments)]
+/// Call-site deadline, cancellation, and receive-drain gating shared by
+/// [`write_inline`] and queued sends.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteGate<'a> {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) cancel: Option<&'a CancelHandle>,
+    pub(crate) require_drained: bool,
+}
+
+/// With `gate.require_drained`, a session holding received payload bytes,
+/// queued or still in the read buffer, is not written before any credit is
+/// reserved (see [`holds_payload_for`] for what passes unseen).
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
     driver: &Waker,
     entry: &SmpSessionEntry,
     payload: &[u8],
-    deadline: Option<Instant>,
-    cancel: Option<&CancelHandle>,
-    require_drained: bool,
+    gate: WriteGate<'_>,
 ) -> InlineWrite {
+    let WriteGate {
+        deadline,
+        cancel,
+        require_drained,
+    } = gate;
     if cancel.is_some_and(|c| c.cancel_token.is_cancelled())
         || deadline.is_some_and(|dl| Instant::now() >= dl)
     {
@@ -835,6 +843,12 @@ pub(crate) fn next_buffered_frame(rx: &BytesMut) -> TdsResult<BufferedFrame> {
 /// `sid`, read but not yet dispatched: payload the session will receive, even
 /// if the rest of the frame is still to come. An invalid header is left to
 /// the dispatcher, which fails the connection.
+///
+/// Only a holder of the stream reads or dispatches frames, so checking
+/// `rx` at stamp time sees every byte read before the commit. A header still
+/// arriving names its kind, session, and length in its first 8 bytes
+/// (`MC-SMP 2.2.1`); bytes still in the socket at the stamp, or a prefix
+/// shorter than 8 bytes, pass unseen, like bytes in flight.
 pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
     let mut rest = rx;
     while let Some(raw) = rest.first_chunk::<SMP_HEADER_SIZE>() {
@@ -847,9 +861,6 @@ pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
             Err(_) => return false,
         }
     }
-    // A header still arriving names its kind, session and length in its first
-    // 8 bytes (`MC-SMP 2.2.1`); a shorter prefix passes unseen, like bytes still
-    // in the socket.
     matches!(rest, [SMP_ID, flags, s0, s1, l0, l1, l2, l3, ..]
         if *flags == SmpFlags::Data as u8
             && u16::from_le_bytes([*s0, *s1]) == sid
@@ -1173,12 +1184,7 @@ mod tests {
     }
 
     fn encode_frame(hdr: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut raw = [0u8; SMP_HEADER_SIZE];
-        hdr.encode(&mut raw);
-        let mut out = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
-        out.extend_from_slice(&raw);
-        out.extend_from_slice(payload);
-        out
+        hdr.encode_with_payload(payload)
     }
 
     fn open_session(shared: &SmpShared) -> Arc<SmpSessionEntry> {
@@ -1287,9 +1293,7 @@ mod tests {
                 &driver_waker,
                 &entry,
                 b"x",
-                None,
-                None,
-                false
+                WriteGate::default(),
             ),
             InlineWrite::NotNow
         ));
@@ -2197,16 +2201,14 @@ mod tests {
                 &driver,
                 &entry,
                 b"x",
-                None,
-                None,
-                false
+                WriteGate::default(),
             ),
             InlineWrite::NotNow
         ));
 
         // Guard 2: !syn_stamped -> NotNow.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         assert!(log.lock().unwrap().written.is_empty());
@@ -2218,7 +2220,7 @@ mod tests {
         {
             let _guard = cell.try_lock_io().unwrap();
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+                write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
                 InlineWrite::NotNow
             ));
         }
@@ -2226,7 +2228,7 @@ mod tests {
         // Guard 4: queued commands -> NotNow.
         shared.cmd_queued();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         shared.cmd_taken();
@@ -2236,7 +2238,7 @@ mod tests {
             cell.try_lock_io().unwrap().write = WriteState::Flushing { deadline: None };
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         {
@@ -2248,7 +2250,7 @@ mod tests {
             cell.try_lock_io().unwrap().stopped = true;
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         {
@@ -2257,7 +2259,7 @@ mod tests {
             io.fatal = Some(FatalSmpError::Closed("err".to_string()));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         {
@@ -2267,7 +2269,7 @@ mod tests {
         // Guard 7: reserved_sends != 0 -> NotNow (does not overtake queued DATA).
         assert!(entry.core.lock().unwrap().try_reserve_send());
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"x", None, None, false),
+            write_inline(&weak, &shared, &driver, &entry, b"x", WriteGate::default()),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 1);
@@ -2275,7 +2277,14 @@ mod tests {
 
         // Happy path: writes exact fixed-bytes MC-SMP DATA frame (SEQNUM=1, WNDW=4, LENGTH=21).
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"hello", None, None, false),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &entry,
+                b"hello",
+                WriteGate::default(),
+            ),
             InlineWrite::Written
         ));
         let expected: [u8; 21] = [
@@ -2297,7 +2306,14 @@ mod tests {
 
         // Second inline write reuses coalesce_buf and stamps SEQNUM = 2.
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"world", None, None, false),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &entry,
+                b"world",
+                WriteGate::default(),
+            ),
             InlineWrite::Written
         ));
         assert_eq!(cell.try_lock_io().unwrap().coalesce_buf.as_ptr(), buf_ptr);
@@ -2305,12 +2321,26 @@ mod tests {
         // Exhaust remaining 2 credits of INITIAL_SMP_WINDOW (4), then 5th write returns NotNow.
         for payload in [b"333", b"444"] {
             assert!(matches!(
-                write_inline(&weak, &shared, &driver, &entry, payload, None, None, false),
+                write_inline(
+                    &weak,
+                    &shared,
+                    &driver,
+                    &entry,
+                    payload,
+                    WriteGate::default(),
+                ),
                 InlineWrite::Written
             ));
         }
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"555", None, None, false),
+            write_inline(
+                &weak,
+                &shared,
+                &driver,
+                &entry,
+                b"555",
+                WriteGate::default(),
+            ),
             InlineWrite::NotNow
         ));
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
@@ -2329,9 +2359,7 @@ mod tests {
                 &driver,
                 &closing_entry,
                 b"c",
-                None,
-                None,
-                false
+                WriteGate::default(),
             ),
             InlineWrite::NotNow
         ));
@@ -2356,9 +2384,7 @@ mod tests {
                 &driver,
                 &live_entry,
                 b"z",
-                None,
-                None,
-                false
+                WriteGate::default(),
             ),
             InlineWrite::NotNow
         ));
@@ -2389,9 +2415,10 @@ mod tests {
                 &driver,
                 &entry,
                 b"late",
-                Some(expired),
-                None,
-                false,
+                WriteGate {
+                    deadline: Some(expired),
+                    ..WriteGate::default()
+                },
             ),
             InlineWrite::NotNow
         ));
@@ -2413,9 +2440,10 @@ mod tests {
                 &driver,
                 &entry,
                 b"ok",
-                Some(valid_dl),
-                None,
-                false
+                WriteGate {
+                    deadline: Some(valid_dl),
+                    ..WriteGate::default()
+                },
             ),
             InlineWrite::Written
         ));
@@ -2456,9 +2484,10 @@ mod tests {
                 &Waker::from(Arc::clone(&shared)),
                 &entry,
                 b"payload",
-                Some(dl),
-                None,
-                false,
+                WriteGate {
+                    deadline: Some(dl),
+                    ..WriteGate::default()
+                },
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2506,9 +2535,10 @@ mod tests {
                 &Waker::from(Arc::clone(&shared)),
                 &entry,
                 b"hello",
-                Some(dl),
-                None,
-                false,
+                WriteGate {
+                    deadline: Some(dl),
+                    ..WriteGate::default()
+                },
             ) {
                 InlineWrite::HandedOver(rx) => rx,
                 _ => panic!("expected HandedOver"),
@@ -2566,9 +2596,7 @@ mod tests {
                     &Waker::from(Arc::clone(&shared)),
                     &entry,
                     b"err",
-                    None,
-                    None,
-                    false,
+                    WriteGate::default(),
                 ),
                 InlineWrite::HandedOver(_)
             ));
@@ -2822,7 +2850,14 @@ mod tests {
         let driver = Waker::from(Arc::clone(&shared));
 
         let payload = [0x33u8; 32];
-        let outcome = write_inline(&weak, &shared, &driver, &entry, &payload, None, None, false);
+        let outcome = write_inline(
+            &weak,
+            &shared,
+            &driver,
+            &entry,
+            &payload,
+            WriteGate::default(),
+        );
         assert!(
             matches!(outcome, InlineWrite::HandedOver(_)),
             "1-byte partial writes must hand over after MAX_INLINE_FRAMES"
@@ -2925,9 +2960,10 @@ mod tests {
                     &driver,
                     &entry,
                     b"late",
-                    Some(deadline),
-                    None,
-                    false,
+                    WriteGate {
+                        deadline: Some(deadline),
+                        ..WriteGate::default()
+                    },
                 )
             }
         });
@@ -2950,7 +2986,7 @@ mod tests {
         assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
 
         // Follow-up valid inline write emits unskipped SEQNUM = 1.
-        let valid = write_inline(&weak, &shared, &driver, &entry, b"ok", None, None, false);
+        let valid = write_inline(&weak, &shared, &driver, &entry, b"ok", WriteGate::default());
         assert!(matches!(valid, InlineWrite::Written));
         let raw = log.lock().unwrap().written.clone();
         let hdr = SmpHeader::decode(raw[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
@@ -3044,9 +3080,10 @@ mod tests {
                         &driver,
                         &entry,
                         b"after-abort",
-                        None,
-                        Some(cancel.as_ref()),
-                        false,
+                        WriteGate {
+                            cancel: Some(cancel.as_ref()),
+                            ..WriteGate::default()
+                        },
                     )
                 }
             });

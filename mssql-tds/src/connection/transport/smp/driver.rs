@@ -780,11 +780,9 @@ impl SmpDriver {
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
-                    // Payload received while the frame waited in the queue, dispatched
-                    // or still in the read buffer, would be read as its response, as at
-                    // the sender's check. Bytes still in the socket pass unseen, as
-                    // does a header too short to name its frame: the
-                    // driver stamps its writes before it reads.
+                    // Reject queued or buffered inbound payload before stamping
+                    // (see `smp::io::holds_payload_for` for what passes unseen:
+                    // the driver stamps its writes before it reads).
                     let stamped = if require_drained
                         && (core.has_queued_recv_bytes() || holds_payload_for(rx, entry.sid))
                     {
@@ -1218,7 +1216,7 @@ mod tests {
         INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SMP_ID, SmpFlags,
     };
     use crate::connection::transport::smp::io::{
-        InlineRead, InlineWrite, read_inline, write_inline,
+        InlineRead, InlineWrite, WriteGate, read_inline, write_inline,
     };
     use crate::connection::transport::smp::session::{
         SmpRecvGrowthPool, SmpRecvWindow, SmpSessionState,
@@ -2165,9 +2163,7 @@ mod tests {
             &driver_waker,
             &entry,
             b"inline-msg",
-            None,
-            None,
-            false,
+            WriteGate::default(),
         );
         let mut rx = match handed {
             InlineWrite::HandedOver(rx) => rx,
@@ -2201,9 +2197,7 @@ mod tests {
             &driver_waker2,
             &entry2,
             b"fail",
-            None,
-            None,
-            false,
+            WriteGate::default(),
         );
         let rx2 = match handed2 {
             InlineWrite::HandedOver(rx) => rx,

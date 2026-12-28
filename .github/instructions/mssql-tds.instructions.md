@@ -129,30 +129,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
   hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
   self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
-  independently. Any mode-transition catch-up hook invoked inside a budgeted poll (such as ending
-  demand-driven streaming on end-of-message) must also charge the caller's remaining `&mut budget`
-  and defer to the background driver when `budget == 0` instead of minting a fresh budget. *Audit
-  question:* can a state-transition catch-up triggered inside a budgeted poll mint a fresh frame
-  budget after the outer poll already spent part or all of its cap? *Required test shape:* drive
-  the transition at both `remaining == 0` and `0 < remaining < cap` with ready sibling frames
-  behind it, assert the exact synchronous sibling dispatch count before yielding (`0` and
-  `remaining`, respectively) and that the driver task wakes to deliver the rest, and falsify by
-  minting a fresh budget or dropping the driver wake. Async `poll_*` / `poll_fn` operations backed
-  by in-memory queues, coalesced byte buffers, or non-blocking enqueues bypass Tokio I/O's built-in
-  cooperative budget (`tokio::task::coop`), so callers looping across ready items can drain an
-  entire window or driver-fed stream in one poll, starving sibling tasks, cancellations, and
-  `timeout_at` deadlines. Every async queue pop, buffered-slice read, or non-blocking enqueue must
-  participate in `tokio::task::coop::poll_proceed` (without nesting `RestoreOnPending` across inner
-  Tokio I/O, which would erase inner decrements on drop), re-park unread bytes on `Pending`, and
-  re-check cancellation and deadlines after yielding. *Audit question:* can a multi-packet async
-  reader or non-inline sender drain ready items from an in-memory queue or coalesced buffer without
-  calling `tokio::task::coop::poll_proceed`, or hold `RestoreOnPending` across inner Tokio I/O?
-  *Required test shape:* drive > 128 ready items through each async queue, coalesced-buffer, and
-  non-inline send path against a ready sibling task, an expired `timeout_at` deadline, and a
-  sibling-triggered cancellation, assert cooperative yield (`polls >= 2`), byte preservation across
-  the yield, and cancellation/timeout observance, and falsify each coop guard and re-park step
-  independently. Test with a delay injected at each wait before
-  the response, waits inside
+  independently. Mode-transition catch-up hooks inside a budgeted poll must charge the caller's
+  remaining `&mut budget` and wake the driver at zero rather than minting a fresh budget; test
+  both `remaining == 0` and partial remaining caps with ready sibling frames. Async queue pops,
+  coalesced-buffer reads, and non-blocking enqueues bypass Tokio I/O's cooperative budget: call
+  `tokio::task::coop::poll_proceed` (never nesting `RestoreOnPending` across inner Tokio I/O) and
+  re-park unread bytes on `Pending`; test above Tokio's per-poll coop cap against a ready sibling,
+  an expired deadline, and sibling cancellation, falsifying each coop guard and re-park step. Test
+  with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
@@ -168,30 +152,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   deadline or cancelled handle and under deterministic pre-lock contention that crosses the
   deadline or triggers cancel/abort/retire/death before the lock is acquired, assert zero bytes
   written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
-  sequence), and falsify each under-lock guard independently. A side-effecting call that takes no
-  deadline is not bounded by wrapping it in `timeout_at`: the timeout polls its future first, so
-  an immediately ready write still lands after the deadline. A check before the call misses a
-  wait inside it, such as for credit or a lock, that ends after the deadline, and a cancellation
-  loses to a send ready on the same poll (`run_until_cancelled` favors completion). For a send
-  that commits whole or not at all, select the cancellation first (`biased`), so one that comes
-  with the credit before the next poll still wins; one that arrives during the poll that commits
-  loses, so the send returns `Ok` and the next read reports it. Pass the deadline into the call
-  so it is checked again where it commits, or record a late commit as sent and still report the
-  timeout, or the cancellation when it won after the commit. Attach a deadline to a frame a shared
-  writer holds only where missing it retires the connection anyway: the writer's stall watchdog
-  ends every session on it.
-  Test with a deadline already past at entry and with one that passes during a wait ending on the
-  poll that would commit, and with a cancellation delivered with the credit before one poll,
-  asserting zero bytes written or the bytes recorded as sent, and falsify by passing no deadline,
-  polling the send first or dropping the record. When introducing a deadline-enforcing backend
-  behind an existing untimed send trait or helper, audit every pre-existing `timeout`/`timeout_at`
-  caller that routes through that untimed helper (standalone cancellation and retraction entry
-  points included), not only newly written callers. *Audit question:* does any pre-existing
-  `timeout_at` wrapper still invoke an untimed send helper instead of forwarding its absolute
-  deadline into the commit path? *Required test shape:* cross zero/expired-at-entry and
-  credit-after-expiry deadlines across every standalone and settlement entry point (both active and
-  idle sessions, verifying zero wire bytes, unchanged timeout return, active retirement, and idle
-  sibling survival) and falsify by dropping the forwarded deadline.
+  sequence), and falsify each under-lock guard independently. Wrapping an untimed write in
+  `timeout_at` does not prevent a late commit (`timeout_at` polls its future first), and
+  `run_until_cancelled` favors a send ready on the same poll. For atomic sends, select
+  cancellation first (`biased`), pass the absolute deadline to the commit point on every caller
+  (pre-existing standalone cancellation wrappers included), and attach a shared-writer frame
+  deadline only where expiry retires the connection anyway. *Audit question:* does any
+  `timeout_at` wrapper still call an untimed send, or poll a cancellable atomic send ahead of
+  cancellation? *Required test shape:* test expired-at-entry, credit-after-expiry, and
+  cancel-with-credit across every settlement and standalone entry point (active and idle handles),
+  asserting zero wire bytes and sibling survival when idle, and falsify each guard.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -283,127 +253,48 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
-- Reject and retire on any outbound send or cancellation re-entry while a prior cancellation packet
-  is unacknowledged. When an async cancellation future commits its cancellation packet to the wire
-  and is then dropped before the acknowledgement arrives, re-entering any cancellation or outbound
-  send path must never emit a duplicate cancellation (or new request) that could accept the first
-  acknowledgement while leaving the second to contaminate a later response. *Audit question:* if a
-  cancellation future is dropped after committing its packet but before its acknowledgement is
-  read, can re-entering any cancellation or outbound send path emit another frame instead of
-  rejecting and retiring the connection? *Required test shape:* poll each cancellation entry point
-  until its packet commits, drop the future before acknowledgement arrives, queue the first
-  acknowledgement, re-enter every cancellation and send path (same-path and cross-path), assert
-  rejection, zero duplicate wire bytes, known-dead state, and connection retirement, and falsify
-  each guard independently.
-- Re-evaluate the state classifier after every async settlement, framing-tail drain, pre-send
-  framing check, and typed cancellation-acknowledgement drain that promises a clean, reusable
-  handle on `Ok`, and inspect every inbound buffer tier (unread bytes in the current packet,
-  transport read buffer pending bytes, partial-frame slice, and underlying session receive queue)
-  in that check. A peer close frame or unsolicited trailing bytes arriving behind the expected
-  terminator — whether coalesced into the same frame or queued in a separate inbound frame — can
-  survive `reset_reader()` and contaminate the next response, so returning `Ok` from any drain or
-  cancellation path without checking every buffer tier lets stale bytes leak into the next request.
-  *Audit question:* if peer termination or trailing unframed bytes arrive behind the final packet
-  of any settlement, framing-tail, pre-send, or typed cancellation-acknowledgement path (in the
-  same packet, same frame, or a separate queued session frame), can that path return `Ok` or commit
-  the next send while stale payload remains? *Required test shape:* drive every settlement,
-  `send()` / tail-read, and typed cancellation entry point with same-frame and separate-queued
-  trailing payload frames (plus peer-termination and zero-byte-frame controls), assert rejection
-  and known-dead marking with zero subsequent request bytes written and without retiring a healthy
-  shared connection, and falsify every exit-path guard, every individual disjunct of a multi-clause
-  guard, and each inbound buffer-tier check independently — including pre-send guards checking
-  already-framed unread bytes and retained settlement tokens (with unframed post-EOM bytes taking
-  precedence over local unread bytes) so starting a new message over a buffered reply cannot return
-  the prior reply as the new response. When a post-drain reclassification marks a cleanly
-  peer-closed session non-reusable on error, preserve its no-skip close classification separately
-  from a failure or response-skipping close (`skips_response() == false` only when zero response
-  data was skipped, while `Attention` / `Discard` / illegal-tail / trailing-byte closes and
-  explicit caller `mark_known_dead` overrides still report skipped — falsifying any sibling
-  state-clearing line added alongside the primary guard too). For every refused settlement answer,
-  also assert whether the shared connection was retired: whenever the request may still run, or
-  when an unparsed withdrawal rejects an answer that may carry unreconciled connection-wide state
-  tokens (such as `ENVCHANGE` rollback, `SESSIONSTATE`, `ERROR`, or an oversized answer crossing
-  its bound before or on the EOM packet — even if peer `FIN` accompanied the reply, or ended/dropped
-  the drain after a non-EOM rollback prefix or truncated first packet). Never `||` a catch-all
-  state check (such as `Close`) into a specific `ProtocolError` branch where it can mislabel a
-  clean transport close or peer EOF as a server protocol violation; test peer EOF immediately after
-  acknowledgement to confirm it does not fabricate a `ProtocolError`. When an async drain
-  accumulates multi-packet validation state in future-local variables (`answer`, byte counts, or
-  rolling trailers) across `.await`s, arm an RAII drop guard as soon as a complete packet is
-  consumed so dropping or failing the future mid-drain invalidates the transport (and retires the
-  shared connection directly for unvalidated withdrawals, even when peer `FIN` already moved the
-  session out of `Established` so active-request retirement would skip) instead of letting a retry
-  accept a valid trailing packet without the discarded disallowed prefix or letting siblings reuse
-  invalidated shared state; when the guard preserves retryability on a pre-packet drop while the
-  session is still open, persist the unvalidated-withdrawal obligation into the retirement backstop
-  and settlement classifier so a later peer `FIN` followed by retry, close, abort, or owner drop
-  still retires the shared connection; test consume-packet/drop/re-enter with disallowed prefixes,
-  non-EOM prefix + peer `FIN` (read failure and dropped guard), truncated first packet + peer `FIN`,
-  `poll pending -> drop wait -> peer FIN -> retry/close/abort/drop -> sibling send`, and a live
-  partial-first-packet control, falsifying the drop guard, its retirement clause, and the backstop.
-- Record a terminal fact before awaiting what frames it. A token that ends a request, such as an
-  ATTENTION acknowledgement or a final DONE, can arrive in a packet that is not its message's
-  last. Record that the request ended before draining the framing tail, so a tail that times out
-  or fails ends only this session instead of leaving the request looking active, which retires
-  the shared connection. Record it wherever the token is accepted as terminal, for every token
-  the acceptance check admits: a parser that records the end for a narrower set (only the kinds
-  and statuses that end an ordinary response) leaves the others looking active. *Audit
-  question:* on each path that sees a terminal token, can an await or a failure come between
-  seeing it and recording it, can a drop there lose what the token settled, and does every token
-  the path accepts record the end, or only those another check also recognizes? Until the tail is
-  read, only the waiting future may hold what it settled, such as a rollback, so a drop during the
-  tail must end the session. *Required test shape:* send the token in a packet without end of
-  message, then a missing and an invalid tail, and drop the wait during the tail, through every
-  entry that reads it (a cancellation with a timeout, an interrupted read) and for every token
-  kind the acceptance check admits, with and without each status bit a narrower check tests.
-  Assert the error or the refused next send, that the transport is dead and that the shared
-  connection stays up, and falsify by recording the fact after the drain, by arming no drop guard
-  and by recording it only where the parser does.
-- Repeat a pre-send receive-queue check at the commit. An await between the check and the commit
-  (a credit or lock wait) makes the check stale, and the frame granting the credit may carry stale
-  data itself. Check again on every commit path, under the lock that orders inbound dispatch and
-  before reserving credit. *Audit question:* can response data arrive between the check and the
-  commit on any path that commits a request start? *Required test shape:* queue stale data during
-  the wait through each commit path (inline and queued), assert that only the transport dies, with
-  no credit spent and nothing written, keep a credit-only control and a passing control for each
-  send exempt from the check, and falsify each commit-path check and each exemption. Check where
-  the frame is stamped, not where it is queued: a frame queued for another task to write takes
-  its place on the wire only when that task stamps it, possibly in a batch with the frame ahead.
-  The stamping holder of the stream also holds the bytes read but not yet dispatched, so check
-  those too; only bytes still in the socket at the stamp, and a header prefix too short to name
-  its frame, pass unseen, like bytes in flight (a
-  writer that stamps before it reads narrows the gap, it does not close it). Test on each
-  stamping path with stale data dispatched while the request waits behind a write in progress,
-  and with stale data left in the read buffer (a frame still arriving, or one a read's frame
-  budget left over). A frame still arriving counts once its header prefix names it (kind,
-  session and length); test the split one byte before that point, at it and inside the rest of
-  the header, on each path. A sender that hears the refusal must undo exactly the facts it recorded:
-  every fact its commit callback wrote, including a record another layer reads, such as a reset's
-  dispatch, and an obligation that predates the request, such as bulk data still owed. A call the
-  callback made cannot be undone, so its contract must say queued, not written. Assert each of
-  those facts against its value before the send. Tell a refusal from a failure of the shared
-  connection, which can fail a frame being written with the same error: undo only while the
-  connection is alive, and test a shared failure during the start's pending write with its facts
-  kept. A refusal at the stamp reaches only a sender
-  still waiting, so also test a sender dropped once queued: its settlement must be that of a
-  start that went out.
+- Reject and retire on any outbound send or cancellation re-entry while a prior cancellation
+  remains unacknowledged. *Audit question:* if a cancellation future drops after committing its
+  packet, can re-entering any cancellation or send path emit a second frame instead of rejecting
+  and retiring? *Required test shape:* poll-commit-drop each cancellation entry point, queue the
+  first acknowledgement, re-enter every cancellation and send path, assert rejection, zero
+  duplicate bytes, and retirement, and falsify each guard.
+- Re-verify cleanliness across every inbound buffer tier (current packet, pending read buffer,
+  partial-frame slice, and session receive queue) before returning `Ok` from any settlement,
+  framing-tail, pre-send admission, or cancellation-acknowledgement drain, and arm an RAII drop
+  guard once a multi-packet drain consumes a complete packet. Preserve a clean peer-close no-skip
+  classification separately from response-skipping closes, never conflate a clean close with a
+  protocol error, and persist unvalidated-withdrawal retirement obligations so a rejected reply,
+  mid-drain drop, or peer close at any stage retires the shared connection. *Audit question:* can
+  trailing bytes across any inbound tier, a dropped multi-packet drain, or a peer close around an
+  unvalidated withdrawal leave stale bytes or unretired shared state behind? *Required test
+  shape:* drive every settlement, send/tail, and cancellation exit with same-frame and
+  separate-queued trailing bytes, clean peer-close/zero-byte controls, unread-vs-unframed
+  precedence, disallowed-prefix consume-drop-retry, and peer-close orderings around unvalidated
+  withdrawals (asserting retirement and sibling failure), falsifying each guard and buffer tier.
+- Record terminal request completion before awaiting its framing tail, across every token kind and
+  status the acceptance check admits, while invalidating the session if the tail wait drops
+  unsettled state. *Audit question:* can an await or failure separate seeing a terminal token from
+  recording completion, or does a narrower parser skip accepted token kinds/statuses? *Required
+  test shape:* deliver each accepted terminal token kind/status without end-of-message, test
+  missing-tail, invalid-tail, and dropped-wait cases through every entry point asserting local
+  death and shared-connection survival, and falsify recording-after-drain and the drop guard.
+- Repeat pre-send receive-queue checks at wire-stamp time on every inline and queued commit path,
+  including bytes already read into the stream buffer (once a partial header names its frame).
+  Roll back every recorded start fact only on a live-connection refusal (never on shared-connection
+  failure), and settle a dropped queued sender as sent. *Audit question:* can inbound payload
+  arrive between admission and stamping, or a stamp refusal leave stale start facts or misclassify
+  shared failure? *Required test shape:* queue stale data behind an in-flight write and in the read
+  buffer (header split before, at, and after the identifying byte) on each stamping path, plus
+  dropped-queued-sender and shared-failure controls, asserting exact state restoration and
+  exemptions.
 - Propagate driver-published shared-transport death through every socket-free cached liveness
-  predicate, and mark a single logical handle dead on every closed or refused send — including
-  per-session peer close while the shared connection stays alive. On a multiplexed transport whose
-  background driver observes peer EOF or sibling connection retirement asynchronously, cached
-  liveness checks cannot read only a per-handle local flag that stays false until that handle
-  performs failing I/O; and a send error path that gates its local dead flag on shared-transport
-  death alone misses a peer close of just one logical session, leaving cached and live liveness
-  predicates reporting healthy forever after failed sends and leaving a queued request start's
-  pre-stamp facts dirty. *Audit question:* when a shared driver observes EOF or sibling retirement,
-  does every cached (non-probing) liveness check on an untouched handle report dead before I/O —
-  and when the peer closes only one logical session before or during a send, does every send path
-  mark that handle dead (and undo unstamped start facts while the shared connection is alive)
-  without retiring siblings? *Required test shape:* drive peer EOF and sibling retirement with an
-  untouched handle (healthy and parked controls), plus peer-closed sends across idle, credit-wait,
-  queued-start (refused at stamp, asserting restored start/reset facts and clean closed error on
-  retry), continuation, and client-level request paths asserting local dead state and sibling
-  survival; falsify each liveness gate and rollback clause independently.
+  check, and mark a logical handle dead on every closed or refused send — including per-session
+  peer close while siblings stay alive. *Audit question:* does an untouched handle report dead
+  before I/O on shared EOF/retirement, and does a per-session peer-close send mark only that
+  handle dead? *Required test shape:* test untouched handles after shared EOF and sibling
+  retirement plus per-session peer-close sends across idle, credit-wait, queued-start, and
+  continuation paths, falsifying each liveness and rollback clause.
 
 ## Testing & Validation
 

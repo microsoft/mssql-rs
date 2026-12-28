@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::smp_io::*;
 use super::tests::{
     MAX_BUFFER_SIZE, cancelled_handle, create_readable_network_transport, is_known_dead,
     tabular_packet,
@@ -13,6 +14,7 @@ use crate::connection::transport::smp::{
 };
 use crate::connection::transport::tds_transport::TdsTransport;
 use crate::datatypes::sqldatatypes::{TdsDataType, TypeInfo};
+use crate::message::messages::PacketType;
 use crate::query::metadata::ColumnMetadata;
 use futures::FutureExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -256,6 +258,10 @@ async fn create_smp_network_transport_with_window(
         NetworkTransport::from_smp_session(session, &template),
         server_side,
     )
+}
+
+fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
+    header.encode_with_payload(payload)
 }
 
 async fn write_smp_frame(peer: &mut DuplexStream, header: SmpHeader, payload: &[u8]) {
@@ -1687,13 +1693,15 @@ async fn a_settlement_past_its_deadline_writes_nothing() {
         let next = read_peer_frame(&mut server).await;
         assert!(next.is_none(), "{case}: wrote {next:?}");
     }
+}
 
-    // Standalone cancellation (`TdsTransport::send_attention_with_timeout`)
-    // must enforce the same absolute commit deadline on SMP — both when
-    // starting with an exhausted (`Duration::ZERO`) budget and when send
-    // credit arrives after expiry — returning `Ok(false)` with zero wire
-    // bytes written, retiring the shared connection when a request is active
-    // and sparing siblings when the session is idle.
+/// Standalone cancellation (`TdsTransport::send_attention_with_timeout`)
+/// enforces the same absolute commit deadline on SMP — at entry
+/// (`Duration::ZERO`), when send credit arrives after expiry, end-to-end via
+/// `TdsClient`, and on duplicate-ATTENTION re-entry — writing zero bytes on
+/// timeout, retiring active sessions, and sparing idle siblings.
+#[tokio::test(start_paused = true)]
+async fn standalone_attention_past_its_deadline_writes_nothing() {
     for (state, expired) in [
         ("active", "at its start"),
         ("idle", "at its start"),
@@ -1864,9 +1872,12 @@ async fn a_settlement_past_its_deadline_writes_nothing() {
         let next = read_peer_frame(&mut server).await;
         assert!(next.is_none(), "duplicate attention wrote {next:?}");
     }
+}
 
-    // Sibling `send_attention_packet` (interruptible-read path) also writes
-    // nothing past its deadline at entry and after waiting for credit.
+/// Sibling `send_attention_packet` (interruptible-read path) writes nothing
+/// past its deadline at entry and after waiting for send credit.
+#[tokio::test(start_paused = true)]
+async fn interruptible_read_attention_past_its_deadline_writes_nothing() {
     for expired in ["at its start", "awaiting credit"] {
         let case = format!("send_attention_packet ({expired})");
         let (mut transport, mut server) = create_smp_network_transport(512).await;
@@ -2045,6 +2056,21 @@ const WITHDRAWN_BULK_LOAD_ANSWER: [u8; 106] = [
     0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+const PARTIAL_RPC_PACKET: [u8; 12] = [0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4];
+
+const ENVCHANGE_ROLLBACK: [u8; 14] = [
+    0xE3, 0x0B, 0x00, 0x0A, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+const SESSION_STATE_TOKEN: [u8; 11] = [
+    0xE4, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn rollback_withdrawal_reply() -> Vec<u8> {
+    let done_err_fd: [u8; 13] = [0xFD, 0x02, 0x00, 0xFD, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+    [&ENVCHANGE_ROLLBACK[..], &SESSION_STATE_TOKEN, &done_err_fd].concat()
+}
+
 /// A message the server holds only part of is ended by a packet carrying
 /// IGNORE and EOM, of the message's type and with its next PacketID, and no
 /// payload (`MS-TDS 2.2.1.7`, `2.2.3.1.3`); no ATTENTION may follow an
@@ -2057,13 +2083,9 @@ const WITHDRAWN_BULK_LOAD_ANSWER: [u8; 106] = [
 /// connection-wide state (e.g., Msg 3971).
 #[tokio::test(start_paused = true)]
 async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
-    let partial = [0x03, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x05, 0x00, 1, 2, 3, 4];
-    let envchange_rollback: [u8; 14] = [
-        0xE3, 0x0B, 0x00, 0x0A, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let session_state: [u8; 11] = [
-        0xE4, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
+    let partial = PARTIAL_RPC_PACKET;
+    let envchange_rollback = ENVCHANGE_ROLLBACK;
+    let session_state = SESSION_STATE_TOKEN;
     let error_4002: [u8; 17] = [
         0xAA, 0x0E, 0x00, 0xA2, 0x0F, 0x00, 0x00, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00,
@@ -2194,13 +2216,17 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             );
         }
     }
+}
 
-    // Even when peer FIN accompanies a withdrawal reply on this SID — whether
-    // after EOM, after a consumed non-EOM rollback prefix (read error or
-    // dropped wait), after a truncated first packet (read error or dropped
-    // wait), or with zero response bytes — connection-wide state may have
-    // changed without validation, so the shared connection must still retire.
-    let rollback_reply = [&envchange_rollback[..], &session_state, &done_err_fd].concat();
+/// Even when peer FIN accompanies a withdrawal reply on this SID — whether
+/// after EOM, after a consumed non-EOM rollback prefix (read error or dropped
+/// wait), after a truncated first packet (read error or dropped wait), or with
+/// zero response bytes — connection-wide state may have changed without
+/// validation, so the shared connection must still retire.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_smp_session_with_peer_fin_retires_shared_connection() {
+    let partial = PARTIAL_RPC_PACKET;
+    let rollback_reply = rollback_withdrawal_reply();
     for case in [
         "eom_then_fin",
         "non_eom_prefix_then_fin",
@@ -2228,7 +2254,10 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             let _ = read_peer_frame(&mut server).await.unwrap();
 
             let pkt1 = if case == "non_eom_prefix_fin_then_drop" {
-                tabular_packet(&[&envchange_rollback[..], &session_state].concat(), false)
+                tabular_packet(
+                    &[&ENVCHANGE_ROLLBACK[..], &SESSION_STATE_TOKEN].concat(),
+                    false,
+                )
             } else {
                 tabular_packet(&rollback_reply, true)[..4].to_vec()
             };
@@ -2277,12 +2306,13 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             } else {
                 let packet = match case {
                     "eom_then_fin" => tabular_packet(&rollback_reply, true),
-                    "non_eom_prefix_then_fin" => {
-                        tabular_packet(&[&envchange_rollback[..], &session_state].concat(), false)
-                    }
+                    "non_eom_prefix_then_fin" => tabular_packet(
+                        &[&ENVCHANGE_ROLLBACK[..], &SESSION_STATE_TOKEN].concat(),
+                        false,
+                    ),
                     "truncated_first_packet_then_fin" => {
                         let full = tabular_packet(&rollback_reply, true);
-                        full[..PacketWriter::PACKET_HEADER_SIZE + envchange_rollback.len()].to_vec()
+                        full[..PacketWriter::PACKET_HEADER_SIZE + ENVCHANGE_ROLLBACK.len()].to_vec()
                     }
                     _ => unreachable!(),
                 };
@@ -2322,11 +2352,16 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             "{case}: sibling must not reuse connection after unvalidated withdrawal"
         );
     }
+}
 
-    // Ordering: poll pending before any packet -> drop settle future while
-    // still Established (keeps withdrawal retryable) -> peer FIN arrives ->
-    // later retry / close / abort / drop MUST retire the shared connection
-    // because `withdrawal_owed` is still unvalidated.
+/// Ordering: poll pending before any packet -> drop settle future while still
+/// Established (keeps withdrawal retryable) -> peer FIN arrives -> later
+/// retry / close / abort / drop MUST retire the shared connection because
+/// `withdrawal_owed` is still unvalidated.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_smp_session_dropped_wait_then_peer_fin_retires_on_followup() {
+    let partial = PARTIAL_RPC_PACKET;
+    let rollback_reply = rollback_withdrawal_reply();
     for (prefill_bytes, follow_up) in [
         (0usize, "retry_settle"),
         (4usize, "retry_settle"),
@@ -2445,11 +2480,15 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             "{case}: sibling must not reuse connection after unvalidated withdrawal"
         );
     }
+}
 
-    // Ordering (5025099740): `EOM | IGNORE` sent -> rollback answer + peer FIN
-    // queued and dispatched BEFORE `settle_smp_session` is ever called -> both
-    // `settle_smp_session` and `drop(transport)` must retire the shared
-    // connection so siblings cannot reuse invalidated connection-wide state.
+/// Ordering: `EOM | IGNORE` sent -> rollback answer + peer FIN queued and
+/// dispatched before `settle_smp_session` is called -> both `settle_smp_session`
+/// and `drop(transport)` retire the shared connection so siblings cannot reuse
+/// invalidated connection-wide state.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_smp_session_peer_fin_before_settle_retires_shared_connection() {
+    let rollback_reply = rollback_withdrawal_reply();
     for follow_up in ["settle_smp_session", "drop_transport"] {
         let case = format!("ignore_answer_fin_before_{follow_up}");
         let (mut transport, mut server) = create_smp_network_transport(512).await;
@@ -2513,11 +2552,15 @@ async fn a_smp_session_holding_part_of_a_message_is_withdrawn() {
             "{case}: sibling must not reuse connection after unvalidated withdrawal"
         );
     }
+}
 
-    // Sibling path: peer FIN arrives while `withdraw_unparsed`'s `EOM | IGNORE`
-    // packet is still waiting for send credit (no withdrawal packet sent). Both
-    // failing the send and dropping the wait leave `smp_settlement() == Close`
-    // (`skips_response() == true`) without retiring sibling sessions.
+/// Sibling path: peer FIN arrives while `withdraw_unparsed`'s `EOM | IGNORE`
+/// packet is still waiting for send credit (no withdrawal packet sent). Both
+/// failing the send and dropping the wait leave `smp_settlement() == Close`
+/// (`skips_response() == true`) without retiring sibling sessions.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings() {
+    let partial = PARTIAL_RPC_PACKET;
     for drop_wait in [false, true] {
         let case = format!("fin_while_withdrawal_waits_for_credit(drop={drop_wait})");
         let (mut transport, mut server) = create_smp_network_transport(512).await;
@@ -3698,11 +3741,13 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
         assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
         assert!(is_known_dead(&transport));
     }
+}
 
-    // Discard (unread framed bytes after EOM) -> starting a new request is
-    // refused without writing bytes or killing the transport until the caller
-    // consumes or discards the buffered reply (via `receive_token` or
-    // `settle_smp_session` / `discard_unread`).
+/// Unread framed bytes and unapplied `attention_settlement` tokens (`Discard`)
+/// block starting a new request without writing bytes or killing the transport
+/// until consumed or discarded.
+#[tokio::test(start_paused = true)]
+async fn smp_discard_and_unapplied_attention_settlement_block_new_requests() {
     for clear_via in ["settle_smp_session", "receive_token"] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let first = tabular_packet(b"request", true);
@@ -3817,7 +3862,12 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
         transport.send(&second).await.unwrap();
         assert_eq!(read_peer_frame(&mut server).await.unwrap().1, second);
     }
+}
 
+/// Unsolicited unframed trailing bytes after EOM (`pending_bytes` or
+/// `smp.pending`) classify as `Close` and take precedence over local `Discard`.
+#[tokio::test(start_paused = true)]
+async fn smp_unframed_trailing_bytes_classify_as_close_over_discard() {
     // Precedence: when both unread framed bytes AND unsolicited unframed trailing
     // bytes exist after EOM (`Close`), `send` reports `ProtocolError` and marks
     // the transport dead rather than treating it as local `Discard`.
@@ -3901,9 +3951,13 @@ async fn smp_settlement_matrix_and_fin_received_transitions() {
             "unread bytes still in smp.pending must classify as Close"
         );
     }
+}
 
-    // Peer FIN after clean response -> `Ended`; with unread queued DATA -> `Close`;
-    // with `Tail` (final DONE read, empty EOM + FIN queued) -> `Tail` then `Ended`.
+/// Peer FIN transitions on `FinReceived`: clean response -> `Ended`, unread
+/// queued DATA or 0-byte DATA -> `Close`, `Tail` -> `Tail` then `Ended`, and
+/// only an active request retires the shared connection on peer FIN.
+#[tokio::test(start_paused = true)]
+async fn smp_fin_received_settlement_transitions() {
     {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         write_smp_frame(&mut server, SmpHeader::fin(0, 0, 4), &[]).await;
@@ -4238,7 +4292,7 @@ async fn each_active_request_fact_alone_retires_the_connection_instead_of_a_fin(
             }
             assert_eq!(
                 [
-                    transport.smp_mid_message,
+                    transport.smp_request.mid_message,
                     transport.smp_response_owed() && !transport.smp_request.response_done,
                     transport.awaiting_bulk_load(),
                     transport.attention_outstanding(),
@@ -4353,7 +4407,7 @@ async fn dropped_eom_send_reconciles_facts_and_attention_never_arms_bulk_load() 
         }
         assert!(transport.take_last_send_committed());
         assert!(transport.take_reset_dispatched());
-        assert!(!transport.smp_mid_message);
+        assert!(!transport.smp_request.mid_message);
         assert!(transport.smp_response_owed());
         assert_eq!(transport.smp_request.sent_packets, 0);
         assert!(
@@ -5120,15 +5174,6 @@ async fn direct_attention_ack_does_not_wait_for_smp_framing_tail() {
 /// the transport known-dead without retiring a healthy physical multiplexer.
 #[tokio::test(start_paused = true)]
 async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() {
-    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut hdr = [0u8; SMP_HEADER_SIZE];
-        header.encode(&mut hdr);
-        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
-        raw.extend_from_slice(&hdr);
-        raw.extend_from_slice(payload);
-        raw
-    }
-
     // 1. `Tail` + queued peer `FIN`: draining the empty EOM transitions the
     // session from `Tail` to `Ended`, so `settle_smp_session` must fail and
     // mark the transport known-dead (matching pre-drain `Ended`) without
@@ -5648,15 +5693,6 @@ async fn settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms() 
 /// transport dead and writing zero bytes of the next request.
 #[tokio::test(start_paused = true)]
 async fn send_and_read_response_tail_reject_trailing_unframed_smp_bytes() {
-    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut hdr = [0u8; SMP_HEADER_SIZE];
-        header.encode(&mut hdr);
-        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
-        raw.extend_from_slice(&hdr);
-        raw.extend_from_slice(payload);
-        raw
-    }
-
     // 1. `Tail` + trailing packet in same SMP frame (`pending_bytes`) or in a
     // separate queued `DATA` frame (`recv_queue`), tested through BOTH `send()`
     // and `read_response_tail()`.
@@ -5848,7 +5884,7 @@ async fn a_request_start_is_refused_over_response_data_queued_while_it_waits_for
         let request = tabular_packet(b"second", true);
         let deadline = (grant == "late ack").then(|| Instant::now() + Duration::from_millis(50));
         let result = {
-            let send = transport.send_until(&request, deadline);
+            let send = transport.send_smp_until(&request, deadline);
             tokio::pin!(send);
             assert!(futures::poll!(&mut send).is_pending(), "{case}: waits");
             if grant != "data" {
@@ -6076,15 +6112,6 @@ async fn queued_response_data_refuses_neither_a_continuation_nor_an_attention() 
 /// controls still succeed.
 #[tokio::test(start_paused = true)]
 async fn wait_for_attention_ack_rejects_trailing_smp_bytes_across_all_tiers() {
-    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut hdr = [0u8; SMP_HEADER_SIZE];
-        header.encode(&mut hdr);
-        let mut raw = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
-        raw.extend_from_slice(&hdr);
-        raw.extend_from_slice(payload);
-        raw
-    }
-
     for entry in ["send_attention_with_timeout", "interrupted_receive_token"] {
         for layout in [
             "same_eom_frame_coalesced",
@@ -6616,7 +6643,7 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
             );
         }
         assert!(
-            !transport.smp_mid_message && !transport.smp_response_owed,
+            !transport.smp_request.mid_message && !transport.smp_request.response_owed,
             "{case}"
         );
         assert_eq!(
@@ -6737,11 +6764,6 @@ async fn a_connection_failing_while_a_request_start_is_written_keeps_its_facts()
 /// shorter header prefix left the same way refuse nothing.
 #[tokio::test(start_paused = true)]
 async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched() {
-    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut raw = [0u8; SMP_HEADER_SIZE];
-        header.encode(&mut raw);
-        [&raw[..], payload].concat()
-    }
     async fn next_data(server: &mut DuplexStream) -> Vec<u8> {
         loop {
             let (header, payload) = read_peer_frame(server).await.unwrap();
@@ -6871,11 +6893,6 @@ async fn a_request_start_is_refused_over_response_data_read_but_not_dispatched()
 /// connection retires, as it would had the start gone out.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written() {
-    fn encode_frame(header: SmpHeader, payload: &[u8]) -> Vec<u8> {
-        let mut raw = [0u8; SMP_HEADER_SIZE];
-        header.encode(&mut raw);
-        [&raw[..], payload].concat()
-    }
     for (case, eom) in [("single packet", true), ("first of several", false)] {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
         let mux = transport.smp_session_for_test().multiplexer();
@@ -6915,7 +6932,10 @@ async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written()
         .await
         .expect("the driver stamps, then dispatches");
         assert_eq!(
-            (transport.smp_response_owed(), transport.smp_mid_message),
+            (
+                transport.smp_response_owed(),
+                transport.smp_request.mid_message
+            ),
             (eom, !eom),
             "{case}: recorded as sent"
         );
@@ -7139,7 +7159,7 @@ async fn a_send_failing_after_peer_fin_marks_the_session_dead_and_spares_sibling
         assert!(!NetworkWriter::take_last_send_committed(&mut transport));
         assert!(!NetworkWriter::take_reset_dispatched(&mut transport));
         assert!(!transport.smp_response_owed());
-        assert!(!transport.smp_mid_message);
+        assert!(!transport.smp_request.mid_message);
         assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
         let retry = transport
             .send(&tabular_packet(b"retry", true))

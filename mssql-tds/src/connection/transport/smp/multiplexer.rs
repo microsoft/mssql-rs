@@ -15,8 +15,8 @@ use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::io::{
-    InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, read_inline, read_inline_for_reuse,
-    write_ack_inline, write_inline,
+    InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, WriteGate, read_inline,
+    read_inline_for_reuse, write_ack_inline, write_inline,
 };
 use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
@@ -106,9 +106,7 @@ impl SmpMultiplexer {
         &self,
         entry: &SmpSessionEntry,
         payload: &[u8],
-        deadline: Option<Instant>,
-        cancel: Option<&CancelHandle>,
-        require_drained: bool,
+        gate: WriteGate<'_>,
     ) -> InlineWrite {
         write_inline(
             &self.io,
@@ -116,9 +114,7 @@ impl SmpMultiplexer {
             &self.driver_waker,
             entry,
             payload,
-            deadline,
-            cancel,
-            require_drained,
+            gate,
         )
     }
 
@@ -376,6 +372,18 @@ pub(crate) struct SmpSession {
     attention_outstanding: AtomicBool,
 }
 
+/// Per-frame dispatch options for [`SmpSession::send_data_gated`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SendOptions {
+    /// Await the physical wire flush rather than returning once committed.
+    pub(crate) await_write: bool,
+    /// Attempt an inline write on the caller's thread when the writer is idle.
+    pub(crate) inline: bool,
+    /// Reject the frame if inbound payload bytes are queued or buffered for
+    /// this session (see [`crate::connection::transport::smp::io::holds_payload_for`]).
+    pub(crate) require_drained: bool,
+}
+
 impl SmpSession {
     pub(crate) fn sid(&self) -> u16 {
         self.entry.sid
@@ -514,34 +522,40 @@ impl SmpSession {
             payload,
             deadline,
             cancel,
-            await_write,
-            inline,
-            false,
+            SendOptions {
+                await_write,
+                inline,
+                require_drained: false,
+            },
             on_enqueued,
         )
     }
 
-    /// As [`Self::send_data_with_hook`], with `require_drained` rejecting a
-    /// frame when received payload bytes are queued on the session (such as the
-    /// first packet of a request, which would take them for its response). Both
-    /// paths check the session's queue again under its lock as they reserve
-    /// credit, and again with the bytes read but not yet dispatched as the frame
-    /// is stamped, inline or by the driver, failing with `Error::ProtocolError`.
-    /// Bytes still in the socket at the stamp pass unseen, like bytes in flight,
-    /// as does a frame whose header has not yet named it.
-    /// A sender that stops waiting once the frame is queued does not hear a
-    /// refusal at the stamp.
-    #[allow(clippy::too_many_arguments)]
+    /// As [`Self::send_data_with_hook`], configured by [`SendOptions`]. When
+    /// `options.require_drained` is set, inbound payload bytes queued on the
+    /// session or buffered in the stream's read buffer are rejected with
+    /// `Error::ProtocolError` at reservation and again at stamping (see
+    /// [`crate::connection::transport::smp::io::holds_payload_for`]). A sender
+    /// that stops waiting once the frame is queued does not hear a refusal at
+    /// the stamp.
     pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
-        await_write: bool,
-        inline: bool,
-        require_drained: bool,
+        options: SendOptions,
         mut on_enqueued: impl FnMut(),
     ) -> TdsResult<bool> {
+        let SendOptions {
+            await_write,
+            inline,
+            require_drained,
+        } = options;
+        let gate = WriteGate {
+            deadline,
+            cancel,
+            require_drained,
+        };
         // Whether the last wait suspended for the peer's credit, and whether any did.
         let mut promote = false;
         let mut waited_for_peer = false;
@@ -567,10 +581,7 @@ impl SmpSession {
 
             // Written on this thread when nothing else writes ([`write_inline`]).
             if inline || promote {
-                match self
-                    .mux
-                    .write_inline(&self.entry, payload, deadline, cancel, require_drained)
-                {
+                match self.mux.write_inline(&self.entry, payload, gate) {
                     InlineWrite::Written => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
@@ -597,28 +608,16 @@ impl SmpSession {
             }
 
             // Credit is usually available, so try before registering for a wakeup.
-            if let Enqueued::Committed(done_rx) = self.try_enqueue_data(
-                payload,
-                deadline,
-                cancel,
-                await_write,
-                require_drained,
-                &mut on_enqueued,
-            )? {
+            if let Enqueued::Committed(done_rx) =
+                self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)?
+            {
                 break done_rx;
             }
             let notified = self.entry.send_window_notify.notified();
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            let peer = match self.try_enqueue_data(
-                payload,
-                deadline,
-                cancel,
-                await_write,
-                require_drained,
-                &mut on_enqueued,
-            )? {
+            let peer = match self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)? {
                 Enqueued::Committed(done_rx) => break done_rx,
                 Enqueued::NoCredit { peer } => peer,
             };
@@ -716,12 +715,15 @@ impl SmpSession {
     fn try_enqueue_data(
         &self,
         payload: &[u8],
-        deadline: Option<Instant>,
-        cancel: Option<&CancelHandle>,
+        gate: WriteGate<'_>,
         await_write: bool,
-        require_drained: bool,
         on_enqueued: &mut impl FnMut(),
     ) -> TdsResult<Enqueued> {
+        let WriteGate {
+            deadline,
+            cancel,
+            require_drained,
+        } = gate;
         let mut core = self
             .entry
             .core

@@ -129,14 +129,15 @@ unparsed settlement.
   `XACT_ABORT OFF`/`ON` at packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002,
   `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
 
-**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`answers_withdrawal`,
-`drain_unparsed`, `retire_if_request_may_be_active`, `smp_settlement`) +
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs`
+(`answers_withdrawal`, `drain_unparsed`, `retire_if_request_may_be_active`, `smp_settlement`) +
 `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
 split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002
-replies plus synthetic peer-`FIN` retirement cases — including non-EOM rollback prefix + `FIN`,
-dropped guard after `FIN`, truncated first packet + `FIN`, `drop_before_fin` across retry / drop /
-close / abort, `ignore_answer_fin_before_*`, and `fin_while_withdrawal_waits_for_credit` —
+replies, `withdrawn_smp_session_with_peer_fin_retires_shared_connection`,
+`withdrawn_smp_session_dropped_wait_then_peer_fin_retires_on_followup`,
+`withdrawn_smp_session_peer_fin_before_settle_retires_shared_connection`,
+`withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings`, and
 `an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
 
 ## MS-TDS 2.2.6.6 — RPC parameter name length
@@ -391,12 +392,19 @@ rounds each, with the next request about 2 ms after the `FIN`:
 A `FIN` after the request completed on the server is harmless. A request closed that way never
 completes later on a live connection.
 
+Reference-driver divergence (`msodbcsql`): `Session::Close` (`Sql/Common/DK/sni/src/smux.cpp:645-741`)
+unconditionally sends or queues `SMUX_FIN` whenever `!m_fBadConnection` and closes the physical
+connection (`m_pSmux->InternalClose()`) only if that `FIN` cannot be sent or posted. Relying on a
+transport-level `FIN` whenever a session closes would put the server SPID into the kill state if
+any active or half-sent request escapes upper-layer cancellation, so `mssql-rs` settles active
+sessions at the transport boundary or retires the physical connection without `FIN` instead.
+
 **Resolution (what we do).** A session whose request may still run is never closed with `FIN`.
 `NetworkTransport` records four facts (`smp_request_may_be_active`) that say whether a request may
 still be active:
-- part of a message is sent (`smp_mid_message`);
+- part of a message is sent (`smp_request.mid_message`);
 - a response is owed whose final `DONE`, or an `ATTENTION` acknowledgement, has not been read
-  (`smp_response_owed && !response_done`);
+  (`smp_request.response_owed && !smp_request.response_done`);
 - an `INSERT BULK` preamble awaits its data (`awaiting_bulk_load`);
 - an `ATTENTION` is unacknowledged (`attention_outstanding`).
 
@@ -414,15 +422,17 @@ Graceful multiplexer shutdown (`SmpMultiplexer::shutdown(true)`) is the one exce
 every session once the whole connection is closed for good, when no later request can meet the kill
 state.
 
-**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
-off: empirical probe closing an active MARS session with `FIN` mid-batch (`WAITFOR DELAY`) and
-mid-send (8 MiB batch), then issuing `SELECT DB_NAME()` on a sibling session 2 ms and 5 s later
-(observing Msg 596 / Msg 3980 and connection reset). That measures the first two facts only:
-`awaiting_bulk_load` and `attention_outstanding` were not probed live and are treated as active by
-extension, so a wrong guess costs an unneeded `ATTENTION` or a retired connection, never the kill
-state.
+**Authoritative source.**
+- Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS off: empirical probe
+  closing an active MARS session with `FIN` mid-batch (`WAITFOR DELAY`) and mid-send (8 MiB batch),
+  then issuing `SELECT DB_NAME()` on a sibling session 2 ms and 5 s later (observing Msg 596 /
+  Msg 3980 and connection reset). That measures the first two facts only: `awaiting_bulk_load` and
+  `attention_outstanding` were not probed live and are treated as active by extension, so a wrong
+  guess costs an unneeded `ATTENTION` or a retired connection, never the kill state.
+- `msodbcsql` `Sql/Common/DK/sni/src/smux.cpp:645-741` (`Session::Close` sends/posts `SMUX_FIN` on
+  `!m_fBadConnection`, calling `m_pSmux->InternalClose()` only on send/post failure).
 
-**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`SmpSettlement`,
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs` (`SmpSettlement`,
 `smp_settlement`, `settle_smp_session`, `retire_if_request_may_be_active`) +
 `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
 (`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,

@@ -4570,10 +4570,12 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     let mut direct_called = false;
     let direct_err = session.try_enqueue_data(
         b"late-direct",
-        Some(expired),
-        None,
+        WriteGate {
+            deadline: Some(expired),
+            cancel: None,
+            require_drained: false,
+        },
         true,
-        false,
         &mut || {
             direct_called = true;
         },
@@ -4589,10 +4591,18 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
     let cancel = CancelHandle::new();
     cancel.cancel();
     let mut cancel_called = false;
-    let cancel_err =
-        session.try_enqueue_data(b"cancelled", None, Some(&cancel), false, false, &mut || {
+    let cancel_err = session.try_enqueue_data(
+        b"cancelled",
+        WriteGate {
+            deadline: None,
+            cancel: Some(&cancel),
+            require_drained: false,
+        },
+        false,
+        &mut || {
             cancel_called = true;
-        });
+        },
+    );
     assert!(
         matches!(cancel_err, Err(Error::OperationCancelledError(_))),
         "try_enqueue_data must reject cancellation under core lock"
