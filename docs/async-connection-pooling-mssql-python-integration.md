@@ -672,11 +672,15 @@ AB#50759 provides the private operation bridge, expiry capture and tracked-lease
 seam; AB#50757 activates it for each request-sending AQE operation on a pooled
 managed-identity or client-secret service principal lease, so recovery acquires
 its token on the current caller's loop under the same binding. Native pooled
-admission permits SQL password, system- or user-assigned managed identity and
-client-secret service principal authentication with a trusted tenant supplied
-through the private `entra_tenant` seam (section 8.4). Trusted, raw-token,
-default-chain and certificate pooling stay gated until their preparation, caller
-binding contract, AQE operation activation and relevant live/platform evidence
+admission permits SQL password, user-assigned and system-assigned managed
+identity with a trusted tenant supplied through the private `entra_tenant` seam
+(system-assigned also requires its trusted ARM principal ID), client-secret
+service principal with a trusted tenant, and a caller-owned `token_provider`
+(section 8.4). A `token_provider` session is keyed by its exact token and is
+never recovered. This is the private slice only: each of those modes still needs
+its relevant live/platform evidence before any public support claim. Trusted,
+raw-token, default-chain and certificate pooling stay gated until their
+preparation, caller binding contract, AQE operation activation and that evidence
 exist. Existing direct async authentication behavior is
 unchanged; it does not become proof of pooled recovery support.
 
@@ -833,10 +837,16 @@ with READ COMMITTED. Requested isolation therefore survives transaction starts
 and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
-SQL password and explicit user-assigned managed identity are the enabled pooled
-modes. Unsupported fields, trusted/token/provider authentication, other Entra
+SQL password, user-assigned managed identity, system-assigned managed identity
+(with its trusted ARM principal ID), client-secret service principal (with a
+trusted tenant) and a caller-owned async `token_provider` (keyed by its exact
+token, section 5.3) are the enabled pooled modes in this private slice. Enabled
+here does not mean live or platform qualified; those gates stay separate
+(section 6.6). Unsupported fields, trusted/raw-token authentication, other Entra
 modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled.
+a manager is disabled. A pooled `token_provider` combined with another
+authentication source, or aimed at a national cloud server, is rejected before
+the provider is called.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in
@@ -855,7 +865,9 @@ unsuccessful wait leaves cleanup tracked for a subsequent `aclose()`.
 
 Pooled connections accept the effective recovery settings (AB#50757): count
 0-255 and interval 1-60 seconds, defaulting to the direct values (1 and 10) when
-omitted; zero disables recovery. Both partition the key. Recovery follows Doc 1
+omitted; zero disables recovery. A pooled `token_provider` is keyed by its
+exact token and is never recovered: its omitted count is 0, and a nonzero count
+is rejected before the provider is called. Both partition the key. Recovery follows Doc 1
 section 6.5 and is described for contributors in the pool README's pooled
 session recovery section. The private `_ASYNC_POOL_RECOVERY_VERSION` module
 attribute (1) identifies native runtimes with this support. The adapter resolves omitted

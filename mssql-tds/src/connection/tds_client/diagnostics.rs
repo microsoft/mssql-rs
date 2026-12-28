@@ -410,6 +410,7 @@ impl TdsClient {
     pub(super) fn begin_command(&mut self) {
         self.prepared_batch = None;
         self.settle_abandoned_reset_verification();
+        self.settle_abandoned_transaction_response();
         self.interrupted_read_settled = false;
         self.info_messages.clear();
         self.next_diagnostic_ordinal = 0;

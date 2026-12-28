@@ -38,10 +38,6 @@ const CREDENTIAL_CLOSE_TIMEOUT_SECS: f64 = 5.0;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ExpiryPolicy {
     Ignore,
-    #[allow(
-        dead_code,
-        reason = "exact-token pooling is exercised internally before dependent modes are enabled"
-    )]
     Optional,
     Require,
 }
@@ -227,10 +223,6 @@ impl AsyncPythonEntraIdTokenFactory {
     }
 
     /// Resolves once for exact-token keying and captures expiry when the provider supplies it.
-    #[allow(
-        dead_code,
-        reason = "exact-token pooling is exercised internally before dependent modes are enabled"
-    )]
     pub(crate) async fn acquire_exact_token(
         &self,
         spn: &str,
@@ -399,7 +391,7 @@ impl ConnectCancellation {
     }
 }
 
-fn token_scope(spn: &str) -> PyResult<String> {
+pub(crate) fn token_scope(spn: &str) -> PyResult<String> {
     let resource = spn.trim_end_matches('/');
     if resource.is_empty()
         || resource
