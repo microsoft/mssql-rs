@@ -309,6 +309,56 @@ async fn a_dead_poll_does_not_reopen_the_window() {
     assert_eq!(client.requests_admitted(), 0);
 }
 
+/// The forced probe polls the socket inside the window the pre-send check
+/// honors, and its dead verdict makes the next request recover in that window.
+#[tokio::test]
+async fn forced_probe_ignores_the_liveness_window() {
+    let mut client = create_throttled_test_client();
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
+    assert!(!client.probe_connection_dead());
+
+    client.transport.close_transport().await.unwrap();
+    assert!(client.probe_connection_dead());
+    assert!(
+        !client.is_connection_dead(),
+        "the cached verdict waits for a failed request, as in msodbcsql"
+    );
+
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+    assert_eq!(client.requests_admitted(), 0);
+}
+
+#[tokio::test]
+async fn forced_probe_reports_a_known_dead_connection() {
+    let mut client = create_throttled_test_client();
+    client.mark_connection_dead();
+    assert!(client.probe_connection_dead());
+}
+
+/// A recovered session is probed afresh, not judged by the dead socket it
+/// replaced.
+#[tokio::test]
+async fn forced_probe_verdict_clears_on_recovery() {
+    let mut client = create_throttled_test_client();
+    client.transport.close_transport().await.unwrap();
+    assert!(client.probe_connection_dead());
+
+    client
+        .adopt_recovered_session(
+            AnyTransport::dynamic(TestTransport::new()),
+            crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+    assert!(!client.probe_connection_dead());
+    client.check_and_reconnect(Some(1), None).await.unwrap();
+    assert_eq!(client.requests_admitted(), 1);
+}
+
 #[tokio::test]
 async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_poll() {
     let before = Instant::now();
