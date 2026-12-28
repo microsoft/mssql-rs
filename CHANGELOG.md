@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) reports a known dead
+  connection or probes an available, probe-capable client without waiting
+  for the liveness interval. A false result can also mean liveness could not
+  be checked. A dead probe verdict lets the next request recover when the
+  session is recoverable; without recovery the request fails with `08S01`.
+  `SQL_ATTR_CONNECTION_DEAD` still reports the cached state.
+  `mssql-tds`: `TdsClient::probe_connection_dead` (AB#52138).
+
 - `mssql-tds`: `TdsClient::try_close_query`, the no-I/O form of `close_query`
   (AB#52153).
 
