@@ -47,7 +47,7 @@ results. `query_streamed` and `simple_query_streamed` provide row-only streams.
 ## Transactions
 
 The transaction reference is [prisma/tiberius `35605c90` (v0.13.0 plus four commits)](https://github.com/prisma/tiberius/commit/35605c90adb38cc107d35c3432fd2643d9d6e1e6),
-separate from the data API scenarios above. The four matching methods take
+separate from the data API scenarios above. The five matching methods take
 `&mut self` and return an async `Result<()>` using each crate's own error type.
 
 | Tiberius source | mssql-rs |
@@ -80,10 +80,8 @@ it, committing the work only when it reaches zero; one rollback undoes all level
 ### Savepoints
 
 Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
-need no escaping. SQL Server compares names using the current database's
-collation, so a case-insensitive database matches `sp` and `SP`; reuse the
-exact name to stay portable. Reusing a name creates another savepoint. Outside
-a transaction, SQL Server returns error 628 and the connection remains usable.
+need no escaping. Name matching, reuse, and the error outside a transaction are
+described on [`Client::save_transaction`](https://docs.rs/mssql-rs/latest/mssql_rs/struct.Client.html#method.save_transaction).
 
 ## Conversions and rows
 

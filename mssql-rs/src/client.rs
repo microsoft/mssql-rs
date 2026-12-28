@@ -130,7 +130,7 @@ fn validate_savepoint_name(name: &str) -> Result<()> {
 ///
 /// The transaction methods have no built-in deadline or per-call timeout option.
 /// If an external timeout drops an in-flight call, the connection is retired
-/// and the outcome of the begin, commit, or rollback may be unknown.
+/// and the outcome of the begin, commit, rollback, or save may be unknown.
 ///
 /// # Example
 ///
@@ -447,13 +447,13 @@ impl Client {
 
     /// Create a named savepoint in the current transaction.
     ///
-    /// The name is sent in a Transaction Manager
-    /// request, never interpolated into SQL, so quotes and brackets are kept
-    /// as written. Names must be nonempty and at most 32 UTF-16 code units;
-    /// other names are rejected before unread results are drained. SQL Server
-    /// compares names using the current database's collation, so a
-    /// case-insensitive database matches `sp` and `SP`; reuse the exact name to
-    /// stay portable. Reusing a name creates another savepoint.
+    /// The name is sent in a Transaction Manager request, never interpolated
+    /// into SQL, so quotes and brackets are kept as written. Names must be
+    /// nonempty and at most 32 UTF-16 code units; other names are rejected
+    /// before unread results are drained. SQL Server compares names using the
+    /// current database's collation, so a case-insensitive database matches
+    /// `sp` and `SP`; reuse the exact name to stay portable. Reusing a name
+    /// creates another savepoint.
     /// See [drain errors](Self#transaction-drain-errors) and
     /// [transaction deadlines](Self#transaction-deadlines).
     ///
@@ -952,7 +952,6 @@ mod tests {
             tds_client_from_tokens, tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
         };
         use std::sync::Mutex;
-        use std::sync::atomic::AtomicUsize;
 
         // MS-TDS 2.2.6.9 RequestType.
         const TM_SAVE_XACT: u16 = 9;
@@ -1126,15 +1125,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn dropping_an_in_flight_request_retires_the_connection() {
+        async fn dropping_while_awaiting_the_response_retires_the_connection() {
             use futures_util::poll;
 
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
-            let dropped = Arc::new(AtomicUsize::new(0));
             let mut client = client_for_test(tds_client_from_tokens_gated(
                 vec![done_no_more()],
                 gate,
-                dropped,
+                Arc::default(),
             ));
             {
                 let mut request = Box::pin(client.save_transaction("sp"));
