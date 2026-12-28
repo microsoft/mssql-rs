@@ -598,6 +598,31 @@ for validation, 10 for warm-up and 100 per sample, so 511 short-lived
 connections per process at five repetitions. That is far below the ephemeral
 port range, so there is still no port pressure to relieve.
 
+### Hot-export check (Windows)
+
+On Windows x64 a hot ODBC export that is a thunk to an outlined `ffi_entry`
+wrapper costs 3-11 ns per call, and whether an export becomes one changes from
+build to build. The 8 per-row and per-execute exports are pinned with
+`#[inline(always)]` (see `ffi_entry!` in `mssql-odbc/src/lib.rs`). After the
+build, `run-benchmarks.ps1` disassembles them in both drivers with `dumpbin` and
+writes `results/hot-exports.txt`. A thunked candidate export gets an Azure DevOps
+warning and a line at the top of the summary, and timing continues. An A/B
+measurement run fails instead, because the thunk would confound the comparison. To check
+a local `cargo build --release` DLL from the repo root:
+
+```powershell
+$script = Resolve-Path mssql-odbc-bench\perf-lab\run-benchmarks.ps1
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+$ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
+    Where-Object Name -in 'Invoke-Native', 'Find-Dumpbin', 'Test-ThunkDisassembly', 'Get-HotExportState' |
+    ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+$names = [regex]::Matches(($ast.Extent.Text -split 'PinnedHotExports = @\(')[1].Split(')')[0], "'(\w+)'") |
+    ForEach-Object { $_.Groups[1].Value }
+Get-HotExportState -Dumpbin (Find-Dumpbin) -Driver target\release\mssqlodbc.dll -Names $names
+```
+
+`True` marks a thunk.
+
 ### Report
 
 The shared PerfTest template uploads `results/summary.md` to the Azure DevOps

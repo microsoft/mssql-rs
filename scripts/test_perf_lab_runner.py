@@ -777,14 +777,29 @@ def test_pinned_hot_exports_match_the_inline_always_wrappers():
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
 @pytest.mark.parametrize(
-    ("candidate_thunks", "baseline_thunks", "expected"),
+    ("ab_mode", "candidate_thunks", "baseline_thunks", "expected", "warning"),
     [
-        ([], ["SQLGetData", "SQLFetch"], "RESULT:passed"),
-        (["SQLFetch"], [], "ERROR:Candidate driver has thunked hot exports: SQLFetch"),
+        (True, [], ["SQLGetData", "SQLFetch"], "RESULT:passed", None),
+        (
+            True,
+            ["SQLFetch"],
+            [],
+            "ERROR:Candidate driver has thunked hot exports: SQLFetch",
+            None,
+        ),
+        (
+            False,
+            ["SQLFetch"],
+            [],
+            "RESULT:passed",
+            "Candidate driver has thunked hot exports: SQLFetch. "
+            "Per-call timings include the thunk; see hot-exports.txt.",
+        ),
+        (False, [], ["SQLGetData"], "RESULT:passed", None),
     ],
 )
-def test_runner_gates_only_the_candidate_on_thunked_hot_exports(
-    tmp_path, candidate_thunks, baseline_thunks, expected
+def test_runner_rejects_thunked_candidates_only_in_ab_mode(
+    tmp_path, ab_mode, candidate_thunks, baseline_thunks, expected, warning
 ):
     source = ODBC_LAB_SCRIPT.read_text(encoding="utf-8")
     start = source.index("    # A thunked hot export costs")
@@ -799,6 +814,7 @@ def test_runner_gates_only_the_candidate_on_thunked_hot_exports(
         f"""
 $ErrorActionPreference = 'Stop'
 $script:PinnedHotExports = @('SQLGetData', 'SQLFetch')
+$script:AbMode = ${str(ab_mode).lower()}
 $script:thunks = @{{
     'candidate.dll' = @({names(candidate_thunks)})
     'baseline.dll' = @({names(baseline_thunks)})
@@ -820,9 +836,13 @@ try {{
     Write-Output 'RESULT:passed'
 }} catch {{ Write-Output "ERROR:$($_.Exception.Message)" }}
 $script:queried | ForEach-Object {{ Write-Output "QUERIED:$_" }}
+Write-Output "WARNING:$script:HotExportWarning"
 """
     )
     assert expected in stdout, stdout
+    assert f"WARNING:{warning or ''}" in stdout, stdout
+    vso = [line for line in stdout if line.startswith("##vso[task.logissue")]
+    assert vso == ([f"##vso[task.logissue type=warning]{warning}"] if warning else [])
     assert [line for line in stdout if line.startswith("QUERIED:")] == [
         "QUERIED:stub-dumpbin.exe|candidate.dll|SQLGetData,SQLFetch",
         "QUERIED:stub-dumpbin.exe|baseline.dll|SQLGetData,SQLFetch",
@@ -837,3 +857,30 @@ $script:queried | ForEach-Object {{ Write-Output "QUERIED:$_" }}
         for name in ("SQLGetData", "SQLFetch")
         for word in (arm, name, "THUNK" if name in thunks else "BODY")
     ]
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_summary_warning_goes_above_the_comparator_report(tmp_path):
+    summary = tmp_path / "summary.md"
+    summary.write_text("# ODBC benchmarks\n\n| a | b |\n", encoding="utf-8")
+    run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{powershell_functions(ODBC_LAB_SCRIPT, "Add-SummaryWarning")}
+Add-SummaryWarning -Path '{summary}' -Message 'thunked: SQLFetch'
+"""
+    )
+    assert summary.read_text(encoding="utf-8") == (
+        "> **Warning:** thunked: SQLFetch\n\n# ODBC benchmarks\n\n| a | b |\n"
+    )
+
+
+def test_summary_warning_is_added_after_the_comparator_writes_the_report():
+    source = ODBC_LAB_SCRIPT.read_text(encoding="utf-8")
+    comparator = source.index("$compareExitCode = Invoke-Comparator")
+    warning = source.index(
+        "Add-SummaryWarning -Path (Join-Path $ResultsDir 'summary.md') "
+        "-Message $script:HotExportWarning",
+        comparator,
+    )
+    assert warning < source.index("Write-Host '===== summary.md ====='", comparator)

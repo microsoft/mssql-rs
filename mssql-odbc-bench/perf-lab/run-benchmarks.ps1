@@ -483,6 +483,18 @@ function Get-HotExportState {
     return $state
 }
 
+function Add-SummaryWarning {
+    # The comparator rewrites summary.md, so the warning goes on top afterwards.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Message)
+
+    $existing = [System.IO.File]::ReadAllText($Path)
+    [System.IO.File]::WriteAllText(
+        $Path,
+        "> **Warning:** $Message`n`n$existing",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+}
+
 function Find-Sqlcmd {
     $command = Get-Command sqlcmd -ErrorAction SilentlyContinue
     if ($command) {
@@ -897,8 +909,11 @@ try {
     }
 
     # A thunked hot export costs 3-11 ns per call and flips with unrelated code
-    # changes, which swamps the per-call deltas this lab resolves. The baseline is
-    # recorded but not gated: it may predate the pinning.
+    # changes, which swamps the per-call deltas an A/B run resolves, so an A/B
+    # candidate with one is rejected before timing. A regression run warns and
+    # keeps timing, so a layout shift on main still yields its data. The baseline
+    # is recorded, not checked: it may predate the pinning. `$script:AbMode` is
+    # set only on A/B measure branches (#1072).
     $Dumpbin = Find-Dumpbin
     $hotExportReport = foreach ($arm in @(
             @('candidate', $CandidateDriver),
@@ -913,8 +928,14 @@ try {
     $hotExportReport | ForEach-Object { Write-Host "    $_" }
     $candidateThunks = @($hotExportReport | Where-Object { $_ -match '^candidate (\w+) THUNK$' } |
         ForEach-Object { ($_ -split ' ')[1] })
+    $script:HotExportWarning = $null
     if ($candidateThunks) {
-        throw "Candidate driver has thunked hot exports: $($candidateThunks -join ', ')"
+        $message = "Candidate driver has thunked hot exports: $($candidateThunks -join ', ')"
+        if ($script:AbMode) {
+            throw $message
+        }
+        $script:HotExportWarning = "$message. Per-call timings include the thunk; see hot-exports.txt."
+        Write-Host "##vso[task.logissue type=warning]$script:HotExportWarning"
     }
 
     $CandidateState = Save-DriverRegistration -Name $CandidateDriverName
@@ -1172,6 +1193,9 @@ try {
     $compareExitCode = Invoke-Comparator -Arguments $finalArguments
     if ($compareExitCode -ne 0 -and $compareExitCode -ne 2) {
         throw "ODBC benchmark comparison failed (exit $compareExitCode)"
+    }
+    if ($script:HotExportWarning) {
+        Add-SummaryWarning -Path (Join-Path $ResultsDir 'summary.md') -Message $script:HotExportWarning
     }
 
     Write-Host ''
