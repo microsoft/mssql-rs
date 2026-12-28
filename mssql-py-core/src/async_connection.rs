@@ -259,12 +259,23 @@ impl PyAsyncConnection {
     /// on the caller's loop and contextvars, for the Azure Public SQL scope
     /// before pool lookup, including on hits. The resulting token keys the
     /// lookup and is reused for any physical miss; no other identity is tried.
+    /// Because that scope is fixed, a server in a national cloud DNS zone (for
+    /// example `*.database.chinacloudapi.cn` or `*.database.usgovcloudapi.net`)
+    /// fails before the provider is awaited or any socket opens, with the same
+    /// `OperationalError` the pooled built-in modes raise for a non-public
+    /// FEDAUTHINFO resource. For sovereign clouds, connect without `pool`, which
+    /// requests the server-advertised resource, until a scope override exists.
     /// An integer `expires_on` is checked against the pool's refresh margin; a
     /// missing or `None` value means unknown expiry with no refresh promise.
+    /// Pooled reuse requires the provider to cache and return the identical
+    /// token until it rotates. A provider that returns a fresh token on every
+    /// call logs in on every connect, and each new token retires the idle
+    /// clients of the previous one, with no error or warning.
     /// A raw `access_token` context string (the plain token, not the ODBC
     /// structure) must be the only authentication source on both paths. With
     /// `pool` it keys the lookup by its exact fingerprint with unknown expiry
-    /// and no refresh promise; it never invokes a provider.
+    /// and no refresh promise; it never invokes a provider. It is sent as
+    /// supplied, with its own audience, so national cloud hosts are not rejected.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]

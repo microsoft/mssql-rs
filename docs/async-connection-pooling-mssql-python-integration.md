@@ -843,11 +843,14 @@ qualified; those gates stay separate (section 6.6). Unsupported fields, trusted
 authentication, other Entra modes, MARS, and Always Encrypted are rejected before
 network I/O, including when a manager is disabled. A pooled `token_provider` or
 raw access token combined with another authentication source is rejected before
-the provider is called or any socket opens. mssql-python decodes
-`attrs_before[SQL_COPT_SS_ACCESS_TOKEN]` once at its boundary into the plain
-`access_token` string; raw tokens carry unknown expiry and no refresh promise,
-and share the exact-token rotation family of their physical options, so admitting
-a different token retires earlier tokens' idle sessions.
+the provider is called or any socket opens. A pooled `token_provider` aimed at
+a national cloud server is also rejected before the provider is called; a raw
+token is sent as supplied with its own audience, so it is not checked.
+mssql-python decodes `attrs_before[SQL_COPT_SS_ACCESS_TOKEN]` once at its
+boundary into the plain `access_token` string; raw tokens carry unknown expiry
+and no refresh promise, and share the exact-token rotation family of their
+physical options, so admitting a different token retires earlier tokens' idle
+sessions.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in
