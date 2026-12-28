@@ -396,6 +396,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   (SqlClient `TryProcessDone`; it skips its attention and reader-close drains, which we retire on
   too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
   caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
+  When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
+  and a real-transport follow-up send that skips the liveness check.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

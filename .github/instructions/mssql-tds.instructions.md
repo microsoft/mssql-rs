@@ -326,6 +326,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   row-set drain, attention settlement) consume a severe-error DONE and leave the connection
   pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
   `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
+- A request that fails with response tokens still unread drops the stream
+  (`abort_transport`), not just the dead flag: some requests send without checking liveness and
+  would read the leftover tokens as their own reply. *Audit question:* does every new early
+  return that stops mid-response abort the transport? *Required test shape:* over a real duplex
+  transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
+  the liveness check fails with `ConnectionClosed`; falsify with a dead-flag-only mutant.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

@@ -563,6 +563,68 @@ async fn prepared_batch_rejects_either_error_flag_without_an_error_token() {
 }
 
 #[tokio::test]
+async fn prepared_batch_rejection_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for streaming in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{flag:?} streaming={streaming} {next_request:?}");
+                let tokens = [
+                    tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE | flag),
+                    tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
+                ]
+                .concat();
+                let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                let statement_id = client.register_prepared_handle_for_test(42);
+
+                let error = if streaming {
+                    let mut statement =
+                        PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+                    client
+                        .begin_execute_prepared_batch(
+                            &mut statement,
+                            vec![Ok((0, Vec::new()))],
+                            &mut None,
+                            (),
+                        )
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                } else {
+                    client
+                        .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                };
+                assert!(
+                    matches!(&error, crate::error::Error::ProtocolError(m)
+                        if m == "Server reported an error for a batched RPC without an ERROR token"),
+                    "{case}: {error:?}"
+                );
+
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the rejected batch's DONEPROC: {next:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
     // server error. The shortfall is carried on `complete` so the ODBC

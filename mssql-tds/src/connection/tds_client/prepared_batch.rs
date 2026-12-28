@@ -66,10 +66,7 @@ impl TdsClient {
             crate::error::Error::ProtocolError("Unexpected prepared batch completion".to_string())
         })?;
         if done.has_error() && row.errors.is_empty() {
-            self.transport.mark_known_dead();
-            return Err(crate::error::Error::ProtocolError(
-                "Server reported an error for a batched RPC without an ERROR token".to_string(),
-            ));
+            return Err(self.abandon_batch_with_unread_tokens());
         }
         if done.status.contains(DoneStatus::COUNT) && done.cur_cmd != CurrentCommand::Select {
             row.rows_affected = Some(
@@ -205,20 +202,26 @@ impl TdsClient {
 
     /// Fails a parameter set whose DONE-family token carries an error flag
     /// (`has_error()`: DONE_ERROR or DONE_SRVERROR, MS-TDS 2.2.7.6) with no ERROR
-    /// token filed under it. Tokens for the rest of the batch are still unread,
-    /// so the connection cannot be handed back to the pool.
+    /// token filed under it.
     fn reject_unexplained_batch_error(
         &mut self,
         done: &DoneToken,
         errors: &[SqlErrorInfo],
     ) -> TdsResult<()> {
         if done.has_error() && errors.is_empty() {
-            self.transport.mark_known_dead();
-            return Err(crate::error::Error::ProtocolError(
-                "Server reported an error for a batched RPC without an ERROR token".to_string(),
-            ));
+            return Err(self.abandon_batch_with_unread_tokens());
         }
         Ok(())
+    }
+
+    /// Tokens for the rest of the batch are still unread. Drop the stream, not
+    /// just mark it dead: `save_transaction` and `get_dtc_address` send without
+    /// consulting the dead flag and would read those tokens as their own.
+    fn abandon_batch_with_unread_tokens(&mut self) -> crate::error::Error {
+        self.transport.abort_transport();
+        crate::error::Error::ProtocolError(
+            "Server reported an error for a batched RPC without an ERROR token".to_string(),
+        )
     }
 
     pub(super) async fn drain_prepared_batch(
