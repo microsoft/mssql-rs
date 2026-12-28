@@ -271,6 +271,8 @@ impl TdsClient {
                         .await?;
                     saw_error_done |= done.has_error();
                     if !done.has_more() {
+                        // Terminal DONE only, as in the arm above: a statement
+                        // failing mid-row-set still precedes a valid @handle.
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
                         }

@@ -468,42 +468,53 @@ async fn request_drain_rejects_either_error_flag_without_an_error_token() {
 
 /// Live SQL Server 2025 order for an `sp_prepexec` whose prepare succeeds but
 /// whose statement fails at run time (divide by zero): ERROR,
-/// DONEINPROC(MORE | ERROR), RETURNVALUE(@handle), DONEPROC. The handle is
-/// valid, so an error-flagged DONE with MORE must not disarm the capture before
-/// it arrives.
+/// DONEINPROC(MORE | ERROR), RETURNVALUE(@handle), DONEPROC, with COLMETADATA
+/// and ROW first when the failure lands inside a row set. The handle is valid,
+/// so an error-flagged DONE with MORE must not disarm the capture before it
+/// arrives, in either the top-level or the row-set arm of the drain.
 #[tokio::test]
 async fn drain_keeps_a_handle_returned_after_a_failed_statement() {
     use crate::token::tokens::ErrorToken;
 
-    let mut client = create_test_client_with_tokens(vec![
-        Tokens::Error(ErrorToken {
-            number: 8134,
-            state: 1,
-            severity: 16,
-            message: "Divide by zero error encountered.".to_string(),
-            server_name: String::new(),
-            proc_name: String::new(),
-            line_number: 1,
-        }),
-        Tokens::DoneInProc(DoneToken {
-            status: DoneStatus::MORE | DoneStatus::ERROR,
-            cur_cmd: CurrentCommand::Select,
-            row_count: 0,
-        }),
-        Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
-        Tokens::DoneProc(DoneToken {
-            status: DoneStatus::empty(),
-            cur_cmd: CurrentCommand::None,
-            row_count: 0,
-        }),
-    ]);
-    client.pending_capture = Some(sid(1));
+    let tail = || {
+        vec![
+            Tokens::Error(ErrorToken {
+                number: 8134,
+                state: 1,
+                severity: 16,
+                message: "Divide by zero error encountered.".to_string(),
+                server_name: String::new(),
+                proc_name: String::new(),
+                line_number: 1,
+            }),
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::MORE | DoneStatus::ERROR,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            }),
+            Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
+            Tokens::DoneProc(DoneToken {
+                status: DoneStatus::empty(),
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            }),
+        ]
+    };
+    for (arm, row_set) in [("top-level", false), ("row-set", true)] {
+        let mut tokens = Vec::new();
+        if row_set {
+            tokens.push(int_col_metadata(1));
+        }
+        tokens.extend(tail());
+        let mut client = create_test_client_with_tokens(tokens);
+        client.pending_capture = Some(sid(1));
 
-    let errors = client.drain_stream().await.unwrap();
+        let errors = client.drain_stream().await.unwrap();
 
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].number, 8134);
-    assert_eq!(client.prepared_handles.get(&sid(1)).copied(), Some(9));
+        assert_eq!(errors.len(), 1, "{arm}");
+        assert_eq!(errors[0].number, 8134, "{arm}");
+        assert_eq!(client.prepared_handles.get(&sid(1)).copied(), Some(9), "{arm}");
+    }
 }
 
 #[tokio::test]
