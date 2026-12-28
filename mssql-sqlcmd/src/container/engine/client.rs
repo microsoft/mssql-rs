@@ -24,7 +24,7 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long asking an engine what it is may take, all of it.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most an answer that is read whole may come to.
 const ANSWER_LIMIT: usize = 16 * 1024 * 1024;
@@ -169,6 +169,14 @@ async fn refusal(operation: &'static str, mut response: Response) -> ContainerEr
 /// Asks the engine at `transport` what it is. The question is a request for
 /// its version, which carries no API version of its own.
 pub async fn probe(transport: &dyn Transport) -> Result<EngineInfo, ContainerError> {
+    probe_within(transport, PROBE_TIMEOUT).await
+}
+
+/// [`probe`], with `limit` for all of it.
+pub async fn probe_within(
+    transport: &dyn Transport,
+    limit: Duration,
+) -> Result<EngineInfo, ContainerError> {
     const OPERATION: &str = "version";
     let endpoint = transport.describe();
     let within_time = async {
@@ -200,12 +208,37 @@ pub async fn probe(transport: &dyn Transport) -> Result<EngineInfo, ContainerErr
             detail: "the answer has no API version".to_string(),
         })
     };
-    tokio::time::timeout(PROBE_TIMEOUT, within_time)
+    tokio::time::timeout(limit, within_time)
         .await
         .map_err(|_| ContainerError::TimedOut {
             operation: OPERATION,
-            after: PROBE_TIMEOUT,
+            after: limit,
         })?
+}
+
+/// Asks the engine at `transport` for its daemon id, which `GET /info` gives
+/// and which is the same on every address the same daemon is reached at.
+/// `None` when the engine does not say, or does not answer within `limit`: the
+/// id is only used to tell that two addresses are one engine, and an engine
+/// that cannot be asked is not taken for another's.
+pub async fn daemon_id(transport: &dyn Transport, limit: Duration) -> Option<String> {
+    let within_time = async {
+        let mut response = http::send(transport, &Request::get("/info")).await.ok()?;
+        if response.status != 200 {
+            return None;
+        }
+        let bytes = response.body.bytes(ANSWER_LIMIT).await.ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        info.get("ID")?
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    tokio::time::timeout(limit, within_time)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Asks the engine what it is and agrees an API version with it.

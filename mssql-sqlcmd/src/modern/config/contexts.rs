@@ -8,6 +8,7 @@ use super::model::{
     AssetDetails, BASIC_AUTHENTICATION, BasicAuth, ContainerDetails, Context, ContextDetails,
     Endpoint, EndpointDetails, RuntimeDetails, SqlConfig, User,
 };
+use crate::container::ContainerId;
 use crate::modern::secret::PasswordEncryption;
 
 /// The first port a new container is given, and the one the search stops at.
@@ -15,7 +16,7 @@ const FIRST_TDS_PORT: u16 = 1433;
 const LAST_TDS_PORT: u16 = 5000;
 
 /// A context for a SQL Server container that was just created.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewContainerContext<'a> {
     pub context_name: &'a str,
     pub image: &'a str,
@@ -29,6 +30,22 @@ pub struct NewContainerContext<'a> {
     pub username: &'a str,
     pub password: &'a str,
     pub password_encryption: PasswordEncryption,
+}
+
+impl std::fmt::Debug for NewContainerContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewContainerContext")
+            .field("context_name", &self.context_name)
+            .field("image", &self.image)
+            .field("sql_address", &self.sql_address)
+            .field("port", &self.port)
+            .field("container_id", &self.container_id)
+            .field("runtime", &self.runtime)
+            .field("username", &self.username)
+            .field("password", &"********")
+            .field("password_encryption", &self.password_encryption)
+            .finish()
+    }
 }
 
 /// The current context, with what it refers to.
@@ -150,7 +167,7 @@ impl SqlConfig {
             .contexts
             .iter()
             .find(|context| context.name == self.current_context)
-            .ok_or_else(|| ConfigError::ContextWithoutEndpoint(self.current_context.clone()))?;
+            .ok_or_else(|| ConfigError::ContextNotFound(self.current_context.clone()))?;
         let endpoint = self
             .endpoints
             .iter()
@@ -170,16 +187,13 @@ impl SqlConfig {
     }
 
     /// The id of the container the current context's endpoint runs in.
-    pub fn current_container_id(&self) -> Result<String, ConfigError> {
+    pub fn current_container_id(&self) -> Result<ContainerId, ConfigError> {
         let container = self
             .current()?
             .endpoint
             .container()
             .ok_or(ConfigError::NoContainer)?;
-        if container.id.trim().is_empty() {
-            return Err(ConfigError::MissingValue("the container id"));
-        }
-        Ok(container.id.clone())
+        Ok(ContainerId::new(&container.id)?)
     }
 
     /// Removes the context called `name`, and the endpoint and user it
@@ -242,7 +256,11 @@ impl SqlConfig {
     /// or another endpoint that runs in the same container.
     pub fn context_sharing_container(&self, name: &str) -> Option<&str> {
         let endpoint = self.endpoint_of(name)?;
-        let container = endpoint.container().map(|container| container.id.as_str());
+        // An empty id is no container: two of them are not the same one.
+        let container = endpoint
+            .container()
+            .map(|container| container.id.as_str())
+            .filter(|id| !id.trim().is_empty());
         self.contexts
             .iter()
             .filter(|context| context.name != name)
@@ -290,6 +308,15 @@ mod tests {
             password: "p@ss",
             password_encryption: PasswordEncryption::None,
         }
+    }
+
+    #[test]
+    fn debug_output_of_a_new_container_context_hides_the_password() {
+        let mut context = container_context("mssql", 1433);
+        context.password = "Sup3r-S3cret!";
+        let shown = format!("{context:?}");
+        assert!(!shown.contains("Sup3r-S3cret!"));
+        assert!(shown.contains("alice"));
     }
 
     #[test]
@@ -368,10 +395,44 @@ mod tests {
             Err(ConfigError::NoCurrentContext)
         ));
         config.current_context = "gone".into();
+        // A name that is no context is not a context without an endpoint.
+        assert!(matches!(
+            config.current(),
+            Err(ConfigError::ContextNotFound(name)) if name == "gone"
+        ));
+        config.contexts.push(super::super::model::Context {
+            name: "gone".into(),
+            context: super::super::model::ContextDetails {
+                endpoint: "missing".into(),
+                user: None,
+            },
+        });
         assert!(matches!(
             config.current(),
             Err(ConfigError::ContextWithoutEndpoint(name)) if name == "gone"
         ));
+    }
+
+    #[test]
+    fn contexts_with_empty_container_ids_do_not_share_a_container() {
+        let mut config = SqlConfig::default();
+        for (name, port) in [("one", 1433), ("two", 1434)] {
+            config
+                .add_container_context(container_context(name, port))
+                .unwrap();
+        }
+        for endpoint in &mut config.endpoints {
+            endpoint
+                .asset
+                .as_mut()
+                .unwrap()
+                .container
+                .as_mut()
+                .unwrap()
+                .id = String::new();
+        }
+        assert_eq!(config.context_sharing_container("one"), None);
+        assert_eq!(config.context_sharing_container("two"), None);
     }
 
     #[test]
@@ -380,31 +441,11 @@ mod tests {
         config
             .add_container_context(container_context("mssql", 1433))
             .unwrap();
-        assert_eq!(config.current_container_id().unwrap(), "abc123");
+        assert_eq!(config.current_container_id().unwrap().as_str(), "abc123");
         config.endpoints[0].asset = None;
         assert!(matches!(
             config.current_container_id(),
             Err(ConfigError::NoContainer)
-        ));
-    }
-
-    #[test]
-    fn a_container_with_an_empty_id_has_no_id() {
-        let mut config = SqlConfig::default();
-        config
-            .add_container_context(container_context("mssql", 1433))
-            .unwrap();
-        config.endpoints[0]
-            .asset
-            .as_mut()
-            .unwrap()
-            .container
-            .as_mut()
-            .unwrap()
-            .id = " ".into();
-        assert!(matches!(
-            config.current_container_id(),
-            Err(ConfigError::MissingValue(_))
         ));
     }
 

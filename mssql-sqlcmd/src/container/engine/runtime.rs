@@ -18,6 +18,7 @@ use super::super::error::{ContainerError, OutputFault};
 use super::super::provider::Identity;
 use super::super::runtime::{
     ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait, Platform, RunSpec,
+    SqlEndpoint,
 };
 use super::api::{
     CreateBody, Created, Empty, ExecBody, ExecInspected, ExecStartBody, HostConfig, Inspected,
@@ -25,7 +26,7 @@ use super::api::{
 };
 use super::client::{ANSWER_TIMEOUT, EngineClient};
 use super::http::Request;
-use super::stream::{Channel, Decoder, Encoding, LineSplitter};
+use super::stream::{Channel, Decoder, Encoding, LineSearch, LineSplitter};
 
 /// Stopping waits for the container to exit, which an engine allows ten
 /// seconds for before it kills it.
@@ -45,19 +46,45 @@ const EXIT_CODE_WAIT: Duration = Duration::from_millis(100);
 
 pub struct EngineRuntime {
     client: EngineClient,
-    runtime: Rc<tokio::runtime::Runtime>,
+    runtime: Rc<BackgroundRuntime>,
     tool: &'static str,
     output_limit: usize,
+}
+
+/// The tokio runtime that drives the requests, shut down without waiting for
+/// blocking work in flight. Dropping a [`tokio::runtime::Runtime`] waits for
+/// it, and a hostname lookup the operating system has not answered, as for
+/// `tcp://localhost:...`, would outlive the request's time limit.
+pub struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundRuntime {
+    pub fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self(Some(runtime))
+    }
+}
+
+impl std::ops::Deref for BackgroundRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("the runtime is only taken when it is dropped")
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl EngineRuntime {
     /// `runtime` runs the requests. `identity` is what the engine said it is,
     /// which only decides what messages tell the user to type.
-    pub fn new(
-        client: EngineClient,
-        runtime: Rc<tokio::runtime::Runtime>,
-        identity: &Identity,
-    ) -> Self {
+    pub fn new(client: EngineClient, runtime: Rc<BackgroundRuntime>, identity: &Identity) -> Self {
         let tool = match identity.name.as_str() {
             "podman" => "podman",
             // Every other engine is told about with Docker's commands, which
@@ -77,6 +104,21 @@ impl EngineRuntime {
             .path(&format!("/containers/{}{rest}", url_encode(id.as_str())))
     }
 
+    /// A body that ended before it was complete is output that is not all
+    /// there, with `fault` saying how; any other failure to read it is as the
+    /// client reports it.
+    fn body_error(
+        &self,
+        operation: &'static str,
+        fault: OutputFault,
+        error: std::io::Error,
+    ) -> ContainerError {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            return ContainerError::IncompleteOutput { operation, fault };
+        }
+        self.client.read_error(operation, error)
+    }
+
     async fn pull_async(
         &self,
         image: &str,
@@ -86,6 +128,10 @@ impl EngineRuntime {
         const OPERATION: &str = "pull";
         let (repository, tag) = split_reference(image);
         let mut target = format!("/images/create?fromImage={}", url_encode(repository));
+        let tag = tag.filter(|tag| !tag.is_empty());
+        // Without a tag the engine pulls every tag of the repository, and an
+        // empty one (`alpine:`) says that too. A digest names its image already.
+        let tag = tag.or_else(|| (!repository.contains('@')).then_some("latest"));
         if let Some(tag) = tag {
             target.push_str(&format!("&tag={}", url_encode(tag)));
         }
@@ -104,17 +150,24 @@ impl EngineRuntime {
         // to a line; a failure partway comes as one of them.
         let mut lines = LineSplitter::new(LINE_LIMIT);
         loop {
-            let piece = response
-                .body
-                .next()
-                .await
-                .map_err(|error| self.client.read_error(OPERATION, error))?;
+            let piece =
+                response.body.next().await.map_err(|error| {
+                    self.body_error(OPERATION, OutputFault::EndedInRecord, error)
+                })?;
             let (ended, complete) = match piece {
                 Some(piece) => (false, lines.push(&piece)),
                 None => (true, lines.finish().into_iter().collect()),
             };
+            // A line that did not fit may be the one that reports the failure,
+            // and what is kept of it cannot be read: that is not a success.
+            if lines.truncated() {
+                return Err(ContainerError::IncompleteOutput {
+                    operation: OPERATION,
+                    fault: OutputFault::TooLong { limit: LINE_LIMIT },
+                });
+            }
             for line in complete {
-                report_progress(&line, on_progress)?;
+                report_progress(&line, ended, on_progress)?;
             }
             if ended {
                 return Ok(());
@@ -229,40 +282,32 @@ impl EngineRuntime {
             .await?;
 
         let mut decoder = Decoder::new(encoding);
-        let mut lines = LineSplitter::new(LINE_LIMIT);
+        let mut search = LineSearch::new(text);
         loop {
             let piece = response
                 .body
                 .next()
                 .await
                 .map_err(|error| self.client.read_error(OPERATION, error))?;
-            let complete = match piece {
-                Some(piece) => {
-                    let frames = decoder
-                        .feed(&piece)
-                        .map_err(|error| self.client.unexpected(OPERATION, error.to_string()))?;
-                    let mut complete = Vec::new();
-                    for frame in frames.iter().filter(|f| f.channel == Channel::Stdout) {
-                        complete.extend(lines.push(&frame.data));
-                    }
-                    complete
-                }
-                None => {
-                    decoder
-                        .finish()
-                        .map_err(|_| ContainerError::IncompleteOutput {
-                            operation: OPERATION,
-                            fault: OutputFault::EndedInFrame,
-                        })?;
-                    let last: Vec<String> = lines.finish().into_iter().collect();
-                    return Ok(if last.iter().any(|line| line.contains(text)) {
-                        LogWait::Found
-                    } else {
-                        LogWait::StreamEnded
-                    });
-                }
+            let Some(piece) = piece else {
+                decoder
+                    .finish()
+                    .map_err(|_| ContainerError::IncompleteOutput {
+                        operation: OPERATION,
+                        fault: OutputFault::EndedInFrame,
+                    })?;
+                return Ok(LogWait::StreamEnded);
             };
-            if complete.iter().any(|line| line.contains(text)) {
+            let frames = decoder
+                .feed(&piece)
+                .map_err(|error| self.client.unexpected(OPERATION, error.to_string()))?;
+            // The text is searched for as it arrives, so that a line too long
+            // to keep does not lose it.
+            if frames
+                .iter()
+                .filter(|frame| frame.channel == Channel::Stdout)
+                .any(|frame| search.push(&frame.data))
+            {
                 return Ok(LogWait::Found);
             }
         }
@@ -318,7 +363,7 @@ impl EngineRuntime {
             .body
             .next()
             .await
-            .map_err(|error| self.client.read_error(OPERATION, error))?
+            .map_err(|error| self.body_error(OPERATION, OutputFault::EndedInFrame, error))?
         {
             let frames = decoder
                 .feed(&piece)
@@ -356,8 +401,9 @@ impl EngineRuntime {
         })
     }
 
-    /// The exit code of a command whose output has ended, or `None` if the
-    /// engine still reports it running after a few seconds.
+    /// The exit code of a command whose output has ended. An engine that
+    /// still reports it running after a few seconds is an error: the command
+    /// is not known to have finished.
     async fn exec_exit_code(&self, exec: &str) -> Result<Option<i32>, ContainerError> {
         const OPERATION: &str = "exec";
         let path = self.client.path(&format!("/exec/{exec}/json"));
@@ -377,7 +423,10 @@ impl EngineRuntime {
             }
             tokio::time::sleep(EXIT_CODE_WAIT).await;
         }
-        Ok(None)
+        Err(ContainerError::TimedOut {
+            operation: OPERATION,
+            after: EXIT_CODE_WAIT * EXIT_CODE_POLLS,
+        })
     }
 }
 
@@ -390,11 +439,24 @@ fn environment(env: &[EnvVar]) -> Vec<String> {
 
 /// Shows a line of a download's progress, and fails on one that reports an
 /// error. A line that is not JSON is not progress and is skipped.
-fn report_progress(line: &str, on_progress: &mut dyn FnMut(&str)) -> Result<(), ContainerError> {
+/// `unterminated` is whether the line is the last, which the connection ended
+/// in the middle of: one that is not a whole record may have been the one that
+/// reported a failure, so it is not a success.
+fn report_progress(
+    line: &str,
+    unterminated: bool,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(), ContainerError> {
     if line.trim().is_empty() {
         return Ok(());
     }
     let Ok(progress) = serde_json::from_str::<PullProgress>(line) else {
+        if unterminated {
+            return Err(ContainerError::IncompleteOutput {
+                operation: "pull",
+                fault: OutputFault::EndedInRecord,
+            });
+        }
         tracing::trace!("skipped a line of the download that is not JSON");
         return Ok(());
     };
@@ -414,6 +476,43 @@ fn report_progress(line: &str, on_progress: &mut dyn FnMut(&str)) -> Result<(), 
 impl ContainerRuntime for EngineRuntime {
     fn tool(&self) -> &str {
         self.tool
+    }
+
+    fn manual_command(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        let endpoint = self.client.endpoint();
+        // Docker's flag names the engine to reach. Podman's is for a remote
+        // one and takes no pipe, and a pipe does not say which connection
+        // Podman's own command uses, so no command reaches that engine.
+        let flag = match self.tool {
+            "podman" if endpoint.starts_with("npipe:") => return Err(endpoint),
+            "podman" => "--url",
+            _ => "--host",
+        };
+        Ok([self.tool, flag]
+            .into_iter()
+            .map(str::to_string)
+            .chain(std::iter::once(endpoint))
+            .chain(args.iter().map(|arg| (*arg).to_string()))
+            .collect())
+    }
+
+    fn sql_endpoint(
+        &self,
+        id: &ContainerId,
+        published_port: u16,
+    ) -> Result<SqlEndpoint, ContainerError> {
+        // The port was published on the address the container was made with,
+        // which is not always the IPv4 loopback one, and a saved runtime
+        // cannot remember it: the engine is asked.
+        let address = self
+            .runtime
+            .block_on(self.inspect_async(id))?
+            .and_then(|inspected| inspected.published_address(published_port))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        Ok(SqlEndpoint {
+            address,
+            port: published_port,
+        })
     }
 
     fn pull(
@@ -484,13 +583,21 @@ impl ContainerRuntime for EngineRuntime {
         }
     }
 
-    fn exec_with_env(
+    fn exec_with_env_within(
         &self,
         id: &ContainerId,
         env: &[EnvVar],
         command: &[&str],
+        within: Duration,
     ) -> Result<ExecOutput, ContainerError> {
-        self.runtime.block_on(self.exec_async(id, env, command))
+        self.runtime.block_on(async {
+            tokio::time::timeout(within, self.exec_async(id, env, command))
+                .await
+                .map_err(|_| ContainerError::TimedOut {
+                    operation: "exec",
+                    after: within,
+                })?
+        })
     }
 }
 
@@ -520,9 +627,9 @@ mod tests {
         )
     }
 
-    fn runtime_on(clock: tokio::runtime::Builder) -> Rc<tokio::runtime::Runtime> {
+    fn runtime_on(clock: tokio::runtime::Builder) -> Rc<BackgroundRuntime> {
         let mut clock = clock;
-        Rc::new(clock.enable_all().build().unwrap())
+        Rc::new(BackgroundRuntime::new(clock.enable_all().build().unwrap()))
     }
 
     /// A runtime on an engine that answers `scripts` after the version it
@@ -612,6 +719,87 @@ mod tests {
             request(&transport, 1).0,
             "POST /v1.45/images/create?fromImage=mcr.microsoft.com%2Fmssql%2Fserver&tag=2022-latest&platform=linux%2Famd64 HTTP/1.1"
         );
+    }
+
+    #[test]
+    fn a_pull_without_a_tag_asks_for_latest_and_a_digest_asks_for_no_tag() {
+        let (runtime, transport) = engine(vec![
+            Script::chunked(200, &[]),
+            Script::chunked(200, &[]),
+            Script::chunked(200, &[]),
+        ]);
+        runtime.pull("alpine", &platform(), &mut |_| {}).unwrap();
+        runtime
+            .pull("alpine@sha256:abc123", &platform(), &mut |_| {})
+            .unwrap();
+        // An empty tag would pull every tag of the repository.
+        runtime.pull("alpine:", &platform(), &mut |_| {}).unwrap();
+        assert_eq!(
+            request(&transport, 1).0,
+            "POST /v1.45/images/create?fromImage=alpine&tag=latest&platform=linux%2Famd64 HTTP/1.1"
+        );
+        assert_eq!(
+            request(&transport, 2).0,
+            "POST /v1.45/images/create?fromImage=alpine%40sha256%3Aabc123&platform=linux%2Famd64 HTTP/1.1"
+        );
+        assert_eq!(
+            request(&transport, 3).0,
+            "POST /v1.45/images/create?fromImage=alpine&tag=latest&platform=linux%2Famd64 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn exec_output_cut_short_by_the_connection_is_incomplete_whichever_way_the_body_is_sent() {
+        let whole = frame(1, b"/var/opt/mssql/data/master.mdf\n");
+        let mut counted = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            whole.len() + 100
+        )
+        .into_bytes();
+        counted.extend_from_slice(&whole);
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        chunked.extend_from_slice(format!("{:x}\r\n", whole.len()).as_bytes());
+        chunked.extend_from_slice(&whole);
+        chunked.extend_from_slice(b"\r\n");
+        for (format, response) in [("content-length", counted), ("chunked", chunked)] {
+            let (runtime, transport) = engine(vec![
+                Script::json(201, r#"{"Id":"e1"}"#),
+                Script::bytes(&response),
+                Script::json(200, r#"{"Running":false,"ExitCode":0}"#),
+            ]);
+            let error = runtime.exec(&id(), &["find"]).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ContainerError::IncompleteOutput {
+                        operation: "exec",
+                        fault: OutputFault::EndedInFrame
+                    }
+                ),
+                "{format}: {error}"
+            );
+            assert_eq!(transport.requests().len(), 3, "{format}");
+        }
+    }
+
+    #[test]
+    fn dropping_the_runtime_does_not_wait_for_blocking_work_still_running() {
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // A name lookup the operating system has not answered.
+        tokio.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        running.recv().unwrap();
+        let begun = std::time::Instant::now();
+        drop(BackgroundRuntime::new(tokio));
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        let _ = release.send(());
     }
 
     #[test]
@@ -859,6 +1047,19 @@ mod tests {
     }
 
     #[test]
+    fn the_text_is_found_in_a_line_too_long_to_keep() {
+        let mut log = b"SQL Server is now ready for client connections".to_vec();
+        log.extend(std::iter::repeat_n(b'x', 2 * LINE_LIMIT));
+        let (runtime, _) = engine(vec![tty_container(), Script::stream(200, &log)]);
+        assert_eq!(
+            runtime
+                .wait_for_log(&id(), "ready for client", None)
+                .unwrap(),
+            LogWait::Found
+        );
+    }
+
+    #[test]
     fn waiting_for_a_log_that_stays_silent_times_out() {
         let (runtime, _) = engine_with(
             docker_version(),
@@ -981,6 +1182,47 @@ mod tests {
     }
 
     #[test]
+    fn exec_that_stops_answering_after_its_headers_times_out() {
+        let (runtime, _) = engine_with(
+            docker_version(),
+            vec![
+                Script::json(201, r#"{"Id":"e1"}"#),
+                Script::bytes(b"HTTP/1.1 200 OK\r\n\r\n").then_hang(),
+            ],
+            {
+                let mut clock = tokio::runtime::Builder::new_current_thread();
+                clock.start_paused(true);
+                clock
+            },
+        );
+        let error = runtime
+            .exec_with_env_within(&id(), &[], &["find"], Duration::from_secs(20))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::TimedOut {
+                    operation: "exec",
+                    after
+                } if after == Duration::from_secs(20)
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failure_the_engine_reports_in_the_output_is_not_a_result() {
+        let mut output = frame(1, b"partial output\n");
+        output.extend(frame(3, b"error from the engine"));
+        let (runtime, transport) =
+            engine(exec_scripts(output, r#"{"Running":false,"ExitCode":0}"#));
+        let error = runtime.exec(&id(), &["find"]).unwrap_err();
+        assert!(error.to_string().contains("stream 3"), "{error}");
+        // The exit code of a command whose output failed is not asked.
+        assert_eq!(transport.requests().len(), 3);
+    }
+
+    #[test]
     fn a_framed_log_that_ends_inside_a_frame_is_an_error() {
         let (runtime, _) = engine(vec![
             Script::json(200, r#"{"State":{"Running":true},"Config":{"Tty":false}}"#),
@@ -1014,6 +1256,81 @@ mod tests {
     }
 
     #[test]
+    fn a_command_the_engine_always_reports_running_is_an_error_not_a_result() {
+        let mut scripts = exec_scripts(frame(1, b"ok"), r#"{"Running":true,"ExitCode":null}"#);
+        scripts.extend(
+            (1..EXIT_CODE_POLLS).map(|_| Script::json(200, r#"{"Running":true,"ExitCode":null}"#)),
+        );
+        let (runtime, _) = engine_with(docker_version(), scripts, {
+            let mut clock = tokio::runtime::Builder::new_current_thread();
+            clock.start_paused(true);
+            clock
+        });
+        let error = runtime.exec(&id(), &["true"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::TimedOut {
+                    operation: "exec",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pull_line_too_long_to_read_is_an_error_not_a_success() {
+        let mut line = br#"{"error":""#.to_vec();
+        line.extend(std::iter::repeat_n(b'x', 2 * LINE_LIMIT));
+        line.extend_from_slice(b"\"}\n");
+        let (runtime, _) = engine(vec![Script::stream(200, &line)]);
+        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "pull",
+                    fault: OutputFault::TooLong { .. }
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pull_that_ends_inside_a_record_is_an_error_not_a_success() {
+        let (runtime, _) = engine(vec![Script::stream(
+            200,
+            b"{\"status\":\"Pulling from x\"}\n{\"error\":\"manifest unknown",
+        )]);
+        let error = runtime.pull("x:1", &platform(), &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ContainerError::IncompleteOutput {
+                    operation: "pull",
+                    fault: OutputFault::EndedInRecord
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_last_record_without_a_line_ending_is_read_when_it_is_whole() {
+        let (runtime, _) = engine(vec![Script::stream(
+            200,
+            b"{\"status\":\"Pulling from x\"}\n{\"status\":\"Downloaded\"}",
+        )]);
+        let mut shown = Vec::new();
+        runtime
+            .pull("x:1", &platform(), &mut |line| shown.push(line.to_string()))
+            .unwrap();
+        assert_eq!(shown, ["Pulling from x", "Downloaded"]);
+    }
+
+    #[test]
     fn exec_in_a_container_that_is_not_running_says_why() {
         let (runtime, _) = engine(vec![Script::json(
             409,
@@ -1036,6 +1353,49 @@ mod tests {
             tokio::runtime::Builder::new_current_thread(),
         );
         assert_eq!(runtime.tool(), "podman");
+    }
+
+    #[test]
+    fn a_command_to_type_names_the_engine_it_is_for() {
+        let (runtime, _) = engine(Vec::new());
+        assert_eq!(
+            runtime.manual_command(&["logs", "c0ffee"]),
+            Ok(["docker", "--host", "scripted://engine", "logs", "c0ffee"]
+                .map(String::from)
+                .to_vec())
+        );
+        let (runtime, _) = engine_with(
+            version(
+                "Libpod/5.8.11 (linux)",
+                r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+            ),
+            Vec::new(),
+            tokio::runtime::Builder::new_current_thread(),
+        );
+        assert_eq!(
+            runtime.manual_command(&["rm", "c0ffee"]),
+            Ok(["podman", "--url", "scripted://engine", "rm", "c0ffee"]
+                .map(String::from)
+                .to_vec())
+        );
+    }
+
+    #[test]
+    fn no_command_is_given_for_podman_reached_by_a_pipe() {
+        let transport = ScriptedTransport::new([version(
+            "Libpod/5.8.11 (linux)",
+            r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+        )])
+        .described("npipe:////./pipe/podman-machine-default");
+        let runtime = runtime_on(tokio::runtime::Builder::new_current_thread());
+        let (client, info) = runtime.block_on(connect(Box::new(transport))).unwrap();
+        let podman = EngineRuntime::new(client, runtime, &info.identity);
+        // Podman takes no pipe, and a command without one would act on
+        // whichever connection the tool defaults to, not on this engine.
+        assert_eq!(
+            podman.manual_command(&["logs", "c0ffee"]),
+            Err("npipe:////./pipe/podman-machine-default".to_string())
+        );
     }
 
     #[test]
@@ -1067,8 +1427,112 @@ mod tests {
     }
 
     #[test]
-    fn the_default_sql_endpoint_is_the_published_port_on_this_computer() {
-        let (runtime, _) = engine(Vec::new());
+    fn a_container_left_behind_is_removed_through_the_engine_it_is_on() {
+        let spec = || RunSpec {
+            image: "i".into(),
+            name: None,
+            hostname: None,
+            platform: platform(),
+            env: Vec::new(),
+            ports: Vec::new(),
+            tty: true,
+            command: Vec::new(),
+        };
+        let failing = || {
+            [
+                Script::json(201, r#"{"Id":"c0ffee"}"#),
+                Script::json(500, r#"{"message":"port is already allocated"}"#),
+                Script::json(500, r#"{"message":"device busy"}"#),
+            ]
+        };
+
+        // An engine that is not the tool's default is named in the command.
+        let (runtime, _) = engine(failing().to_vec());
+        let error = runtime.run(&spec()).unwrap_err().to_string();
+        assert!(
+            error.ends_with("remove it with `docker --host scripted://engine rm --force c0ffee`"),
+            "{error}"
+        );
+
+        // Podman's pipe has no command, so the engine's address is given.
+        let transport = ScriptedTransport::new(
+            std::iter::once(version(
+                "Libpod/5.8.11 (linux)",
+                r#"{"Version":"5.8.11","ApiVersion":"1.44","MinAPIVersion":"1.24"}"#,
+            ))
+            .chain(failing()),
+        )
+        .described("npipe:////./pipe/podman-machine-default");
+        let tokio = runtime_on(tokio::runtime::Builder::new_current_thread());
+        let (client, info) = tokio.block_on(connect(Box::new(transport))).unwrap();
+        let podman = EngineRuntime::new(client, tokio, &info.identity);
+        let error = podman.run(&spec()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "remove it from the container runtime at npipe:////./pipe/podman-machine-default"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("podman rm"), "{error}");
+    }
+
+    #[test]
+    fn the_sql_endpoint_is_where_the_engine_published_the_port() {
+        let inspected = |ports: &str, bindings: &str| {
+            Script::json(
+                200,
+                &format!(
+                    r#"{{"State":{{"Running":true}},"Config":{{"Tty":true}},"NetworkSettings":{{"Ports":{ports}}},"HostConfig":{{"PortBindings":{bindings}}}}}"#
+                ),
+            )
+        };
+        let (runtime, transport) = engine(vec![
+            // Published on the IPv6 loopback address only.
+            inspected(r#"{"1433/tcp":[{"HostIp":"::1","HostPort":"1434"}]}"#, "{}"),
+            // Every interface of both families: reached over IPv4.
+            inspected(
+                r#"{"1433/tcp":[{"HostIp":"::","HostPort":"1434"},{"HostIp":"0.0.0.0","HostPort":"1434"}]}"#,
+                "{}",
+            ),
+            // Only IPv6 on every interface.
+            inspected(r#"{"1433/tcp":[{"HostIp":"::","HostPort":"1434"}]}"#, "{}"),
+            // What the engine reports of a port that is not published is null,
+            // and the request made at creation is read instead.
+            inspected(
+                r#"{"1433/tcp":null}"#,
+                r#"{"1433/tcp":[{"HostIp":"::1","HostPort":"1434"}]}"#,
+            ),
+            // A specific address, and a binding of another port beside it.
+            inspected(
+                r#"{"1433/tcp":[{"HostIp":"192.168.1.5","HostPort":"1434"}],"80/tcp":[{"HostIp":"::1","HostPort":"8080"}]}"#,
+                "{}",
+            ),
+            // Nothing says where: the loopback address.
+            inspected("{}", "{}"),
+        ]);
+        let address = |runtime: &EngineRuntime| {
+            let endpoint = runtime.sql_endpoint(&id(), 1434).unwrap();
+            assert_eq!(endpoint.port, 1434);
+            endpoint.address
+        };
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "127.0.0.1");
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "::1");
+        assert_eq!(address(&runtime), "192.168.1.5");
+        assert_eq!(address(&runtime), "127.0.0.1");
+        assert_eq!(
+            request(&transport, 1).0,
+            "GET /v1.45/containers/c0ffee/json HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn the_sql_endpoint_of_a_container_the_engine_does_not_have_is_the_loopback_one() {
+        let (runtime, _) = engine(vec![Script::json(
+            404,
+            r#"{"message":"No such container"}"#,
+        )]);
         let endpoint = runtime.sql_endpoint(&id(), 1434).unwrap();
         assert_eq!(
             (endpoint.address.as_str(), endpoint.port),

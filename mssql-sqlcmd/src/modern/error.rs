@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+use crate::container::{ContainerError, OutputFault};
+use crate::i18n::tr;
+
 /// A step the user can take, with the command that does it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HintExample {
@@ -90,8 +93,70 @@ macro_rules! from_display {
 }
 
 from_display!(
+    crate::container::registry::RegistryError,
     super::config::ConfigError,
     super::secret::SecretError,
     super::sql::SqlError,
     std::io::Error,
 );
+
+impl From<ContainerError> for CommandError {
+    fn from(error: ContainerError) -> Self {
+        Self::new(describe_container_error(&error))
+    }
+}
+
+/// What a container runtime's failure says, in the user's language where the
+/// failure is one the user needs to understand.
+pub fn describe_container_error(error: &ContainerError) -> String {
+    match error {
+        ContainerError::IncompleteOutput {
+            operation,
+            fault: OutputFault::EndedInFrame,
+        } => tr(
+            "modern.container.output_ended_in_frame",
+            &[("operation", operation)],
+        ),
+        ContainerError::IncompleteOutput {
+            operation,
+            fault: OutputFault::TooLong { limit },
+        } => tr(
+            "modern.container.output_too_long",
+            &[("operation", operation), ("limit", limit)],
+        ),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_that_is_not_all_there_is_told_in_the_users_language() {
+        let ended = ContainerError::IncompleteOutput {
+            operation: "exec",
+            fault: OutputFault::EndedInFrame,
+        };
+        assert_eq!(
+            CommandError::from(ended).message(),
+            "The container runtime's output of `exec` ended in the middle of a frame, so it is not complete"
+        );
+        let long = ContainerError::IncompleteOutput {
+            operation: "exec",
+            fault: OutputFault::TooLong { limit: 100 },
+        };
+        assert_eq!(
+            CommandError::from(long).message(),
+            "The container runtime's output of `exec` is longer than 100 bytes, so it is not complete"
+        );
+    }
+
+    #[test]
+    fn other_failures_of_a_runtime_are_shown_as_they_are() {
+        assert_eq!(
+            CommandError::from(ContainerError::EmptyId).message(),
+            "a container id must not be empty"
+        );
+    }
+}

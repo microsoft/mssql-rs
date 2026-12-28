@@ -9,8 +9,8 @@ use tracing::{debug, error};
 use std::time::Instant;
 
 use mssql_tds::connection::tds_client::{
-    ExecuteOptions, PreparedBatchResult, PreparedBatchRowResult, PreparedStatement, ResultSet,
-    StatementId, StreamedParamStatus,
+    ExecuteOptions, PreparedBatchResult, PreparedBatchRowResult, PreparedStatement, StatementId,
+    StreamedParamStatus,
 };
 use mssql_tds::core::CancelHandle;
 use mssql_tds::error::Error as TdsError;
@@ -34,8 +34,8 @@ use crate::conversion::param_convert::{is_data_at_exec_indicator, is_output_dire
 use crate::error::free_errors;
 use crate::error::post_sql_error;
 use crate::handles::stmt::{
-    DaeParam, PreparedPlan, STMT_STATE_CURSOR_OPEN, STMT_STATE_EXEC_CONTEXT,
-    STMT_STATE_EXEC_STARTED,
+    DaeParam, EscapeTranslation, PreparedPlan, STMT_STATE_CURSOR_OPEN, STMT_STATE_EXEC_CONTEXT,
+    STMT_STATE_EXEC_STARTED, StmtState,
 };
 use crate::handles::wire::LeaseReturn;
 use crate::handles::wire::WireLease;
@@ -776,7 +776,7 @@ fn finish_parameter_array(
     mut result: PreparedBatchResult,
     mut batch: BatchClientResults,
 ) -> SqlReturn {
-    let metadata = client.get_metadata().clone();
+    let metadata = super::col_attribute::result_metadata(&client);
     let data_classification = super::data_classification::capture(&client);
     // Like a scalar execute, wait for the first row or the end of an empty
     // first set. msodbcsql's SQLExecute reads an empty set through its DONE
@@ -1261,6 +1261,92 @@ fn stage_execution_with_dimensions(
     }
 }
 
+/// Brings the plan's text in line with this execute's escape-translation
+/// inputs, translating only when they differ from those that produced it.
+fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> {
+    let Some(plan) = stmt_state.prepared.as_ref() else {
+        return Ok(());
+    };
+    // Without `{`, translation ignores NOSCAN and output bindings, so the text
+    // SQLPrepare already rewrote is what execution would produce again.
+    if !plan.original_sql.as_bytes().contains(&b'{') {
+        return Ok(());
+    }
+    let noscan = stmt_state.inert_attrs.noscan();
+    let output_flags = || {
+        stmt_state.bound_params.iter().map(|param| {
+            param
+                .as_ref()
+                .is_some_and(|param| is_output_direction(param.param.input_output_type))
+        })
+    };
+    // The text is a pure function of these inputs, so an unchanged key means
+    // `stmt` already holds this execute's translation. msodbcsql substitutes
+    // escapes only at SQLPrepare (`sqlccmd.cpp:600-617`) and never re-reads
+    // NOSCAN; re-reading it here is a known gap (AB#52256).
+    let cached = plan
+        .escape_translation
+        .as_ref()
+        .filter(|key| key.noscan == noscan && key.output_flags.iter().copied().eq(output_flags()))
+        .map(|key| key.returns_status);
+    let (returns_status, translation) = match cached {
+        Some(returns_status) => (returns_status, None),
+        None => {
+            let output_flags: Vec<bool> = output_flags().collect();
+            let (sql, marker_count, call) = match super::escape::translate_for_execution(
+                &plan.original_sql,
+                noscan,
+                &output_flags,
+            ) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    post_sql_error(stmt_state, error.state(), 0, error.message());
+                    return Err(SQL_ERROR);
+                }
+            };
+            let returns_status = call.as_ref().is_some_and(|call| call.returns_status);
+            #[cfg(test)]
+            tests::after_escape_translation();
+            (returns_status, Some((sql, marker_count, output_flags)))
+        }
+    };
+    // A hit cannot fail this: the key is stored only after it passed, and an
+    // equal key has the same first output flag. It stays so that a change to
+    // the key cannot silently skip it.
+    if returns_status {
+        match stmt_state.bound_params.first().and_then(Option::as_ref) {
+            None => {
+                post_diag(stmt_state, ERR_UNBOUND_PARAMETER);
+                return Err(SQL_ERROR);
+            }
+            Some(param) if !is_output_direction(param.param.input_output_type) => {
+                post_diag(stmt_state, ERR_INVALID_PARAMETER_TYPE);
+                return Err(SQL_ERROR);
+            }
+            Some(_) => {}
+        }
+    }
+    let Some((sql, marker_count, output_flags)) = translation else {
+        return Ok(());
+    };
+    let changed = sql != plan.stmt.sql();
+    if changed {
+        stmt_state.orphan_prepared_handle();
+    }
+    if let Some(plan) = stmt_state.prepared.as_mut() {
+        if changed {
+            plan.stmt = PreparedStatement::new(sql);
+            plan.marker_count = marker_count;
+        }
+        plan.escape_translation = Some(EscapeTranslation {
+            noscan,
+            output_flags,
+            returns_status,
+        });
+    }
+    Ok(())
+}
+
 /// The staging body, run with `EXEC_STARTED` already claimed by
 /// [`stage_execution_with_dimensions`], which also releases it if this returns
 /// `Err`.
@@ -1320,54 +1406,11 @@ fn stage_execution_claimed(
     // the rest of this execute.
     stmt_state.bound_params = bound_params;
     stmt_state.call_returns_status = false;
-    let Some(plan) = stmt_state.prepared.as_ref() else {
+    if stmt_state.prepared.is_none() {
         post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
         return Err(SQL_ERROR);
-    };
-    // Without `{`, translation ignores NOSCAN and output bindings, so the text
-    // SQLPrepare already rewrote is what execution would produce again.
-    if plan.original_sql.as_bytes().contains(&b'{') {
-        let output_flags: Vec<bool> = stmt_state
-            .bound_params
-            .iter()
-            .map(|param| {
-                param
-                    .as_ref()
-                    .is_some_and(|param| is_output_direction(param.param.input_output_type))
-            })
-            .collect();
-        let (sql, marker_count, call) = match super::escape::translate_for_execution(
-            &plan.original_sql,
-            stmt_state.inert_attrs.noscan(),
-            &output_flags,
-        ) {
-            Ok(parts) => parts,
-            Err(error) => {
-                post_sql_error(&mut stmt_state, error.state(), 0, error.message());
-                return Err(SQL_ERROR);
-            }
-        };
-        if call.as_ref().is_some_and(|call| call.returns_status) {
-            match stmt_state.bound_params.first().and_then(Option::as_ref) {
-                None => {
-                    post_diag(&mut stmt_state, ERR_UNBOUND_PARAMETER);
-                    return Err(SQL_ERROR);
-                }
-                Some(param) if !is_output_direction(param.param.input_output_type) => {
-                    post_diag(&mut stmt_state, ERR_INVALID_PARAMETER_TYPE);
-                    return Err(SQL_ERROR);
-                }
-                Some(_) => {}
-            }
-        }
-        if sql != plan.stmt.sql() {
-            stmt_state.orphan_prepared_handle();
-            if let Some(plan) = stmt_state.prepared.as_mut() {
-                plan.stmt = PreparedStatement::new(sql);
-                plan.marker_count = marker_count;
-            }
-        }
     }
+    sync_escape_translation(&mut stmt_state)?;
     let Some(marker_count) = stmt_state.prepared.as_ref().map(|plan| plan.marker_count) else {
         post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
         return Err(SQL_ERROR);
@@ -1628,6 +1671,11 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static AFTER_EXECUTION_STAGING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static ESCAPE_TRANSLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn after_escape_translation() {
+        ESCAPE_TRANSLATIONS.with(|count| count.set(count.get() + 1));
     }
 
     pub(super) fn after_parameter_snapshot() {
@@ -1714,6 +1762,7 @@ mod tests {
         let (rewritten, marker_count) = rewrite_param_markers(sql);
         let mut state = stmt.inner.lock().unwrap();
         state.prepared = Some(PreparedPlan {
+            escape_translation: None,
             stmt: PreparedStatement::new(rewritten),
             marker_count,
             original_sql: String::new(),
@@ -1721,12 +1770,16 @@ mod tests {
     }
 
     fn bind_cached_test_value(raw: SqlHandle, value: &mut i32) {
+        bind_int_param(raw, 1, SQL_PARAM_INPUT, value);
+    }
+
+    fn bind_int_param(raw: SqlHandle, ordinal: u16, direction: SqlSmallInt, value: &mut i32) {
         assert_eq!(
             unsafe {
                 sql_bind_parameter(
                     raw,
-                    1,
-                    SQL_PARAM_INPUT,
+                    ordinal,
+                    direction,
                     SQL_C_SLONG,
                     SQL_INTEGER,
                     10,
@@ -1738,6 +1791,44 @@ mod tests {
             },
             SQL_SUCCESS
         );
+    }
+
+    fn prepare_text(raw: SqlHandle, sql: &str) {
+        let sql: Vec<u16> = sql.encode_utf16().collect();
+        assert_eq!(
+            unsafe { crate::api::SQLPrepareW(raw, sql.as_ptr(), sql.len().try_into().unwrap()) },
+            SQL_SUCCESS
+        );
+    }
+
+    fn set_noscan(raw: SqlHandle, value: SqlULen) {
+        assert_eq!(
+            unsafe {
+                crate::api::SQLSetStmtAttrW(
+                    raw,
+                    crate::api::odbc_types::SQL_ATTR_NOSCAN,
+                    value as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+    }
+
+    fn plan_sql(raw: SqlHandle) -> String {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+        let state = stmt.inner.lock().unwrap();
+        state.prepared.as_ref().unwrap().stmt.sql().to_owned()
+    }
+
+    /// Gives the current plan a server handle, as a completed execute would,
+    /// and forgets any handle an earlier staging orphaned.
+    fn materialize_current_plan(raw: SqlHandle, id: StatementId) {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+        let mut state = stmt.inner.lock().unwrap();
+        state.pending_unprepare = None;
+        let plan = state.prepared.as_mut().unwrap();
+        plan.stmt = PreparedStatement::materialized_for_test(plan.stmt.sql(), id);
     }
 
     fn stage_and_restore_plan(raw: SqlHandle) -> (Option<StatementId>, Option<StatementId>) {
@@ -1762,16 +1853,9 @@ mod tests {
     }
 
     fn materialize_test_plan(raw: SqlHandle, id: StatementId) {
-        let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
-        assert_eq!(
-            unsafe { crate::api::SQLPrepareW(raw, sql.as_ptr(), sql.len().try_into().unwrap()) },
-            SQL_SUCCESS
-        );
+        prepare_text(raw, "SELECT ?");
         assert_eq!(stage_and_restore_plan(raw), (None, None));
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
-        let mut state = stmt.inner.lock().unwrap();
-        let plan = state.prepared.as_mut().unwrap();
-        plan.stmt = PreparedStatement::materialized_for_test(plan.stmt.sql(), id);
+        materialize_current_plan(raw, id);
     }
 
     fn set_cached_desc_field(raw: SqlHandle, field: SqlUSmallInt, value: isize) {
@@ -1862,13 +1946,7 @@ mod tests {
                 };
                 materialize_test_plan(h.stmt, id);
             } else {
-                let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
-                assert_eq!(
-                    unsafe {
-                        crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
-                    },
-                    SQL_SUCCESS
-                );
+                prepare_text(h.stmt, "SELECT ?");
             }
             dbc.inner.lock().unwrap().wire.put_client_for_test(client);
             assert_eq!(
@@ -1925,13 +2003,7 @@ mod tests {
         indicator = SQL_DATA_AT_EXEC;
         assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
         assert_eq!(indicator, SQL_DATA_AT_EXEC);
-        {
-            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let mut state = stmt.inner.lock().unwrap();
-            state.pending_unprepare = None;
-            let plan = state.prepared.as_mut().unwrap();
-            plan.stmt = PreparedStatement::materialized_for_test(plan.stmt.sql(), id);
-        }
+        materialize_current_plan(h.stmt, id);
         indicator = SQL_NULL_DATA;
         assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
         assert_eq!(indicator, SQL_NULL_DATA);
@@ -1984,17 +2056,7 @@ mod tests {
                         SQL_ATTR_PARAM_OPERATION_PTR,
                         operations.as_mut_ptr() as SqlULen,
                     );
-                    let sql: Vec<u16> = "SELECT ?".encode_utf16().collect();
-                    assert_eq!(
-                        unsafe {
-                            crate::api::SQLPrepareW(
-                                h.stmt,
-                                sql.as_ptr(),
-                                sql.len().try_into().unwrap(),
-                            )
-                        },
-                        SQL_SUCCESS
-                    );
+                    prepare_text(h.stmt, "SELECT ?");
                     let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
                     let (staging, _) = stage_execution(stmt).unwrap();
                     let ExecutionStaging::Batch(mut batch) = staging else {
@@ -2120,7 +2182,7 @@ mod tests {
                             let dae = &execution.dae_params[0];
                             let template = unsafe {
                                 crate::conversion::param_convert::buffered_dae_template(
-                                    "@P1".to_string(),
+                                    Some(super::super::exec_common::parameter_name(0)),
                                     &dae.binding,
                                     dae.udt_names.as_deref(),
                                     dae.long_as_max,
@@ -2497,6 +2559,140 @@ mod tests {
         materialize_test_plan(h.stmt, id);
         set_cached_desc_field(h.apd(), SQL_DESC_OCTET_LENGTH, 8);
         assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+    }
+
+    fn escape_translations() -> usize {
+        ESCAPE_TRANSLATIONS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn escape_sql_reexecute_reuses_translation_and_plan() {
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let prepared_sql = plan_sql(h.stmt);
+        let mut value = 7;
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut value);
+        let before = escape_translations();
+        assert_eq!(stage_and_restore_plan(h.stmt), (None, None));
+        let id = StatementId::from_raw_for_test(42);
+        materialize_current_plan(h.stmt, id);
+        for _ in 0..2 {
+            assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+        }
+        assert_eq!(escape_translations() - before, 1);
+        assert_eq!(plan_sql(h.stmt), prepared_sql);
+    }
+
+    #[test]
+    fn escape_sql_retranslates_when_output_bindings_change() {
+        use crate::api::odbc_types::SQL_PARAM_INPUT_OUTPUT;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let (mut first, mut second) = (7, 8);
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut first);
+        let before = escape_translations();
+        stage_and_restore_plan(h.stmt);
+        let id = StatementId::from_raw_for_test(42);
+        materialize_current_plan(h.stmt, id);
+
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT_OUTPUT, &mut first);
+        assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
+        assert!(plan_sql(h.stmt).contains("@P1 OUTPUT"));
+        assert_eq!(escape_translations() - before, 2);
+
+        // A binding beyond the call's markers changes the key, not the text.
+        let id = StatementId::from_raw_for_test(43);
+        materialize_current_plan(h.stmt, id);
+        bind_int_param(h.stmt, 2, SQL_PARAM_INPUT, &mut second);
+        assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+        assert_eq!(escape_translations() - before, 3);
+
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut first);
+        stage_and_restore_plan(h.stmt);
+        assert!(!plan_sql(h.stmt).contains("OUTPUT"));
+        assert_eq!(escape_translations() - before, 4);
+    }
+
+    /// The key belongs to the plan's text: a new prepare must translate again
+    /// even when every key input is unchanged.
+    #[test]
+    fn reprepare_does_not_reuse_the_previous_translation() {
+        use crate::api::odbc_types::SQL_PARAM_INPUT_OUTPUT;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let mut value = 7;
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT_OUTPUT, &mut value);
+        stage_and_restore_plan(h.stmt);
+        prepare_text(h.stmt, "{call q(?)}");
+        stage_and_restore_plan(h.stmt);
+        let sql = plan_sql(h.stmt);
+        assert!(sql.contains("EXEC q @P1 OUTPUT"), "{sql}");
+    }
+
+    /// A cache-key test, not a parity contract: msodbcsql ignores a NOSCAN
+    /// change made after SQLPrepare (AB#52256).
+    #[test]
+    fn escape_translation_is_keyed_on_noscan() {
+        use crate::api::odbc_types::{SQL_NOSCAN_OFF, SQL_NOSCAN_ON};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let mut value = -7;
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut value);
+        let before = escape_translations();
+
+        stage_and_restore_plan(h.stmt);
+        let translated = plan_sql(h.stmt);
+        assert!(!translated.contains('{'), "{translated}");
+        // No binding changes: only the new text can drop the server plan.
+        let id = StatementId::from_raw_for_test(42);
+        materialize_current_plan(h.stmt, id);
+        set_noscan(h.stmt, SQL_NOSCAN_ON);
+        assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
+        assert_eq!(plan_sql(h.stmt), "{call p(@P1)}");
+        set_noscan(h.stmt, SQL_NOSCAN_OFF);
+        stage_and_restore_plan(h.stmt);
+        assert_eq!(plan_sql(h.stmt), translated);
+        assert_eq!(escape_translations() - before, 3);
+    }
+
+    #[test]
+    fn rejected_return_binding_keeps_the_plan_and_its_translation() {
+        use crate::api::odbc_types::{SQL_NOSCAN_OFF, SQL_NOSCAN_ON};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        set_noscan(h.stmt, SQL_NOSCAN_ON);
+        prepare_text(h.stmt, "{?=call p(?)}");
+        let (mut status, mut input) = (0, 7);
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut status);
+        bind_int_param(h.stmt, 2, SQL_PARAM_INPUT, &mut input);
+        stage_and_restore_plan(h.stmt);
+        let id = StatementId::from_raw_for_test(42);
+        materialize_current_plan(h.stmt, id);
+        let noscan_sql = plan_sql(h.stmt);
+        let before = escape_translations();
+
+        // Scanning turns the text into a return-status call whose status is bound as input.
+        set_noscan(h.stmt, SQL_NOSCAN_OFF);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert!(matches!(stage_execution(stmt), Err(SQL_ERROR)));
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY105);
+            assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+            assert_eq!(state.prepared.as_ref().unwrap().stmt.id(), Some(id));
+            assert_eq!(state.prepared.as_ref().unwrap().stmt.sql(), noscan_sql);
+        }
+        set_noscan(h.stmt, SQL_NOSCAN_ON);
+        assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+        assert_eq!(escape_translations() - before, 1);
     }
 
     fn bind_null_cached_value(
@@ -5235,6 +5431,82 @@ mod tests {
                 "proc {proc_id}"
             );
             assert!(contains(&bytes, &UNNAMED_INT_7), "proc {proc_id}");
+            assert!(!contains(&bytes, &NAMED_P), "proc {proc_id}");
+        }
+    }
+
+    /// Generated `@Pn` names reach the `@params` declaration verbatim, and the
+    /// values stay unnamed and in order on `sp_prepexec` and on the reused
+    /// `sp_execute`.
+    #[test]
+    fn positional_parameter_names_declare_in_order_and_send_values_unnamed() {
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            done_no_more, int_columns, return_value, tds_client_from_tokens_capturing,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let contains =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+        let declaration: Vec<u8> = "@P1 int,@P2 int,@P3 int"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        const NAMED_P: [u8; 5] = [0x03, b'@', 0, b'P', 0];
+        let unnamed_values: Vec<u8> = [7u8, 8, 9]
+            .into_iter()
+            .flat_map(|value| [0x00, 0x00, 0x26, 0x04, 0x04, value, 0, 0, 0])
+            .collect();
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let (client, sent) = tds_client_from_tokens_capturing(vec![
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: String::new(),
+                value: ColumnValues::Int(55),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_no_more(),
+            done_no_more(),
+        ]);
+        let dbc = unsafe { handle_from_raw::<StmtHandle>(h.stmt) }.parent_dbc();
+        dbc.inner.lock().unwrap().wire.put_client_for_test(client);
+        set_prepared(h.stmt, "SELECT ?, ?, ?");
+        let mut values = [7i32, 8, 9];
+        for (ordinal, value) in (1..).zip(values.iter_mut()) {
+            let rc = unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    ordinal,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SLONG,
+                    SQL_INTEGER,
+                    10,
+                    0,
+                    std::ptr::from_mut(value).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+        }
+
+        for (proc_id, declares) in [(13u8, true), (12, false)] {
+            assert_eq!(
+                unsafe { sql_execute(h.stmt) },
+                SQL_SUCCESS,
+                "proc {proc_id}"
+            );
+            let bytes = std::mem::take(&mut *sent.lock().unwrap());
+            assert!(
+                contains(&bytes, &[0xFF, 0xFF, proc_id, 0]),
+                "proc {proc_id}"
+            );
+            assert_eq!(contains(&bytes, &declaration), declares, "proc {proc_id}");
+            assert!(contains(&bytes, &unnamed_values), "proc {proc_id}");
             assert!(!contains(&bytes, &NAMED_P), "proc {proc_id}");
         }
     }

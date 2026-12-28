@@ -78,7 +78,8 @@ impl ConfigFile {
 
     /// Applies `change` to what the file holds now and saves the result. Other
     /// sqlcmd processes wait their turn, so none of them loses its change to
-    /// another's. When `change` fails, nothing is saved.
+    /// another's. When `change` or the save fails, nothing is saved and
+    /// [`config`](Self::config) holds what the file did.
     pub fn update<T, E: From<ConfigError>>(
         &mut self,
         change: impl FnOnce(&mut SqlConfig) -> Result<T, E>,
@@ -87,9 +88,19 @@ impl ConfigFile {
             path: self.path.clone(),
             source,
         })?;
-        self.config = read_config(&self.path)?;
-        let value = change(&mut self.config)?;
-        self.save()?;
+        let loaded = read_config(&self.path)?;
+        self.config = loaded.clone();
+        let value = match change(&mut self.config) {
+            Ok(value) => value,
+            Err(error) => {
+                self.config = loaded;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.save() {
+            self.config = loaded;
+            return Err(error.into());
+        }
         Ok(value)
     }
 
@@ -101,12 +112,18 @@ impl ConfigFile {
         &self.config
     }
 
-    pub fn config_mut(&mut self) -> &mut SqlConfig {
+    /// For tests, which set up a file without the lock. Changes are made with
+    /// [`update`](Self::update).
+    #[cfg(test)]
+    pub(crate) fn config_mut(&mut self) -> &mut SqlConfig {
         &mut self.config
     }
 
-    /// Writes the file, readable by its owner only: it can hold passwords.
-    pub fn save(&mut self) -> Result<(), ConfigError> {
+    /// Writes the file, readable by its owner only: it can hold passwords. It
+    /// writes what this value holds, whatever the file holds now, so only
+    /// [`update`](Self::update) is for changes: it takes the lock and reads
+    /// first.
+    pub(crate) fn save(&mut self) -> Result<(), ConfigError> {
         if self.config.version.is_empty() {
             self.config.version = CURRENT_VERSION.to_string();
         }
@@ -442,6 +459,44 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_mutates_and_then_fails_leaves_the_loaded_config_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        file.update(|config| config.add_container_context(context()))
+            .unwrap();
+        let saved = file.config().clone();
+        let error = file
+            .update(|config| {
+                config.contexts.clear();
+                config.current_context = "gone".to_string();
+                Err::<(), _>(ConfigError::MissingValue("test"))
+            })
+            .unwrap_err();
+        assert!(matches!(error, ConfigError::MissingValue(_)), "{error}");
+        assert_eq!(*file.config(), saved);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_loaded_config_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        let before = file.config().clone();
+        let in_the_way = path.clone();
+        let error = file
+            .update(|config| {
+                // Nothing can be moved over a folder, so the save fails.
+                fs::remove_file(&in_the_way).unwrap();
+                fs::create_dir(&in_the_way).unwrap();
+                config.add_container_context(context())
+            })
+            .unwrap_err();
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert_eq!(*file.config(), before);
+    }
+
+    #[test]
     fn a_save_that_fails_leaves_no_partial_file_behind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sqlconfig");
@@ -470,20 +525,39 @@ mod tests {
             let mut file = ConfigFile::open(&path).unwrap();
             file.save().unwrap();
 
-            let output = std::process::Command::new("icacls")
+            // The access control list as SDDL, whose trustee codes (`SY` for
+            // the system, `BA` for the administrators) are the same on every
+            // language of Windows, unlike the names `icacls` prints.
+            let saved = dir.path().join(format!("acl{existing}.txt"));
+            let status = std::process::Command::new("icacls")
                 .arg(&path)
+                .arg("/save")
+                .arg(&saved)
                 .output()
-                .unwrap();
-            // Without the path, which is in a folder of `users`.
-            let acl = String::from_utf8_lossy(&output.stdout)
-                .to_lowercase()
-                .replace(&path.display().to_string().to_lowercase(), "");
-            for group in ["everyone", "builtin\\users", "authenticated users"] {
-                assert!(!acl.contains(group), "{group} can open the file:\n{acl}");
+                .unwrap()
+                .status;
+            assert!(status.success());
+            let bytes = fs::read(&saved).unwrap();
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let sddl = String::from_utf16_lossy(&units);
+            for (trustee, group) in [
+                ("WD", "everyone"),
+                ("BU", "users"),
+                ("AU", "authenticated users"),
+            ] {
+                assert!(
+                    !sddl.contains(&format!(";;;{trustee})")),
+                    "{group} can open the file:\n{sddl}"
+                );
             }
-            assert!(acl.contains("nt authority\\system"), "{acl}");
+            assert!(sddl.contains(";;;SY)"), "{sddl}");
             // Inherited access would have added the administrators.
-            assert!(!acl.contains("administrators"), "{acl}");
+            assert!(!sddl.contains(";;;BA)"), "{sddl}");
         }
     }
 

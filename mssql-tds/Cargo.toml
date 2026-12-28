@@ -76,7 +76,19 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.89"
-tokio = { version = "1.48.0", features = ["full"] }
+# `full` minus fs, io-std, process and signal, none of which this crate uses.
+# On Unix, `signal`/`process` give every I/O-enabled runtime a dup'd signal
+# pipe, which costs an extra fd per ODBC connection runtime.
+tokio = { version = "1.48.0", features = [
+    "io-util",
+    "macros",
+    "net",
+    "parking_lot",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
 tokio-native-tls = "0.3.1"
 native-tls = { version = "0.2.18", features = ["alpn"] }
 futures = "0.3.31"
@@ -109,7 +121,10 @@ half = "2.7.1"
 # The azure SDK only ships a rustls-based reqwest transport (its `reqwest_rustls`
 # default), which drags in the vulnerable `ring` crate. Disable those defaults and
 # force reqwest onto native-tls (OpenSSL/Schannel), matching this crate's TLS stack.
-azure_identity = { version = "1.0", default-features = false, features = ["tokio"], optional = true }
+# No `tokio` feature: it only selects azure_identity's process executor (for the
+# CLI credentials, which this crate does not use) and enables `tokio/process`,
+# which on Unix adds a dup'd signal pipe to every I/O-enabled runtime.
+azure_identity = { version = "1.0", default-features = false, optional = true }
 azure_core = { version = "1.1", default-features = false, features = [
     "reqwest",
     "reqwest_deflate",

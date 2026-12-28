@@ -28,9 +28,11 @@ pub enum Encoding {
     Multiplexed,
 }
 
-/// The output the engine sent was not in the encoding it said.
+/// The output the engine sent was not in the encoding it said, or one of its
+/// frames carries something other than stdout or stderr: stream 3 is the
+/// engine's own report that streaming the output failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the output has a frame for stream {0}, which is not one the engine writes")]
+#[error("the output has a frame for stream {0}, which carries neither stdout nor stderr")]
 pub struct BadFrame(pub u8);
 
 /// The stream ended before the frame it was in did.
@@ -91,7 +93,7 @@ impl Decoder {
                     // Standard input is echoed by a container with no terminal
                     // only in odd cases; it is output all the same.
                     0 | 1 => Channel::Stdout,
-                    2 | 3 => Channel::Stderr,
+                    2 => Channel::Stderr,
                     other => return Err(BadFrame(other)),
                 };
                 let size = u32::from_be_bytes([
@@ -123,6 +125,7 @@ impl Decoder {
 pub struct LineSplitter {
     pending: Vec<u8>,
     limit: usize,
+    truncated: bool,
 }
 
 impl LineSplitter {
@@ -130,7 +133,14 @@ impl LineSplitter {
         Self {
             pending: Vec::new(),
             limit,
+            truncated: false,
         }
+    }
+
+    /// Whether a line was ever cut to the limit, so that what was kept of it
+    /// is not the whole line.
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     /// The lines `bytes` completes, without their line endings.
@@ -142,6 +152,7 @@ impl LineSplitter {
             } else {
                 self.pending.push(byte);
                 if self.pending.len() > self.limit {
+                    self.truncated = true;
                     let excess = self.pending.len() - self.limit;
                     self.pending.drain(..excess);
                 }
@@ -161,6 +172,52 @@ impl LineSplitter {
             line.pop();
         }
         String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
+/// Looks for a text in the lines of a stream as its pieces arrive, in the
+/// lines only: a text never spans a line ending. It keeps just enough of the
+/// line it is in to find a text that a piece ends in the middle of, so a
+/// match is found however long the line is.
+#[derive(Debug)]
+pub struct LineSearch {
+    needle: Vec<u8>,
+    carry: Vec<u8>,
+}
+
+impl LineSearch {
+    pub fn new(needle: &str) -> Self {
+        Self {
+            needle: needle.as_bytes().to_vec(),
+            carry: Vec::new(),
+        }
+    }
+
+    /// Whether the text is in what has arrived, `bytes` included.
+    pub fn push(&mut self, bytes: &[u8]) -> bool {
+        if self.needle.is_empty() {
+            return true;
+        }
+        let keep = self.needle.len() - 1;
+        for (index, segment) in bytes.split(|&byte| byte == b'\n').enumerate() {
+            // Every boundary between the segments is a line ending.
+            if index > 0 {
+                self.carry.clear();
+            }
+            self.carry.extend_from_slice(segment);
+            if self
+                .carry
+                .windows(self.needle.len())
+                .any(|window| window == self.needle)
+            {
+                return true;
+            }
+            if self.carry.len() > keep {
+                let excess = self.carry.len() - keep;
+                self.carry.drain(..excess);
+            }
+        }
+        false
     }
 }
 
@@ -227,6 +284,44 @@ mod tests {
     }
 
     #[test]
+    fn the_engines_own_error_stream_is_an_error_and_not_stderr() {
+        let mut bytes = frame(1, b"partial output");
+        bytes.extend(frame(3, b"error from the daemon"));
+        let mut decoder = Decoder::new(Encoding::Multiplexed);
+        assert_eq!(decoder.feed(&bytes), Err(BadFrame(3)));
+    }
+
+    #[test]
+    fn a_text_is_found_across_pieces_and_in_a_line_of_any_length() {
+        let mut search = LineSearch::new("ready");
+        assert!(!search.push(b"not re"));
+        assert!(search.push(b"ady yet"));
+
+        // The text begins a line that is far longer than any bound a line
+        // could be kept to, and the text is cut by the end of a piece.
+        let mut search = LineSearch::new("ready");
+        let mut long = b"SQL is ready".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 200_000));
+        assert!(search.push(&long));
+
+        let mut search = LineSearch::new("ready");
+        let mut long = vec![b'x'; 200_000];
+        long.extend_from_slice(b"re");
+        assert!(!search.push(&long));
+        assert!(search.push(b"ady"));
+    }
+
+    #[test]
+    fn a_text_does_not_span_a_line_ending() {
+        let mut search = LineSearch::new("ab");
+        assert!(!search.push(b"a\nb"));
+        assert!(!search.push(b"a"));
+        assert!(!search.push(b"\n"));
+        assert!(!search.push(b"b"));
+        assert!(search.push(b"\nab"));
+    }
+
+    #[test]
     fn a_stream_may_end_between_frames_and_not_inside_one() {
         let bytes = frame(1, b"hello");
         for (end, complete) in [(0, true), (3, false), (8, false), (12, false), (13, true)] {
@@ -252,7 +347,9 @@ mod tests {
     #[test]
     fn a_line_that_never_ends_keeps_its_tail() {
         let mut lines = LineSplitter::new(4);
+        assert!(!lines.truncated());
         lines.push(b"abcdefgh");
+        assert!(lines.truncated());
         assert_eq!(lines.push(b"ij\n"), vec!["ghij"]);
     }
 

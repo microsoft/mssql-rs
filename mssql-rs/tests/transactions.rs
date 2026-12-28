@@ -1,0 +1,332 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+pub mod common;
+
+use std::{future::Future, task::Poll, time::Duration};
+
+use futures_util::{StreamExt, poll};
+use mssql_mock_tds::{
+    MockTdsServer, QueryResponse, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_ROLLBACK_DELAY_KEY,
+};
+use mssql_rs::{AuthMethod, Client, Config, EncryptionLevel, Error, IsolationLevel, Result};
+use mssql_tds::error::Error as TdsError;
+use tokio::{sync::oneshot, time::timeout};
+
+async fn scalar(client: &mut Client, sql: &str) -> i32 {
+    let rows = client
+        .simple_query(sql)
+        .await
+        .expect("scalar query failed")
+        .into_first_result();
+    assert_eq!(rows.len(), 1, "{sql}");
+    rows.first()
+        .and_then(|row| row.get::<i32, _>(0usize))
+        .expect("expected one non-NULL int")
+}
+
+async fn leave_unread_rows(client: &mut Client) {
+    let mut stream = client.simple_query_streamed("SELECT 1 AS n UNION ALL SELECT 2 ORDER BY n");
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .expect("first row")
+            .expect("row query")
+            .get::<i32, _>("n"),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn live_transactions_drain_unread_rows_and_preserve_only_committed_work() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #transactions (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table");
+
+    leave_unread_rows(&mut client).await;
+    client.begin_transaction().await.expect("begin");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .execute("INSERT #transactions VALUES (11)", &[])
+        .await
+        .expect("insert to commit");
+    leave_unread_rows(&mut client).await;
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(scalar(&mut client, "SELECT n FROM #transactions").await, 11);
+
+    leave_unread_rows(&mut client).await;
+    client
+        .begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+        .await
+        .expect("begin with isolation");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .execute("INSERT #transactions VALUES (22)", &[])
+        .await
+        .expect("insert to roll back");
+    assert_eq!(
+        scalar(&mut client, "SELECT COUNT(*) FROM #transactions").await,
+        2
+    );
+    leave_unread_rows(&mut client).await;
+    client.rollback_transaction().await.expect("rollback");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(scalar(&mut client, "SELECT n FROM #transactions").await, 11);
+}
+
+#[tokio::test]
+async fn live_effective_transaction_isolation() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    const ISOLATION: &str = "SELECT CAST(transaction_isolation_level AS int) FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+    client
+        .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+        .await
+        .expect("set nondefault session isolation");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 3);
+
+    client
+        .begin_transaction()
+        .await
+        .expect("begin using current isolation");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 3);
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 3);
+
+    client
+        .begin_transaction_with_isolation(IsolationLevel::Serializable)
+        .await
+        .expect("begin serializable");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 4);
+    client
+        .commit_transaction()
+        .await
+        .expect("commit serializable");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 4);
+
+    client
+        .begin_transaction_with_isolation(IsolationLevel::ReadUncommitted)
+        .await
+        .expect("begin read uncommitted");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 1);
+    client
+        .rollback_transaction()
+        .await
+        .expect("rollback read uncommitted");
+    assert_eq!(scalar(&mut client, ISOLATION).await, 1);
+}
+
+fn assert_sql_error(result: Result<()>, number: u32) {
+    let error = result.expect_err("expected SQL Server error");
+    assert!(
+        matches!(&error, Error::Tds(TdsError::SqlServerError { diagnostics })
+            if diagnostics.errors.first().map(|error| error.number) == Some(number)),
+        "expected SQL Server error {number}, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_invalid_completion_keeps_the_session_usable() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    let session = scalar(&mut client, "SELECT CAST(@@SPID AS int)").await;
+    assert_sql_error(client.commit_transaction().await, 3902);
+    assert!(!client.is_connection_dead());
+    assert_eq!(
+        scalar(&mut client, "SELECT CAST(@@SPID AS int)").await,
+        session
+    );
+    assert_sql_error(client.rollback_transaction().await, 3903);
+    assert!(!client.is_connection_dead());
+    assert_eq!(
+        scalar(&mut client, "SELECT CAST(@@SPID AS int)").await,
+        session
+    );
+}
+
+async fn leave_unread_error(client: &mut Client) {
+    let mut rows = client.simple_query_streamed("SELECT 1 AS n; THROW 50001, 'unread error', 1;");
+    assert_eq!(
+        rows.next()
+            .await
+            .expect("first row")
+            .expect("query")
+            .get::<i32, _>("n"),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn live_drain_error_leaves_transaction_state_unchanged() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.begin_transaction().await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+
+    leave_unread_error(&mut client).await;
+    assert_sql_error(
+        client
+            .begin_transaction_with_isolation(IsolationLevel::ReadCommitted)
+            .await,
+        50001,
+    );
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+
+    client.begin_transaction().await.expect("begin");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.commit_transaction().await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.rollback_transaction().await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+
+    client
+        .rollback_transaction()
+        .await
+        .expect("rollback after drain error");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+}
+
+#[tokio::test]
+async fn live_nested_transactions_follow_sql_server_counts() {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #nested_transactions (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table before starting the transaction");
+    client.begin_transaction().await.expect("begin outer");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .execute("INSERT #nested_transactions VALUES (11)", &[])
+        .await
+        .expect("write in outer transaction");
+    client.begin_transaction().await.expect("begin inner");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client
+        .execute("INSERT #nested_transactions VALUES (22)", &[])
+        .await
+        .expect("write in inner transaction");
+    client.commit_transaction().await.expect("commit inner");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    assert_eq!(
+        scalar(&mut client, "SELECT SUM(n) FROM #nested_transactions").await,
+        33
+    );
+    client
+        .rollback_transaction()
+        .await
+        .expect("roll back outer");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(
+        scalar(&mut client, "SELECT COUNT(*) FROM #nested_transactions").await,
+        0
+    );
+
+    client.begin_transaction().await.expect("begin outer again");
+    client.begin_transaction().await.expect("begin inner again");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client
+        .rollback_transaction()
+        .await
+        .expect("roll back all levels");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+}
+
+async fn assert_known_dead(future: impl Future<Output = Result<()>>) {
+    assert!(matches!(
+        poll!(std::pin::pin!(future)),
+        Poll::Ready(Err(Error::Tds(TdsError::ConnectionClosed(_))))
+    ));
+}
+
+#[tokio::test]
+async fn dropping_in_flight_transaction_requests_retires_the_session() {
+    // MS-TDS 2.2.6.9: begin (5), commit (7), rollback (8); completion flags are zero.
+    for (key, request) in [
+        (TM_BEGIN_DELAY_KEY, (5, None)),
+        (TM_COMMIT_DELAY_KEY, (7, Some(0))),
+        (TM_ROLLBACK_DELAY_KEY, (8, Some(0))),
+    ] {
+        let server = MockTdsServer::new("127.0.0.1:0").await.expect("bind mock");
+        let addr = server.local_addr();
+        let store = server.connection_store();
+        server.query_registry().lock().await.register(
+            key,
+            QueryResponse::new(vec![], vec![]).with_delay(Duration::from_secs(60)),
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+        let mut config = Config::new();
+        config
+            .host(addr.ip().to_string())
+            .port(addr.port())
+            .encryption(EncryptionLevel::Off)
+            .authentication(AuthMethod::sql_server("sa", "mock test password"));
+        let mut client = Client::connect(&config).await.expect("connect to mock");
+        let mut expected = vec![(5, None)];
+        if key != TM_BEGIN_DELAY_KEY {
+            client
+                .begin_transaction()
+                .await
+                .expect("begin for completion");
+            expected.push(request);
+        }
+
+        let early_result = timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = async {
+                    match key {
+                        TM_BEGIN_DELAY_KEY => client.begin_transaction().await,
+                        TM_COMMIT_DELAY_KEY => client.commit_transaction().await,
+                        _ => client.rollback_transaction().await,
+                    }
+                } => Some(result),
+                () = async {
+                    loop {
+                        if store.lock().await.all().values().any(|conn| conn.transaction_manager_requests == expected) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => None,
+            }
+        })
+        .await
+        .expect("mock must receive the transaction request before dropping its future");
+        assert!(
+            early_result.is_none(),
+            "unexpected completion: {early_result:?}"
+        );
+
+        assert!(client.is_connection_dead(), "{key}");
+        assert_known_dead(client.begin_transaction()).await;
+        assert_known_dead(client.commit_transaction()).await;
+        assert_known_dead(client.rollback_transaction()).await;
+        drop(client);
+        shutdown_tx.send(()).expect("stop mock");
+        server_task.await.expect("join mock").expect("mock server");
+        let store = store.lock().await;
+        assert_eq!(store.all().len(), 1, "must not reconnect");
+        let conn = store.all().values().next().expect("connected client");
+        assert_eq!(conn.transaction_manager_requests, expected);
+    }
+}

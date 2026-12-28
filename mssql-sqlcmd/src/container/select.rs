@@ -8,15 +8,18 @@
 //!
 //! - An address the user gives is used as it is.
 //! - A name picks the runtime that says it is that, wherever it is found.
-//! - With nothing asked, what the user already configured is used, and
-//!   nothing else is looked at. Failing that, the first runtime found, in a
-//!   fixed order of preference.
+//! - With nothing asked, what the user already configured is the choice when it
+//!   works, and nothing else can decide it: the others are looked at only so
+//!   that they can be reported, after it is opened and with less time to
+//!   answer. Failing that, the first runtime found, in a fixed order of
+//!   preference.
 //! - A runtime that cannot be reached is never replaced by another one in
 //!   silence: the user is told, and told which others are there.
 
 use std::fmt;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::time::Duration;
 
 use super::engine::EngineProvider;
 use super::error::ContainerError;
@@ -26,6 +29,11 @@ use super::runtime::ContainerRuntime;
 /// The order runtimes are preferred in when the user has not chosen and none
 /// is configured. A runtime not named here comes after these.
 const PREFERENCE: &[&str] = &["docker", "podman", "wslc", "apple-containers"];
+
+/// How long each runtime is given to say what it is when it is only being
+/// listed, as one that is not the choice: it feeds a hint, and a runtime that
+/// stalls should not hold the command up for long.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the user asked for with `--runtime`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,7 +168,7 @@ impl RuntimeCatalog {
                 }
                 self.select_named(name, self.discover())
             }
-            RuntimeRequest::Auto => self.select_automatically(self.discover()),
+            RuntimeRequest::Auto => self.select_auto(),
         }
     }
 
@@ -238,6 +246,46 @@ impl RuntimeCatalog {
                 found: usable(&candidates).map(|(c, i)| found(c, i)).collect(),
             }),
         }
+    }
+
+    /// What the user's own settings name is the choice, and is asked about
+    /// once, then opened first. The others are looked for after it, and only
+    /// to be told about, so that whatever they are cannot decide it; they are
+    /// given less time to answer than a runtime that may be used. When the
+    /// runtime the settings name is down it is not replaced, and the others are
+    /// listed in the error.
+    fn select_auto(&self) -> Result<Selected, SelectError> {
+        let configured = self
+            .providers
+            .iter()
+            .enumerate()
+            .find_map(|(index, provider)| {
+                provider.configured().map(|candidate| (index, candidate))
+            });
+        let Some((owner, configured)) = configured else {
+            return self.select_automatically(self.discover());
+        };
+        if configured.state.is_ok() {
+            let mut selected = self.open(&configured, Vec::new())?;
+            selected.others = others(&self.list_after(owner, &configured), &configured);
+            return Ok(selected);
+        }
+        self.select_automatically(self.list_after(owner, &configured))
+    }
+
+    /// Every runtime there is, to tell the user about, given the answer already
+    /// had from the one the settings name, which is `owner`'s.
+    fn list_after(&self, owner: usize, configured: &Candidate) -> Vec<Candidate> {
+        self.providers
+            .iter()
+            .enumerate()
+            .flat_map(|(index, provider)| {
+                provider.discover_after(
+                    (index == owner).then_some(configured),
+                    Some(LISTING_TIMEOUT),
+                )
+            })
+            .collect()
     }
 
     fn select_automatically(&self, candidates: Vec<Candidate>) -> Result<Selected, SelectError> {
@@ -362,11 +410,12 @@ mod tests {
         ) -> Result<LogWait, ContainerError> {
             Ok(LogWait::Found)
         }
-        fn exec_with_env(
+        fn exec_with_env_within(
             &self,
             _: &ContainerId,
             _: &[EnvVar],
             _: &[&str],
+            _: std::time::Duration,
         ) -> Result<ExecOutput, ContainerError> {
             Ok(ExecOutput::default())
         }
@@ -378,6 +427,14 @@ mod tests {
         candidates: Vec<Candidate>,
         address: Option<Result<Candidate, AddressRefused>>,
         opened: RefCell<Vec<String>>,
+        /// How many times every runtime was looked for.
+        discoveries: Rc<std::cell::Cell<usize>>,
+        /// How many times the runtime the settings name was asked about.
+        configured_asked: Rc<std::cell::Cell<usize>>,
+        /// How many listings were given that answer, so as not to ask again.
+        reused: Rc<std::cell::Cell<usize>>,
+        /// The time the last listing gave each runtime.
+        within: Rc<std::cell::Cell<Option<Duration>>>,
     }
 
     impl FakeProvider {
@@ -392,6 +449,10 @@ mod tests {
                 candidates,
                 address: None,
                 opened: RefCell::default(),
+                discoveries: Rc::default(),
+                configured_asked: Rc::default(),
+                reused: Rc::default(),
+                within: Rc::default(),
             }
         }
     }
@@ -404,7 +465,25 @@ mod tests {
             self.names
         }
         fn discover(&self) -> Vec<Candidate> {
+            self.discoveries.set(self.discoveries.get() + 1);
             self.candidates.clone()
+        }
+        fn discover_after(
+            &self,
+            configured: Option<&Candidate>,
+            within: Option<Duration>,
+        ) -> Vec<Candidate> {
+            self.reused
+                .set(self.reused.get() + usize::from(configured.is_some()));
+            self.within.set(within);
+            self.discover()
+        }
+        fn configured(&self) -> Option<Candidate> {
+            self.configured_asked.set(self.configured_asked.get() + 1);
+            self.candidates
+                .iter()
+                .find(|candidate| matches!(candidate.origin, Origin::Configured(_)))
+                .cloned()
         }
         fn candidate_at(&self, _: &str) -> Option<Result<Candidate, AddressRefused>> {
             self.address.clone()
@@ -490,20 +569,61 @@ mod tests {
     }
 
     #[test]
-    fn with_nothing_asked_the_users_own_setting_is_used_and_nothing_else_is_looked_at() {
-        let catalog = catalog(vec![
-            candidate("engine", "pipe-podman", "podman", Origin::Detected),
-            candidate(
-                "engine",
-                "pipe-docker",
-                "docker",
-                Origin::Configured("DOCKER_HOST".into()),
-            ),
-        ]);
+    fn with_nothing_asked_the_users_own_setting_is_the_choice_and_the_others_are_only_reported() {
+        let provider = FakeProvider::new(
+            "engine",
+            &["docker", "podman"],
+            vec![
+                candidate("engine", "pipe-podman", "podman", Origin::Detected),
+                candidate(
+                    "engine",
+                    "pipe-docker",
+                    "docker",
+                    Origin::Configured("DOCKER_HOST".into()),
+                ),
+            ],
+        );
+        let discoveries = Rc::clone(&provider.discoveries);
+        let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
         let selected = catalog.select(&RuntimeRequest::Auto).ok().unwrap();
+        // The configured one is the choice, opened before anything else is
+        // looked for; the others are found after it only to be told about.
         assert_eq!(selected.destination.address, "pipe-docker");
         assert_eq!(selected.origin, Origin::Configured("DOCKER_HOST".into()));
+        assert_eq!(discoveries.get(), 1);
         assert_eq!(selected.others.len(), 1);
+        assert_eq!(selected.others[0].identity.name, "podman");
+    }
+
+    #[test]
+    fn the_runtime_the_settings_name_is_asked_about_once_when_it_works_and_when_it_is_down() {
+        for working in [true, false] {
+            let origin = Origin::Configured("DOCKER_HOST".into());
+            let configured = if working {
+                candidate("engine", "pipe-docker", "docker", origin)
+            } else {
+                down("engine", "pipe-docker", origin)
+            };
+            let provider = FakeProvider::new(
+                "engine",
+                &["docker", "podman"],
+                vec![
+                    configured,
+                    candidate("engine", "pipe-podman", "podman", Origin::Detected),
+                ],
+            );
+            let asked = Rc::clone(&provider.configured_asked);
+            let reused = Rc::clone(&provider.reused);
+            let within = Rc::clone(&provider.within);
+            let catalog = RuntimeCatalog::new(vec![Box::new(provider)]);
+            let result = catalog.select(&RuntimeRequest::Auto);
+            assert_eq!(result.is_ok(), working);
+            // Asked once, and the listing was given the answer; it gives the
+            // others the shorter time.
+            assert_eq!(asked.get(), 1, "working: {working}");
+            assert_eq!(reused.get(), 1, "working: {working}");
+            assert_eq!(within.get(), Some(LISTING_TIMEOUT), "working: {working}");
+        }
     }
 
     #[test]

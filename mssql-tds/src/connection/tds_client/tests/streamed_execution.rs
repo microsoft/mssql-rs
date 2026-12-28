@@ -368,6 +368,8 @@ async fn deferred_value_cannot_start_streamed_rpc() {
 /// test.
 #[tokio::test]
 async fn streamed_write_pause_state_preserves_pending_and_collation() {
+    use crate::message::parameters::rpc_parameters::ParameterName;
+
     let (mut client, _sent) = create_capturing_client(vec![done_no_more()]);
     let expected_collation = client.negotiated_settings.database_collation;
 
@@ -388,8 +390,8 @@ async fn streamed_write_pause_state_preserves_pending_and_collation() {
         StreamedWriteState::Active(ctx) => {
             // @a is open for data; @b and @c remain pending, in order.
             assert_eq!(ctx.pending.len(), 2);
-            assert_eq!(ctx.pending[0].name.as_deref(), Some("@b"));
-            assert_eq!(ctx.pending[1].name.as_deref(), Some("@c"));
+            assert_eq!(ctx.pending[0].name, Some(ParameterName::Text("@b".into())));
+            assert_eq!(ctx.pending[1].name, Some(ParameterName::Text("@c".into())));
             assert_eq!(ctx.db_collation, expected_collation);
         }
         StreamedWriteState::Idle => panic!("streamed write should be Active after begin"),
@@ -935,6 +937,29 @@ async fn adopting_a_recovered_session_advances_the_database_change_count() {
     );
 }
 
+/// msodbcsql keeps its case-sensitivity flags on the connection across a
+/// recovery, even when the recovered login lands in a case-insensitive
+/// database.
+#[tokio::test]
+async fn adopting_a_recovered_session_keeps_the_case_sensitive_flag() {
+    let mut client = create_test_client_with_tokens(vec![done_no_more()]);
+    client.negotiated_settings.case_sensitive_collation_seen = true;
+    let mut recovered = crate::handler::handler_factory::create_test_negotiated_settings_internal();
+    recovered.case_sensitive_collation_seen = false;
+
+    client
+        .adopt_recovered_session(
+            AnyTransport::dynamic(TestTransport::with_tokens(vec![done_no_more()])),
+            recovered,
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .expect("adopting a recovered session must succeed");
+
+    assert!(client.case_sensitive_collation_seen());
+}
+
 /// Regression: the cursor RPCs consume their responses via `drain_stream`
 /// but never call `begin_command`, so settling only there left a cursor op
 /// issued after an abandoned carrier to be condemned on its first token —
@@ -1101,6 +1126,7 @@ fn nonfatal_error_token_leaves_connection_alive() {
 /// `@params` declaration, as msodbcsql sends them.
 mod value_binding {
     use super::*;
+    use crate::message::parameters::rpc_parameters::ParameterName;
     use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTableData, TvpTypeName};
     use crate::message::parameters::rpc_parameters::RpcEncryptionMetadata;
 
@@ -1381,7 +1407,7 @@ mod value_binding {
             create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         let mut streamed = streamed_varbinary("@P2");
         streamed = RpcParameter::data_at_exec(
-            streamed.name.take(),
+            streamed.name.take().map(ParameterName::into_string),
             StatusFlags::BY_REF_VALUE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -1420,12 +1446,12 @@ mod value_binding {
             .unwrap_or_else(|| panic!("{needle:02X?} was not sent"))
     }
 
-    fn pending_names(client: &TdsClient) -> Vec<&str> {
+    fn pending_names(client: &TdsClient) -> Vec<String> {
         match &client.streamed_write_state {
             StreamedWriteState::Active(ctx) => ctx
                 .pending
                 .iter()
-                .filter_map(|p| p.name.as_deref())
+                .filter_map(|p| p.name.as_ref().map(ToString::to_string))
                 .collect(),
             StreamedWriteState::Idle => Vec::new(),
         }
@@ -1606,7 +1632,7 @@ mod value_binding {
             )
             .await
             .unwrap();
-        assert_eq!(client.output_names_by_ordinal, [(3, "@P2".to_string())]);
+        assert_eq!(client.output_names_by_ordinal, [(3, ParameterName::Text("@P2".into()))]);
         client.end_streamed_param().await.unwrap();
         client.close_query().await.unwrap();
         let values = client.get_return_values();
@@ -1644,7 +1670,7 @@ mod value_binding {
                 .unwrap();
             assert_eq!(
                 client.output_names_by_ordinal,
-                [(ordinal, "@P2".to_string())],
+                [(ordinal, ParameterName::Text("@P2".into()))],
                 "proc {proc_id}"
             );
             let opened =
@@ -1926,7 +1952,8 @@ mod value_binding {
         client.current_command_ce_setting = ExecutionColumnEncryptionSetting::Enabled;
         let cek = [0x2a_u8; 32];
         insert_test_cek(&mut client, "@P2", cek.to_vec());
-        client.output_names_by_ordinal = vec![(3, "@P2".to_string())];
+        // The ODBC driver records its output names as ordinals.
+        client.output_names_by_ordinal = vec![(3, ParameterName::positional(2))];
         let cipher = AeadAes256CbcHmacSha256::new(&cek)
             .unwrap()
             .encrypt(&987_654_i64.to_le_bytes(), ColumnEncryptionType::Randomized)
@@ -1980,7 +2007,7 @@ mod value_binding {
             )
             .await
             .unwrap();
-        assert_eq!(client.output_names_by_ordinal, [(3, "@P2".to_string())]);
+        assert_eq!(client.output_names_by_ordinal, [(3, ParameterName::Text("@P2".into()))]);
 
         client.cursor_close(1, None, None).await.unwrap();
 

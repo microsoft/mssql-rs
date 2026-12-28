@@ -31,6 +31,8 @@ pub trait Host {
     fn var(&self, name: &str) -> Option<String>;
     fn read(&self, path: &Path) -> Option<String>;
     fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
+    /// The entries of `path` that are not folders, such as sockets.
+    fn files(&self, path: &Path) -> Vec<PathBuf>;
     fn exists(&self, path: &Path) -> bool;
     /// `path` with the links in it followed, so that every way of reaching
     /// one socket gives the same path. A path that cannot be followed is its
@@ -75,6 +77,16 @@ impl Host for SystemHost {
             .collect()
     }
 
+    fn files(&self, path: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !path.is_dir())
+            .collect()
+    }
+
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
@@ -110,10 +122,38 @@ pub fn configured(host: &dyn Host) -> Option<Configured> {
                 .map_err(|error| format!("DOCKER_HOST is `{address}`, and {error}")),
         });
     }
-    let config = docker_config_folder(host)?;
-    let context = host
+    if host
         .var("DOCKER_CONTEXT")
-        .filter(|value| !value.trim().is_empty())
+        .is_some_and(|value| value.trim() == "default")
+    {
+        // The default context is Docker's own address. The user asked for it
+        // by name, so an engine that is not there is not replaced by another.
+        let endpoint = match host.os() {
+            HostOs::Windows => Endpoint::NamedPipe("docker_engine".to_string()),
+            _ => Endpoint::Unix(PathBuf::from("/var/run/docker.sock")),
+        };
+        return Some(Configured {
+            source: "DOCKER_CONTEXT".to_string(),
+            endpoint: Ok(endpoint),
+        });
+    }
+    let explicit = host
+        .var("DOCKER_CONTEXT")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(config) = docker_config_folder(host) else {
+        // An explicit context is the user's choice even when its store cannot
+        // be located, so it is a configured engine that is not there rather
+        // than no setting at all.
+        return explicit.map(|context| Configured {
+            source: format!("the Docker context {context}"),
+            endpoint: Err(format!(
+                "the Docker context {context} cannot be looked up, as none of DOCKER_CONFIG, \
+                 HOME and USERPROFILE says where Docker's settings are"
+            )),
+        });
+    };
+    let context = explicit
         .or_else(|| current_context(host, &config))
         .filter(|name| name != "default")?;
     Some(Configured {
@@ -212,13 +252,20 @@ pub fn well_known(host: &dyn Host) -> Vec<Endpoint> {
             Some(PathBuf::from("/run/podman/podman.sock")),
             under(&home, ".docker/desktop/docker.sock"),
         ],
-        HostOs::MacOs => vec![
-            under(&home, ".docker/run/docker.sock"),
-            Some(PathBuf::from("/var/run/docker.sock")),
+        HostOs::MacOs => {
+            let mut sockets = vec![
+                under(&home, ".docker/run/docker.sock"),
+                Some(PathBuf::from("/var/run/docker.sock")),
+            ];
+            sockets.extend(podman_machine_sockets(host).into_iter().map(Some));
             // Where Podman Desktop's documentation says a Podman machine's
             // API socket is.
-            under(&home, ".local/share/containers/podman/machine/podman.sock"),
-        ],
+            sockets.push(under(
+                &home,
+                ".local/share/containers/podman/machine/podman.sock",
+            ));
+            sockets
+        }
         HostOs::Other => vec![Some(PathBuf::from("/var/run/docker.sock"))],
     };
     sockets
@@ -227,6 +274,34 @@ pub fn well_known(host: &dyn Host) -> Vec<Endpoint> {
         .filter(|path| host.exists(path))
         .map(Endpoint::Unix)
         .collect()
+}
+
+/// The API sockets of the Podman machines on macOS. Podman puts each one in
+/// `$TMPDIR/podman` (`/tmp/podman` when `TMPDIR` is not set) and names it
+/// `<machine>-api.sock`, so every machine is found, whatever it is called.
+/// The default machine's is first, and the others follow by name.
+fn podman_machine_sockets(host: &dyn Host) -> Vec<PathBuf> {
+    const DEFAULT_MACHINE: &str = "podman-machine-default-api.sock";
+    let temporary = host
+        .var("TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let mut sockets: Vec<PathBuf> = host
+        .files(&temporary.join("podman"))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.len() > "-api.sock".len() && name.ends_with("-api.sock"))
+        })
+        .collect();
+    sockets.sort_by_key(|path| {
+        (
+            path.file_name().is_none_or(|name| name != DEFAULT_MACHINE),
+            path.clone(),
+        )
+    });
+    sockets
 }
 
 #[cfg(test)]
@@ -246,7 +321,7 @@ pub(crate) mod tests {
         /// Paths that are links, and where they lead.
         pub links: HashMap<PathBuf, PathBuf>,
         /// What each address answers: the scripts of the connections made to it.
-        pub engines: RefCell<HashMap<Endpoint, Vec<Script>>>,
+        pub engines: RefCell<HashMap<String, ScriptedTransport>>,
     }
 
     impl FakeHost {
@@ -285,10 +360,17 @@ pub(crate) mod tests {
 
         /// An engine at `address` that answers `scripts`, one for a connection.
         pub(crate) fn engine(self, address: &str, scripts: Vec<Script>) -> Self {
-            self.engines
-                .borrow_mut()
-                .insert(Endpoint::parse(address).unwrap(), scripts);
+            self.engines.borrow_mut().insert(
+                Self::key(&Endpoint::parse(address).unwrap()),
+                ScriptedTransport::new(scripts),
+            );
             self
+        }
+
+        /// What an address is called, whatever case and separators it was
+        /// written with.
+        fn key(endpoint: &Endpoint) -> String {
+            endpoint.identity().replace('\\', "/").to_lowercase()
         }
     }
 
@@ -318,6 +400,17 @@ pub(crate) mod tests {
             folders
         }
 
+        fn files(&self, path: &Path) -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = self
+                .existing
+                .iter()
+                .filter(|file| file.parent() == Some(path))
+                .cloned()
+                .collect();
+            files.sort();
+            files
+        }
+
         fn exists(&self, path: &Path) -> bool {
             self.existing.contains(path)
         }
@@ -330,8 +423,9 @@ pub(crate) mod tests {
         }
 
         fn transport(&self, endpoint: &Endpoint) -> Box<dyn Transport> {
-            let transport = match self.engines.borrow_mut().get_mut(endpoint) {
-                Some(scripts) => ScriptedTransport::new(std::mem::take(scripts)),
+            // Every transport to an address shares the connections it has left.
+            let transport = match self.engines.borrow().get(&Self::key(endpoint)) {
+                Some(transport) => transport.clone(),
                 None => ScriptedTransport::refusing(),
             };
             Box::new(transport.described(endpoint.to_string()))
@@ -435,6 +529,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_explicit_default_context_is_dockers_own_address_and_not_nothing() {
+        let linux = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&linux),
+            Some(Configured {
+                source: "DOCKER_CONTEXT".to_string(),
+                endpoint: Ok(Endpoint::Unix("/var/run/docker.sock".into())),
+            })
+        );
+        let windows = FakeHost::new(HostOs::Windows).var("DOCKER_CONTEXT", "default");
+        assert_eq!(
+            configured(&windows).unwrap().endpoint,
+            Ok(Endpoint::NamedPipe("docker_engine".into()))
+        );
+        // DOCKER_HOST still wins over it.
+        let both = linux.var("DOCKER_HOST", "unix:///other.sock");
+        assert_eq!(
+            configured(&both).unwrap().endpoint,
+            Ok(Endpoint::Unix("/other.sock".into()))
+        );
+    }
+
+    #[test]
     fn the_default_context_and_no_context_name_nothing() {
         let default = FakeHost::new(HostOs::Linux)
             .var("HOME", "/h")
@@ -449,6 +566,14 @@ pub(crate) mod tests {
             .var("HOME", "/h")
             .file("/h/.docker/config.json", r#"{"currentContext":""}"#);
         assert_eq!(configured(&empty), None);
+    }
+
+    #[test]
+    fn an_explicit_context_without_a_settings_folder_is_a_configured_engine_that_is_missing() {
+        let host = FakeHost::new(HostOs::Linux).var("DOCKER_CONTEXT", "desktop-linux");
+        let configured = configured(&host).unwrap();
+        assert_eq!(configured.source, "the Docker context desktop-linux");
+        assert!(configured.endpoint.unwrap_err().contains("DOCKER_CONFIG"));
     }
 
     #[test]
@@ -532,5 +657,45 @@ pub(crate) mod tests {
             .socket("/Users/me/.docker/run/docker.sock")
             .socket("/Users/me/.local/share/containers/podman/machine/podman.sock");
         assert_eq!(well_known(&host).len(), 2);
+    }
+
+    #[test]
+    fn macos_finds_every_podman_machine_api_socket_under_tmpdir() {
+        let host = FakeHost::new(HostOs::MacOs)
+            .var("HOME", "/Users/me")
+            .var("TMPDIR", "/var/folders/9k/T/")
+            .socket("/var/folders/9k/T/podman/work-api.sock")
+            .socket("/var/folders/9k/T/podman/podman-machine-default-api.sock")
+            // Not an API socket, and not in the folder.
+            .socket("/var/folders/9k/T/podman/podman-machine-default-gvproxy.sock")
+            .socket("/var/folders/9k/T/podman/podman-machine-default.sock")
+            .socket("/var/folders/9k/T/other/stray-api.sock")
+            .socket("/Users/me/.docker/run/docker.sock");
+        assert_eq!(
+            well_known(&host),
+            [
+                Endpoint::Unix("/Users/me/.docker/run/docker.sock".into()),
+                Endpoint::Unix("/var/folders/9k/T/podman/podman-machine-default-api.sock".into()),
+                Endpoint::Unix("/var/folders/9k/T/podman/work-api.sock".into()),
+            ]
+        );
+        // Without TMPDIR Podman uses /tmp.
+        let host = FakeHost::new(HostOs::MacOs).socket("/tmp/podman/m1-api.sock");
+        assert_eq!(
+            well_known(&host),
+            [Endpoint::Unix("/tmp/podman/m1-api.sock".into())]
+        );
+    }
+
+    #[test]
+    fn the_system_host_lists_files_and_not_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a-api.sock"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            SystemHost.files(dir.path()),
+            [dir.path().join("a-api.sock")]
+        );
+        assert!(SystemHost.files(&dir.path().join("missing")).is_empty());
     }
 }

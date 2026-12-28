@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::container::ContainerError;
 use crate::modern::secret::SecretError;
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +28,9 @@ pub enum ConfigError {
     #[error("there is no current context")]
     NoCurrentContext,
 
+    #[error("there is no context called {0:?}")]
+    ContextNotFound(String),
+
     #[error("context {0:?} has no endpoint")]
     ContextWithoutEndpoint(String),
 
@@ -41,4 +45,7 @@ pub enum ConfigError {
 
     #[error(transparent)]
     Secret(#[from] SecretError),
+
+    #[error(transparent)]
+    Container(#[from] ContainerError),
 }

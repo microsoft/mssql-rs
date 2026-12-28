@@ -47,7 +47,12 @@ The package does not supply automatic MSBuild integration.
 
 The formatter collects batches, result sets, row counts, server lists
 (`sqlcmd -L`), and diagnostics into
-a versioned JSON document. SQL values are strings, SQL NULL is JSON `null`,
+a versioned JSON document. Query output and the diagnose report start with the
+same header (`contractVersion`, `sqlcmd`, `connection`, `startTime`,
+`durationMs`, `executionStatus`, the outcome and `exitCode`) and list what the
+run produced in one typed `output` array. A run that produced an error
+is `failed` whatever its exit code, and an error has a stable `category`.
+SQL values are strings, SQL NULL is JSON `null`,
 and batch text is included only when echo is enabled (`-e`).
 
 The whole document is buffered until exit. Peak memory includes collected
@@ -72,6 +77,28 @@ tickets without discarding port or instance suffixes.
 
 See the [diagnose reference](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/diagnose.md)
 for the depths, the report, the exit codes and what is shown or labelled.
+
+## Modern commands
+
+`sqlcmd create mssql`, `start`, `stop` and `delete` (also `install`, `uninstall`,
+`drop`, `remove`) make and manage SQL Server containers, as go-sqlcmd's do.
+Native sqlcmd hands them the command line through `mssql_sqlcmd_modern_run`
+when its first argument names one, is `--help` (which lists them), or is
+`--sqlconfig` or `--verbosity` (which may come before the command)
+(`mssql_sqlcmd_modern_is_command`); the
+classic options never reach this crate. They keep their state in
+`~/.sqlcmd/sqlconfig` in go-sqlcmd's format, so either tool can manage the
+containers the other made. They use the container runtime they find, or the one
+`--runtime` names or gives the address of: Docker, Podman and any engine with
+the Docker Engine API (a runtime with an API of its own plugs in through an
+adapter). A container keeps the runtime it was made in. Like
+diagnose, the modern commands need `mssql-tds` and are left out of `win-x86`
+builds.
+
+See the [modern commands guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/modern-commands.md)
+for how they differ from go-sqlcmd and what they wait for, and the
+[container runtimes guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/container-runtimes.md)
+for how a runtime is chosen and how to add one.
 
 ## Localization
 

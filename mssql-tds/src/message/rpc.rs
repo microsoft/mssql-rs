@@ -17,7 +17,7 @@ use crate::{
 use super::{
     headers::{TdsHeaders, TransactionDescriptorHeader},
     messages::Request,
-    parameters::rpc_parameters::RpcParameter,
+    parameters::rpc_parameters::{ParameterName, RpcParameter},
 };
 use crate::message::headers::write_headers;
 
@@ -75,7 +75,7 @@ pub(crate) enum ValueBinding {
 pub(crate) fn output_names_by_ordinal<'p>(
     first_ordinal: usize,
     values: impl IntoIterator<Item = &'p RpcParameter>,
-) -> Vec<(u16, String)> {
+) -> Vec<(u16, ParameterName)> {
     values
         .into_iter()
         .enumerate()
@@ -108,9 +108,14 @@ pub(crate) async fn write_rpc_value(
         )
         .await
         .map_err(|error| {
-            error.with_tvp_parameter_context(parameter.tvp_parameter_ref(TvpParameterRef::Name(
-                parameter.name.as_deref().unwrap_or("unnamed").to_string(),
-            )))
+            error.with_tvp_parameter_context(
+                parameter.tvp_parameter_ref(TvpParameterRef::Name(
+                    parameter
+                        .name
+                        .as_ref()
+                        .map_or_else(|| "unnamed".to_string(), ToString::to_string),
+                )),
+            )
         })
 }
 
@@ -149,7 +154,7 @@ impl<'a> SqlRpc<'a> {
     pub(crate) fn output_names_by_ordinal<'p>(
         &'p self,
         trailing: impl IntoIterator<Item = &'p RpcParameter>,
-    ) -> Vec<(u16, String)> {
+    ) -> Vec<(u16, ParameterName)> {
         if self.value_binding == ValueBinding::ByName {
             return Vec::new();
         }
@@ -750,7 +755,10 @@ mod tests {
         );
         assert_eq!(
             build(ValueBinding::ByOrdinal).output_names_by_ordinal(&trailing),
-            vec![(2, "@P2".to_string()), (3, "@P3".to_string())]
+            vec![
+                (2, ParameterName::Text("@P2".into())),
+                (3, ParameterName::Text("@P3".into()))
+            ]
         );
     }
 
@@ -861,37 +869,40 @@ mod tests {
     /// two rather than validating names it will never write.
     #[test]
     fn an_overlong_name_on_a_later_named_parameter_sends_nothing() {
-        let filler = SqlString::from_utf8_string("x".repeat(600));
-        let parameters = vec![
-            RpcParameter::new(
-                Some("@ok".to_string()),
-                StatusFlags::NONE,
-                SqlType::NVarchar(Some(filler), 4000),
-            ),
-            RpcParameter::new(
-                Some(format!("@{}", "n".repeat(0xFF))),
-                StatusFlags::NONE,
-                SqlType::Int(Some(1)),
-            ),
-        ];
+        // 129 units is one past the name bound; 255 is the BatchFlag value.
+        for name_len in [128, 0xFE] {
+            let filler = SqlString::from_utf8_string("x".repeat(600));
+            let parameters = vec![
+                RpcParameter::new(
+                    Some("@ok".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::NVarchar(Some(filler), 4000),
+                ),
+                RpcParameter::new(
+                    Some(format!("@{}", "n".repeat(name_len))),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(1)),
+                ),
+            ];
 
-        let mut mock = MockNetworkWriter::new(512);
-        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
-        let collation = SqlCollation::default();
-        let rpc = SqlRpc::new(
-            RpcType::ProcId(RpcProcs::ExecuteSql),
-            None,
-            Some(parameters),
-            &collation,
-            &ExecutionContext::new(),
-        );
+            let mut mock = MockNetworkWriter::new(512);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            let collation = SqlCollation::default();
+            let rpc = SqlRpc::new(
+                RpcType::ProcId(RpcProcs::ExecuteSql),
+                None,
+                Some(parameters),
+                &collation,
+                &ExecutionContext::new(),
+            );
 
-        let result = block_on(rpc.serialize_prefix(&mut writer));
-        assert!(matches!(result, Err(crate::error::Error::UsageError(_))));
-        assert!(
-            mock.data.is_empty(),
-            "no packet may reach the network before every parameter is validated"
-        );
+            let result = block_on(rpc.serialize_prefix(&mut writer));
+            assert!(matches!(result, Err(crate::error::Error::UsageError(_))));
+            assert!(
+                mock.data.is_empty(),
+                "no packet may reach the network before every parameter is validated"
+            );
+        }
     }
 
     #[test]
@@ -936,6 +947,77 @@ mod tests {
             mock.data.is_empty(),
             "encoded length validation must finish before the first packet is sent"
         );
+    }
+
+    /// The borrowed (ASCII `Utf8`) validation path keeps the preflight's
+    /// timing for every narrow type, including the byte-limited `text` and
+    /// `varchar(max)` ODBC sends for `SQL_LONGVARCHAR`. Trailing blanks still
+    /// fit, so the control writes.
+    #[test]
+    fn an_overlong_ascii_narrow_later_parameter_sends_nothing() {
+        use crate::datatypes::sql_string::EncodingType;
+
+        fn utf8(text: &str) -> Option<SqlString> {
+            Some(SqlString::new(text.as_bytes().to_vec(), EncodingType::Utf8))
+        }
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 52,
+        };
+        for (name, build, limit) in [
+            (
+                "char",
+                (|v| SqlType::Char(v, 3)) as fn(Option<SqlString>) -> SqlType,
+                None,
+            ),
+            ("varchar", |v| SqlType::Varchar(v, 3), None),
+            ("text", SqlType::Text, Some(3)),
+            ("varchar(max)", SqlType::VarcharMax, Some(3)),
+        ] {
+            for (text, rejected) in [("abcd", true), ("abc  ", false)] {
+                let mut last = RpcParameter::new(None, StatusFlags::NONE, build(utf8(text)));
+                if let Some(limit) = limit {
+                    last = last.with_narrow_string_byte_limit(limit);
+                }
+                let parameters = vec![
+                    RpcParameter::new(
+                        None,
+                        StatusFlags::NONE,
+                        SqlType::NVarchar(Some(SqlString::from_utf8_string("x".repeat(600))), 4000),
+                    ),
+                    last,
+                ];
+                let mut mock = MockNetworkWriter::new(512);
+                let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+                let rpc = SqlRpc::new(
+                    RpcType::ProcId(RpcProcs::ExecuteSql),
+                    Some(parameters),
+                    None,
+                    &collation,
+                    &ExecutionContext::new(),
+                );
+                let result = block_on(rpc.serialize_prefix(&mut writer));
+                drop(writer);
+                if rejected {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(crate::error::Error::EncodedValueTooLong {
+                                actual: 4,
+                                maximum: 3
+                            })
+                        ),
+                        "{name}: {result:?}"
+                    );
+                    assert!(mock.data.is_empty(), "{name}: sent before validation");
+                } else {
+                    assert!(result.is_ok(), "{name}: {result:?}");
+                    assert!(!mock.data.is_empty(), "{name}: control wrote nothing");
+                }
+            }
+        }
     }
 
     struct BatchRun {
@@ -1740,7 +1822,11 @@ mod tests {
             }
             21 => {
                 let mut parameter = encrypted_param();
-                parameter.name = Some(format!("@P{index}"));
+                parameter.name = Some(
+                    crate::message::parameters::rpc_parameters::ParameterName::Text(format!(
+                        "@P{index}"
+                    )),
+                );
                 return parameter;
             }
             22 => {

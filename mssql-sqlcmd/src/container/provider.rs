@@ -12,10 +12,10 @@
 //! [`RuntimeCatalog`](super::RuntimeCatalog); nothing that uses a runtime
 //! changes.
 
-use std::rc::Rc;
-
 use super::error::ContainerError;
 use super::runtime::ContainerRuntime;
+use std::rc::Rc;
+use std::time::Duration;
 
 /// What a runtime says it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +76,28 @@ pub trait RuntimeProvider {
     /// The runtimes this adapter can find without being told where, the ones
     /// the user's settings name first, each already asked what it is.
     fn discover(&self) -> Vec<Candidate>;
+
+    /// The runtime the user's own settings name, asked what it is, without
+    /// looking for any other. `None` when the settings name none, or the
+    /// adapter has no settings.
+    fn configured(&self) -> Option<Candidate> {
+        None
+    }
+
+    /// [`discover`](Self::discover), given what [`configured`](Self::configured)
+    /// returned, which is not asked again: the user's own runtime is asked what
+    /// it is once. `within` is how long each runtime is given to answer, when
+    /// it is not the adapter's usual: for a listing that only reports what else
+    /// is there, which a slow runtime should not hold up. An adapter that does
+    /// not know how to reuse the answer discovers as usual.
+    fn discover_after(
+        &self,
+        configured: Option<&Candidate>,
+        within: Option<Duration>,
+    ) -> Vec<Candidate> {
+        let _ = (configured, within);
+        self.discover()
+    }
 
     /// A candidate for an address the user typed. `None` when this adapter
     /// does not deal in addresses of that kind.

@@ -157,16 +157,6 @@ pub struct NarrowEncoded {
     pub had_loss: bool,
 }
 
-impl NarrowEncoded {
-    /// Bytes that encoded exactly.
-    fn exact(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            had_loss: false,
-        }
-    }
-}
-
 /// Encodes `text` for the wire under `collation`'s narrow encoding: UTF-8 when
 /// the collation is UTF-8-aware, then its SQL sort ID code page, then its LCID
 /// (falling back to Windows-1252 for an LCID this crate does not map).
@@ -206,9 +196,22 @@ pub fn encode_narrow(text: &str, collation: SqlCollation) -> NarrowEncoded {
 /// have to stay in agreement with nothing enforcing it -- the exact coupling
 /// AB#48437 was about.
 pub(crate) fn encode_narrow_with(text: &str, encoding: ResolvedEncoding) -> NarrowEncoded {
+    let (bytes, had_loss) = encode_narrow_cow(text, encoding);
+    NarrowEncoded {
+        bytes: bytes.into_owned(),
+        had_loss,
+    }
+}
+
+/// [`encode_narrow_with`] without the copy: the bytes borrow `text` whenever
+/// the encoder hands its input straight back -- an ASCII value under any
+/// encoding this crate resolves, or any value under UTF-8 -- so a caller that
+/// only reads them pays no allocation on that path (AB#47576). The second
+/// element is [`NarrowEncoded::had_loss`].
+pub(crate) fn encode_narrow_cow(text: &str, encoding: ResolvedEncoding) -> (Cow<'_, [u8]>, bool) {
     let (encoded, encoding_used, had_errors) = encoding.encode(text);
     if !had_errors {
-        return NarrowEncoded::exact(encoded.into_owned());
+        return (encoded, false);
     }
     // Deliberate double pass: `encoded` holds the numeric-character-reference
     // expansion (6-10 bytes per unmappable character -- three punctuation plus
@@ -232,10 +235,7 @@ pub(crate) fn encode_narrow_with(text: &str, encoding: ResolvedEncoding) -> Narr
     // `substitute_unmappable` allocates the replacement, holding both buffers
     // at once on the one path that already amplifies its input.
     drop(encoded);
-    NarrowEncoded {
-        bytes: substitute_unmappable(text, encoding_used),
-        had_loss: true,
-    }
+    (Cow::Owned(substitute_unmappable(text, encoding_used)), true)
 }
 
 /// Re-encodes `text` one character at a time, replacing each character

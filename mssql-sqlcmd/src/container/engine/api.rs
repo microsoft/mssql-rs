@@ -5,9 +5,10 @@
 //!
 //! Field names are the API's, which writes them in Pascal case.
 
-use std::collections::BTreeMap;
-
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// What `GET /version` answers.
 #[derive(Debug, Default, Deserialize)]
@@ -77,7 +78,8 @@ pub struct Created {
     pub id: String,
 }
 
-/// What `GET /containers/{id}/json` answers, of which sqlcmd reads two things.
+/// What `GET /containers/{id}/json` answers, of which sqlcmd reads what the
+/// container is for, whether it runs, and where its ports are published.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Inspected {
@@ -85,6 +87,76 @@ pub struct Inspected {
     pub state: InspectedState,
     #[serde(rename = "Config")]
     pub config: InspectedConfig,
+    #[serde(rename = "NetworkSettings")]
+    pub network: InspectedNetwork,
+    #[serde(rename = "HostConfig")]
+    pub host_config: InspectedHostConfig,
+}
+
+impl Inspected {
+    /// Where the container's port published as `host_port` is reached from
+    /// this computer: the address it was published on, with the address that
+    /// means every interface read as the loopback one. What the engine says it
+    /// published is read first, and what was asked for when the container was
+    /// made when it says nothing, as it does for one that is not running. A
+    /// port published on both address families is reached over IPv4.
+    pub fn published_address(&self, host_port: u16) -> Option<String> {
+        let wanted = host_port.to_string();
+        [&self.network.ports, &self.host_config.port_bindings]
+            .into_iter()
+            .find_map(|published| {
+                let mut reached: Vec<IpAddr> = published
+                    .iter()
+                    // The key is `port/protocol`; TCP and UDP publish the same
+                    // host port independently, and SQL Server is TCP.
+                    .filter(|(key, _)| {
+                        key.rsplit_once('/')
+                            .is_none_or(|(_, protocol)| protocol.eq_ignore_ascii_case("tcp"))
+                    })
+                    .flat_map(|(_, bindings)| bindings.iter().flatten())
+                    .filter(|binding| binding.host_port == wanted)
+                    .map(|binding| reachable(&binding.host_ip))
+                    .collect();
+                // A stable sort keeps the engine's order within a family.
+                reached.sort_by_key(|address| address.is_ipv6());
+                reached.first().map(IpAddr::to_string)
+            })
+    }
+}
+
+/// The address to connect to for a port published on `host_ip`, which is empty
+/// when the engine was not told one.
+fn reachable(host_ip: &str) -> IpAddr {
+    match host_ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) if !address.is_unspecified() => IpAddr::V4(address),
+        Ok(IpAddr::V6(address)) if !address.is_unspecified() => IpAddr::V6(address),
+        Ok(IpAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedNetwork {
+    /// By `port/protocol`; `null` for a port that is exposed and not published.
+    #[serde(rename = "Ports")]
+    pub ports: BTreeMap<String, Option<Vec<InspectedBinding>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedHostConfig {
+    #[serde(rename = "PortBindings")]
+    pub port_bindings: BTreeMap<String, Option<Vec<InspectedBinding>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct InspectedBinding {
+    #[serde(rename = "HostIp")]
+    pub host_ip: String,
+    #[serde(rename = "HostPort")]
+    pub host_port: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -158,19 +230,18 @@ impl PullProgress {
     }
 }
 
+/// What is left as it is in a URL's path or query: letters, digits and
+/// `-` `.` `_` `~`, the characters that are safe anywhere in one.
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 /// Escapes `text` for a place in a URL, leaving the characters that are safe
 /// anywhere in it.
 pub fn url_encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(char::from(byte));
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
+    utf8_percent_encode(text, UNRESERVED).to_string()
 }
 
 /// An image reference split as the download request takes it: the repository,
@@ -192,6 +263,26 @@ pub fn split_reference(image: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_published_address_is_the_one_of_the_tcp_binding() {
+        let inspected: Inspected = serde_json::from_str(
+            r#"{"NetworkSettings":{"Ports":{
+                "123/udp":[{"HostIp":"127.0.0.1","HostPort":"1434"}],
+                "1433/tcp":[{"HostIp":"127.0.0.2","HostPort":"1434"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspected.published_address(1434).as_deref(),
+            Some("127.0.0.2")
+        );
+        // A port only UDP published is not one SQL Server is reached on.
+        let udp_only: Inspected = serde_json::from_str(
+            r#"{"HostConfig":{"PortBindings":{"123/UDP":[{"HostIp":"::1","HostPort":"1434"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(udp_only.published_address(1434), None);
+    }
 
     #[test]
     fn the_create_body_names_its_fields_as_the_api_does() {
@@ -292,6 +383,46 @@ mod tests {
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(url_encode("mssql-1.2_x~"), "mssql-1.2_x~");
         assert_eq!(url_encode("é"), "%C3%A9");
+    }
+
+    /// What the encoding was before it used `percent-encoding`, byte for byte.
+    fn hand_written_url_encode(text: &str) -> String {
+        let mut encoded = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    encoded.push(char::from(byte));
+                }
+                other => encoded.push_str(&format!("%{other:02X}")),
+            }
+        }
+        encoded
+    }
+
+    #[test]
+    fn url_encoding_is_what_the_hand_written_one_gave_for_everything_it_is_given() {
+        // Every character there is, then what ids, names, images and
+        // platforms look like.
+        let every_character: String = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
+        let corpus = [
+            "",
+            "c0ffee",
+            "a/b c",
+            "my sql",
+            "mcr.microsoft.com/mssql/server",
+            "mcr.microsoft.com%2Fmssql",
+            "alpine@sha256:abc123",
+            "2022-latest",
+            "linux/amd64",
+            "linux/arm64/v8",
+            "50%off & 100% 😀 데이터 密码 Ünï",
+            "~-._",
+            "\u{0}\r\n\t",
+            every_character.as_str(),
+        ];
+        for text in corpus {
+            assert_eq!(url_encode(text), hand_written_url_encode(text));
+        }
     }
 
     #[test]
