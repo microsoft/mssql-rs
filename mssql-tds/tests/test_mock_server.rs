@@ -1596,4 +1596,104 @@ mod mock_server_tests {
 
         Ok(())
     }
+
+    /// Relays to the mock server, dropping the first `refused` connections
+    /// before any reply, and counts every accepted connection.
+    async fn relay_refusing_first(
+        server: std::net::SocketAddr,
+        refused: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                if counter.fetch_add(1, Ordering::SeqCst) < refused {
+                    drop(client);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// A failed first connect is retried by `create_client` after
+    /// `connect_retry_interval`, but not by `create_client_single_attempt`,
+    /// whose client still keeps the retry count for session recovery.
+    #[tokio::test]
+    async fn test_single_attempt_connect_does_not_retry_a_failed_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        init_tracing();
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        server
+            .query_registry()
+            .lock()
+            .await
+            .set_session_recovery(true);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let context = |interval| {
+            let mut context = ClientContext::default();
+            context.user_name = "sa".to_string();
+            context.password = generate_test_password();
+            context.database = "master".to_string();
+            context.encryption_options = EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            };
+            context.connect_retry_count = 1;
+            context.connect_retry_interval = interval;
+            context
+        };
+        let provider = TdsConnectionProvider {};
+
+        let (relay, accepted) = relay_refusing_first(server_addr, 1).await;
+        let datasource = format!("tcp:{},{}", relay.ip(), relay.port());
+        let client = provider
+            .create_client(context(1), &datasource, None)
+            .await?;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert!(client.is_session_recovery_enabled());
+        drop(client);
+
+        let (relay, accepted) = relay_refusing_first(server_addr, 1).await;
+        let datasource = format!("tcp:{},{}", relay.ip(), relay.port());
+        let started = Instant::now();
+        provider
+            .create_client_single_attempt(context(10), &datasource, None)
+            .await
+            .expect_err("the only connect attempt was refused");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        let client = provider
+            .create_client_single_attempt(context(10), &datasource, None)
+            .await?;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert!(client.is_session_recovery_enabled());
+        drop(client);
+
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
 }

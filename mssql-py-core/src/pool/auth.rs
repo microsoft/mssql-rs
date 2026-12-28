@@ -205,7 +205,7 @@ impl ConnectionFactory for OperationAuth {
             context.password.clear();
         }
         let client = TdsConnectionProvider {}
-            .create_client(context, &spec.context().data_source, Some(cancel))
+            .create_client_single_attempt(context, &spec.context().data_source, Some(cancel))
             .await
             .map_err(
                 |error| match self.inner.provider_failure.lock().unwrap().take() {

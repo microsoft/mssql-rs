@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `TdsConnectionProvider::create_client_single_attempt` makes one
+  connect attempt instead of retrying under `connect_retry_count`, which still
+  governs session recovery on the returned client. Connection pools use it so
+  that opening a pooled connection is never retried (AB#50757).
+
 - `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) reports a known dead
   connection or probes an available, probe-capable client without waiting
   for the liveness interval. A false result can also mean liveness could not

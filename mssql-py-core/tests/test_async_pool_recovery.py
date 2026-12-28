@@ -92,6 +92,8 @@ class Proxy:
     def __init__(self, port):
         self.upstream = port
         self.pipes = []
+        self.accepted = 0
+        self.refusals = 0
         self.refusing = False
         self.stalled = False
 
@@ -106,7 +108,9 @@ class Proxy:
         await self.server.wait_closed()
 
     async def _accept(self, reader, writer):
-        if self.refusing:
+        self.accepted += 1
+        if self.refusing or self.refusals:
+            self.refusals = max(self.refusals - 1, 0)
             writer.transport.abort()
             return
         upstream_reader, upstream_writer = await asyncio.open_connection("127.0.0.1", self.upstream)
@@ -382,6 +386,35 @@ def test_retry_settings_partition_physical_reuse(server, context):
                 await connection.close()
         # Omission and an explicit 1 share the effective count.
         assert server.connection_count() == 3
+
+    asyncio.run(run())
+
+
+def test_pooled_physical_connect_makes_one_attempt(server, context):
+    async def run():
+        async with Proxy(server.port) as proxy, pool() as manager:
+            options = dict(
+                context, server=proxy.address, connect_retry_count=1, connect_retry_interval=10
+            )
+            proxy.refusals = 1
+            started = time.monotonic()
+            with pytest.raises(core.Error):
+                await connect(options, manager)
+            # A connect retry would wait 10 s and then succeed.
+            assert time.monotonic() - started < 5
+            assert proxy.accepted == 1
+
+            # The next checkout opens again, and its client keeps the count for recovery.
+            connection = await connect(options, manager)
+            assert proxy.accepted == 2
+            cursor = connection.cursor()
+            proxy.sever()
+            await asyncio.sleep(0.05)
+            await cursor.execute("SELECT 1", use_prepare=False)
+            assert await cursor.fetchone() == (1,)
+            await cursor.close()
+            await connection.close()
+            assert recovery_logins(server) == 1
 
     asyncio.run(run())
 

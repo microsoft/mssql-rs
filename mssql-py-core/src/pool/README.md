@@ -50,7 +50,7 @@ management is separate.
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
 | `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` is the only admitted exact-token source. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
-| `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
+| `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client_single_attempt` using the current call's specification: one connect attempt, while the retry settings still govern session recovery. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
 | `Isolation` in [session.rs](session.rs) | Selects one concrete transaction isolation SET; rejects `NoChange` before checkout. |
@@ -394,8 +394,9 @@ loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
 ## Pooled session recovery
 
 Only pooled SQL password connections recover, through the TDS recovery engine;
-the pool has no reconnect loop of its own. Checkout discards a session whose
-socket is closed and opens or reuses another. On a borrowed connection, only an application request recovers,
+the pool has no reconnect loop of its own. A physical open makes one connect
+attempt, and checkout discards a session whose socket is closed and opens or
+reuses another. On a borrowed connection, only an application request recovers,
 before it is sent, when recovery was negotiated and no transaction, unread batch
 or unrecoverable server state exists. A request that may have reached the server
 is never resent. The recovered session keeps the same lease and capacity slot;

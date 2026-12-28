@@ -476,9 +476,10 @@ impl OpenedConnection {
 
 pub(crate) struct SqlConnectionFactory;
 
+/// One connect attempt; the retry settings still govern session recovery.
 async fn open_client(spec: &ConnectSpec, cancel: &CancelHandle) -> Result<TdsClient, OpenError> {
     TdsConnectionProvider {}
-        .create_client(
+        .create_client_single_attempt(
             spec.context().clone(),
             &spec.context().data_source,
             Some(cancel),

@@ -264,7 +264,23 @@ impl TdsConnectionProvider {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<TdsClient> {
         let action_chain = Self::action_chain(&mut context, datasource)?;
-        self.execute_action_chain(&context, action_chain, cancel_handle, None)
+        self.execute_action_chain(&context, action_chain, cancel_handle, None, true)
+            .await
+    }
+
+    /// [`create_client`](Self::create_client) with one connect attempt: a
+    /// failed connect is not retried, while `connect_retry_count` and
+    /// `connect_retry_interval` still govern session recovery on the returned
+    /// client. For callers, such as a connection pool, that decide themselves
+    /// whether to open another connection.
+    pub async fn create_client_single_attempt(
+        &self,
+        mut context: ClientContext,
+        datasource: &str,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<TdsClient> {
+        let action_chain = Self::action_chain(&mut context, datasource)?;
+        self.execute_action_chain(&context, action_chain, cancel_handle, None, false)
             .await
     }
 
@@ -315,7 +331,7 @@ impl TdsConnectionProvider {
         let diagnosis = Diagnosis::new(stop_after);
         let bound_ms = u64::from(context.connect_timeout) * 1000;
         let result = self
-            .execute_action_chain(&context, action_chain, None, Some(&diagnosis))
+            .execute_action_chain(&context, action_chain, None, Some(&diagnosis), true)
             .await;
         diagnosis.finish_extra_connects(bound_ms).await;
         if diagnosis.stopped() {
@@ -361,6 +377,7 @@ impl TdsConnectionProvider {
         action_chain: ConnectionActionChain,
         cancel_handle: Option<&CancelHandle>,
         diagnosis: Option<&Diagnosis>,
+        retry_connect: bool,
     ) -> TdsResult<TdsClient> {
         // ODBC polls connections on the application's stack (128 KiB on musl).
         // Box the body before the cancellation wrapper so an outlined wrapper
@@ -543,7 +560,11 @@ impl TdsConnectionProvider {
 
             debug!("Resolved {} transport context(s) from action chain", transport_contexts.len());
 
-            let connect_retry_count = context.connect_retry_count;
+            let connect_retry_count = if retry_connect {
+                context.connect_retry_count
+            } else {
+                0
+            };
             let connect_retry_interval = Duration::from_secs(context.connect_retry_interval.into());
             let default_instance_dac = action_chain.default_instance_dac_host().is_some();
 
@@ -1411,8 +1432,9 @@ mod tests {
         let provider = TdsConnectionProvider::new();
         let mut context = ClientContext::default();
         let chain = TdsConnectionProvider::action_chain(&mut context, "localhost").unwrap();
-        let size =
-            std::mem::size_of_val(&provider.execute_action_chain(&context, chain, None, None));
+        let size = std::mem::size_of_val(
+            &provider.execute_action_chain(&context, chain, None, None, true),
+        );
         assert!(
             size <= MAX,
             "execute_action_chain future is {size} B, expected <= {MAX} B"
