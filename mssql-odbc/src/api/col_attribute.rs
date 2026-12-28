@@ -38,7 +38,6 @@ use crate::api::sqlstate::{
 };
 use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::free_errors;
-use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
 /// The current result's column metadata, as `SQLColAttribute` reports it.
@@ -199,16 +198,16 @@ fn sql_col_attribute_w_safe(
         return SQL_ERROR;
     };
 
-    if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
+    let Some(column_count) = stmt_state.described_columns().map(<[_]>::len) else {
         let diag = super::ird::missing_result_diag(&stmt_state, ERR_STATEMENT_NOT_PREPARED);
         post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
-    }
+    };
 
     // SQL_DESC_COUNT describes the result set, not a column, so it is answered
     // before the column number is validated.
     if field_identifier == SQL_DESC_COUNT {
-        let count = SqlLen::try_from(stmt_state.column_metadata.len()).unwrap_or(SqlLen::MAX);
+        let count = SqlLen::try_from(column_count).unwrap_or(SqlLen::MAX);
         unsafe { write_if_some(numeric_attribute_ptr, count) };
         return SQL_SUCCESS;
     }
@@ -218,12 +217,12 @@ fn sql_col_attribute_w_safe(
     // posts 07005 when there is no column info (`sqlcdesc.cpp:5371-5395`;
     // measured directly on 18.6.2.1 for columns 0, 1 and 2 after DML and on
     // the error result of a failed parameter set).
-    if stmt_state.column_metadata.is_empty() {
+    if column_count == 0 {
         post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
         return SQL_ERROR;
     }
 
-    if column_number == 0 || column_number as usize > stmt_state.column_metadata.len() {
+    if column_number == 0 || column_number as usize > column_count {
         post_diag(&mut stmt_state, ERR_INVALID_DESCRIPTOR_INDEX);
         return SQL_ERROR;
     }
@@ -231,7 +230,9 @@ fn sql_col_attribute_w_safe(
     // The underlying type of a `sql_variant` is a property of the value, not the
     // column, so it comes from the row that was read rather than the metadata.
     if field_identifier == SQL_CA_SS_VARIANT_TYPE {
-        let is_variant = stmt_state.column_metadata[(column_number - 1) as usize].data_type
+        let is_variant = stmt_state.described_columns().unwrap_or_default()
+            [(column_number - 1) as usize]
+            .data_type
             == TdsDataType::SsVariant;
         if !is_variant {
             post_diag(&mut stmt_state, ERR_NOT_VARIANT_COLUMN);
@@ -262,7 +263,7 @@ fn sql_col_attribute_w_safe(
     let alias_type_name = alias
         .filter(|alias| alias.result_generation == stmt_state.result_generation)
         .map(|alias| alias.name);
-    let meta = &stmt_state.column_metadata[(column_number - 1) as usize];
+    let meta = &stmt_state.described_columns().unwrap_or_default()[(column_number - 1) as usize];
     let Some(attr) = column_attribute(meta, field_identifier, alias_type_name.as_deref()) else {
         post_diag(&mut stmt_state, ERR_INVALID_DESCRIPTOR_FIELD);
         return SQL_ERROR;
@@ -841,6 +842,7 @@ mod tests {
     };
     use crate::api::sqlstate::ERR_INVALID_DESCRIPTOR_FIELD;
     use crate::handles::OdbcVersion;
+    use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
     use crate::test_support::TestHandles;
     use mssql_tds::datatypes::sqldatatypes::TypeInfo;
     use mssql_tds::test_client_support::{int_columns, udt_column, udt_column_with_metadata};
