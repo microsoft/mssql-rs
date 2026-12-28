@@ -100,8 +100,24 @@ fn sql_param_data_safe(
         Err(rc) => return rc,
     };
     let rc = sql_param_data_operation(statement_handle, stmt, value_ptr_ptr);
-    let rc = super::exec_common::finish_operation(operation, stmt, statement_handle, rc);
-    post_odd_wide_input_warnings(stmt, rc)
+    finish_param_data(operation, stmt, statement_handle, rc)
+}
+
+/// Posts the odd-length `SQL_C_WCHAR` warnings while this call still holds the
+/// statement, so a queued call can neither clear the noted values first nor
+/// read a partial record list, then ends the call.
+fn finish_param_data(
+    operation: crate::handles::stmt::StatementOperation<'_>,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    rc: SqlReturn,
+) -> SqlReturn {
+    let rc = post_odd_wide_input_warnings(stmt, rc);
+    super::exec_common::finish_operation_retracting(operation, stmt, statement_handle, rc, || {
+        if let Ok(mut state) = stmt.inner.lock() {
+            retract_odd_wide_input(&mut state);
+        }
+    })
 }
 
 /// The parameter number of the value being closed, when it is `SQL_C_WCHAR`
@@ -129,7 +145,7 @@ fn post_odd_wide_input_warnings(stmt: &StmtHandle, rc: SqlReturn) -> SqlReturn {
     }
     let Ok(mut state) = stmt.inner.lock() else {
         error!("SQLParamData: stmt mutex poisoned posting odd-length SQL_C_WCHAR warnings");
-        return rc;
+        return SQL_ERROR;
     };
     if state.odd_wide_params.is_empty() {
         return rc;
@@ -2826,6 +2842,97 @@ mod tests {
         let codes = execute_wide_at_exec(&h, &[(SQL_WVARCHAR, &even)], vec![done_no_more()]);
         assert_eq!(codes, [SQL_SUCCESS]);
         assert!(odd_wide_warnings(stmt).is_empty());
+    }
+
+    /// A transcoded value warns as well: msodbcsql judges the application's
+    /// bytes, whatever the target (measured: `varchar` stores `ab` and warns).
+    #[test]
+    fn an_odd_value_for_a_narrow_target_warns() {
+        use crate::api::odbc_types::{SQL_LONGVARCHAR, SQL_VARCHAR};
+        use mssql_tds::test_client_support::done_no_more;
+
+        let odd: Vec<u8> = "ab"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain(*b"c")
+            .collect();
+        for sql_type in [SQL_VARCHAR, SQL_LONGVARCHAR] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let codes = execute_wide_at_exec(&h, &[(sql_type, &odd)], vec![done_no_more()]);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert!(
+                stmt.inner.lock().unwrap().dae.is_none(),
+                "{sql_type}: the sequence ran"
+            );
+            assert_eq!(codes, [SQL_SUCCESS_WITH_INFO], "{sql_type}");
+            assert_eq!(odd_wide_warnings(stmt), vec![(1, 1)], "{sql_type}");
+        }
+    }
+
+    /// A cancellation that lands after the last read fails the call, which then
+    /// reports only its errors: the warnings posted before it are withdrawn
+    /// while the call still holds the statement.
+    #[test]
+    fn a_late_cancellation_withdraws_the_odd_wide_warning() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        use std::time::{Duration, Instant};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let dbc = stmt.parent_dbc();
+        let rows = (1..=3)
+            .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+            .collect();
+        let _server = crate::test_support::connect_mock_server(
+            dbc,
+            "SELECT 1",
+            QueryResponse::new(vec![ColumnDefinition::new("", SqlDataType::Int)], rows),
+        );
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), i32::try_from(sql.len()).unwrap())
+        });
+        assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
+        stmt.inner.lock().unwrap().odd_wide_params = vec![1];
+
+        let operation = stmt.begin_operation().unwrap();
+        let raw = h.stmt as usize;
+        let rc = std::thread::scope(|scope| {
+            let cancel = scope.spawn(move || unsafe { crate::api::SQLCancel(raw as SqlHandle) });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stmt.cancellation_state_for_test().1 {
+                assert!(Instant::now() < deadline, "cancel did not signal");
+                std::thread::yield_now();
+            }
+            let rc = finish_param_data(operation, stmt, h.stmt, SQL_SUCCESS);
+            assert_eq!(SQL_SUCCESS, cancel.join().unwrap());
+            rc
+        });
+
+        assert_eq!(rc, SQL_ERROR);
+        assert!(odd_wide_warnings(stmt).is_empty());
+        let state = stmt.inner.lock().unwrap();
+        assert!(state.odd_wide_params.is_empty());
+        assert_eq!(state.diag_records.last().unwrap().sql_state, *b"HY008");
+    }
+
+    /// The warnings cannot be posted from a poisoned statement, so the call fails.
+    #[test]
+    fn odd_wide_warnings_fail_the_call_on_a_poisoned_statement() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().odd_wide_params = vec![1];
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = stmt.inner.lock().unwrap();
+            panic!("poison the stmt lock");
+        }));
+        assert_eq!(post_odd_wide_input_warnings(stmt, SQL_SUCCESS), SQL_ERROR);
+        assert_eq!(
+            post_odd_wide_input_warnings(stmt, SQL_NEED_DATA),
+            SQL_NEED_DATA,
+            "a call still needing data does not touch the statement"
+        );
+        stmt.inner.clear_poison();
     }
 
     /// msodbcsql's `PostOddWideInput`: a call still needing data or executing

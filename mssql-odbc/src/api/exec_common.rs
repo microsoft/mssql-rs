@@ -176,16 +176,34 @@ fn finish_cancelled_dae_call(
 /// held), so the pending response is abandoned here, before SQLCancel returns.
 #[inline]
 pub(super) fn finish_operation(
-    mut operation: StatementOperation<'_>,
+    operation: StatementOperation<'_>,
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
     rc: SqlReturn,
 ) -> SqlReturn {
-    match operation.finish_unless_cancelled() {
-        Ok(true) => rc,
+    finish_operation_retracting(operation, stmt, statement_handle, rc, || {})
+}
+
+/// [`finish_operation`] for a call that posted warnings a failed call must not
+/// report (msodbcsql's `PostOddWideInput`). When a late cancellation turns the
+/// call into `SQL_ERROR`, `retract` runs before the statement is released.
+#[inline]
+pub(super) fn finish_operation_retracting(
+    mut operation: StatementOperation<'_>,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    rc: SqlReturn,
+    retract: impl FnOnce(),
+) -> SqlReturn {
+    let settled = match operation.finish_unless_cancelled() {
+        Ok(true) => return rc,
         Ok(false) => settle_late_cancellation(stmt, statement_handle, rc),
         Err(rc) => rc,
+    };
+    if settled == SQL_ERROR && rc != SQL_ERROR {
+        retract();
     }
+    settled
 }
 
 #[cold]

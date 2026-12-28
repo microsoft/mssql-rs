@@ -848,6 +848,65 @@ mod tests {
         assert!(payload(&sent).ends_with(&expected));
     }
 
+    /// AB#52277: a streamed `nvarchar(max)` cell whose pieces add up to an odd
+    /// number of bytes sends only whole code units, rejoining a unit split
+    /// across pieces. msodbcsql's `feature/DriverBugFixes` stores `ab` as well
+    /// (measured), and also warns naming the table; that warning is AB#52367.
+    #[test]
+    fn an_odd_streamed_cell_sends_only_whole_code_units() {
+        let abc = utf16le("abc");
+        for pieces in [&[5usize][..], &[3, 2], &[1, 1, 1, 1, 1]] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let sent = connect(&h, vec![done_no_more()]);
+            let mut table = PythonStyleTable::bind(&h, 1);
+            assert_eq!(exec_direct(&h, "EXEC dbo.CountRows ?"), SQL_NEED_DATA);
+            param_data(&h);
+            assert_eq!(put_rows(&h, 1), SQL_SUCCESS);
+            assert_eq!(param_data(&h), (SQL_NEED_DATA, table.id_token()));
+            *table.id = 1;
+            assert_eq!(put(&h, table.id_token(), 4), SQL_SUCCESS);
+            assert_eq!(param_data(&h), (SQL_NEED_DATA, table.label_token()));
+            let mut offset = 0;
+            for &piece in pieces {
+                let chunk = &abc[offset..offset + piece];
+                offset += piece;
+                assert_eq!(
+                    put(
+                        &h,
+                        chunk.as_ptr().cast_mut().cast(),
+                        SqlLen::try_from(piece).unwrap()
+                    ),
+                    SQL_SUCCESS
+                );
+            }
+            assert_eq!(param_data(&h).0, SQL_NEED_DATA, "{pieces:?}");
+            assert_eq!(put_rows(&h, 0), SQL_SUCCESS);
+            assert_eq!(param_data(&h).0, SQL_SUCCESS, "{pieces:?}");
+
+            let payload = payload(&sent);
+            let header = [&[ROW, 4][..], &1i32.to_le_bytes(), &PLP_UNKNOWN].concat();
+            let start = payload
+                .windows(header.len())
+                .rposition(|window| window == header.as_slice())
+                .expect("the row is written")
+                + header.len();
+            let mut rest = &payload[start..];
+            let mut cell = Vec::new();
+            loop {
+                let (length, tail) = rest.split_at(4);
+                let length =
+                    usize::try_from(u32::from_le_bytes(length.try_into().unwrap())).unwrap();
+                if length == 0 {
+                    break;
+                }
+                assert_eq!(length % 2, 0, "{pieces:?}: a chunk splits a code unit");
+                cell.extend_from_slice(&tail[..length]);
+                rest = &tail[length..];
+            }
+            assert_eq!(cell, utf16le("ab"), "{pieces:?}");
+        }
+    }
+
     #[test]
     fn an_empty_streamed_table_sends_metadata_and_no_rows() {
         let h = TestHandles::with_env_dbc_stmt();

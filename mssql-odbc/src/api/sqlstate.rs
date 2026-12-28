@@ -467,6 +467,14 @@ pub(crate) fn post_odd_wide_input(
     state.diag_records_mut().push(record);
 }
 
+/// Removes the [`WARN_ODD_WIDE_INPUT`] records a call posted before a late
+/// cancellation failed it: a failed call reports only its errors.
+pub(crate) fn retract_odd_wide_input(state: &mut impl HasDiagnostics) {
+    state.diag_records_mut().retain(|record| {
+        record.priority != IDS_01_000_11 || record.message != WARN_ODD_WIDE_INPUT.full
+    });
+}
+
 /// Posts `[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]<message>`
 /// for a diagnostic the engine raised, with its sort key.
 fn post_server_message(
