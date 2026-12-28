@@ -123,8 +123,11 @@ mod rpc_datatypes {
         let col_count = columns.len();
         let mut named_parameters = Vec::new();
         for column in columns.into_iter() {
-            let param =
-                RpcParameter::new(Some(format!("@{}", column.0)), StatusFlags::NONE, column.1);
+            let param = RpcParameter::new(
+                Some(format!("@{}", column.0).into()),
+                StatusFlags::NONE,
+                column.1,
+            );
             named_parameters.push(param);
         }
 
@@ -241,8 +244,11 @@ mod rpc_datatypes {
         let col_count = columns.len();
         let mut named_parameters = Vec::new();
         for column in columns.into_iter() {
-            let param =
-                RpcParameter::new(Some(format!("@{}", column.0)), StatusFlags::NONE, column.1);
+            let param = RpcParameter::new(
+                Some(format!("@{}", column.0).into()),
+                StatusFlags::NONE,
+                column.1,
+            );
             named_parameters.push(param);
         }
 
@@ -288,8 +294,11 @@ mod rpc_datatypes {
         println!("{query}");
         let mut named_parameters = Vec::new();
         for column in columns.into_iter() {
-            let param =
-                RpcParameter::new(Some(format!("@{}", column.0)), StatusFlags::NONE, column.1);
+            let param = RpcParameter::new(
+                Some(format!("@{}", column.0).into()),
+                StatusFlags::NONE,
+                column.1,
+            );
             named_parameters.push(param);
         }
 
@@ -324,7 +333,7 @@ mod rpc_datatypes {
 
         let mut named_parameters = Vec::new();
         let param = RpcParameter::new(
-            Some("@bit".to_string()),
+            Some("@bit".into()),
             StatusFlags::NONE,
             SqlType::Bit(Some(false)),
         );
@@ -376,17 +385,17 @@ mod rpc_datatypes {
 
         let named_parameters = vec![
             RpcParameter::new(
-                Some("@large1".to_string()),
+                Some("@large1".into()),
                 StatusFlags::NONE,
                 SqlType::NVarcharMax(Some(SqlString::from_utf8_string(large_string.clone()))),
             ),
             RpcParameter::new(
-                Some("@large2".to_string()),
+                Some("@large2".into()),
                 StatusFlags::NONE,
                 SqlType::NVarcharMax(Some(SqlString::from_utf8_string(large_string2.clone()))),
             ),
             RpcParameter::new(
-                Some("@small".to_string()),
+                Some("@small".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             ),
@@ -447,7 +456,9 @@ mod rpc_datatypes {
 
         let rpc_params: Vec<RpcParameter> = params
             .into_iter()
-            .map(|(name, val)| RpcParameter::new(Some(format!("@{name}")), StatusFlags::NONE, val))
+            .map(|(name, val)| {
+                RpcParameter::new(Some(format!("@{name}").into()), StatusFlags::NONE, val)
+            })
             .collect();
 
         client.execute_sp_executesql(select, rpc_params, ()).await?;

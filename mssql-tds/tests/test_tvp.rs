@@ -118,7 +118,7 @@ mod tvp_tests {
     /// Builds a single named TVP parameter.
     fn tvp_param(name: &str, type_name: TvpTypeName, table: Option<TvpTableData>) -> RpcParameter {
         RpcParameter::new(
-            Some(name.to_string()),
+            Some(name.into()),
             StatusFlags::NONE,
             SqlType::Table(type_name, table),
         )
@@ -274,7 +274,7 @@ mod tvp_tests {
                 // Server rejects a null table-valued parameter unless the RPC status
                 // byte sets DEFAULT_VALUE. The server then treats it as an empty table.
                 let param = RpcParameter::new(
-                    Some("@tvp".to_string()),
+                    Some("@tvp".into()),
                     StatusFlags::DEFAULT_VALUE,
                     SqlType::Table(
                         TvpTypeName::new(Some("dbo".to_string()), "TvpItNull".to_string()),
