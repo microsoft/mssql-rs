@@ -31,6 +31,8 @@ pub trait Host {
     fn var(&self, name: &str) -> Option<String>;
     fn read(&self, path: &Path) -> Option<String>;
     fn subfolders(&self, path: &Path) -> Vec<PathBuf>;
+    /// The entries of `path` that are not folders, such as sockets.
+    fn files(&self, path: &Path) -> Vec<PathBuf>;
     fn exists(&self, path: &Path) -> bool;
     /// `path` with the links in it followed, so that every way of reaching
     /// one socket gives the same path. A path that cannot be followed is its
@@ -72,6 +74,16 @@ impl Host for SystemHost {
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.is_dir())
+            .collect()
+    }
+
+    fn files(&self, path: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !path.is_dir())
             .collect()
     }
 
@@ -240,13 +252,20 @@ pub fn well_known(host: &dyn Host) -> Vec<Endpoint> {
             Some(PathBuf::from("/run/podman/podman.sock")),
             under(&home, ".docker/desktop/docker.sock"),
         ],
-        HostOs::MacOs => vec![
-            under(&home, ".docker/run/docker.sock"),
-            Some(PathBuf::from("/var/run/docker.sock")),
+        HostOs::MacOs => {
+            let mut sockets = vec![
+                under(&home, ".docker/run/docker.sock"),
+                Some(PathBuf::from("/var/run/docker.sock")),
+            ];
+            sockets.extend(podman_machine_sockets(host).into_iter().map(Some));
             // Where Podman Desktop's documentation says a Podman machine's
             // API socket is.
-            under(&home, ".local/share/containers/podman/machine/podman.sock"),
-        ],
+            sockets.push(under(
+                &home,
+                ".local/share/containers/podman/machine/podman.sock",
+            ));
+            sockets
+        }
         HostOs::Other => vec![Some(PathBuf::from("/var/run/docker.sock"))],
     };
     sockets
@@ -255,6 +274,34 @@ pub fn well_known(host: &dyn Host) -> Vec<Endpoint> {
         .filter(|path| host.exists(path))
         .map(Endpoint::Unix)
         .collect()
+}
+
+/// The API sockets of the Podman machines on macOS. Podman puts each one in
+/// `$TMPDIR/podman` (`/tmp/podman` when `TMPDIR` is not set) and names it
+/// `<machine>-api.sock`, so every machine is found, whatever it is called.
+/// The default machine's is first, and the others follow by name.
+fn podman_machine_sockets(host: &dyn Host) -> Vec<PathBuf> {
+    const DEFAULT_MACHINE: &str = "podman-machine-default-api.sock";
+    let temporary = host
+        .var("TMPDIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let mut sockets: Vec<PathBuf> = host
+        .files(&temporary.join("podman"))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.len() > "-api.sock".len() && name.ends_with("-api.sock"))
+        })
+        .collect();
+    sockets.sort_by_key(|path| {
+        (
+            path.file_name().is_none_or(|name| name != DEFAULT_MACHINE),
+            path.clone(),
+        )
+    });
+    sockets
 }
 
 #[cfg(test)]
@@ -351,6 +398,17 @@ pub(crate) mod tests {
             folders.sort();
             folders.dedup();
             folders
+        }
+
+        fn files(&self, path: &Path) -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = self
+                .existing
+                .iter()
+                .filter(|file| file.parent() == Some(path))
+                .cloned()
+                .collect();
+            files.sort();
+            files
         }
 
         fn exists(&self, path: &Path) -> bool {
@@ -599,5 +657,45 @@ pub(crate) mod tests {
             .socket("/Users/me/.docker/run/docker.sock")
             .socket("/Users/me/.local/share/containers/podman/machine/podman.sock");
         assert_eq!(well_known(&host).len(), 2);
+    }
+
+    #[test]
+    fn macos_finds_every_podman_machine_api_socket_under_tmpdir() {
+        let host = FakeHost::new(HostOs::MacOs)
+            .var("HOME", "/Users/me")
+            .var("TMPDIR", "/var/folders/9k/T/")
+            .socket("/var/folders/9k/T/podman/work-api.sock")
+            .socket("/var/folders/9k/T/podman/podman-machine-default-api.sock")
+            // Not an API socket, and not in the folder.
+            .socket("/var/folders/9k/T/podman/podman-machine-default-gvproxy.sock")
+            .socket("/var/folders/9k/T/podman/podman-machine-default.sock")
+            .socket("/var/folders/9k/T/other/stray-api.sock")
+            .socket("/Users/me/.docker/run/docker.sock");
+        assert_eq!(
+            well_known(&host),
+            [
+                Endpoint::Unix("/Users/me/.docker/run/docker.sock".into()),
+                Endpoint::Unix("/var/folders/9k/T/podman/podman-machine-default-api.sock".into()),
+                Endpoint::Unix("/var/folders/9k/T/podman/work-api.sock".into()),
+            ]
+        );
+        // Without TMPDIR Podman uses /tmp.
+        let host = FakeHost::new(HostOs::MacOs).socket("/tmp/podman/m1-api.sock");
+        assert_eq!(
+            well_known(&host),
+            [Endpoint::Unix("/tmp/podman/m1-api.sock".into())]
+        );
+    }
+
+    #[test]
+    fn the_system_host_lists_files_and_not_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a-api.sock"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            SystemHost.files(dir.path()),
+            [dir.path().join("a-api.sock")]
+        );
+        assert!(SystemHost.files(&dir.path().join("missing")).is_empty());
     }
 }
