@@ -108,8 +108,78 @@ impl Visit for FieldPrinter<'_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.print(field, value);
+        if field.name() == "message" {
+            return self.print(field, value);
+        }
+        // `field = ?value` of a string is Debug text with its quotes escaped:
+        // read the string back, mask it, and quote it again. What is not a
+        // string and still has escapes in it, which hide where a quoted secret
+        // ends, is hidden whole when it names a password.
+        let text = format!("{value:?}");
+        match unescape_debug_string(&text) {
+            Some(raw) => self.print(field, &mask_secrets(&raw)),
+            None if text.contains('\\') && names_a_password(&text) => self.print(field, &Hidden),
+            None => self.print(field, &Plain(&text)),
+        }
     }
+}
+
+/// Text that is already Debug output, written as it is.
+struct Plain<'a>(&'a str);
+
+impl fmt::Debug for Plain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+struct Hidden;
+
+impl fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"********\"")
+    }
+}
+
+fn names_a_password(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("PASSWORD") || upper.contains("PWD")
+}
+
+/// The string that Debug output `text` is the quoted form of, or `None` when
+/// it is not one.
+fn unescape_debug_string(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut raw = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => match chars.next()? {
+                'n' => raw.push('\n'),
+                'r' => raw.push('\r'),
+                't' => raw.push('\t'),
+                '0' => raw.push('\0'),
+                escaped @ ('\\' | '"' | '\'') => raw.push(escaped),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut digits = String::new();
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            digit => digits.push(digit),
+                        }
+                    }
+                    raw.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+                }
+                _ => return None,
+            },
+            other => raw.push(other),
+        }
+    }
+    Some(raw)
 }
 
 /// `TRACE: message` or `DEBUG: message`, with no time, target or colour.
@@ -242,6 +312,45 @@ mod tests {
         assert!(!text.contains("c}"), "{text}");
         assert!(text.contains("UID=sa"), "{text}");
         assert!(text.starts_with("TRACE: connecting connection="), "{text}");
+    }
+
+    #[test]
+    fn passwords_in_a_debug_field_are_masked_whole() {
+        let connection = String::from(r#"PWD="first SECRET_SUFFIX";UID=sa"#);
+        let braced = String::from("PWD={a b;c};UID=sa");
+        let nested = Some(String::from(r#"PWD="first SECRET_SUFFIX";UID=sa"#));
+        let text = printed(Verbosity::TRACE, || {
+            tracing::trace!(connection = ?connection, "connecting");
+            tracing::trace!(connection = ?braced, "connecting");
+            tracing::trace!(connection = ?nested, "connecting");
+        });
+        assert!(!text.contains("SECRET_SUFFIX"), "{text}");
+        assert!(!text.contains("a b"), "{text}");
+        assert!(text.contains("UID=sa"), "{text}");
+        // What is not a string keeps its Debug form.
+        let plain = printed(Verbosity::TRACE, || {
+            tracing::trace!(port = ?Some(1433), "connecting");
+        });
+        assert_eq!(plain, "TRACE: connecting port=Some(1433)\n");
+    }
+
+    #[test]
+    fn debug_strings_are_read_back_as_they_were() {
+        for raw in [
+            "plain",
+            "a\"b",
+            "back\\slash",
+            "tab\tnew\nline",
+            "名前🚀",
+            "it's",
+        ] {
+            assert_eq!(
+                unescape_debug_string(&format!("{raw:?}")).as_deref(),
+                Some(raw)
+            );
+        }
+        assert_eq!(unescape_debug_string("Some(1)"), None);
+        assert_eq!(unescape_debug_string(r#""a"b""#), None);
     }
 
     #[test]
