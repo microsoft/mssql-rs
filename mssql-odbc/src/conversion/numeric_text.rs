@@ -1,21 +1,29 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Character rendering of the exact numeric types — `decimal`, `numeric`,
-//! `money` and `smallmoney` — into a stack buffer, so a bound fetch can deliver
-//! them without the `String` that `column_value_to_text` builds per value.
+//! Character rendering of the numeric types whose text msodbcsql truncates by
+//! the same rules — `decimal`, `numeric`, `money`, `smallmoney`, the integers
+//! and `bit` — into a stack buffer, so delivery needs no `String` per value.
 
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::{DECIMAL_STR_LEN, DecimalParts};
 
 use super::fetch_convert::money_scaled;
 
-/// An exact numeric value, reduced to what its text depends on.
+/// A number whose character form is digits, an optional sign and, for the
+/// scaled types, one decimal point.
+///
+/// `real` and `float` are not included: msodbcsql renders them through
+/// `DoubleToChar` with a fixed precision and exponents (`1.0E+20`), which this
+/// driver does not match yet, so their truncation cannot match either
+/// (AB#52369).
 #[derive(Clone, Copy)]
 pub(crate) enum ExactNumeric {
     Decimal(DecimalParts),
     /// `money` or `smallmoney`, as an integer scaled by 10^4.
     Money(i64),
+    /// `tinyint`, `smallint`, `int`, `bigint` or `bit`.
+    Integer(i64),
 }
 
 impl ExactNumeric {
@@ -26,19 +34,39 @@ impl ExactNumeric {
             }
             ColumnValues::Money(m) => Some(Self::Money(money_scaled(m.lsb_part, m.msb_part))),
             ColumnValues::SmallMoney(m) => Some(Self::Money(i64::from(m.int_val))),
+            ColumnValues::TinyInt(x) => Some(Self::Integer(i64::from(*x))),
+            ColumnValues::SmallInt(x) => Some(Self::Integer(i64::from(*x))),
+            ColumnValues::Int(x) => Some(Self::Integer(i64::from(*x))),
+            ColumnValues::BigInt(x) => Some(Self::Integer(*x)),
+            ColumnValues::Bit(x) => Some(Self::Integer(i64::from(*x))),
             _ => None,
         }
     }
 
-    /// Renders the same ASCII text `column_value_to_text` returns, sub-one
-    /// leading zero dropped (`.5000`, `-.5000`), as a suffix of `buf`.
+    /// Renders the value's ASCII text as a suffix of `buf`.
+    ///
+    /// A value below one loses its leading zero (`.5000`, `-.0001`, and `.0000`
+    /// for an exact zero), as msodbcsql renders it. Decimal and money reach that
+    /// shape through separate code there, so both were verified:
+    /// - `sqlccnvt.cpp` `numerictostring`: the digit loop breaks on
+    ///   `number.data[0] == 0 && i <= 0`, so it never emits an integer-part
+    ///   digit for a sub-one value.
+    /// - `sqlccnvt.cpp` `BigintToChar`, called with `scale = 4` for money: loops
+    ///   while `value != 0 || cch <= scale` and emits the separator at
+    ///   `cch == scale`.
+    ///
+    /// `float` keeps its leading zero there (`DoubleToChar` adds it
+    /// explicitly), which is one reason it is not an `ExactNumeric`.
     pub(crate) fn render(self, buf: &mut [u8; DECIMAL_STR_LEN]) -> &[u8] {
         let parts = match self {
             Self::Decimal(parts) => parts,
-            // Scale 4 renders exactly what `money_scaled_to_string` does, and
-            // `unsigned_abs` keeps `i64::MIN` representable.
+            // Scale 4 renders exactly what `money` text is, and scale 0 an
+            // integer; `unsigned_abs` keeps `i64::MIN` representable.
             Self::Money(scaled) => {
                 DecimalParts::new(scaled >= 0, 19, 4, u128::from(scaled.unsigned_abs()))
+            }
+            Self::Integer(value) => {
+                DecimalParts::new(value >= 0, 19, 0, u128::from(value.unsigned_abs()))
             }
         };
         let mut start = DECIMAL_STR_LEN - parts.format_into(buf).len();
@@ -56,7 +84,7 @@ impl ExactNumeric {
     }
 }
 
-/// How an exact numeric's text fits a character buffer.
+/// How a number's text fits a character buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TextFit<'a> {
     /// Delivered whole, after dropping only the trailing fractional zeros the
@@ -69,12 +97,13 @@ pub(crate) enum TextFit<'a> {
 }
 
 /// Fits `text`, as [`ExactNumeric::render`] produces it, into `capacity`
-/// characters including the terminator, the way msodbcsql converts `decimal`,
-/// `numeric`, `money` and `smallmoney` to `SQL_C_CHAR` and `SQL_C_WCHAR`.
+/// characters including the terminator, the way msodbcsql converts these
+/// types to `SQL_C_CHAR` and `SQL_C_WCHAR`.
 ///
 /// Source: `ConvertToChar` and `SizeToFit` in `odbc/sqlccnvt.cpp`. The rules
-/// below are measured rather than read from it — the release does not match
-/// the `master` source on when `decimal` reports `22003` — against msodbcsql
+/// below are measured rather than read from it, because the release differs
+/// from the `master` source for `decimal`: it reports `22003` less often, and a
+/// truncated prefix never ends in the decimal point. Measured against msodbcsql
 /// 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`) for bound columns, procedure
 /// output parameters and `SQLGetData` at buffer sizes up to 41 characters:
 ///
@@ -84,7 +113,7 @@ pub(crate) enum TextFit<'a> {
 ///   success, not a truncation.
 /// - Otherwise `22003` when the integer digits cannot fit: for money, when the
 ///   characters before the point (sign included) outnumber the buffer; for
-///   decimal, when nothing but integer digits is left.
+///   decimal and the integers, when nothing but integer digits is left.
 /// - Otherwise a truncated prefix and `01004`, with the full length reported.
 ///   A decimal's prefix does not end in a decimal point; money's may.
 /// - A sub-one value in a buffer of two characters (three when negative) is
@@ -93,7 +122,7 @@ pub(crate) enum TextFit<'a> {
 /// `SQL_C_WCHAR` applies the same rules in UTF-16 units, except that msodbcsql
 /// returns a decimal whose integer digits do not fit there as success with the
 /// digits cut off; this driver reports `22003` as for `SQL_C_CHAR` (parity
-/// deviation 58).
+/// deviation 58). For the integers msodbcsql reports `22003` on both targets.
 pub(crate) fn fit_text(text: &[u8], money: bool, capacity: usize) -> TextFit<'_> {
     let room = capacity.saturating_sub(1);
     if room == 0 {
@@ -132,9 +161,42 @@ pub(crate) fn fit_text(text: &[u8], money: bool, capacity: usize) -> TextFit<'_>
     })
 }
 
+/// The text `column_value_to_text` built before this module existed, kept as
+/// an oracle that shares nothing with [`ExactNumeric::render`] beyond
+/// `DecimalParts`' own formatter.
+#[cfg(test)]
+pub(crate) fn reference_text(value: &ColumnValues) -> String {
+    let strip = |s: String| {
+        if let Some(rest) = s.strip_prefix("0.") {
+            format!(".{rest}")
+        } else if let Some(rest) = s.strip_prefix("-0.") {
+            format!("-.{rest}")
+        } else {
+            s
+        }
+    };
+    let money = |scaled: i64| {
+        let abs = scaled.unsigned_abs();
+        let sign = if scaled < 0 { "-" } else { "" };
+        format!("{sign}{}.{:04}", abs / 10_000, abs % 10_000)
+    };
+    match value {
+        ColumnValues::Decimal(d) | ColumnValues::Numeric(d) => strip(d.to_decimal_string()),
+        ColumnValues::Money(m) => strip(money(money_scaled(m.lsb_part, m.msb_part))),
+        ColumnValues::SmallMoney(m) => strip(money(i64::from(m.int_val))),
+        ColumnValues::TinyInt(x) => x.to_string(),
+        ColumnValues::SmallInt(x) => x.to_string(),
+        ColumnValues::Int(x) => x.to_string(),
+        ColumnValues::BigInt(x) => x.to_string(),
+        ColumnValues::Bit(x) => u8::from(*x).to_string(),
+        other => unreachable!("not an exact numeric: {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mssql_tds::datatypes::column_values::{SqlMoney, SqlSmallMoney};
 
     fn rendered(value: &ColumnValues) -> String {
         let number = ExactNumeric::from_value(value).expect("exact numeric");
@@ -157,6 +219,102 @@ mod tests {
             let value = ColumnValues::Decimal(DecimalParts::new(is_positive, 38, scale, magnitude));
             assert_eq!(rendered(&value), expected);
         }
+    }
+
+    #[test]
+    fn decimal_text_matches_the_reference_across_scales_and_signs() {
+        let mut magnitudes = vec![0_u128, 1, 5, 9, 10, 99_999, 10_u128.pow(38) - 1];
+        for k in 1..=38 {
+            magnitudes.extend([10_u128.pow(k) - 1, 10_u128.pow(k), 10_u128.pow(k) + 7]);
+        }
+        let mut checked = 0;
+        // 39 and 45 exceed SQL Server's maximum; 45 is where `format_into`
+        // clamps, and 255 is the widest a wire byte can claim.
+        for scale in (0..=38).chain([39, 45, 46, 255]) {
+            for &magnitude in &magnitudes {
+                for is_positive in [true, false] {
+                    let parts = DecimalParts::new(is_positive, 38, scale, magnitude);
+                    for value in [ColumnValues::Decimal(parts), ColumnValues::Numeric(parts)] {
+                        assert_eq!(
+                            rendered(&value),
+                            reference_text(&value),
+                            "scale {scale}, magnitude {magnitude}, positive {is_positive}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 20_000);
+    }
+
+    #[test]
+    fn money_and_integer_text_match_the_reference() {
+        let mut scaled: Vec<i64> = vec![
+            0,
+            1,
+            -1,
+            9_999,
+            -9_999,
+            10_000,
+            -10_000,
+            5_000,
+            -5_000,
+            123_456,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ];
+        let mut x: i64 = 1;
+        while let Some(next) = x.checked_mul(7) {
+            scaled.extend([x, -x, x - 1, -(x - 1), x + 9_999]);
+            x = next;
+        }
+        for value in scaled {
+            let mut values = vec![
+                ColumnValues::Money(SqlMoney {
+                    lsb_part: value as i32,
+                    msb_part: (value >> 32) as i32,
+                }),
+                ColumnValues::BigInt(value),
+            ];
+            if let Ok(int_val) = i32::try_from(value) {
+                values.extend([
+                    ColumnValues::SmallMoney(SqlSmallMoney { int_val }),
+                    ColumnValues::Int(int_val),
+                ]);
+            }
+            if let Ok(small) = i16::try_from(value) {
+                values.push(ColumnValues::SmallInt(small));
+            }
+            if let Ok(tiny) = u8::try_from(value) {
+                values.push(ColumnValues::TinyInt(tiny));
+            }
+            for value in values {
+                assert_eq!(rendered(&value), reference_text(&value), "{value:?}");
+            }
+        }
+        for value in [
+            ColumnValues::SmallMoney(SqlSmallMoney { int_val: i32::MIN }),
+            ColumnValues::SmallMoney(SqlSmallMoney { int_val: i32::MAX }),
+            ColumnValues::Int(i32::MIN),
+            ColumnValues::SmallInt(i16::MIN),
+            ColumnValues::Bit(true),
+            ColumnValues::Bit(false),
+        ] {
+            assert_eq!(rendered(&value), reference_text(&value), "{value:?}");
+        }
+        assert_eq!(
+            rendered(&ColumnValues::Money(SqlMoney {
+                lsb_part: 0,
+                msb_part: i32::MIN,
+            })),
+            "-922337203685477.5808"
+        );
+        assert_eq!(
+            rendered(&ColumnValues::BigInt(i64::MIN)),
+            "-9223372036854775808"
+        );
     }
 
     /// Expected results are msodbcsql's own: each row is one value the probe
@@ -201,6 +359,9 @@ mod tests {
             (b"-922337203685477.5808", true, &[(0, E), (1, E), (2, E), (3, E), (16, E), (17, T(b"-922337203685477")), (18, T(b"-922337203685477.")), (21, T(b"-922337203685477.580")), (22, F(b"-922337203685477.5808"))]),
             (b".0500", true, &[(0, E), (1, E), (2, T(b"0")), (3, T(b".0")), (4, F(b".05")), (5, F(b".050")), (6, F(b".0500"))]),
             (b".5000", true, &[(0, E), (1, E), (2, T(b"0")), (3, F(b".5")), (5, F(b".500")), (6, F(b".5000"))]),
+            (b"-1234567890123", false, &[(0, E), (1, E), (12, E), (13, E), (14, E), (15, F(b"-1234567890123"))]),
+            (b"200", false, &[(0, E), (1, E), (2, E), (3, E), (4, F(b"200"))]),
+            (b"1", false, &[(0, E), (1, E), (2, F(b"1"))]),
         ];
         let mut checked = 0;
         for (text, money, sizes) in cases {
