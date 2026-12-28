@@ -512,6 +512,27 @@ impl<'a> BoundRowWriter<'a> {
         self.outcome = self.outcome.merge(delivered);
     }
 
+    /// Delivers a number through [`deliver_number`] without first passing
+    /// `deliver_bound`'s checks for other value kinds, which cost about 70
+    /// instructions per decimal cell (Linux callgrind, bound rowset fetch).
+    fn write_number(&mut self, col: usize, value: ColumnValues) {
+        let Some(binding) = self.take_binding(col) else {
+            return;
+        };
+        let (row_index, bind_offset, text_output) =
+            (self.row_index, self.bind_offset, self.text_output);
+        let delivered = unsafe {
+            ExactNumeric::from_value(&value)
+                .and_then(|number| {
+                    deliver_number(binding, row_index, bind_offset, number, text_output)
+                })
+                .unwrap_or_else(|| {
+                    deliver_bound(binding, row_index, bind_offset, &value, text_output)
+                })
+        };
+        self.outcome = self.outcome.merge(delivered);
+    }
+
     /// Writes `value` directly when the bound C type is exact, otherwise lazily
     /// materializes the equivalent `ColumnValues` for normal conversion.
     fn write_exact<T, F>(&mut self, col: usize, target_type: SqlSmallInt, value: T, fallback: F)
@@ -659,14 +680,12 @@ impl RowWriter for BoundRowWriter<'_> {
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Delivers a decoded `decimal` through the established conversion path.
     fn write_decimal(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Decimal(val));
+        self.write_number(col, ColumnValues::Decimal(val));
     }
 
-    /// Delivers a decoded `numeric` through the established conversion path.
     fn write_numeric(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Numeric(val));
+        self.write_number(col, ColumnValues::Numeric(val));
     }
 
     /// Writes a `date` directly into `SQL_DATE_STRUCT` when requested.
@@ -750,14 +769,12 @@ impl RowWriter for BoundRowWriter<'_> {
         );
     }
 
-    /// Delivers `money` through the established numeric conversion path.
     fn write_money(&mut self, col: usize, val: SqlMoney) {
-        self.write_value(col, ColumnValues::Money(val));
+        self.write_number(col, ColumnValues::Money(val));
     }
 
-    /// Delivers `smallmoney` through the established numeric conversion path.
     fn write_smallmoney(&mut self, col: usize, val: SqlSmallMoney) {
-        self.write_value(col, ColumnValues::SmallMoney(val));
+        self.write_number(col, ColumnValues::SmallMoney(val));
     }
 
     /// Writes a GUID directly in the ODBC `SQLGUID` field layout when requested.
@@ -3087,27 +3104,11 @@ unsafe fn deliver_bound(
         return RowOutcome::Error(RowIssue::Unsupported);
     }
 
-    // Numbers render on the stack and truncate as msodbcsql does. A narrow
-    // client whose text is not ASCII takes the plain path below instead:
-    // msodbcsql has no such client encoding to compare with.
-    if let Some(number) = ExactNumeric::from_value(value) {
-        let mut buf = [0_u8; DECIMAL_STR_LEN];
-        let text = number.render(&mut buf);
-        if binding.target_type == SQL_C_WCHAR || text_output.can_copy_utf8(text) {
-            let wide = binding.target_type == SQL_C_WCHAR;
-            let capacity = char_buf_elements(binding.target_type, stride);
-            return unsafe {
-                deliver_number_text(
-                    slot,
-                    capacity,
-                    wide,
-                    indicator,
-                    octet_length,
-                    text,
-                    number.is_money(),
-                )
-            };
-        }
+    if let Some(number) = ExactNumeric::from_value(value)
+        && let Some(delivered) =
+            unsafe { deliver_number(binding, row_index, bind_offset, number, text_output) }
+    {
+        return delivered;
     }
 
     let cp1252 = binding.target_type == SQL_C_WCHAR
@@ -3199,6 +3200,53 @@ unsafe fn deliver_bound(
         }
     }
     RowOutcome::Success
+}
+
+/// Renders `number` on the stack and delivers it to a `SQL_C_CHAR` or
+/// `SQL_C_WCHAR` binding, truncated as msodbcsql truncates it. `None` for any
+/// other target, and for a narrow client whose text is not ASCII: msodbcsql has
+/// no such client encoding to compare with, so the plain path keeps it.
+///
+/// # Safety
+/// Same contract as [`deliver_bound`].
+unsafe fn deliver_number(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
+    number: ExactNumeric,
+    text_output: TextOutput,
+) -> Option<RowOutcome> {
+    let wide = match binding.target_type {
+        SQL_C_WCHAR => true,
+        SQL_C_CHAR => false,
+        _ => return None,
+    };
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let text = number.render(&mut buf);
+    if !wide && !text_output.can_copy_utf8(text) {
+        return None;
+    }
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
+    let slot = if binding.target_value_ptr.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
+    };
+    let capacity = char_buf_elements(binding.target_type, stride);
+    Some(unsafe {
+        deliver_number_text(
+            slot,
+            capacity,
+            wide,
+            indicator,
+            octet_length,
+            text,
+            number.is_money(),
+        )
+    })
 }
 
 /// Delivers a number's ASCII text, as [`ExactNumeric::render`] produces it,
