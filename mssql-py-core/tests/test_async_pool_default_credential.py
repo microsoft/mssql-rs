@@ -79,12 +79,13 @@ async def settle(predicate, attempts=50):
         await asyncio.sleep(0.02)
 
 
-async def hold_while_waiting(tasks, duration):
-    """Gives waiters a bounded window while capacity is held, failing fast with a
-    task's error and failing if any waiter was granted a session early."""
+async def hold_while_waiting(tasks, duration, ready=None, ready_timeout=10):
+    """Holds capacity until ``ready()`` (bounded by ``ready_timeout``) and then for
+    ``duration``, failing fast with a task's error and failing if any waiter was
+    granted a session early or ``ready()`` never held."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + duration
-    while loop.time() < deadline:
+
+    def check_early_completion():
         done = next((task for task in tasks if task.done()), None)
         if done is not None:
             for task in tasks:
@@ -92,6 +93,19 @@ async def hold_while_waiting(tasks, duration):
             if done.cancelled() or done.exception():
                 done.result()
             pytest.fail("a waiter completed while max_size capacity was checked out")
+
+    if ready is not None:
+        deadline = loop.time() + ready_timeout
+        while not ready():
+            check_early_completion()
+            if loop.time() >= deadline:
+                for task in tasks:
+                    task.cancel()
+                pytest.fail("waiters did not resolve tokens while capacity was checked out")
+            await asyncio.sleep(0.01)
+    deadline = loop.time() + duration
+    while loop.time() < deadline:
+        check_early_completion()
         await asyncio.sleep(0.01)
 
 
@@ -105,6 +119,7 @@ class Sdk:
     def __init__(self, tokens=(FIRST_TOKEN,)):
         self.tokens = list(tokens)
         self.instances = []
+        self.resolved = 0
         self.get_hook = None
         self.close_hook = None
         self.constructed = asyncio.Event()
@@ -131,9 +146,12 @@ class Sdk:
                 self.calls.append((scopes, options))
                 sdk.started.set()
                 if sdk.get_hook is not None:
-                    return await sdk.get_hook(self)
-                await asyncio.sleep(0)
-                return token_result(self.token)
+                    result = await sdk.get_hook(self)
+                else:
+                    await asyncio.sleep(0)
+                    result = token_result(self.token)
+                sdk.resolved += 1
+                return result
 
             async def close(self):
                 assert asyncio.get_running_loop() is self.loop
@@ -702,8 +720,9 @@ def test_pool_close_waits_for_credential_cleanup_of_a_cancelled_connect(
 
 
 def test_concurrent_connects_respect_max_size_and_reuse(context, server, sdk):
-    # Python cannot observe native queue registration, so this case checks
-    # capacity and reuse only. Waiter order is covered deterministically in Rust by
+    # Python cannot observe native queue registration, so this case holds capacity
+    # until every waiter has resolved its token and then checks capacity and reuse.
+    # Waiter order is covered deterministically in Rust by
     # pool::manager::tests::queue_limit_counts_queued_not_assigned_grants_and_preserves_fifo,
     # pool::manager::tests::exact_token_retirement_preserves_fifo_and_max_waiting and
     # pool::fit::cancellation_before_and_after_assignment_preserves_fifo.
@@ -729,7 +748,9 @@ def test_concurrent_connects_respect_max_size_and_reuse(context, server, sdk):
 
             tasks = [asyncio.create_task(borrow(index)) for index in range(3)]
             try:
-                await hold_while_waiting(tasks, 0.3)
+                # Token resolution precedes native admission, so the hold covers
+                # contenders rather than finishing before any waiter arrives.
+                await hold_while_waiting(tasks, 0.3, ready=lambda: sdk.resolved >= 4)
             except BaseException:
                 await holder.close()
                 raise
