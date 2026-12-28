@@ -2004,8 +2004,10 @@ msodbcsql build is measured.
     not traced, so the measurement is the evidence here. Pinned by
     `bound_row_writer_truncates_exact_numerics_like_msodbcsql` and the e2e
     `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`,
-    which asserts each driver's result. **Sign-off: pending**, requested from
-    the project owner in PR #1197. Bound fetch follows these rules since
+    which asserts each driver's result. The diagnostic is the record msodbcsql
+    posts for `SQL_C_CHAR`: `[22003]`, native 0, `Numeric value out of range`.
+    Approved by the PR author on 2026-12-28 (option A in the PR #1197
+    discussion). Bound fetch follows these rules since
     [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
     `SQLGetData` still reports every truncation as `01004` until
     [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).
