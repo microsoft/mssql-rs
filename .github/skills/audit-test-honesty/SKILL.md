@@ -43,7 +43,14 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    hand-computed literals, spec bytes, or an independent external oracle. A procedure can return
    metadata without rows. Measure omission independently of explicit defaults. Dropping column
    descriptions while preserving handles, replacing a NULL output with no token or substituting
-   success for an error must fail the test.
+   success for an error must fail the test. A **differential test** (fast path vs established
+   path) turns into this smell when a later change routes the established path through the fast
+   path's new helper: both sides then share that helper's logic, including its pointer and offset
+   arithmetic. Audit question: does the baseline still reach any code the candidate does not, for
+   each property the test claims to pin? *Fix:* pin the shared part with literal expected bytes,
+   lengths and untouched sentinels, at a nonzero row and displacement for delivery code. *Falsify:*
+   mutate the shared helper (for example drop an offset term) and confirm the literal test fails
+   while the differential test still passes.
 2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
    *Fix:* pair with a fixed-bytes test pinning exact wire bytes
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).

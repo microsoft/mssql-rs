@@ -299,7 +299,7 @@ impl TdsClient {
         }));
 
         Ok(StreamedParamStatus::NeedData {
-            param_name: first_name.into_string(),
+            param_name: first_name,
         })
     }
 
@@ -1209,7 +1209,7 @@ impl TdsClient {
                         awaiting_deferred,
                     }));
                 Ok(StreamedParamStatus::NeedData {
-                    param_name: next_name.into_string(),
+                    param_name: next_name,
                 })
             }
             // Last streamed parameter closed and the message was sent: consume
