@@ -329,7 +329,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early
-  return that stops mid-response abort the transport? *Required test shape:* over a real duplex
+  return that stops mid-response abort the transport, including rejections made newly reachable
+  by widening a shared predicate such as `has_error()`? *Required test shape:* over a real duplex
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
   the liveness check fails with `ConnectionClosed`; falsify with a dead-flag-only mutant.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never

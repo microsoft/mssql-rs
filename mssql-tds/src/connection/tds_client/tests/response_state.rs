@@ -302,6 +302,47 @@ async fn consume_done_token_rejects_either_error_flag_without_an_error_token() {
     }
 }
 
+/// A bulk-load rejection on an error-flagged DONE with MORE leaves the rest of
+/// the response unread, so a follow-up that skips the liveness check must find
+/// the stream gone instead of reading the abandoned final DONE as its reply.
+#[tokio::test]
+async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{flag:?} {next_request:?}");
+            let tokens = [
+                done_bytes((DoneStatus::MORE | flag).bits()),
+                done_bytes(DoneStatus::empty().bits()),
+            ]
+            .concat();
+            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+
+            assert!(
+                matches!(client.consume_done_token().await, Err(crate::error::Error::ProtocolError(_))),
+                "{case}"
+            );
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            assert!(
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the rejected bulk load's final DONE: {next:?}"
+            );
+        }
+    }
+}
+
 /// A DONE with DONE_SRVERROR breaks the session even after a non-fatal ERROR
 /// explained it (MS-TDS 2.2.7.6; SqlClient `TdsParser.TryProcessDone` adds a
 /// fatal-class error for it), so every reader retires the connection. The

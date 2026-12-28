@@ -309,6 +309,13 @@ impl TdsClient {
                     info!("Done token: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
+                        if done.has_more() {
+                            // The rest of the response is unread. Drop the stream,
+                            // not just the dead flag: `save_transaction` and
+                            // `get_dtc_address` send without checking it and would
+                            // read those tokens as their own reply.
+                            self.transport.abort_transport();
+                        }
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
