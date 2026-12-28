@@ -368,3 +368,61 @@ async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
         Err(Error::ConnectionClosed(_))
     ));
 }
+
+#[derive(Debug, Clone, Copy)]
+enum NonBeginRequest {
+    Save,
+    Commit,
+    Rollback,
+}
+
+impl NonBeginRequest {
+    const ALL: [Self; 3] = [Self::Save, Self::Commit, Self::Rollback];
+
+    async fn send(self, client: &mut TdsClient) -> TdsResult<()> {
+        match self {
+            Self::Save => client.save_transaction("point".into()).await,
+            Self::Commit => client.commit_transaction(None, None).await,
+            Self::Rollback => client.rollback_transaction(Some("point".into()), None).await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_begin_requests_reject_known_dead_connection_before_sending() {
+    for request in NonBeginRequest::ALL {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        request.send(&mut client).await.unwrap();
+        assert_eq!(
+            sent.lock().unwrap().first(),
+            Some(&(PacketType::TransactionManager as u8)),
+            "{request:?}"
+        );
+
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        client.mark_connection_dead();
+        let result = request.send(&mut client).await;
+        assert!(
+            matches!(result, Err(Error::ConnectionClosed(_))),
+            "{request:?}: {result:?}"
+        );
+        assert!(sent.lock().unwrap().is_empty(), "{request:?}");
+    }
+}
+
+#[tokio::test]
+async fn non_begin_request_send_failure_retires_transport() {
+    for request in NonBeginRequest::ALL {
+        let (mut client, fail) = create_failing_capturing_client(vec![done_no_more()]);
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = request.send(&mut client).await;
+        assert!(
+            matches!(&result, Err(Error::ConnectionClosed(message)) if message == "injected send failure"),
+            "{request:?}: {result:?}"
+        );
+        assert!(client.is_connection_dead(), "{request:?}");
+        // An interrupted packet write is retired without another write.
+        assert!(client.transport.is_connection_dead(), "{request:?}");
+    }
+}
