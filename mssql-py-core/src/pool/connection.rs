@@ -52,7 +52,7 @@ impl PoolKey {
         Ok(key)
     }
 
-    pub(super) fn exact_token_family(&self) -> Option<&[u8]> {
+    pub(crate) fn exact_token_family(&self) -> Option<&[u8]> {
         self.exact_token_family.as_deref()
     }
 }

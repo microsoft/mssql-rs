@@ -1560,6 +1560,18 @@ fn default_credential_keys_follow_the_exact_token_never_a_stable_principal() {
         .unwrap();
         assert_ne!(first.key, provider.key);
 
+        // Rotation retires only within a family, so compare families directly:
+        // whole-key inequality also holds when only the token binding differs.
+        let family = |key: &PoolKey| key.exact_token_family().unwrap().to_vec();
+        assert_eq!(family(&first.key), family(&same.key));
+        assert_eq!(family(&first.key), family(&rotated.key));
+        let other_rotated =
+            default_prepared(&default_options(py), "other.example", &opaque_token(11));
+        assert_eq!(family(&other_tenant.key), family(&other_rotated.key));
+        assert_ne!(family(&first.key), family(&other_tenant.key));
+        assert_ne!(family(&first.key), family(&provider.key));
+        assert_ne!(family(&other_tenant.key), family(&provider.key));
+
         let database = default_options(py);
         database.set_item("database", "other").unwrap();
         assert_ne!(
