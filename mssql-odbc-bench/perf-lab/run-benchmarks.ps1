@@ -357,7 +357,12 @@ function Find-CMake {
 
 function Build-Driver {
     # Isolated Cargo targets prevent candidate artifacts from contaminating the
-    # detached baseline build.
+    # detached baseline build. Pass `--lib --crate-type cdylib` for both
+    # candidate and baseline legs so Cargo honors `[profile.release] lto = true`
+    # despite `mssqlodbc` declaring `["cdylib", "rlib"]` (rust-lang/cargo#4611,
+    # #14612). Keeping both legs on full LTO preserves an apples-to-apples 5%
+    # regression gate; shipped LTO gains remain visible against Microsoft ODBC
+    # and prior nightly candidate medians.
     param(
         [Parameter(Mandatory)][string]$SourceRoot,
         [Parameter(Mandatory)][string]$TargetDir,
@@ -370,7 +375,7 @@ function Build-Driver {
     Push-Location $SourceRoot
     try {
         Invoke-Native {
-            cargo build --manifest-path 'mssql-odbc\Cargo.toml' --release
+            cargo rustc --manifest-path 'mssql-odbc\Cargo.toml' --release --lib --crate-type cdylib
         }
     } finally {
         Pop-Location
@@ -828,6 +833,7 @@ try {
     $context = @(
         "candidate_commit=$CandidateCommit",
         "baseline_commit=$BaselineCommit",
+        "driver_crate_type=cdylib",
         "microsoft_driver_version=$MicrosoftVersion",
         "microsoft_driver_product_version=$($MicrosoftDriverInfo.ProductVersion)",
         "microsoft_driver_path=$MicrosoftDriver",

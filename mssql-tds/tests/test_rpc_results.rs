@@ -46,14 +46,10 @@ mod rpc_results {
 
         // Do the actual test of the stored procedure.
         let param_value = SqlType::Int(Some(45612));
-        let param1 = RpcParameter::new(
-            Some("@InputInt".to_string()),
-            StatusFlags::NONE,
-            param_value,
-        );
+        let param1 = RpcParameter::new(Some("@InputInt".into()), StatusFlags::NONE, param_value);
 
         let param2 = RpcParameter::new(
-            Some("@OutputInt".to_string()),
+            Some("@OutputInt".into()),
             StatusFlags::BY_REF_VALUE, // Output parameter
             SqlType::Int(None),        // This is an output parameter. Set to null.
         );
@@ -104,14 +100,10 @@ mod rpc_results {
 
         // Do the actual test of the stored procedure.
         let param_value = SqlType::Int(Some(45612));
-        let param1 = RpcParameter::new(
-            Some("@InputInt".to_string()),
-            StatusFlags::NONE,
-            param_value,
-        );
+        let param1 = RpcParameter::new(Some("@InputInt".into()), StatusFlags::NONE, param_value);
 
         let param2 = RpcParameter::new(
-            Some("@OutputInt".to_string()),
+            Some("@OutputInt".into()),
             StatusFlags::BY_REF_VALUE, // Output parameter
             SqlType::Int(None),        // This is an output parameter. Set to null.
         );
@@ -170,13 +162,9 @@ mod rpc_results {
         .unwrap();
 
         let params = vec![
+            RpcParameter::new(Some("@é".into()), StatusFlags::NONE, SqlType::Int(Some(41))),
             RpcParameter::new(
-                Some("@é".to_string()),
-                StatusFlags::NONE,
-                SqlType::Int(Some(41)),
-            ),
-            RpcParameter::new(
-                Some("@résultat".to_string()),
+                Some("@résultat".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),
@@ -222,12 +210,12 @@ mod rpc_results {
 
         let params = vec![
             RpcParameter::new(
-                Some(max_name.clone()),
+                Some(max_name.clone().into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(41)),
             ),
             RpcParameter::new(
-                Some("@r".to_string()),
+                Some("@r".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),
@@ -247,7 +235,7 @@ mod rpc_results {
                 "#MaxParamName".to_string(),
                 None,
                 Some(vec![RpcParameter::new(
-                    Some(over_name),
+                    Some(over_name.into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(41)),
                 )]),
@@ -274,13 +262,13 @@ mod rpc_results {
     async fn test_sp_execute_sql_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );
@@ -307,7 +295,7 @@ mod rpc_results {
     async fn test_sp_execute_sql_single_param() {
         let query = "select name from sys.databases where database_id = @database_id";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
@@ -334,7 +322,7 @@ mod rpc_results {
     async fn test_sp_executesql_completion_tail_releases_batch() {
         let mut connection = begin_connection(&build_tcp_datasource()).await;
         let parameter = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(42)),
         );
@@ -375,7 +363,7 @@ mod rpc_results {
         let mut orphaned = None;
         let make_parameter = || {
             RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             )
@@ -409,7 +397,7 @@ mod rpc_results {
         let mut statement = PreparedStatement::new("SELECT @P1; SELECT @P1 + 1");
         let mut orphaned = None;
         let parameter = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(42)),
         );
@@ -449,13 +437,13 @@ mod rpc_results {
     async fn test_sp_prepare_and_unprepare_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );
@@ -486,7 +474,7 @@ mod rpc_results {
     async fn test_sp_prepare_with_named_nvarchar_param_succeeds() {
         let query = "select name from sys.databases where name = @db_name";
         let db_name_param = RpcParameter::new(
-            Some("@db_name".to_string()),
+            Some("@db_name".into()),
             StatusFlags::NONE,
             SqlType::NVarchar(
                 Some(SqlString::from_utf8_string("master".to_string())),
@@ -648,7 +636,7 @@ mod rpc_results {
         let flt_val: f64 = 12_345.678_901_234_567;
 
         let make_param = |name: &str, value: SqlType| -> RpcParameter {
-            RpcParameter::new(Some(name.to_string()), StatusFlags::NONE, value)
+            RpcParameter::new(Some(name.into()), StatusFlags::NONE, value)
         };
 
         let insert_sql = "insert into #prepare_param_tests
@@ -726,7 +714,7 @@ mod rpc_results {
             column = column,
             param_name = param_name,
         );
-        let param = RpcParameter::new(Some(param_name.to_string()), StatusFlags::NONE, value);
+        let param = RpcParameter::new(Some(param_name.into()), StatusFlags::NONE, value);
 
         let statement = connection
             .execute_sp_prepare_for_test(sql.clone(), vec![param.clone()], ())
@@ -771,13 +759,13 @@ mod rpc_results {
     async fn test_sp_prepareexec_and_unprepare_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );

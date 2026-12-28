@@ -49,7 +49,7 @@ mod udt_parameters {
 
     fn udt_param(name: &str, type_name: UdtTypeName, payload: Option<Vec<u8>>) -> RpcParameter {
         RpcParameter::new(
-            Some(name.to_string()),
+            Some(name.into()),
             StatusFlags::NONE,
             SqlType::Udt(type_name, payload),
         )

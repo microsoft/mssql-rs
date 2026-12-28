@@ -2029,7 +2029,12 @@ def test_odbc_build_script_enforces_glibc_ceiling(
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "cargo").write_text("#!/usr/bin/env bash\nexit 0\n", newline="\n")
+    (bin_dir / "cargo").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "$@" > "$CARGO_ARGS_FILE"\n'
+        "exit 0\n",
+        newline="\n",
+    )
     (bin_dir / "readelf").write_text(
         "#!/usr/bin/env bash\n" 'echo "Version needs section: Name: GLIBC_${FAKE_GLIBC_VERSION}"\n',
         newline="\n",
@@ -2051,6 +2056,7 @@ def test_odbc_build_script_enforces_glibc_ceiling(
         'export PATH="$PWD/bin:$PATH"; '
         'export WORKSPACE_DIR="$PWD/workspace"; '
         'export ODBC_DROP_DIR="$PWD/odbc-drop"; '
+        'export CARGO_ARGS_FILE="$PWD/cargo-args.txt"; '
         f"export FAKE_GLIBC_VERSION={required}; "
         f"{ceiling_export}"
         "chmod +x ./bin/cargo ./bin/readelf; "
@@ -2064,6 +2070,13 @@ def test_odbc_build_script_enforces_glibc_ceiling(
         check=False,
     )
 
+    assert (tmp_path / "cargo-args.txt").read_text(encoding="utf-8").splitlines() == [
+        "rustc",
+        "--release",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
     assert (result.returncode == 0) is succeeds, result.stdout + result.stderr
     if succeeds:
         assert f"max required GLIBC: GLIBC_{required}" in result.stdout
