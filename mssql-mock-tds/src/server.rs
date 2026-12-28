@@ -643,6 +643,9 @@ impl ConnectionProcessor {
                         data_classification_requested: auth_info.data_classification_version,
                         recovery_login: recovery.carries_session_state,
                         recovery_database: recovery.database,
+                        read_only_intent: packet_body
+                            .get(26)
+                            .is_some_and(|flags| flags & 0x20 != 0),
                     };
 
                     // Check if redirection is configured
@@ -1070,6 +1073,8 @@ pub struct LoginDetails {
     /// Database a reconnect asked to return to, when it differs from the
     /// initial one (`SessionRecoveryDataToBe`, MS-TDS 2.2.6.4 SESSIONRECOVERY).
     pub recovery_database: Option<String>,
+    /// Whether Login7 set `fReadOnlyIntent` (TypeFlags `0x20`, MS-TDS 2.2.6.4).
+    pub read_only_intent: bool,
 }
 
 /// Snapshot of received authentication and request state.
