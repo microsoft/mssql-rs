@@ -311,6 +311,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   can a severe-error DONE with no ERROR token complete the request as success? *Required test
   shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
   exact failure, and falsify with an ERROR-only mutant.
+- A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
+  even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
+  `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
+  row-set drain, attention settlement) consume a severe-error DONE and leave the connection
+  pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
+  `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

@@ -466,7 +466,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   SQL Server sends in place of `DONE_ERROR` for a severe error (MS-TDS
   2.2.7.6), now fails the request like `DONE_ERROR` does. Before, with no
   ERROR token, bulk loads, prepared batches, statement results and RPC tails
-  completed as success. `DoneToken::has_error()` now reports either flag
+  completed as success. `DoneToken::has_error()` now reports either flag, and
+  a `DONE_SRVERROR` also marks the connection dead, as SqlClient does, so the
+  broken session is not reused even when a non-fatal ERROR preceded it
   (#1205, AB#52373).
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,

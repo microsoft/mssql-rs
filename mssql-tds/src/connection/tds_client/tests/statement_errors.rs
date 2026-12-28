@@ -1166,7 +1166,39 @@ async fn completing_a_failed_row_set_accepts_an_error_flagged_done_proc() {
             "{case}"
         );
         assert!(!client.has_open_batch(), "{case}");
-        assert!(!client.is_connection_dead(), "{case}");
+        // DONE_SRVERROR breaks the session (SqlClient `TryProcessDone`), so
+        // only that case retires the connection.
+        assert_eq!(
+            client.is_connection_dead(),
+            status.contains(DoneStatus::SERVER_ERROR),
+            "{case}"
+        );
+    }
+}
+
+/// The row-read path retires the connection on the DONE_SRVERROR that ends a
+/// failed row set, as the token reader does; DONE_ERROR leaves it reusable.
+#[tokio::test]
+async fn a_server_error_done_ending_a_row_set_retires_the_connection() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let client = failed_row_set_client(vec![
+            int_col_metadata(1),
+            Tokens::Error(error_token_with_severity(16)),
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::MORE | flag,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            }),
+            return_status(-6),
+            done_proc_no_more(),
+        ])
+        .await;
+
+        assert_eq!(
+            client.is_connection_dead(),
+            flag == DoneStatus::SERVER_ERROR,
+            "{flag:?}"
+        );
     }
 }
 

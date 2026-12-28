@@ -309,21 +309,24 @@ impl TdsClient {
                         "Row read paused while draining a result set; the drain writer never requests a pause".to_string(),
                     ));
                 }
-                RowReadResult::Token(token) => match token {
-                    Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
-                        info!(
-                            ?done,
-                            discarded_rows, "Draining DONE token ending result set"
-                        );
-                        return Ok(!done.has_more());
+                RowReadResult::Token(token) => {
+                    self.retire_on_server_error_done(&token);
+                    match token {
+                        Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
+                            info!(
+                                ?done,
+                                discarded_rows, "Draining DONE token ending result set"
+                            );
+                            return Ok(!done.has_more());
+                        }
+                        Tokens::ColMetadata(_) => {
+                            return Err(crate::error::Error::ProtocolError(
+                                "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
+                            ));
+                        }
+                        other => self.apply_drain_side_effect(other, collected_errors)?,
                     }
-                    Tokens::ColMetadata(_) => {
-                        return Err(crate::error::Error::ProtocolError(
-                            "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
-                        ));
-                    }
-                    other => self.apply_drain_side_effect(other, collected_errors)?,
-                },
+                }
             }
         }
     }
@@ -463,6 +466,7 @@ impl TdsClient {
             return false;
         }
         for token in settlement.tokens {
+            self.retire_on_server_error_done(&token);
             if let Err(error) = self
                 .observe_response_token(&token)
                 .and_then(|_| self.apply_attention_side_effect(token))
@@ -1041,6 +1045,7 @@ impl TdsClient {
                 )),
             );
         }
+        self.retire_on_server_error_done(&token);
         if let Err(error) = self
             .observe_response_token(&token)
             .and_then(|()| self.observe_prepared_batch_done(&token))
