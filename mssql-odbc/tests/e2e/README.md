@@ -96,6 +96,8 @@ matching musl's default application-thread budget. Debug/coverage drivers use
 `-DODBC_E2E_RELEASE_DRIVER=ON` for a release driver; the default is OFF.
 The regression runs in the normal POSIX suite, including PR validation, rather
 than relying solely on the post-merge Alpine matrix.
+On a crash, CTest's failure output shows the worker stack size and last
+operation reached without printing the connection string.
 
 ### Comparing against msodbcsql 18
 

@@ -515,6 +515,8 @@ steps:
         versionSpec: '3.13'
         addToPath: true
       displayName: Use Python 3.13 for recovery authentication tests
+      # Some Windows agents must download 3.13; the registry returned 503 in build 204199.
+      retryCountOnTaskFailure: 2
 
   - pwsh: |
       $ErrorActionPreference = 'Stop'

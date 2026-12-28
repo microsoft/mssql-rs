@@ -1822,6 +1822,19 @@ def test_recovery_auth_contracts_run_in_existing_platform_jobs():
         assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
 
 
+def test_native_recovery_auth_retries_python_install_only():
+    recovery = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
+    use_task = "${{ if eq(parameters.usePythonVersionTask, true) }}"
+    steps = next(group[recovery] for group in load_template("build-template.yml")["steps"] if recovery in group)
+    install, = next(group[use_task] for group in steps if use_task in group)
+    assert install["task"] == "UsePythonVersion@0"
+    assert install["inputs"] == {"versionSpec": "3.13", "addToPath": True}
+    assert install["retryCountOnTaskFailure"] == 2
+    assert not install.get("continueOnError")
+    run = next(step for step in steps if "run_recovery_auth_tests.py" in step.get("pwsh", ""))
+    assert "retryCountOnTaskFailure" not in run
+
+
 @pytest.mark.parametrize("aces", [False, True])
 def test_native_recovery_auth_uses_selected_python(tmp_path, aces):
     pwsh = shutil.which("pwsh")
