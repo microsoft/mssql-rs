@@ -328,6 +328,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   conversion or delivery helper returns, does its stated scope list every API that reaches the
   helper (for ODBC: bound fetch, cursor fetch, `SQLGetData` and output parameters)? Grep the
   callers, and check that each one is measured and tested or stated as unchanged.
+- **A parity fix to one arm of a conversion table leaves its sibling arms unchecked.** When a diff
+  changes how some source types convert to one target (for example, which exact numerics get
+  msodbcsql's truncation), does every other source type reaching that target match the reference
+  driver too? Probe each untouched arm with the same boundary inputs against the reference driver,
+  and either fix it, pin it, or track it with a work item.
 
 - **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
   does each public entry point document its effective deadline and what an external timeout means
