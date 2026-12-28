@@ -96,10 +96,10 @@
 //   68. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
 //   69. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
 //   70. ConnectRetryAttributesAreNotSettable             - HY092 after connect
-//   71. ServerSpnAttributeOutranksTheKeyword             - attribute wins; only it
-//                                                          survives disconnect
-//   72. ApplicationIntentAttributeOutranksTheKeyword     - spelling kept; keyword
-//                                                          reverts to READWRITE
+//   71. ServerSpnAttributeOutranksTheKeyword             - attribute wins on connected
+//                                                          readback; connected set is HY011
+//   72. ApplicationIntentAttributeOutranksTheKeyword     - attribute wins and keeps spelling
+//                                                          on connected readback; connected set is HY011
 //   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
 //                                                          after connect
 
@@ -2376,7 +2376,7 @@ void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expect
 
 // Connected readback reports the resolved value. Disconnected readback is not
 // asserted: Driver Managers answer it with 08003 before calling the driver, so
-// retention is covered by the driver's unit tests.
+// retention is covered by vendor_get_uses_effective_values_only_while_connected.
 void CheckStringLoginAttribute(SQLHENV env, SQLINTEGER attribute,
                                const std::string& attr_value,
                                const std::string& keyword,
