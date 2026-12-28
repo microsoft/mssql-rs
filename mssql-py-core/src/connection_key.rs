@@ -266,6 +266,10 @@ impl ExactTokenContext {
     pub(crate) fn default_credential_tenant(&self) -> Option<&str> {
         self.default_credential_tenant.as_deref()
     }
+
+    pub(crate) fn client_context(&self) -> &ClientContext {
+        &self.context
+    }
 }
 
 impl fmt::Debug for ExactTokenContext {

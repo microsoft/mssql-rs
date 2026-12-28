@@ -326,8 +326,9 @@ SDK cache, misses on every connect. Each new token also retires the previous
 generation's idle clients, so the pool silently degrades to one physical login
 per checkout with no error or warning.
 
-Because the pooled scope is fixed, the provider path fails closed against
-national clouds. Before the provider is awaited or any socket opens,
+Because the pooled scope is fixed, the provider path (and pooled
+`ActiveDirectoryDefault`, below) fails closed against national clouds. Before
+the provider is awaited, a credential is constructed or any socket opens,
 `validate_public_server` derives the SQL resource from the data source host
 (`chinacloudapi.cn`, `azure.cn`, `usgovcloudapi.net` and `cloudapi.de` zones
 name their own resource) and runs it through `validate_public_scope`, the scope
@@ -369,8 +370,10 @@ another token opens a new one and never reuses another token's session. Failure
 semantics match the custom provider: sanitized `OperationalError` causes,
 preserved `CancelledError`, `AcquireTimeout` at `ResolveToken`, late tokens
 discarded, capacity restored, and no fallback to another identity or an unpooled
-connect after admission. Without `pool`, direct Default keeps requesting the
-server's validated FEDAUTHINFO tenant.
+connect after admission. It requests the same fixed Azure Public scope, so a
+national cloud server fails `validate_public_server` before any credential is
+constructed. Without `pool`, direct Default keeps requesting the server's
+validated FEDAUTHINFO tenant and resource.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a

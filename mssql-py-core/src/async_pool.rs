@@ -391,8 +391,9 @@ impl Drop for ConnectDelivery {
 /// Azure Public SQL resource requested for every pooled exact token.
 const SQL_RESOURCE_SPN: &str = "https://database.windows.net/";
 /// National cloud DNS zones and the SQL resource their servers advertise. A
-/// pooled provider is asked for [`SQL_RESOURCE_SPN`] before any I/O, so these
-/// servers would receive a wrong-audience token.
+/// pooled provider or driver-owned Default credential is asked for
+/// [`SQL_RESOURCE_SPN`] before any I/O, so these servers would receive a
+/// wrong-audience token.
 const NATIONAL_CLOUD_SQL_RESOURCES: &[(&str, &str)] = &[
     ("chinacloudapi.cn", "https://database.chinacloudapi.cn/"),
     ("azure.cn", "https://database.chinacloudapi.cn/"),
@@ -413,7 +414,7 @@ fn server_sql_resource(host: &str) -> &'static str {
         .map_or(SQL_RESOURCE_SPN, |(_, resource)| resource)
 }
 
-/// Fails closed before the provider is awaited or a socket opens, with the same
+/// Fails closed before a token is requested or a socket opens, with the same
 /// guard and error mapping the pooled built-in modes apply to a non-public
 /// FEDAUTHINFO resource.
 fn validate_public_server(context: &ClientContext) -> PyResult<()> {
@@ -570,6 +571,7 @@ pub(crate) fn connect<'py>(
         {
             // Fully validated before any credential exists or any socket opens.
             Some(context) => {
+                validate_public_server(context.client_context())?;
                 // Driver-owned and created per token attempt on the caller loop;
                 // closed once its Python work settles, which pool shutdown joins.
                 let adapter =

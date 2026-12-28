@@ -244,7 +244,9 @@ impl PyAsyncConnection {
     /// `entra_tenant` and no UID, PWD or other authentication source. A
     /// driver-owned `DefaultAzureCredential` requests that tenant once per
     /// logical connect before lookup and is closed once its work settles; the
-    /// exact token keys the lookup because Default can switch identities.
+    /// exact token keys the lookup because Default can switch identities. It
+    /// requests the same fixed Azure Public scope, so the national cloud check
+    /// above also rejects pooled Default before any credential exists.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]

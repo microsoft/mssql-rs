@@ -712,3 +712,31 @@ def test_concurrent_connects_respect_max_size_and_fifo(context, server, sdk):
         assert server.connection_count() == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "host", ["x.database.chinacloudapi.cn", "tcp:x.database.usgovcloudapi.net,1433"]
+)
+def test_non_public_server_fails_before_credentials_or_io(context, server, sdk, host, disabled):
+    async def run():
+        async with default_pool() as active:
+            if disabled:
+                active.disable()
+            # The same guard and mapping as a pooled token_provider.
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await default_connect({**context, "server": host}, active)
+            assert caught.value.pool_reason == "PoolError"
+            assert isinstance(caught.value.__cause__, ValueError)
+            assert "Azure Public SQL scope" in str(caught.value.__cause__)
+            assert not sdk.instances
+            assert server.connection_count() == 0
+
+            # Nothing was admitted, so a public target still connects.
+            connection = await default_connect(context, active)
+            await connection.close()
+        assert len(sdk.instances) == 1
+        assert_closed_once(sdk)
+        assert received_tokens(server) == [FIRST_TOKEN]
+
+    asyncio.run(run())
