@@ -3,8 +3,8 @@
 
 //! SQLSTATE constants and the SQL Server error-number → SQLSTATE map.
 
-use crate::api::odbc_types::{SQL_NO_ROW_NUMBER, SqlLen};
-use crate::error::diag::post_prefixed;
+use crate::api::odbc_types::{SQL_NO_ROW_NUMBER, SqlInteger, SqlLen};
+use crate::error::diag::{DiagPosition, post_prefixed};
 use crate::error::{DiagRecord, HasDiagnostics, post_sql_error};
 use crate::handles::wire::ClaimError;
 use mssql_tds::error::Error as TdsError;
@@ -342,6 +342,14 @@ diag_msgs! {
         SQLSTATE_01000,
         "Warning: Code page translation caused loss of data"
     );
+    /// msodbcsql's `IDS_01_000_11` verbatim (`local.rc:25` on
+    /// `feature/DriverBugFixes`): a `SQL_C_WCHAR` value ended part-way through
+    /// a UTF-16 code unit and that byte was not sent. Posted through
+    /// [`post_odd_wide_input`], which names the parameter.
+    WARN_ODD_WIDE_INPUT = (
+        SQLSTATE_01000,
+        "SQL_C_WCHAR data has an odd number of bytes; the incomplete last character was not sent"
+    );
     /// `SQL_ATTR_TXN_ISOLATION` changed while a manual-commit transaction is open
     /// (msodbcsql `sqlcmisc.cpp:360`).
     ERR_ATTRIBUTE_CANNOT_BE_SET_NOW = (SQLSTATE_HY011, "Attribute cannot be set now");
@@ -431,6 +439,32 @@ pub(crate) fn post_diag(state: &mut impl HasDiagnostics, msg: DiagMsg) {
     state
         .diag_records_mut()
         .push(DiagRecord::new(msg.state, 0, msg.full));
+}
+
+/// msodbcsql's resource ID for [`WARN_ODD_WIDE_INPUT`], its sort key among
+/// records naming the same row (`sqlncli_rc.h:998`).
+const IDS_01_000_11: u16 = 40414;
+
+/// Posts [`WARN_ODD_WIDE_INPUT`] for one value, naming its row and parameter
+/// in `SQL_DIAG_ROW_NUMBER` and `SQL_DIAG_COLUMN_NUMBER` as msodbcsql's
+/// `PostOddWideInput` does.
+pub(crate) fn post_odd_wide_input(
+    state: &mut impl HasDiagnostics,
+    row: SqlLen,
+    parameter: SqlInteger,
+) {
+    let mut record = DiagRecord::with_sort_key(
+        WARN_ODD_WIDE_INPUT.state,
+        0,
+        row,
+        IDS_01_000_11,
+        WARN_ODD_WIDE_INPUT.full,
+    );
+    record.position = DiagPosition {
+        row,
+        column: parameter,
+    };
+    state.diag_records_mut().push(record);
 }
 
 /// Posts `[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]<message>`

@@ -333,6 +333,18 @@ DAE parameter is collected whole and sent with the deferred execute. So is a TVP
 whose type name or column metadata cannot be resolved at execute time; its
 diagnostic is reported when the table is materialized.
 
+`SQL_C_WCHAR` input is sent in whole UTF-16 code units, and pieces that split a
+unit are reassembled. When a value's `SQLPutData` pieces add up to an odd number
+of bytes, its last byte is not sent. The `SQLParamData` call that runs the
+statement then posts `01000` "SQL_C_WCHAR data has an odd number of bytes; the
+incomplete last character was not sent", one record per value, with the row in
+`SQL_DIAG_ROW_NUMBER` and the parameter in `SQL_DIAG_COLUMN_NUMBER`. Only
+`SQL_SUCCESS` changes, to `SQL_SUCCESS_WITH_INFO`; a statement that fails
+reports only its errors. Other diagnostic records report `SQL_NO_ROW_NUMBER`
+and `SQL_NO_COLUMN_NUMBER`. A bound, not data-at-execution, value with an odd
+length is also sent without its last byte, but does not warn yet
+([AB#52367](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52367)).
+
 See [Data-at-Execution Streaming](data-at-execution-streaming.md) for the call
 sequence, examples, and supported conversions.
 

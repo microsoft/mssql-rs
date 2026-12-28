@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::MutexGuard;
 
-use crate::api::odbc_types::{SQL_NO_ROW_NUMBER, SqlLen};
+use crate::api::odbc_types::{SQL_NO_COLUMN_NUMBER, SQL_NO_ROW_NUMBER, SqlInteger, SqlLen};
 
 /// SQLSTATE stored as 5 ASCII bytes (no NUL).
 pub(crate) type SqlState = [u8; 5];
@@ -92,6 +92,24 @@ pub(crate) struct DiagRecord {
     /// diagnostic (e.g. the `01004` of a `SQLGetData` length probe) does
     /// not allocate.
     pub(crate) message: Cow<'static, str>,
+    /// What `SQL_DIAG_ROW_NUMBER` and `SQL_DIAG_COLUMN_NUMBER` report. Only a
+    /// record that names its value sets them; see microsoft/mssql-rs#541 for
+    /// the records that do not yet.
+    pub(crate) position: DiagPosition,
+}
+
+/// The row and column, or parameter, a diagnostic record names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiagPosition {
+    pub(crate) row: SqlLen,
+    pub(crate) column: SqlInteger,
+}
+
+impl DiagPosition {
+    pub(crate) const NONE: Self = Self {
+        row: SQL_NO_ROW_NUMBER,
+        column: SQL_NO_COLUMN_NUMBER,
+    };
 }
 
 impl DiagRecord {
@@ -117,6 +135,7 @@ impl DiagRecord {
             priority,
             arrival: 0,
             message: message.into(),
+            position: DiagPosition::NONE,
         }
     }
 }

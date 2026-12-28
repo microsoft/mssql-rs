@@ -283,6 +283,7 @@ pub(super) fn park_dae_client(
         dae = dae.with_streaming_buffered();
     }
     stmt_state.dae = Some(dae);
+    stmt_state.odd_wide_params.clear();
     if fractional_truncated {
         post_diag(&mut stmt_state, WARN_FRACTIONAL_TRUNCATION);
     }
@@ -325,6 +326,7 @@ pub(super) fn park_deferred_dae(
         .deferred(prebuilt, sql, timeout_secs);
     dae.vector_dimensions = vector_dimensions;
     stmt_state.dae = Some(dae);
+    stmt_state.odd_wide_params.clear();
     if fractional_truncated {
         post_diag(&mut stmt_state, WARN_FRACTIONAL_TRUNCATION);
     }

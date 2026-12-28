@@ -707,6 +707,11 @@ pub(crate) struct StmtState {
     /// The data-at-execution sequence in progress, if any. `Some` is exactly
     /// the ODBC "Need Data" state — see [`StmtState::needs_data`].
     pub(crate) dae: Option<DaeState>,
+    /// Parameter numbers of the `SQL_C_WCHAR` values in the current
+    /// data-at-execution sequence that ended part-way through a code unit,
+    /// warned about by the `SQLParamData` that runs the statement
+    /// (msodbcsql's `NoteOddWideInput`). Outlives `dae`, which that call ends.
+    pub(crate) odd_wide_params: Vec<SqlInteger>,
     /// `SQL_ATTR_QUERY_TIMEOUT` in seconds; `0` (the ODBC default) means no
     /// timeout. Seeded at allocation from the parent connection's
     /// [`DbcState::stmt_query_timeout`].
@@ -2719,6 +2724,7 @@ impl StmtHandle {
                 active_apd: None,
                 state_flags: 0,
                 dae: None,
+                odd_wide_params: Vec::new(),
                 query_timeout,
                 call_returns_status: false,
                 max_rows: 0,

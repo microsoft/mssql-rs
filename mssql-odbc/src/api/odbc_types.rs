@@ -686,6 +686,8 @@ pub const SQL_DIAG_SERVER_NAME: SqlSmallInt = 11;
 pub const SQL_DIAG_DYNAMIC_FUNCTION_CODE: SqlSmallInt = 12;
 /// `sqlext.h`: `#define SQL_DIAG_ROW_NUMBER (-1248)`.
 pub const SQL_DIAG_ROW_NUMBER: SqlSmallInt = -1248;
+/// `sqlext.h`: `#define SQL_DIAG_COLUMN_NUMBER (-1247)`.
+pub const SQL_DIAG_COLUMN_NUMBER: SqlSmallInt = -1247;
 
 // Dynamic-function-code value: statement type is unknown/unclassified.
 pub const SQL_DIAG_UNKNOWN_STATEMENT: SqlInteger = 0;
@@ -694,6 +696,9 @@ pub const SQL_DIAG_UNKNOWN_STATEMENT: SqlInteger = 0;
 // (`SQL_NO_ROW_NUMBER`), or the driver cannot say which row (`SQL_ROW_NUMBER_UNKNOWN`).
 pub const SQL_NO_ROW_NUMBER: SqlLen = -1;
 pub const SQL_ROW_NUMBER_UNKNOWN: SqlLen = -2;
+/// `SQL_DIAG_COLUMN_NUMBER` sentinel: the record is not associated with a
+/// column or parameter.
+pub const SQL_NO_COLUMN_NUMBER: SqlInteger = -1;
 
 // Special length/indicator constants.
 pub const SQL_NULL_DATA: SqlLen = -1;

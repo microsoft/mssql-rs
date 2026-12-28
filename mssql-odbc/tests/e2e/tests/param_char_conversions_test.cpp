@@ -14,6 +14,7 @@
 #include "odbc_sql_server_types.h"
 
 #include <cstdlib>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
@@ -140,7 +141,7 @@ protected:
         }
         ASSERT_EQ(5, offset);
         SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
-        EXPECT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        EXPECT_TRUE(SQL_SUCCEEDED(rc)) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
         if (SQL_SUCCEEDED(rc)) {
             EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
             EXPECT_EQ("ab", GetColumnChar(1));
@@ -1078,7 +1079,7 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedToXmlIsFloored,
     ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
     ASSERT_SQL_OK(SQLPutData(stmt_, xml, 9), SQL_HANDLE_STMT, stmt_);
     SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
-    ASSERT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+    ASSERT_TRUE(SQL_SUCCEEDED(rc)) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("<a/>", GetColumnChar(1));
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1101,6 +1102,66 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedInSplitPiecesIsFlo
             ExecDirect("DROP TABLE #odd_put_data_session");
         }
     }
+}
+
+// AB#52277: an odd-length SQL_C_WCHAR value sent at execution warns 01000 from
+// the SQLParamData that runs the statement, naming the value's row and
+// parameter. An even one gets none, and the earlier SQLParamData that closes it
+// posts nothing. This matches msodbcsql's feature/DriverBugFixes branch (PR
+// 9159), measured on a build of it. Retail 18.7.1.1 drops the byte silently
+// with SQL_SUCCESS, so the comparison leg skips until the warning ships. Bound
+// values do not warn yet (AB#52367).
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedValueWarns,
+                  odbc_concurrency::kSingle) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS nvarchar(max)) AS a, CAST(? AS nvarchar(max)) AS b"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLWCHAR abc[] = {'a', 'b', 'c'};
+    SQLCHAR tokens[2] = {};
+    SQLLEN ind[2] = {SQL_DATA_AT_EXEC, SQL_DATA_AT_EXEC};
+    for (SQLUSMALLINT i = 0; i < 2; ++i) {
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, i + 1, SQL_PARAM_INPUT, SQL_C_WCHAR, SQL_WVARCHAR,
+                                       0, 0, &tokens[i], 0, &ind[i]),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_SQL_OK(SQLPutData(stmt_, abc, sizeof(abc)), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_SQL_OK(SQLPutData(stmt_, abc, 5), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS_WITH_INFO, SQLParamData(stmt_, &value_ptr));
+
+    SQLWCHAR state[6] = {};
+    SQLWCHAR message[512] = {};
+    SQLINTEGER native = -99;
+    SQLSMALLINT length = 0;
+    ASSERT_SQL_OK(SQLGetDiagRecW(SQL_HANDLE_STMT, stmt_, 1, state, &native, message,
+                                 static_cast<SQLSMALLINT>(std::size(message)), &length),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(std::wstring(L"01000"), std::wstring(state, state + 5));
+    EXPECT_EQ(0, native);
+    EXPECT_NE(std::wstring::npos,
+              std::wstring(message, message + length)
+                  .find(L"SQL_C_WCHAR data has an odd number of bytes; the incomplete last "
+                        L"character was not sent"));
+    SQLLEN row = -99;
+    ASSERT_SQL_OK(SQLGetDiagFieldW(SQL_HANDLE_STMT, stmt_, 1, SQL_DIAG_ROW_NUMBER, &row, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(1, row);
+    SQLINTEGER column = -99;
+    ASSERT_SQL_OK(
+        SQLGetDiagFieldW(SQL_HANDLE_STMT, stmt_, 1, SQL_DIAG_COLUMN_NUMBER, &column, 0, nullptr),
+        SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(2, column);
+    EXPECT_EQ(SQL_NO_DATA,
+              SQLGetDiagRecW(SQL_HANDLE_STMT, stmt_, 2, state, &native, message,
+                             static_cast<SQLSMALLINT>(std::size(message)), &length));
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("abc", GetColumnChar(1));
+    EXPECT_EQ("ab", GetColumnChar(2));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
 // Truncation cuts on a UTF-16 unit boundary, which could split a surrogate pair

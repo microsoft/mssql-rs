@@ -15,11 +15,11 @@ use std::mem;
 use tracing::{debug, error};
 
 use crate::api::odbc_types::{
-    SQL_DIAG_CLASS_ORIGIN, SQL_DIAG_CONNECTION_NAME, SQL_DIAG_DYNAMIC_FUNCTION_CODE,
-    SQL_DIAG_MESSAGE_TEXT, SQL_DIAG_NATIVE, SQL_DIAG_NUMBER, SQL_DIAG_ROW_NUMBER,
-    SQL_DIAG_SERVER_NAME, SQL_DIAG_SQLSTATE, SQL_DIAG_SUBCLASS_ORIGIN, SQL_DIAG_UNKNOWN_STATEMENT,
-    SQL_ERROR, SQL_HANDLE_DBC, SQL_HANDLE_DESC, SQL_HANDLE_ENV, SQL_HANDLE_STMT,
-    SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_NO_ROW_NUMBER, SQL_SQLSTATE_SIZE, SQL_SUCCESS,
+    SQL_DIAG_CLASS_ORIGIN, SQL_DIAG_COLUMN_NUMBER, SQL_DIAG_CONNECTION_NAME,
+    SQL_DIAG_DYNAMIC_FUNCTION_CODE, SQL_DIAG_MESSAGE_TEXT, SQL_DIAG_NATIVE, SQL_DIAG_NUMBER,
+    SQL_DIAG_ROW_NUMBER, SQL_DIAG_SERVER_NAME, SQL_DIAG_SQLSTATE, SQL_DIAG_SUBCLASS_ORIGIN,
+    SQL_DIAG_UNKNOWN_STATEMENT, SQL_ERROR, SQL_HANDLE_DBC, SQL_HANDLE_DESC, SQL_HANDLE_ENV,
+    SQL_HANDLE_STMT, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SQLSTATE_SIZE, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt,
     SqlWChar,
 };
@@ -282,13 +282,18 @@ unsafe fn handle_record_field(
             unsafe { write_if_some(diag_info_ptr as *mut SqlInteger, rec.native_error) };
             SQL_SUCCESS
         }
-        // Scoped to statement handles per spec (mirrors SQL_DIAG_COLUMN_NUMBER,
-        // which this driver already refuses on every other handle type). No
-        // per-set/per-row attribution is plumbed through `TdsError` yet
-        // (tracked separately), so every record reports "not associated with
-        // a row" rather than a wrong or misleading row number.
+        // Scoped to statement handles per spec, as is SQL_DIAG_COLUMN_NUMBER.
+        // Only a record that names its value carries a row: per-set
+        // attribution of server messages is not plumbed through `TdsError`
+        // yet (microsoft/mssql-rs#541), so those report "not associated with a
+        // row" rather than a wrong or misleading row number.
         SQL_DIAG_ROW_NUMBER if handle_type == SQL_HANDLE_STMT => {
-            unsafe { write_if_some(diag_info_ptr as *mut SqlLen, SQL_NO_ROW_NUMBER) };
+            unsafe { write_if_some(diag_info_ptr as *mut SqlLen, rec.position.row) };
+            SQL_SUCCESS
+        }
+        // An SQLINTEGER, unlike the row (`sqlcerr.cpp:965`, 1098).
+        SQL_DIAG_COLUMN_NUMBER if handle_type == SQL_HANDLE_STMT => {
+            unsafe { write_if_some(diag_info_ptr as *mut SqlInteger, rec.position.column) };
             SQL_SUCCESS
         }
         SQL_DIAG_MESSAGE_TEXT => {
@@ -529,7 +534,7 @@ mod tests {
     use super::*;
     use crate::api::alloc_handle::sql_alloc_handle;
     use crate::api::free_handle::sql_free_handle;
-    use crate::api::odbc_types::{SQL_HANDLE_DESC, SQL_NULL_HANDLE};
+    use crate::api::odbc_types::{SQL_HANDLE_DESC, SQL_NO_ROW_NUMBER, SQL_NULL_HANDLE};
     use crate::error::DiagRecord;
     use crate::handles::handle_from_raw;
 
@@ -1085,6 +1090,85 @@ mod tests {
         };
         assert_eq!(ret, SQL_SUCCESS);
         assert_eq!(row_number, SQL_NO_ROW_NUMBER);
+    }
+
+    /// A record that names its value reports its row as an SQLLEN and its
+    /// column, or parameter, as an SQLINTEGER (msodbcsql `sqlcerr.cpp:961`,
+    /// 1098); any other reports neither. Asserted against the literal
+    /// `sqlext.h` identifiers (-1248, -1247).
+    #[test]
+    fn diag_field_row_and_column_number_on_stmt() {
+        use crate::error::diag::DiagPosition;
+        use crate::handles::StmtHandle;
+        use crate::test_support::TestHandles;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        {
+            let stmt_ref = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt_ref.inner.lock().unwrap();
+            state
+                .diag_records
+                .push(DiagRecord::new(*b"HY024", 0, "unpositioned"));
+            let mut positioned = DiagRecord::with_sort_key(*b"01000", 0, 1, 1, "positioned");
+            positioned.position = DiagPosition { row: 1, column: 3 };
+            state.diag_records.push(positioned);
+        }
+
+        for (record, row, column) in [(1, -1, -1), (2, 1, 3)] {
+            let mut row_number: SqlLen = 0;
+            let ret = unsafe {
+                sql_get_diag_field_w(
+                    SQL_HANDLE_STMT,
+                    h.stmt,
+                    record,
+                    -1248,
+                    &mut row_number as *mut SqlLen as SqlPointer,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!((ret, row_number), (SQL_SUCCESS, row), "record {record}");
+
+            let mut column_number = [0x5A5A_5A5Au32 as SqlInteger; 2];
+            let ret = unsafe {
+                sql_get_diag_field_w(
+                    SQL_HANDLE_STMT,
+                    h.stmt,
+                    record,
+                    -1247,
+                    column_number.as_mut_ptr() as SqlPointer,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(ret, SQL_SUCCESS, "record {record}");
+            assert_eq!(
+                column_number,
+                [column, 0x5A5A_5A5Au32 as SqlInteger],
+                "record {record}"
+            );
+        }
+    }
+
+    #[test]
+    fn diag_field_column_number_refused_on_non_stmt_handles() {
+        let env = alloc_env();
+        push_diag(env, *b"HY024", 0, "some error");
+
+        let mut column_number: SqlInteger = 0;
+        let ret = unsafe {
+            sql_get_diag_field_w(
+                SQL_HANDLE_ENV,
+                env,
+                1,
+                -1247,
+                &mut column_number as *mut SqlInteger as SqlPointer,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, SQL_ERROR);
+        unsafe { sql_free_handle(SQL_HANDLE_ENV, env) };
     }
 
     #[test]

@@ -38,7 +38,8 @@ use super::exec_common::{
 use super::sqlstate::*;
 use super::util::write_if_some;
 use crate::api::odbc_types::{
-    SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SqlHandle, SqlPointer, SqlReturn,
+    SQL_C_WCHAR, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NEED_DATA, SQL_STILL_EXECUTING, SQL_SUCCESS,
+    SQL_SUCCESS_WITH_INFO, SqlHandle, SqlInteger, SqlPointer, SqlReturn,
 };
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::param_convert::{ParamBuildError, incomplete_utf16_tail};
@@ -99,7 +100,53 @@ fn sql_param_data_safe(
         Err(rc) => return rc,
     };
     let rc = sql_param_data_operation(statement_handle, stmt, value_ptr_ptr);
-    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+    let rc = super::exec_common::finish_operation(operation, stmt, statement_handle, rc);
+    post_odd_wide_input_warnings(stmt, rc)
+}
+
+/// The parameter number of the value being closed, when it is `SQL_C_WCHAR`
+/// input with an odd byte total, judged like msodbcsql's `NoteOddWideInput` by
+/// what the application supplied, however the pieces were split.
+fn odd_wide_parameter(dae: &DaeState) -> Option<SqlInteger> {
+    let param = dae.current_param()?;
+    if param.target != DaeTarget::Parameter
+        || param.binding.c_type != SQL_C_WCHAR
+        || dae.progress.is_null
+        || dae.progress.bytes_sent.is_multiple_of(2)
+    {
+        return None;
+    }
+    SqlInteger::try_from(param.bound_index + 1).ok()
+}
+
+/// Posts the odd-length `SQL_C_WCHAR` warnings when the call that runs the
+/// statement returns, as msodbcsql's `PostOddWideInput` does: a call still
+/// needing data or still executing keeps them, a failed one reports only its
+/// errors, and only `SQL_SUCCESS` becomes `SQL_SUCCESS_WITH_INFO`.
+fn post_odd_wide_input_warnings(stmt: &StmtHandle, rc: SqlReturn) -> SqlReturn {
+    if matches!(rc, SQL_NEED_DATA | SQL_STILL_EXECUTING | SQL_INVALID_HANDLE) {
+        return rc;
+    }
+    let Ok(mut state) = stmt.inner.lock() else {
+        error!("SQLParamData: stmt mutex poisoned posting odd-length SQL_C_WCHAR warnings");
+        return rc;
+    };
+    if state.odd_wide_params.is_empty() {
+        return rc;
+    }
+    let parameters = std::mem::take(&mut state.odd_wide_params);
+    if rc == SQL_ERROR {
+        return rc;
+    }
+    // Data-at-execution is refused for a parameter array, so the value is in row 1.
+    for parameter in parameters {
+        post_odd_wide_input(&mut state, 1, parameter);
+    }
+    if rc == SQL_SUCCESS {
+        SQL_SUCCESS_WITH_INFO
+    } else {
+        rc
+    }
 }
 
 fn collect_bound_tvp_cells(
@@ -291,7 +338,7 @@ fn sql_param_data_operation(
     }
 
     let close_error = {
-        let Ok(stmt_state) = stmt.inner.lock() else {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLParamData: stmt mutex poisoned validating current DAE parameter");
             return SQL_ERROR;
         };
@@ -300,7 +347,7 @@ fn sql_param_data_operation(
             return SQL_ERROR;
         };
 
-        if !dae.progress.put_data_called {
+        let close_error = if !dae.progress.put_data_called {
             Some(ERR_FUNCTION_SEQUENCE)
         } else if !dae.progress.is_null {
             let encoded_tail_error = dae
@@ -345,7 +392,11 @@ fn sql_param_data_operation(
             }
         } else {
             None
+        };
+        if let Some(parameter) = odd_wide_parameter(dae) {
+            stmt_state.odd_wide_params.push(parameter);
         }
+        close_error
     };
 
     if let Some(diag) = close_error {
@@ -2481,9 +2532,10 @@ mod tests {
     }
 
     /// AB#52277: msodbcsql sends only the whole code units of a `SQL_C_WCHAR`
-    /// value, judged by its total length, and returns `SQL_SUCCESS` (measured on
-    /// 18.7.1.1). Sending the odd byte made SQL Server reject the stream with
-    /// 8028. A value split part-way through a code unit is still reassembled.
+    /// value, judged by its total length. Sending the odd byte made SQL Server
+    /// reject the stream with 8028. A value split part-way through a code unit
+    /// is still reassembled, and an odd total warns `01000` naming the
+    /// parameter (msodbcsql `feature/DriverBugFixes`, PR 9159).
     #[test]
     fn a_streamed_wide_value_sends_only_whole_code_units() {
         use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
@@ -2547,11 +2599,21 @@ mod tests {
                         SQL_SUCCESS
                     );
                 }
+                let total: usize = pieces.iter().sum();
                 assert_eq!(
                     unsafe { SQLParamData(h.stmt, &mut token) },
-                    SQL_SUCCESS,
+                    if total % 2 == 1 {
+                        SQL_SUCCESS_WITH_INFO
+                    } else {
+                        SQL_SUCCESS
+                    },
                     "column size {column_size}, pieces {pieces:?}: {:?}",
                     stmt.inner.lock().unwrap().diag_records
+                );
+                assert_eq!(
+                    odd_wide_warnings(stmt),
+                    if total % 2 == 1 { vec![(1, 1)] } else { vec![] },
+                    "column size {column_size}, pieces {pieces:?}"
                 );
                 assert_eq!(
                     streamed_wide_payload(&sent.lock().unwrap()),
@@ -2560,5 +2622,250 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `(row, parameter)` of each odd-length `SQL_C_WCHAR` warning on the
+    /// statement, in the order `SQLGetDiagRec` reads them.
+    fn odd_wide_warnings(stmt: &StmtHandle) -> Vec<(SqlLen, SqlInteger)> {
+        let mut state = stmt.inner.lock().unwrap();
+        crate::error::sort_diagnostics(&mut state);
+        state
+            .diag_records
+            .iter()
+            .filter(|record| {
+                record.sql_state == *b"01000" && record.message.ends_with(WARN_ODD_WIDE_INPUT.text)
+            })
+            .map(|record| (record.position.row, record.position.column))
+            .collect()
+    }
+
+    /// Runs `SELECT ?, ?, ...` with every value `SQL_C_WCHAR` at execution in
+    /// one piece, against a scripted server answering with `tokens`. Returns
+    /// the code of each `SQLParamData` that closes a value.
+    fn execute_wide_at_exec(
+        h: &TestHandles,
+        values: &[(crate::api::odbc_types::SqlSmallInt, &[u8])],
+        tokens: Vec<mssql_tds::test_client_support::ScriptedToken>,
+    ) -> Vec<SqlReturn> {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT};
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(tds_client_from_tokens(tokens));
+        let mut parameter_tokens = vec![0u8; values.len()];
+        let mut indicators = vec![SQL_DATA_AT_EXEC; values.len()];
+        for (i, &(sql_type, _)) in values.iter().enumerate() {
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        u16::try_from(i + 1).unwrap(),
+                        SQL_PARAM_INPUT,
+                        SQL_C_WCHAR,
+                        sql_type,
+                        10,
+                        0,
+                        (&raw mut parameter_tokens[i]).cast(),
+                        0,
+                        &mut indicators[i],
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        let markers = vec!["?"; values.len()].join(", ");
+        let sql: Vec<u16> = format!("SELECT {markers}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        assert_eq!(
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_NEED_DATA
+        );
+        let mut token = std::ptr::null_mut();
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        let mut codes = Vec::new();
+        for &(_, value) in values {
+            let mut bytes = value.to_vec();
+            assert_eq!(
+                unsafe {
+                    SQLPutData(
+                        h.stmt,
+                        bytes.as_mut_ptr().cast(),
+                        SqlLen::try_from(bytes.len()).unwrap(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            codes.push(unsafe { SQLParamData(h.stmt, &mut token) });
+        }
+        codes
+    }
+
+    /// Each odd-length value gets its own warning naming its parameter, posted
+    /// only by the call that runs the statement, whether the value streams or
+    /// is collected for a fixed-length target. msodbcsql `feature/DriverBugFixes`
+    /// (PR 9159, `EachOddValueIsNamedByItsParameter`).
+    #[test]
+    fn each_odd_wide_value_warns_naming_its_parameter() {
+        use crate::api::odbc_types::{SQL_WCHAR, SQL_WVARCHAR};
+        use mssql_tds::test_client_support::done_no_more;
+
+        let even: Vec<u8> = "ab".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let odd = [even.as_slice(), b"c"].concat();
+        for first_type in [SQL_WVARCHAR, SQL_WCHAR] {
+            for (first_odd, second_odd) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let h = TestHandles::with_env_dbc_stmt();
+                let pick = |is_odd: bool| {
+                    if is_odd {
+                        odd.as_slice()
+                    } else {
+                        even.as_slice()
+                    }
+                };
+                let codes = execute_wide_at_exec(
+                    &h,
+                    &[
+                        (first_type, pick(first_odd)),
+                        (SQL_WVARCHAR, pick(second_odd)),
+                    ],
+                    vec![done_no_more()],
+                );
+                let expected: Vec<(SqlLen, SqlInteger)> = [(first_odd, 1), (second_odd, 2)]
+                    .into_iter()
+                    .filter_map(|(is_odd, parameter)| is_odd.then_some((1, parameter)))
+                    .collect();
+                let case = format!("{first_type} {first_odd} {second_odd}");
+                assert_eq!(
+                    codes,
+                    [
+                        SQL_NEED_DATA,
+                        if expected.is_empty() {
+                            SQL_SUCCESS
+                        } else {
+                            SQL_SUCCESS_WITH_INFO
+                        }
+                    ],
+                    "{case}"
+                );
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                assert_eq!(odd_wide_warnings(stmt), expected, "{case}");
+                assert!(
+                    stmt.inner.lock().unwrap().odd_wide_params.is_empty(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A server message keeps its place ahead of the warning, and a statement
+    /// the server fails reports only its errors (`PostOddWideInput`).
+    #[test]
+    fn odd_wide_warning_follows_the_statement_outcome() {
+        use crate::api::odbc_types::SQL_WVARCHAR;
+        use mssql_tds::test_client_support::{done_no_more, info, sql_error};
+
+        let odd: Vec<u8> = "ab"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain(*b"c")
+            .collect();
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let codes = execute_wide_at_exec(
+            &h,
+            &[(SQL_WVARCHAR, &odd)],
+            vec![info(5701, 10, "context"), done_no_more()],
+        );
+        assert_eq!(codes, [SQL_SUCCESS_WITH_INFO]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let states: Vec<_> = {
+            let mut state = stmt.inner.lock().unwrap();
+            crate::error::sort_diagnostics(&mut state);
+            state
+                .diag_records
+                .iter()
+                .map(|record| (record.native_error, record.position.column))
+                .collect()
+        };
+        assert_eq!(states, [(5701, -1), (0, 1)]);
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let codes = execute_wide_at_exec(
+            &h,
+            &[(SQL_WVARCHAR, &odd)],
+            vec![sql_error(50000, 16, "failed"), done_no_more()],
+        );
+        assert_eq!(codes, [SQL_ERROR]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert!(odd_wide_warnings(stmt).is_empty());
+        assert!(stmt.inner.lock().unwrap().odd_wide_params.is_empty());
+    }
+
+    /// A sequence abandoned after closing an odd value (`SQLCancel`,
+    /// `SQLFreeStmt`) leaves its parameter noted; the next execution starts
+    /// without it, as msodbcsql's `ClearOddWideInput` does.
+    #[test]
+    fn a_new_sequence_drops_warnings_noted_by_an_abandoned_one() {
+        use crate::api::odbc_types::SQL_WVARCHAR;
+        use mssql_tds::test_client_support::done_no_more;
+
+        let even: Vec<u8> = "ab".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().odd_wide_params = vec![1];
+        let codes = execute_wide_at_exec(&h, &[(SQL_WVARCHAR, &even)], vec![done_no_more()]);
+        assert_eq!(codes, [SQL_SUCCESS]);
+        assert!(odd_wide_warnings(stmt).is_empty());
+    }
+
+    /// msodbcsql's `PostOddWideInput`: a call still needing data or executing
+    /// keeps the warnings, a failed one drops them, and only `SQL_SUCCESS`
+    /// changes code.
+    #[test]
+    fn odd_wide_warnings_post_by_return_code() {
+        use crate::api::odbc_types::{SQL_NO_DATA, SQL_PARAM_DATA_AVAILABLE};
+
+        for (rc, expected_rc, posts, keeps) in [
+            (SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, true, false),
+            (SQL_SUCCESS_WITH_INFO, SQL_SUCCESS_WITH_INFO, true, false),
+            (SQL_NO_DATA, SQL_NO_DATA, true, false),
+            (
+                SQL_PARAM_DATA_AVAILABLE,
+                SQL_PARAM_DATA_AVAILABLE,
+                true,
+                false,
+            ),
+            (SQL_ERROR, SQL_ERROR, false, false),
+            (SQL_NEED_DATA, SQL_NEED_DATA, false, true),
+            (SQL_STILL_EXECUTING, SQL_STILL_EXECUTING, false, true),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().odd_wide_params = vec![1, 3];
+            assert_eq!(post_odd_wide_input_warnings(stmt, rc), expected_rc, "{rc}");
+            assert_eq!(
+                odd_wide_warnings(stmt),
+                if posts { vec![(1, 1), (1, 3)] } else { vec![] },
+                "{rc}"
+            );
+            assert_eq!(
+                stmt.inner.lock().unwrap().odd_wide_params,
+                if keeps { vec![1, 3] } else { vec![] },
+                "{rc}"
+            );
+        }
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_eq!(post_odd_wide_input_warnings(stmt, SQL_SUCCESS), SQL_SUCCESS);
     }
 }
