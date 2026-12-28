@@ -2,12 +2,12 @@
 
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
-[async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password
-and managed identity pooling. It exposes no Deadpool
-objects or caller-supplied keys.
-The same private boundary can resolve an opaque token once and freeze it into a
-key/open specification, but raw token, custom provider and default credential
-pooling remain gated.
+[async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
+managed identity, client-secret service principal and caller-owned
+`token_provider` pooling. It exposes no Deadpool objects or caller-supplied keys.
+For a `token_provider`, the same private boundary resolves one opaque token per
+logical connect and freezes it into a key/open specification. Raw token and
+default credential pooling remain gated.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
@@ -48,7 +48,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), integrated authentication only with the prepared identity and no supplied credentials, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; public exact-token admission remains separately gated. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), integrated authentication only with the prepared identity and no supplied credentials, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` is the only admitted exact-token source. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -100,9 +100,10 @@ result delivery.
 
 The private entry point accepts only the 21 canonical context fields currently
 produced by Python's connection-string adaptation and login-timeout argument.
-It rejects unknown fields, token/provider/attribute hooks, trusted authentication
+It rejects unknown fields, raw token/factory/attribute hooks, trusted authentication
 (which has its own entry point, below), invalid types and unsigned/range
-violations. It reuses native authentication,
+violations. A `token_provider` is never an option field; it arrives as a
+separate connect argument. It reuses native authentication,
 enum and context validation rather than adding a connection-string parser.
 
 | Classification | Effective settings |
@@ -111,7 +112,7 @@ enum and context validation rather than adding a connection-string parser.
 | Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password and Trusted_Connection=No, inherited MSF matching an explicit effective value |
 | Rust ODBC behavior | PacketSize=0/omission uses TDS default 8000; nonzero sizes clamp to 512-32768. Unknown IP preference resolves to IPv4First. Keep-alive inputs have already been converted to milliseconds by the existing Python adapter |
 | Fixed native defaults | Workstation, language, library/version and User-Agent are taken from the prepared native context, not guessed by Python |
-| Rejected | Unsupported fields and authentication modes; no arbitrary key, token provider or attrs_before seam |
+| Rejected | Unsupported fields and authentication modes; no arbitrary key, raw token or attrs_before seam |
 
 Structured serialization is versioned and preserves empty strings, Unicode and
 field boundaries. The whole descriptor and the separate principal/credential
@@ -163,6 +164,14 @@ token identities with identical settings retire each other's idle clients, so
 sequential checkouts miss even when no token rotated. Tokens are never reused
 across keys. Use a separate pool per identity; a bounded multi-key family may
 follow if shared pools need it.
+
+With a `token_provider`, `prepare_exact_token_context` validates the adapted
+options before the provider is awaited or any socket opens: the provider must be
+the only authentication source (no Authentication, UID, PWD, trusted connection,
+raw token, token factory or managed identity binding arguments), recovery count
+must be zero, and the context must already pass native preparation. Only after
+that does the adapter resolve the token and call
+`prepare_exact_token_connection`, which repeats the same checks.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -273,52 +282,64 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 ## Authentication rollout boundary
 
 Pooled admission supports SQL password, integrated authentication on Windows
-and Linux, system- or user-assigned managed identity, and client-secret service
-principal authentication in Azure Public. Certificate credentials and other
-Entra and raw-token modes stay gated, as does integrated authentication on
-other platforms, macOS included, which have no live coverage; they are refused
-before any I/O.
+and Linux, system- or user-assigned managed identity and client-secret service
+principal authentication in Azure Public, and a caller-owned async
+`token_provider` keyed by its exact token. Raw access tokens, certificate
+credentials, ActiveDirectoryDefault and other Entra modes stay gated, as does
+integrated authentication on other platforms, macOS included, which have no
+live coverage; they are refused before any I/O. A `token_provider` combined
+with `Trusted_Connection=Yes` is rejected before the provider is awaited or the
+identity is read.
 
-### Integrated authentication
+For a `token_provider`, `resolve_exact_token_connection` awaits the provider
+exactly once per logical connect, before lookup and including on hits, through
+the captured caller loop/contextvars and the original acquisition deadline
+(`AcquireStage::ResolveToken`). It requests the fixed Azure Public SQL scope
+`https://database.windows.net/.default`. No FEDAUTHINFO authority exists before
+lookup and custom providers keep their own authority and tenant policy, so the
+bridge passes an empty STS URL, which it never forwards to custom providers;
+no tenant is invented. The frozen token keys the lookup and is the only
+credential `ExactTokenConnectionFactory` can use for a physical miss, including
+a disabled-at-admission direct open. A hit acquires nothing beyond that one
+resolution, which exact-token keying cannot avoid. Resolution precedes queue
+admission, so a slow provider holds no capacity and FIFO order among waiters
+for a key starts once each token is resolved. The adapter is dropped right
+after resolution, so idle clients and later physical opens hold no provider,
+loop or contextvars reference. The driver never closes the provider.
+An integer POSIX `expires_on` is known validity checked against the refresh
+margin at preparation, checkout and publication; a fresh token inside the margin
+fails closed with `TokenExpired`. A missing or `None` `expires_on` is explicit
+`UnknownRawToken`, a separate key with no refresh promise; any other type fails
+with the driver's controlled `TypeError` cause. Rotation opens a new physical session in
+the same family; sessions are never reused across tokens.
 
-`Trusted_Connection=Yes` options go through `prepare_integrated_connection`,
-which validates them like any other pooled options and ignores a supplied UID
-and PWD, as ODBC does. The key waits for the caller's identity, which
-`mssql_tds::security::current_integrated_identity` reads off the event loop
-(`ResolveIdentity` stage) because reading a Kerberos credential cache can block.
-At most eight reads run at once, process-wide, and each holds its slot until it
-returns, even after its caller times out or is cancelled. Waiting for a slot
-counts against the acquisition deadline, and a caller that gives up while
-waiting starts no read, so a stuck credential cache cannot accumulate blocking
-threads ahead of pool admission. The bound is process-wide, not per pool or
-per identity, so eight stuck reads make every integrated acquisition in the
-process time out at `ResolveIdentity` until one returns. That head-of-line
-trade-off is deliberate: on Linux every read goes to the default cache named
-by the process-wide `KRB5CCNAME`, so a stuck backend stalls all of them anyway,
-and Windows token reads are in-process and fast:
+Pooled reuse is a caller contract: the provider must cache and return the
+identical token string until it rotates, as the Azure Identity SDK cache does.
+A provider that mints a fresh token per call, or a wrapper that bypasses the
+SDK cache, misses on every connect. Each new token also retires the previous
+generation's idle clients, so the pool silently degrades to one physical login
+per checkout with no error or warning.
 
-| Platform | Identity in the key and binding | How each login is held to it |
-|----------|---------------------------------|------------------------------|
-| Windows (SSPI) | User SID and logon session ID, so `runas /netonly` sessions differ | The login thread's identity must equal it, or the security context is refused |
-| Linux (GSSAPI) | Default credentials' Kerberos principal and credential cache (`KRB5CCNAME`), so one principal's tickets in two caches are two contexts | The login refuses a switched cache, then acquires credentials for that principal (`mssql_tds::security::create_bound_security_context`), so a cache switched to another principal fails the login instead of authenticating as it |
+Because the pooled scope is fixed, the provider path fails closed against
+national clouds. Before the provider is awaited or any socket opens,
+`validate_public_server` derives the SQL resource from the data source host
+(`chinacloudapi.cn`, `azure.cn`, `usgovcloudapi.net` and `cloudapi.de` zones
+name their own resource) and runs it through `validate_public_scope`, the scope
+half of the `validate_public_target` guard the pooled built-in modes apply to
+FEDAUTHINFO. The rejection uses their mapping: `OperationalError` with
+`pool_reason="PoolError"` and the guard's `ValueError` cause. Other hosts,
+including aliases, IP addresses and loopback, are treated as Azure Public.
+Sovereign-cloud callers use a direct connection, which keeps the
+server-advertised FEDAUTHINFO resource, until a scope override exists.
 
-A thread that impersonates another identity is rejected before I/O: pool logins
-run on other threads, which would not log in as it. A login that never created
-its context through the bound provider reports a binding that fails
-verification, so the client is discarded. The identity is redacted from
-diagnostics. Live coverage: Windows CI logs in to its local SQL Server; the
-Kerberos container matrix checks the bound login, a principal without a ticket,
-a second cache holding the same principal, and a credential cache switched to a
-second principal. On the debian and ubuntu24 Kerberos clients,
-`tests/test_async_pool_kerberos.py` drives a private pool through
-`PyAsyncConnection.connect`: one cache reuses its own session, reset; another
-principal's cache, and another primary cache of a `DIR:` collection, each get
-their own session and never reuse the other's; and failed (no principal, or a
-principal without a ticket) and cancelled checkouts return their capacity.
-
-Exact-token resolution is an internal integration seam only. It runs through the
-captured caller loop/context and the original acquisition deadline, then returns
-a frozen specification whose physical-open factory has no resolver.
+Provider failures chain the same sanitized `RuntimeError` used for managed
+identity, never the provider's message, traceback, nested chain or notes, and
+there is no fallback to another identity or an unpooled connect after
+admission. Driver-generated token validation causes remain available and
+`CancelledError` is preserved. Cancellation or timeout during resolution
+cancels the provider task on its loop; a token it returns afterwards is
+discarded before keying, so it never reaches the server or the pool. The bridge
+holds a separate pool attempt until that task settles, so `aclose()` joins it.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
@@ -371,6 +392,43 @@ Pooled AQE connections require `connect_retry_count=0`, so no token is acquired
 after login. `run_authenticated` keeps the binding and expiry checks for tracked
 recovery work; an inactive callback always fails rather than invoking an old
 loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
+
+### Integrated authentication
+
+`Trusted_Connection=Yes` options go through `prepare_integrated_connection`,
+which validates them like any other pooled options and ignores a supplied UID
+and PWD, as ODBC does. The key waits for the caller's identity, which
+`mssql_tds::security::current_integrated_identity` reads off the event loop
+(`ResolveIdentity` stage) because reading a Kerberos credential cache can block.
+At most eight reads run at once, process-wide, and each holds its slot until it
+returns, even after its caller times out or is cancelled. Waiting for a slot
+counts against the acquisition deadline, and a caller that gives up while
+waiting starts no read, so a stuck credential cache cannot accumulate blocking
+threads ahead of pool admission. The bound is process-wide, not per pool or
+per identity, so eight stuck reads make every integrated acquisition in the
+process time out at `ResolveIdentity` until one returns. That head-of-line
+trade-off is deliberate: on Linux every read goes to the default cache named
+by the process-wide `KRB5CCNAME`, so a stuck backend stalls all of them anyway,
+and Windows token reads are in-process and fast:
+
+| Platform | Identity in the key and binding | How each login is held to it |
+|----------|---------------------------------|------------------------------|
+| Windows (SSPI) | User SID and logon session ID, so `runas /netonly` sessions differ | The login thread's identity must equal it, or the security context is refused |
+| Linux (GSSAPI) | Default credentials' Kerberos principal and credential cache (`KRB5CCNAME`), so one principal's tickets in two caches are two contexts | The login refuses a switched cache, then acquires credentials for that principal (`mssql_tds::security::create_bound_security_context`), so a cache switched to another principal fails the login instead of authenticating as it |
+
+A thread that impersonates another identity is rejected before I/O: pool logins
+run on other threads, which would not log in as it. A login that never created
+its context through the bound provider reports a binding that fails
+verification, so the client is discarded. The identity is redacted from
+diagnostics. Live coverage: Windows CI logs in to its local SQL Server; the
+Kerberos container matrix checks the bound login, a principal without a ticket,
+a second cache holding the same principal, and a credential cache switched to a
+second principal. On the debian and ubuntu24 Kerberos clients,
+`tests/test_async_pool_kerberos.py` drives a private pool through
+`PyAsyncConnection.connect`: one cache reuses its own session, reset; another
+principal's cache, and another primary cache of a `DIR:` collection, each get
+their own session and never reuse the other's; and failed (no principal, or a
+principal without a ticket) and cancelled checkouts return their capacity.
 
 ## Internal test and maintenance APIs
 
