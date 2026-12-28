@@ -55,9 +55,11 @@ is `failed` whatever its exit code, and an error has a stable `category`.
 SQL values are strings, SQL NULL is JSON `null`,
 and batch text is included only when echo is enabled (`-e`).
 
-The whole document is buffered until exit. Peak memory includes collected
-values, rendered UTF-8, and the UTF-16 copy returned to sqlcmd; use streaming
-text output for very large results.
+The document is written at exit, and its rows are held in memory as JSON text
+until then, so memory grows with the output; use streaming text output for very
+large results. For large result sets, peak memory is about the size of the JSON
+with `mssql_sqlcmd_json_write`, which passes the document on in pieces, and
+several times that with `mssql_sqlcmd_json_render`, which returns it whole.
 
 See the [JSON output contract](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/json-output.md)
 for the schema, status fields, and an example.

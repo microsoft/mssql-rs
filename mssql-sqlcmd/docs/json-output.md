@@ -163,8 +163,9 @@ unreleased; there is no released-contract migration. The `sqlcmd` and
 rows, so a message received between rows follows the entire result set rather
 than being interleaved with its rows.
 
-The whole document is held in memory until sqlcmd exits, because it begins
-with details only known then (the exit code). Peak memory is a few times the
-size of the output: the collected values, the rendered UTF-8 text, and the
-UTF-16 copy handed back to sqlcmd. For very large results, text output still
-streams.
+The document is written when sqlcmd exits, because it begins with details only
+known then (the exit code). Until then its rows are held in memory as JSON text,
+so memory grows with the output. For large result sets, peak memory is about the
+size of the JSON when sqlcmd takes the document in pieces
+(`mssql_sqlcmd_json_write`), and several times that when it takes it whole
+(`mssql_sqlcmd_json_render`). For very large results, text output still streams.
