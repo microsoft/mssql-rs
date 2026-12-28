@@ -869,21 +869,12 @@ and AB#50757 (AQE/Python integration). Authentication includes operation-scoped 
 identity/expiry validation and successful-login metadata. SQL-only implementation does not prove
 authentication parity, and neither native slice proves user-visible AQE parity.
 
-AB#50757 enables this for pooled AQE connections with SQL password, system- or user-assigned
-managed identity and client-secret service principal authentication. The native adapter accepts the effective count (0-255) and interval (1-60
-seconds), keeping the direct defaults when omitted. A pooled caller-owned `token_provider` is an
-exact-token source and is never recovered: its omitted count is 0 and a nonzero count is rejected
-before the provider is awaited. AQE borrows through an operation access that
-activates the lease's credential scope for execute, executemany and cursor close, and completes it
-when the operation releases the client. A pooled execute shares one absolute deadline across an
-implicit BEGIN, recovery and the statement; at that deadline it cancels through the operation's
-TDS cancel handle, which stops recovery or settles the request with ATTENTION. Work that completes
-in a poll that crosses the deadline is also reported as a timeout. A client left known
-dead, or whose recovery failed or was refused, retires the logical connection, which close then
-discards. A credential binding check that fails raises `OperationalError` whether the scope is
-refused at activation or fails at completion. A recovery login whose token expires within the
-reuse margin is not an error: the completed result is delivered and the session is not reused. Operations without an active scope, such as fetch, transaction completion, finalizers
-and disabled-at-admission direct opens, never acquire a token: their recovery fails closed.
+AB#50757 enables recovery for pooled AQE connections with SQL password authentication only, using
+the TDS recovery engine on the borrowed connection. Checkout discards closed sessions without
+reconnecting. A borrowed client left known
+dead, including after failed or refused recovery, retires the logical connection, which close then
+discards. Pooled Entra and `token_provider` connections require a count of zero, their default,
+because recovering them needs a fresh credential.
 
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current
 `clear_session_bound_caches` does not clear every query metadata cache. Do not claim otherwise.

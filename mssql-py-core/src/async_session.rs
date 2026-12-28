@@ -58,9 +58,6 @@ pub(crate) enum ClaimError {
     Broken,
     Busy,
     NoResultSet,
-    /// A pooled operation's credential scope was refused before any work, for
-    /// example because the credential binding changed; the lease is retired.
-    CredentialRefused,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -839,14 +836,6 @@ impl AsyncConnectionState {
         if state.lifecycle == ConnectionLifecycle::Open {
             state.lifecycle = ConnectionLifecycle::Broken;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn active_operation_id(&self) -> Option<OperationId> {
-        self.lock()
-            .active_operation
-            .as_ref()
-            .map(|active| active.operation_id)
     }
 
     #[allow(dead_code)]

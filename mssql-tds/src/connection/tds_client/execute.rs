@@ -189,7 +189,6 @@ impl TdsClient {
             cancel,
             column_encryption,
             on_error,
-            deadline,
         } = options;
         self.current_command_ce_setting = column_encryption;
 
@@ -201,7 +200,7 @@ impl TdsClient {
 
         self.begin_command();
         let reconnect_elapsed = self
-            .check_connection(timeout, cancel, allow_recovery, deadline)
+            .check_connection(timeout, cancel, allow_recovery, None)
             .await?;
         // After the request boundary, which puts the mode back to `Abort`.
         self.batch_error_mode = on_error;
@@ -219,7 +218,6 @@ impl TdsClient {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout, cancel);
-        packet_writer.set_operation_deadline(deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
@@ -261,7 +259,6 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
-            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -280,9 +277,8 @@ impl TdsClient {
         // server acknowledged the feature, ask the server which parameters need
         // encryption and encrypt them in place before sending the real RPC.
         self.ensure_force_column_encryption_supported(named_params.iter())?;
-        let (timeout_sec, request_timeout, database_collation) = self
-            .prepare_rpc_command(timeout_sec, cancel_handle, deadline)
-            .await?;
+        let (timeout_sec, request_timeout, database_collation) =
+            self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(named_params.iter())?;
 
         if self.should_encrypt_parameters() && !named_params.is_empty() {
@@ -292,7 +288,6 @@ impl TdsClient {
                 &mut named_params,
                 timeout_sec,
                 cancel_handle,
-                deadline,
             )
             .await?;
             // The describe round-trip closes its own batch, which clears the
@@ -307,7 +302,6 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
-        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);
@@ -338,7 +332,6 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
-            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
         self.current_command_ce_setting = column_encryption;
@@ -357,7 +350,6 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
         );
-        packet_writer.set_operation_deadline(deadline);
         let (row_count, _) = rows.size_hint();
         let mut row_indices = Vec::with_capacity(row_count);
         let mut first = true;

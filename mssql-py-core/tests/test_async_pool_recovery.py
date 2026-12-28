@@ -3,9 +3,9 @@
 
 """Transparent session recovery on borrowed async pool sessions.
 
-Mock cases use plaintext loopback TDS and synthetic credentials. They cover
-native recovery ownership, keying and credential scope, not TLS or real Entra.
-Live cases need a SQL Server login that may KILL its own sessions.
+Only SQL password sessions recover. Mock cases use plaintext loopback TDS and
+synthetic credentials, not TLS or real Entra. Live cases need a SQL Server login
+that may KILL its own sessions.
 """
 
 import asyncio
@@ -301,43 +301,6 @@ def test_open_transaction_is_not_recovered(server, context):
 
     asyncio.run(run())
 
-
-@pytest.mark.parametrize("autocommit", [True, False])
-def test_recovery_and_execution_share_the_operation_deadline(server, context, autocommit):
-    async def run():
-        async with Proxy(server.port) as proxy, pool() as manager:
-            # Without the operation deadline, 255 one-second attempts would run for minutes.
-            options = dict(
-                context,
-                server=proxy.address,
-                connect_retry_count=255,
-                connect_retry_interval=1,
-            )
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", FutureWarning)
-                connection = await core.PyAsyncConnection.connect(
-                    options, autocommit=autocommit, pool=manager
-                )
-            connection.timeout = 2
-            cursor = connection.cursor()
-            proxy.refusing = True
-            proxy.sever()
-            await asyncio.sleep(0.05)
-            started = time.monotonic()
-            with pytest.raises(core.OperationalError):
-                await cursor.execute("SELECT 1", use_prepare=False)
-            assert time.monotonic() - started < 3.5
-            with pytest.raises(core.InterfaceError, match="broken"):
-                connection.cursor()
-            await connection.close()
-
-            proxy.refusing = False
-            replacement = await asyncio.wait_for(connect(options, manager), 5)
-            await replacement.close()
-
-    asyncio.run(run())
-
-
 def test_cancelled_recovery_preserves_cancelled_error_and_releases_capacity(server, context):
     async def run():
         async with Proxy(server.port) as proxy, pool() as manager:
@@ -423,457 +386,96 @@ def test_retry_settings_partition_physical_reuse(server, context):
     asyncio.run(run())
 
 
-# Pooled managed identity recovery, with the azure.identity.aio credential replaced.
+# Pooled Entra and exact-token sessions are not recovered.
+
+SERVICE_PRINCIPAL_ID = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+ENTRA_MODES = {
+    "managed-identity": (
+        {"authentication": "ActiveDirectoryMSI", "user_name": CLIENT_ID},
+        {"managed_identity_tenant": TENANT},
+    ),
+    "service-principal": (
+        {
+            "authentication": "ActiveDirectoryServicePrincipal",
+            "user_name": SERVICE_PRINCIPAL_ID,
+            "password": "client-secret",
+        },
+        {"entra_tenant": TENANT},
+    ),
+}
 
 
-@pytest.fixture
-def identity_context(server):
-    return {
-        "server": server.sql_address,
-        "database": "master",
-        "authentication": "ActiveDirectoryMSI",
-        "user_name": CLIENT_ID,
-        "encryption": "Optional",
-        "connect_retry_interval": 1,
-    }
+@pytest.mark.parametrize("count", [1, 255])
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("mode", [*ENTRA_MODES, "token-provider"])
+def test_unrecovered_modes_reject_a_nonzero_retry_count_before_io(mode, disabled, count):
+    class ForbiddenProvider:
+        async def get_token(self, scope):
+            pytest.fail("token provider reached")
+
+    async def run():
+        options, arguments = ENTRA_MODES.get(mode, ({}, {"token_provider": ForbiddenProvider()}))
+        async with pool() as manager:
+            if disabled:
+                manager.disable()
+            with pytest.raises(core.InterfaceError, match="require connect_retry_count=0"):
+                await connect(
+                    {"server": "127.0.0.1,1", **options, "connect_retry_count": count},
+                    manager,
+                    **arguments,
+                )
+
+    asyncio.run(run())
 
 
 @pytest.fixture
 def credentials(monkeypatch):
+    """Replaces the azure.identity.aio credentials and records each one created."""
     aio = pytest.importorskip("azure.identity.aio")
     pytest.importorskip("aiohttp")
-    state = SimpleNamespace(instances=[], hook=None, close_hook=None)
+    instances = []
 
-    def constructor(name):
-        def create(**kwargs):
-            instance = SimpleNamespace(
-                name=name,
-                kwargs=kwargs,
-                loop=asyncio.get_running_loop(),
-                closed=0,
-                close_finished=False,
-                scopes=[],
-            )
+    def create(**kwargs):
+        async def get_token(scope, **_):
+            return SimpleNamespace(token="token", expires_on=int(time.time()) + 3600)
 
-            async def get_token(scope, **_):
-                assert asyncio.get_running_loop() is instance.loop
-                instance.scopes.append(scope)
-                if state.hook is not None:
-                    result = await state.hook(instance)
-                    if result is not None:
-                        return result
-                return SimpleNamespace(
-                    token=f"token-{len(state.instances)}", expires_on=int(time.time()) + 3600
-                )
+        async def close():
+            pass
 
-            async def close():
-                instance.closed += 1
-                try:
-                    if state.close_hook is not None:
-                        await state.close_hook(instance)
-                finally:
-                    instance.close_finished = True
-
-            instance.get_token = get_token
-            instance.close = close
-            state.instances.append(instance)
-            return instance
-
-        return create
+        instance = SimpleNamespace(kwargs=kwargs, get_token=get_token, close=close)
+        instances.append(instance)
+        return instance
 
     for name in ("ManagedIdentityCredential", "ClientSecretCredential"):
-        monkeypatch.setattr(aio, name, constructor(name))
-    return state
+        monkeypatch.setattr(aio, name, create)
+    return instances
 
 
-def test_managed_identity_recovery_uses_a_new_operation_scope(server, identity_context, credentials):
+@pytest.mark.parametrize("mode", list(ENTRA_MODES))
+def test_entra_sessions_are_not_recovered(server, credentials, mode):
     async def run():
+        options, arguments = ENTRA_MODES[mode]
+        context = {
+            "server": server.sql_address,
+            "database": "master",
+            "encryption": "Optional",
+            **options,
+        }
         async with pool() as manager:
-            connection = await connect(identity_context, manager, managed_identity_tenant=TENANT)
-            await drop_idle_session(server, connection)
-            assert len(credentials.instances) == 1
-            cursor = connection.cursor()
-            await cursor.execute("SELECT 1", use_prepare=False)
-            assert await cursor.fetchone() == (1,)
-            await cursor.close()
+            connection = await connect(context, manager, **arguments)
             await connection.close()
-        # The recovery login acquired its own token through a new owned credential.
-        assert len(credentials.instances) == 2
-        assert credentials.instances[1].kwargs == {"client_id": CLIENT_ID}
-        assert all(instance.closed == 1 for instance in credentials.instances)
-        assert recovery_logins(server) == 1
-
-    asyncio.run(run())
-
-
-def test_managed_identity_recovery_cancellation_preserves_cancelled_error(
-    server, identity_context, credentials
-):
-    async def run():
-        async with pool() as manager:
-            connection = await connect(identity_context, manager, managed_identity_tenant=TENANT)
-            await drop_idle_session(server, connection)
-            started = asyncio.Event()
-            blocked = asyncio.Event()
-
-            async def block(_):
-                started.set()
-                await blocked.wait()
-
-            credentials.hook = block
-            cursor = connection.cursor()
-            pending = asyncio.ensure_future(cursor.execute("SELECT 1", use_prepare=False))
-            await asyncio.wait_for(started.wait(), 5)
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-            await asyncio.wait_for(connection.close(), 5)
-            credentials.hook = None
-            assert credentials.instances[1].closed == 1
-
-            # Cancelled recovery discarded the lease and released its slot.
-            replacement = await asyncio.wait_for(
-                connect(identity_context, manager, managed_identity_tenant=TENANT), 5
-            )
-            cursor = replacement.cursor()
-            await cursor.execute("SELECT 1", use_prepare=False)
-            assert await cursor.fetchone() == (1,)
-            await cursor.close()
-            await replacement.close()
-        assert all(
-            info.request_count == 0 for info in server.get_connections() if info.recovery_login
-        )
-
-    asyncio.run(run())
-
-
-def test_managed_identity_without_recovery_acquires_no_operation_token(
-    server, identity_context, credentials
-):
-    async def run():
-        options = dict(identity_context, connect_retry_count=0)
-        async with pool() as manager:
-            connection = await connect(options, manager, managed_identity_tenant=TENANT)
+            # Omission and an explicit 0 share the key, so the session is reused.
+            connection = await connect(dict(context, connect_retry_count=0), manager, **arguments)
+            assert server.connection_count() == 1
             await drop_idle_session(server, connection)
             cursor = connection.cursor()
             with pytest.raises(core.OperationalError):
                 await cursor.execute("SELECT 1", use_prepare=False)
+            with pytest.raises(core.InterfaceError, match="broken"):
+                connection.cursor()
             await connection.close()
-        assert len(credentials.instances) == 1
         assert recovery_logins(server) == 0
-
-    asyncio.run(run())
-
-
-# Pooled client-secret service principal recovery, with the credential replaced.
-
-SERVICE_PRINCIPAL_ID = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-SECRET = "client-secret-sentinel-7f1c"
-
-
-@pytest.fixture
-def principal_context(server):
-    return {
-        "server": server.sql_address,
-        "database": "master",
-        "authentication": "ActiveDirectoryServicePrincipal",
-        "user_name": SERVICE_PRINCIPAL_ID,
-        "password": SECRET,
-        "encryption": "Optional",
-        "connect_retry_interval": 1,
-    }
-
-
-def principal_connect(context, manager, **kwargs):
-    return connect(context, manager, entra_tenant=TENANT, **kwargs)
-
-
-async def select_one(connection):
-    cursor = connection.cursor()
-    try:
-        await cursor.execute("SELECT 1", use_prepare=False)
-        assert await cursor.fetchone() == (1,)
-    finally:
-        await cursor.close()
-
-
-def test_service_principal_recovery_uses_a_new_credential_scope(
-    server, principal_context, credentials
-):
-    async def run():
-        async with pool() as manager:
-            connection = await principal_connect(principal_context, manager)
-            await drop_idle_session(server, connection)
-            assert len(credentials.instances) == 1
-            await select_one(connection)
-            await connection.close()
-
-            # The recovered session was returned and is reused without a token.
-            connection = await principal_connect(principal_context, manager)
-            await select_one(connection)
-            await connection.close()
-        assert server.connection_count() == 2
-        assert recovery_logins(server) == 1
-        assert [instance.name for instance in credentials.instances] == [
-            "ClientSecretCredential",
-            "ClientSecretCredential",
-        ]
-        expected = {
-            "tenant_id": TENANT,
-            "client_id": SERVICE_PRINCIPAL_ID,
-            "client_secret": SECRET,
-            "authority": "login.microsoftonline.com",
-        }
-        assert all(instance.kwargs == expected for instance in credentials.instances)
-        assert all(
-            instance.closed == 1 and instance.close_finished for instance in credentials.instances
-        )
-
-    asyncio.run(run())
-
-
-def test_service_principal_recovery_rejects_a_token_inside_the_refresh_margin(
-    server, principal_context, credentials
-):
-    async def run():
-        async with pool() as manager:
-            connection = await principal_connect(principal_context, manager)
-            await drop_idle_session(server, connection)
-
-            async def expiring(_):
-                return SimpleNamespace(token="expiring", expires_on=int(time.time()) + 60)
-
-            credentials.hook = expiring
-            with pytest.raises(core.OperationalError, match="refresh margin"):
-                await connection.cursor().execute("SELECT 1", use_prepare=False)
-            with pytest.raises(core.InterfaceError, match="broken"):
-                connection.cursor()
-            await connection.close()
-            credentials.hook = None
-
-            # max_size=1: the refused lease was discarded and its slot released.
-            replacement = await asyncio.wait_for(principal_connect(principal_context, manager), 5)
-            await select_one(replacement)
-            await replacement.close()
-        assert all(instance.closed == 1 for instance in credentials.instances)
-        assert all(
-            info.request_count == 0 for info in server.get_connections() if info.recovery_login
-        )
-
-    asyncio.run(run())
-
-
-def test_service_principal_recovery_fails_closed_without_an_operation_scope(
-    server, principal_context, credentials
-):
-    async def run():
-        async with pool() as manager:
-            # Disabled at admission: the caller owns a direct connection whose
-            # login-scoped callback is inactive after connect.
-            manager.disable()
-            connection = await principal_connect(principal_context, manager)
-            await drop_idle_session(server, connection)
-            with pytest.raises(core.OperationalError):
-                await connection.cursor().execute("SELECT 1", use_prepare=False)
-            await connection.close()
-        assert len(credentials.instances) == 1
-        assert not any(
-            info.authenticated for info in server.get_connections() if info.recovery_login
-        )
-
-    asyncio.run(run())
-
-
-def test_service_principal_recovery_cleanup_is_joined_by_pool_shutdown(
-    server, principal_context, credentials
-):
-    async def run():
-        manager = pool()
-        # Created before any await so the cleanup below never depends on setup.
-        closing = asyncio.Event()
-        release = asyncio.Event()
-        try:
-            connection = await principal_connect(principal_context, manager)
-            await drop_idle_session(server, connection)
-
-            async def slow_close(instance):
-                if len(credentials.instances) > 1:
-                    closing.set()
-                    await release.wait()
-
-            credentials.close_hook = slow_close
-            cursor = connection.cursor()
-            pending = asyncio.ensure_future(cursor.execute("SELECT 1", use_prepare=False))
-            await asyncio.wait_for(closing.wait(), 5)
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-            await asyncio.wait_for(connection.close(), 5)
-
-            shutdown = asyncio.ensure_future(manager.aclose())
-            await asyncio.sleep(0.2)
-            assert not shutdown.done()
-            assert not credentials.instances[1].close_finished
-            release.set()
-            await asyncio.wait_for(shutdown, 5)
-            assert credentials.instances[1].close_finished
-            assert credentials.instances[1].closed == 1
-        finally:
-            release.set()
-            await manager.aclose()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("disabled_logger", [False, True])
-def test_service_principal_recovery_failure_redacts_the_secret(
-    server, principal_context, credentials, disabled_logger
-):
-    import traceback
-
-    messages = []
-
-    class Logger:
-        def py_core_log(self, _level, message, _module, _line):
-            messages.append(message)
-
-    async def run():
-        async with pool() as manager:
-            options = {} if disabled_logger else {"python_logger": Logger()}
-            connection = await principal_connect(principal_context, manager, **options)
-            await drop_idle_session(server, connection)
-
-            async def fail(instance):
-                try:
-                    raise RuntimeError(f"inner diagnostic {instance.kwargs['client_secret']}")
-                except RuntimeError as cause:
-                    error = ValueError(f"sdk diagnostic {instance.kwargs['client_secret']}")
-                    if hasattr(error, "add_note"):
-                        error.add_note(f"sdk note {instance.kwargs['client_secret']}")
-                    raise error from cause
-
-            credentials.hook = fail
-            with pytest.raises(core.OperationalError) as caught:
-                await connection.cursor().execute("SELECT 1", use_prepare=False)
-            with pytest.raises(core.InterfaceError, match="broken"):
-                connection.cursor()
-            await connection.close()
-        rendered = "".join(traceback.format_exception(caught.value))
-        assert SECRET not in rendered
-        assert "sdk diagnostic" not in rendered
-        assert SECRET not in "\n".join(messages)
-        if not disabled_logger:
-            assert messages
-        assert credentials.instances[1].closed == 1
-
-    asyncio.run(run())
-
-
-@pytest.fixture
-def failing_scope_imports(monkeypatch):
-    """Makes building a credential scope fail with text that must stay private."""
-    import builtins
-
-    real_import = builtins.__import__
-    state = SimpleNamespace(active=False)
-
-    def guarded_import(name, *args, **kwargs):
-        if state.active and name == "azure.identity.aio":
-            error = RuntimeError(f"sdk import failed for {SECRET} in {TENANT}")
-            if hasattr(error, "add_note"):
-                error.add_note(f"sdk note {SECRET}")
-            raise error
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", guarded_import)
-    return state
-
-
-@pytest.mark.parametrize("operation", ["execute", "executemany", "close"])
-@pytest.mark.parametrize("mode", ["managed-identity", "service-principal"])
-def test_failed_credential_scope_setup_is_reported_and_retires_the_connection(
-    server,
-    identity_context,
-    principal_context,
-    credentials,
-    failing_scope_imports,
-    mode,
-    operation,
-):
-    import traceback
-
-    messages = []
-
-    class Logger:
-        def py_core_log(self, _level, message, _module, _line):
-            messages.append(message)
-
-    async def borrow(manager):
-        if mode == "managed-identity":
-            return await connect(
-                identity_context, manager, managed_identity_tenant=TENANT, python_logger=Logger()
-            )
-        return await principal_connect(principal_context, manager, python_logger=Logger())
-
-    async def run():
-        async with pool() as manager:
-            connection = await borrow(manager)
-            cursor = connection.cursor()
-            failing_scope_imports.active = True
-            with pytest.raises(core.OperationalError) as caught:
-                if operation == "execute":
-                    await cursor.execute("SELECT 1", use_prepare=False)
-                elif operation == "executemany":
-                    await cursor.executemany("SELECT ?", [(1,)], use_prepare=False)
-                else:
-                    await cursor.close()
-            failing_scope_imports.active = False
-            with pytest.raises(core.InterfaceError, match="broken"):
-                connection.cursor()
-            await connection.close()
-
-            # max_size=1: the retired lease was discarded and its slot released.
-            replacement = await asyncio.wait_for(borrow(manager), 5)
-            await select_one(replacement)
-            await replacement.close()
-        error = caught.value
-        assert "credential scope setup failed" in str(error)
-        assert isinstance(error.__cause__, RuntimeError)
-        assert str(error.__cause__) == "Async Entra credential provider failed"
-        rendered = "".join(traceback.format_exception(error))
-        logs = "\n".join(messages)
-        assert any("credential scope setup failed" in message for message in messages)
-        for private in (SECRET, "sdk import failed", "sdk note"):
-            assert private not in rendered
-            assert private not in logs
-        # Construction failed before any credential or token request.
-        assert len(credentials.instances) == 2
-        assert recovery_logins(server) == 0
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("lease", ["sql-password", "recovery-disabled"])
-def test_leases_without_a_credential_scope_ignore_scope_setup(
-    server, context, identity_context, credentials, failing_scope_imports, lease
-):
-    async def run():
-        async with pool() as manager:
-            if lease == "sql-password":
-                connection = await connect(context, manager)
-            else:
-                connection = await connect(
-                    dict(identity_context, connect_retry_count=0),
-                    manager,
-                    managed_identity_tenant=TENANT,
-                )
-            failing_scope_imports.active = True
-            await select_one(connection)
-            cursor = connection.cursor()
-            await cursor.executemany("SELECT ?", [(1,)], use_prepare=False)
-            await cursor.close()
-            failing_scope_imports.active = False
-            await connection.close()
+        assert len(credentials) == 1
 
     asyncio.run(run())
 
@@ -1037,104 +639,3 @@ def test_live_open_transaction_is_not_recovered(sql_context):
 
     asyncio.run(run())
 
-
-# SQL Server buffers small results; this sends the first one before the delayed tail.
-FLUSH = "RAISERROR('', 0, 1) WITH NOWAIT; "
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("operation", ["execute", "executemany"])
-def test_live_unread_batch_drain_stays_within_the_next_operation_timeout(
-    sql_context, operation
-):
-    """A retained batch whose tail outlasts the next statement's timeout."""
-
-    async def run():
-        async with pool() as manager:
-            connection = await connect(sql_context, manager)
-            try:
-                connection.timeout = 2
-                cursor = connection.cursor()
-                await cursor.execute(
-                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:10'; SELECT 2",
-                    use_prepare=False,
-                )
-                assert await cursor.fetchone() == (1,)
-                started = time.monotonic()
-                # The drain keeps the cursor's fixed timeout, so it ends by the new deadline.
-                with pytest.raises(core.OperationalError, match="(?i)time"):
-                    if operation == "execute":
-                        await cursor.execute("SELECT 3", use_prepare=False)
-                    else:
-                        await cursor.executemany("SELECT ?", [(3,)], use_prepare=False)
-                elapsed = time.monotonic() - started
-                assert elapsed < 3, elapsed
-            finally:
-                await connection.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.integration
-def test_live_executemany_row_deadline_covers_its_buffered_result_tail(sql_context):
-    async def run():
-        async with pool() as manager:
-            connection = await connect(sql_context, manager)
-            try:
-                connection.timeout = 2
-                cursor = connection.cursor()
-                # Draining this tail spends about 0.8 s of the next row's budget.
-                await cursor.execute(
-                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:00.800'; SELECT 2",
-                    use_prepare=False,
-                )
-                assert await cursor.fetchone() == (1,)
-                started = time.monotonic()
-                # The row's first result arrives at once; its tail lands after its deadline,
-                # though within the rounded-up budget TDS was given.
-                with pytest.raises(core.OperationalError, match="(?i)time"):
-                    await cursor.executemany(
-                        "SELECT ?; " + FLUSH + "WAITFOR DELAY '00:00:01.600'; SELECT 2",
-                        [(3,)],
-                        use_prepare=False,
-                    )
-                elapsed = time.monotonic() - started
-                assert elapsed < 2.4, elapsed
-            finally:
-                await connection.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.integration
-def test_live_cursor_keeps_its_creation_timeout_across_executions(sql_context):
-    """A cursor cannot pair an untimed retained batch with a timed execute."""
-
-    async def run():
-        async with pool() as manager:
-            connection = await connect(sql_context, manager)
-            try:
-                cursor = connection.cursor()
-                assert cursor.timeout == 0
-                await cursor.execute(
-                    "SELECT 1; " + FLUSH + "WAITFOR DELAY '00:00:03'; SELECT 2",
-                    use_prepare=False,
-                )
-                assert await cursor.fetchone() == (1,)
-                connection.timeout = 1
-                assert cursor.timeout == 0
-                with pytest.raises(AttributeError):
-                    cursor.timeout = 1
-                started = time.monotonic()
-                # Still untimed: the drain waits out the tail instead of timing out.
-                await cursor.execute("SELECT 3", use_prepare=False)
-                assert await cursor.fetchone() == (3,)
-                assert time.monotonic() - started >= 2
-                await cursor.close()
-                later = connection.cursor()
-                assert later.timeout == 1
-                await later.close()
-            finally:
-                await connection.close()
-
-    asyncio.run(run())

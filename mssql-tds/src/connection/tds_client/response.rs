@@ -1912,7 +1912,6 @@ impl TdsClient {
         params_decl: &str,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
     ) -> TdsResult<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>
     {
         use crate::security::describe_parameter_encryption::{
@@ -1946,9 +1945,6 @@ impl TdsClient {
         );
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
-        // The describe is sent on the caller's behalf, so the caller's send
-        // cutoff covers it as it does the request it precedes.
-        packet_writer.set_operation_deadline(deadline);
         let serialize_result = rpc.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         drop(rpc);
@@ -2003,7 +1999,6 @@ impl TdsClient {
         named_params: &mut [RpcParameter],
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
     ) -> TdsResult<
         Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
     > {
@@ -2014,7 +2009,6 @@ impl TdsClient {
             &mut param_refs,
             timeout_sec,
             cancel_handle,
-            deadline,
         )
         .await
     }
@@ -2034,7 +2028,6 @@ impl TdsClient {
         params: &mut [&mut RpcParameter],
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
     ) -> TdsResult<
         Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
     > {
@@ -2043,14 +2036,7 @@ impl TdsClient {
         // a RETURNVALUE — but still use it for this call.
         let has_output = params.iter().any(|p| p.is_output());
         let describe = self
-            .describe_parameters_cached(
-                sql,
-                params_decl,
-                has_output,
-                timeout_sec,
-                cancel_handle,
-                deadline,
-            )
+            .describe_parameters_cached(sql, params_decl, has_output, timeout_sec, cancel_handle)
             .await?;
 
         let (providers, cek_cache, trusted_key_paths) = self.cloned_ce_key_material()?;
@@ -2081,7 +2067,6 @@ impl TdsClient {
         skip_cache: bool,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
     ) -> TdsResult<
         std::sync::Arc<
             crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult,
@@ -2095,14 +2080,8 @@ impl TdsClient {
         }
 
         let describe = std::sync::Arc::new(
-            self.describe_parameter_encryption(
-                sql,
-                params_decl,
-                timeout_sec,
-                cancel_handle,
-                deadline,
-            )
-            .await?,
+            self.describe_parameter_encryption(sql, params_decl, timeout_sec, cancel_handle)
+                .await?,
         );
         if !skip_cache {
             self.query_metadata_cache

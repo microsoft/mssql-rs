@@ -21,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::async_connection::PyAsyncConnection;
 use crate::async_entra_credentials::BuiltInEntraCredential;
-use crate::async_entra_token_factory::{AsyncPythonEntraIdTokenFactory, CleanupGuard};
+use crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory;
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
-use crate::async_handle::{ConnHandle, LogicalConnection, PooledEntraAuth};
+use crate::async_handle::{ConnHandle, LogicalConnection};
 use crate::connection_key::PreparedSqlConnection;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
@@ -527,6 +527,19 @@ pub(crate) fn connect<'py>(
             return Err(InterfaceError::new_err(format!("Invalid {field}")));
         }
     }
+    // Only SQL password sessions recover: recovering an Entra or exact-token
+    // session would need a fresh credential, so their omitted count means 0.
+    if token_provider.is_some() || entra_tenant.is_some() || managed_identity_tenant.is_some() {
+        match options.get_item("connect_retry_count")? {
+            None => options.set_item("connect_retry_count", 0)?,
+            Some(value) if value.extract::<u32>()? != 0 => {
+                return Err(InterfaceError::new_err(
+                    "Pooled Entra and token_provider connections require connect_retry_count=0",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     // Preserve the async default instead of inheriting the key seam's ODBC default.
     let packet_size = match options.get_item("packet_size")? {
         None => 4096,
@@ -543,14 +556,8 @@ pub(crate) fn connect<'py>(
     };
     options.set_item("packet_size", packet_size)?;
     let mut auth_cancellation_callback = None;
-    let mut operation_auth = None;
     let pending = match token_provider {
         Some(provider) => {
-            // An exact token is never recovered: the omitted count means 0 and
-            // a nonzero count fails key preparation before the provider is awaited.
-            if options.get_item("connect_retry_count")?.is_none() {
-                options.set_item("connect_retry_count", 0)?;
-            }
             // Fully validated before the provider is awaited or any socket opens.
             let context = crate::connection_key::prepare_exact_token_context(&options)
                 .map_err(|error| preparation_error(py, error))?;
@@ -597,26 +604,7 @@ pub(crate) fn connect<'py>(
                             secret: spec.context().password.clone(),
                         }
                     };
-                    // One configuration is shared by this login and, while the lease is
-                    // borrowed, by the scopes that let its operations recover.
-                    let credential = Arc::new(credential);
-                    if spec.context().connect_retry_count > 0 {
-                        let binding = spec.expected_auth().clone();
-                        let owner = Arc::downgrade(&pool.inner);
-                        operation_auth = Some(PooledEntraAuth::built_in(
-                            credential.clone(),
-                            Arc::new(move || Ok(binding.clone())),
-                            pool.inner.config.token_refresh_margin(),
-                            // Pool shutdown joins credential cleanup started by recovery.
-                            Arc::new(move || {
-                                let owner = owner
-                                    .upgrade()
-                                    .ok_or_else(|| map_pool_error(PoolError::Closed))?;
-                                Ok(Arc::new(owner.register()?) as CleanupGuard)
-                            }),
-                        ));
-                    }
-                    let adapter = AsyncPythonEntraIdTokenFactory::built_in_shared(py, credential)?
+                    let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
                         // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
                         .with_cleanup_guard(Arc::new(pool.inner.register()?));
                     auth_cancellation_callback =
@@ -681,7 +669,7 @@ pub(crate) fn connect<'py>(
                 (key, spec, factory)
             }
         };
-        let (handle, validity, operation_auth) = match pool
+        let (handle, validity) = match pool
             .manager
             .acquire(key, &spec, factory.as_ref(), requested.clone(), control)
             .await
@@ -689,11 +677,7 @@ pub(crate) fn connect<'py>(
         {
             Some(mut lease) => {
                 let validity = lease.token_validity();
-                (
-                    ConnHandle::Pooled(Box::new(lease)),
-                    validity,
-                    operation_auth,
-                )
+                (ConnHandle::Pooled(Box::new(lease)), validity)
             }
             None => {
                 // This is the sole bypass: the manager was disabled at admission.
@@ -715,9 +699,7 @@ pub(crate) fn connect<'py>(
                 opened.verify_auth(&spec, margin).map_err(map_pool_error)?;
                 let validity = opened.token_validity();
                 let (client, _) = opened.into_parts();
-                // Its login-scoped callback is inactive after connect, so recovery
-                // on this application-owned connection fails closed.
-                (ConnHandle::Direct(Box::new(client)), validity, None)
+                (ConnHandle::Direct(Box::new(client)), validity)
             }
         };
         // Login is complete; no idle client may keep the caller's credential scope.
@@ -725,11 +707,10 @@ pub(crate) fn connect<'py>(
         if let Some(validity) = validity {
             future_delivery.require_token(validity, margin)?;
         }
-        let mut connection = LogicalConnection::from_handle(handle, pool.config.cleanup_timeout());
-        if let Some(auth) = operation_auth {
-            connection = connection.with_pooled_auth(auth);
-        }
-        let connection = Arc::new(connection);
+        let connection = Arc::new(LogicalConnection::from_handle(
+            handle,
+            pool.config.cleanup_timeout(),
+        ));
         future_delivery.store(connection.clone())?;
         let result = Python::attach(|py| {
             Py::new(

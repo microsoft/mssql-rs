@@ -51,7 +51,6 @@ impl TdsClient {
             cancel: cancel_handle,
             column_encryption,
             on_error,
-            deadline,
         } = options.into();
         Self::note_on_error_ignored(on_error);
 
@@ -78,7 +77,6 @@ impl TdsClient {
                         cancel: cancel_handle,
                         column_encryption,
                         on_error: BatchErrorMode::Abort,
-                        deadline,
                     },
                 )
                 .await?;
@@ -96,9 +94,8 @@ impl TdsClient {
         let statement = RequestText::new(sql)?;
         let declaration = RequestText::new(params_list_as_string)?;
 
-        let (timeout_sec, _request_timeout, database_collation) = self
-            .prepare_rpc_command(timeout_sec, cancel_handle, deadline)
-            .await?;
+        let (timeout_sec, _request_timeout, database_collation) =
+            self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(params.in_order())?;
         let rpc = self.build_sp_executesql_rpc(
             statement,
@@ -112,7 +109,6 @@ impl TdsClient {
             params.trailing,
             timeout_sec,
             cancel_handle,
-            deadline,
             database_collation,
         )
         .await
@@ -141,12 +137,9 @@ impl TdsClient {
         &mut self,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
     ) -> TdsResult<(Option<u32>, Option<Duration>, SqlCollation)> {
         self.begin_command();
-        let reconnect_elapsed = self
-            .check_and_reconnect_until(timeout_sec, cancel_handle, deadline)
-            .await?;
+        let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
         let timeout_sec = resolved.seconds();
@@ -243,7 +236,6 @@ impl TdsClient {
         mut pending: std::collections::VecDeque<RpcParameter>,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
-        deadline: Option<Instant>,
         database_collation: SqlCollation,
     ) -> TdsResult<StreamedParamStatus> {
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(&pending);
@@ -260,7 +252,6 @@ impl TdsClient {
 
         let mut packet_writer =
             rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
-        packet_writer.set_operation_deadline(deadline);
         // A streamed sequence spans several calls and never reaches
         // `finish_send`, whose assignment is what resets this for an ordinary
         // request. Clear it here so the sequence starts from a clean verdict and
@@ -714,8 +705,7 @@ impl TdsClient {
                 } else {
                     Some(CANCEL_WRITE_TIMEOUT_SECS)
                 })
-                .without_cancellation()
-                .without_send_deadline(),
+                .without_cancellation(),
             self.transport.as_writer(),
         );
         // A configured cancellation deadline replaces the writer's request
