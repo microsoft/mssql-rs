@@ -1838,3 +1838,46 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+#[test]
+fn national_cloud_hosts_resolve_their_own_sql_resource() {
+    for host in [
+        "x.database.chinacloudapi.cn",
+        "X.DATABASE.CHINACLOUDAPI.CN.",
+        "x.sql.azuresynapse.azure.cn",
+        "x.database.usgovcloudapi.net",
+        "x.database.cloudapi.de",
+    ] {
+        assert_ne!(server_sql_resource(host), SQL_RESOURCE_SPN, "{host}");
+    }
+    for host in [
+        "x.database.windows.net",
+        "127.0.0.1",
+        "localhost",
+        "xchinacloudapi.cn",
+        "x.database.chinacloudapi.cn.example.com",
+    ] {
+        assert_eq!(server_sql_resource(host), SQL_RESOURCE_SPN, "{host}");
+    }
+}
+
+#[test]
+fn public_server_guard_reads_the_data_source_host() {
+    Python::attach(|py| {
+        for (source, public) in [
+            ("tcp:x.database.usgovcloudapi.net,1433", false),
+            ("x.database.chinacloudapi.cn\\instance", false),
+            ("tcp:127.0.0.1,1433", true),
+            ("x.database.windows.net", true),
+        ] {
+            let result = validate_public_server(&ClientContext::with_data_source(source));
+            assert_eq!(result.is_ok(), public, "{source}");
+            if let Err(error) = result {
+                assert!(error.is_instance_of::<OperationalError>(py), "{source}");
+                let cause = error.cause(py).expect("guard cause");
+                assert!(cause.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+                assert!(cause.to_string().contains("Azure Public SQL scope"));
+            }
+        }
+    });
+}
