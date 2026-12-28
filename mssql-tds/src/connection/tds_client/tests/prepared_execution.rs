@@ -388,6 +388,24 @@ async fn advance_error_aborts_pending_prepare_capture() {
     assert!(client.pending_capture.is_none());
 }
 
+/// A drain ending on a DONE that reports a failure leaves no handle to
+/// capture, whichever error flag it carries: DONE_SRVERROR stands in for
+/// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn drain_ending_on_either_error_flag_aborts_pending_prepare_capture() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let mut client = create_test_client_with_tokens(vec![Tokens::Done(DoneToken {
+            status: flag,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })]);
+        client.pending_capture = Some(sid(1));
+
+        assert!(client.drain_stream().await.unwrap().is_empty(), "{flag:?}");
+        assert!(client.pending_capture.is_none(), "{flag:?}");
+    }
+}
+
 #[tokio::test]
 async fn next_row_error_aborts_pending_prepare_capture() {
     let mut client = create_test_client();

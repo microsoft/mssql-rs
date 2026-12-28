@@ -767,35 +767,44 @@ async fn info_messages_do_not_count_against_the_statement_error_bound() {
 
 /// One error can be reflected by the failing statement's DONEINPROC and by
 /// the enclosing DONEPROC. When that DONEPROC carries a count as well, it is
-/// the same failed statement and is not surfaced as a result either.
+/// the same failed statement and is not surfaced as a result either. Its
+/// flag may be DONE_SRVERROR, sent in place of DONE_ERROR (MS-TDS 2.2.7.6).
 #[tokio::test]
 async fn an_error_flagged_done_proc_with_a_count_is_not_surfaced_again() {
-    let mut client = create_test_client_with_tokens(vec![
-        Tokens::Error(error_token_with_severity(16)),
-        Tokens::DoneInProc(DoneToken {
-            status: DoneStatus::ERROR | DoneStatus::MORE,
-            cur_cmd: CurrentCommand::Insert,
-            row_count: 0,
-        }),
-        Tokens::DoneProc(DoneToken {
-            status: DoneStatus::ERROR | DoneStatus::COUNT | DoneStatus::MORE,
-            cur_cmd: CurrentCommand::Insert,
-            row_count: 2,
-        }),
-        done_count(CurrentCommand::Update, 3, false),
-    ]);
-    client.batch_error_mode = BatchErrorMode::Continue;
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let mut client = create_test_client_with_tokens(vec![
+            Tokens::Error(error_token_with_severity(16)),
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::ERROR | DoneStatus::MORE,
+                cur_cmd: CurrentCommand::Insert,
+                row_count: 0,
+            }),
+            Tokens::DoneProc(DoneToken {
+                status: flag | DoneStatus::COUNT | DoneStatus::MORE,
+                cur_cmd: CurrentCommand::Insert,
+                row_count: 2,
+            }),
+            done_count(CurrentCommand::Update, 3, false),
+        ]);
+        client.batch_error_mode = BatchErrorMode::Continue;
 
-    assert!(matches!(
-        client.advance_to_result_boundary().await,
-        Err(crate::error::Error::SqlServerError { .. })
-    ));
-    assert!(matches!(
-        client.advance_to_result_boundary().await.unwrap(),
-        ResultBoundaryKind::NoRows {
-            rows_affected: Some(3)
-        }
-    ));
+        assert!(
+            matches!(
+                client.advance_to_result_boundary().await,
+                Err(crate::error::Error::SqlServerError { .. })
+            ),
+            "{flag:?}"
+        );
+        assert!(
+            matches!(
+                client.advance_to_result_boundary().await.unwrap(),
+                ResultBoundaryKind::NoRows {
+                    rows_affected: Some(3)
+                }
+            ),
+            "{flag:?}"
+        );
+    }
 }
 
 /// INFO is not kept in the error list, so a separate bound on tokens read
@@ -1120,7 +1129,8 @@ async fn completing_a_failed_row_set_reads_its_procedure_tail() {
 
 /// One error can flag the DONEPROC that closes the procedure as well; the
 /// returned error accounts for it, even when that DONEPROC carries a count,
-/// as ERROR and COUNT are independent flags.
+/// as ERROR and COUNT are independent flags. A severe error flags it with
+/// DONE_SRVERROR in place of DONE_ERROR (MS-TDS 2.2.7.6).
 #[tokio::test]
 async fn completing_a_failed_row_set_accepts_an_error_flagged_done_proc() {
     for (case, status, cur_cmd, row_count) in [
@@ -1128,6 +1138,12 @@ async fn completing_a_failed_row_set_accepts_an_error_flagged_done_proc() {
         (
             "counted",
             DoneStatus::ERROR | DoneStatus::COUNT,
+            CurrentCommand::Insert,
+            1,
+        ),
+        (
+            "counted server error",
+            DoneStatus::SERVER_ERROR | DoneStatus::COUNT,
             CurrentCommand::Insert,
             1,
         ),

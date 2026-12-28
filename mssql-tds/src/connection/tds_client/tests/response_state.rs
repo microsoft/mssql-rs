@@ -276,6 +276,32 @@ async fn consume_done_token_ignores_uncounted_dones() {
     assert_eq!(rows_affected, 3000);
 }
 
+/// A severe error flags its DONE with DONE_SRVERROR in place of DONE_ERROR
+/// (MS-TDS 2.2.7.6); with no ERROR token to explain it, the bulk load fails.
+#[tokio::test]
+async fn consume_done_token_rejects_either_error_flag_without_an_error_token() {
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count: 0,
+        })
+    };
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for tokens in [vec![done(flag)], vec![done(DoneStatus::MORE), done(flag)]] {
+            let mut client = create_test_client_with_tokens(tokens);
+
+            match client.consume_done_token().await {
+                Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                    message,
+                    "Server reported error in DONE token without preceding ERROR token"
+                ),
+                other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// A single-INT-column row used to drive the streaming bulk-load path.
 struct IntRow(i32);
 

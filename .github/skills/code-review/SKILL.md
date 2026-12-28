@@ -385,9 +385,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
   DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
   fixture for each DONE kind.
-- **Does a DONE-family failure check see `DONE_SRVERROR`?** `has_error()` reads only
-  `DONE_ERROR`, so a severe-error DONE with no ERROR token completes as success. Require both
-  flags, a no-ERROR-token fixture for each (also after `DONE_MORE`), and an ERROR-only mutant.
+- **Does a DONE-family failure check see `DONE_SRVERROR`?** A check on `DoneStatus::ERROR`
+  alone completes a severe-error DONE with no ERROR token as success; use `has_error()`, which
+  covers both. Require a no-ERROR-token fixture for each flag (also after `DONE_MORE`), and an
+  ERROR-only mutant.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

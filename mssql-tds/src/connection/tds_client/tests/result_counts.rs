@@ -518,6 +518,34 @@ async fn prepared_batch_preserves_an_early_batch_aborting_error() {
 }
 
 #[tokio::test]
+async fn prepared_batch_rejects_either_error_flag_without_an_error_token() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for leading in [Vec::new(), vec![batch_done_in_proc(1)]] {
+            let mut tokens = leading;
+            tokens.push(Tokens::DoneProc(DoneToken {
+                status: flag,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            }));
+            let (mut client, _) = create_capturing_client(tokens);
+            let statement_id = client.register_prepared_handle_for_test(42);
+
+            match client
+                .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
+                .await
+            {
+                Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                    message,
+                    "Server reported an error for a batched RPC without an ERROR token"
+                ),
+                other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+            }
+            assert!(client.is_connection_dead(), "{flag:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
     // server error. The shortfall is carried on `complete` so the ODBC
@@ -1002,6 +1030,11 @@ async fn prepared_batch_row_doneproc_keeps_completion_available_to_advance() {
 async fn prepared_batch_streaming_rejects_invalid_completion_tokens() {
     for done in [
         batch_done_proc(false, true),
+        Tokens::DoneProc(DoneToken {
+            status: DoneStatus::SERVER_ERROR,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        }),
         batch_done_proc(true, false),
         Tokens::DoneProc(DoneToken {
             status: DoneStatus::MORE,

@@ -1584,6 +1584,37 @@ async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
     assert!(client.has_open_batch());
 }
 
+/// A final DONEPROC with either error flag does not close the RPC tail as a
+/// success, on the buffered or the async path: it is parked for `advance`,
+/// which rejects it for want of an ERROR token. DONE_SRVERROR stands in for
+/// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn rpc_tail_leaves_an_error_flagged_done_proc_to_advance() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let mut payload = vec![0xff, TokenType::ReturnStatus as u8];
+        payload.extend_from_slice(&0_i32.to_le_bytes());
+        payload.extend(tail_done_bytes(TokenType::DoneProc, flag));
+        let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+        client.current_result_set_has_been_read_till_end = true;
+        client.current_result_ended_with_done_in_proc = true;
+
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Pending,
+            "{flag:?}"
+        );
+        assert!(!client.complete_current_result().await.unwrap(), "{flag:?}");
+        assert!(client.has_open_batch(), "{flag:?}");
+        match client.advance().await {
+            Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                message,
+                "Server reported error in DONE token without preceding ERROR token"
+            ),
+            other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+        }
+    }
+}
+
 /// A RETURNVALUE token ([MS-TDS] 2.2.7.19) for an unencrypted output parameter.
 /// `rest` is TYPE_INFO's variable part followed by the value.
 fn tail_return_value_bytes(ordinal: u16, name: &str, data_type: TdsDataType, rest: &[u8]) -> Vec<u8> {
