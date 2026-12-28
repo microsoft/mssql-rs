@@ -263,6 +263,7 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
         assert!(pending.is_err(), "the read after DONE_MORE must still be pending");
 
         assert!(client.is_connection_dead());
+        assert!(client.probe_connection_dead(), "{next_request:?}");
         let next = tokio::time::timeout(Duration::from_secs(5), async {
             match next_request {
                 Next::Commit => client.commit_transaction(None, None).await,

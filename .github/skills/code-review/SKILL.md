@@ -370,6 +370,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   marks a connection dead, do any direct-send request paths skip the dead-state check and consume
   trailing tokens from the failed response? Require a real-transport fixture with a queued final
   DONE and a follow-up through each such sender; verify retirement drops the transport.
+- **Does every liveness reader see a new dead-state input?** A flag added to the cached
+  dead check can be missed by a forced probe or pre-send check that reads the transport flag
+  directly, including one that arrives through a merge. Require the state's regression to assert
+  each public reader reports dead over a healthy peer, falsified per reader.
 - **Does an error assertion pin the promised error kind?** When an API promises a specific
   failure variant, could `is_err()` still pass for a timeout or protocol error? Require an exact
   variant assertion and falsify it with an alternate-error mutant.

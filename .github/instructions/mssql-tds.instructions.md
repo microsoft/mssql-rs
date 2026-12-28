@@ -290,6 +290,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
   instead of accepting that DONE.
+- A new cached dead-state input (a pending-response flag, a retirement marker) must feed every
+  public liveness reader, not only `is_connection_dead`: forced probes and pre-send checks that
+  read `connection_known_dead()` directly bypass it, and a socket peek sees the abandoned bytes as
+  alive. *Audit question:* when a liveness input is added, or a liveness reader arrives by merge,
+  does every reader that can be called before the next request boundary report that state?
+  *Required test shape:* in the state's regression, assert each public reader (cached check and
+  forced probe) reports dead over a healthy live peer, and falsify by reverting each reader to the
+  transport flag.
 - A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE and DONEPROC
   (clear of both `DONE_MORE` and `DONE_RPCINBATCH`, MS-TDS 2.2.7.6/2.2.7.8) and never ends on a
   DONEINPROC (2.2.7.7), matching the shared parser's response-end bookkeeping, not `!has_more()`
