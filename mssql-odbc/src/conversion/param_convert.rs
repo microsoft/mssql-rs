@@ -1682,18 +1682,21 @@ impl AppText {
 /// the result. Decoding builds a second buffer a character at a time, which
 /// dominated the conversion of a short ASCII parameter (AB#52238). An odd
 /// trailing byte is dropped either way.
+///
+/// Compaction runs in the same pass as the ASCII check, so text that turns
+/// non-ASCII late decodes only its remainder rather than walking the prefix
+/// twice. No surrogate pair spans the split: the unit before it is ASCII.
 fn utf16le_into_utf8(mut bytes: Vec<u8>) -> Vec<u8> {
-    if !bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .all(|&[low, high]| high == 0 && low.is_ascii())
-    {
-        return decode_utf16le(&bytes).into_bytes();
-    }
     let units = bytes.len() / 2;
     for unit in 0..units {
-        bytes[unit] = bytes[2 * unit];
+        let (low, high) = (bytes[2 * unit], bytes[2 * unit + 1]);
+        if high != 0 || !low.is_ascii() {
+            let mut text = String::with_capacity(bytes.len());
+            text.extend(bytes[..unit].iter().map(|&ascii| char::from(ascii)));
+            text.extend(utf16le_chars(&bytes[2 * unit..]));
+            return text.into_bytes();
+        }
+        bytes[unit] = low;
     }
     bytes.truncate(units);
     bytes
@@ -1703,6 +1706,10 @@ fn utf16le_into_utf8(mut bytes: Vec<u8>) -> Vec<u8> {
 /// already floors the length to whole units, so this only guards a caller that
 /// bypasses it.
 fn decode_utf16le(bytes: &[u8]) -> String {
+    utf16le_chars(bytes).collect()
+}
+
+fn utf16le_chars(bytes: &[u8]) -> impl Iterator<Item = char> + '_ {
     char::decode_utf16(
         bytes
             .as_chunks::<2>()
@@ -1711,7 +1718,6 @@ fn decode_utf16le(bytes: &[u8]) -> String {
             .map(|pair| u16::from_le_bytes(*pair)),
     )
     .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-    .collect()
 }
 
 /// Emits the character `SqlType` named by `ParameterType`, transcoding when the
@@ -7372,6 +7378,8 @@ mod tests {
     /// Anything outside ASCII takes the decoder, wherever it sits: the first
     /// unit, the last, a low byte at 0x80, a high byte with an ASCII low byte,
     /// and a lone surrogate (repaired to U+FFFD), each with an odd tail byte.
+    /// The ASCII prefix before it is kept as compacted, and a surrogate pair
+    /// straight after that prefix still decodes whole.
     #[test]
     fn wide_non_ascii_to_narrow_decodes() {
         for (units, expected) in [
@@ -7380,6 +7388,8 @@ mod tests {
             (vec![0x61, 0x0080], "a\u{80}"),
             (vec![0x0161, 0x61], "\u{161}a"),
             (vec![0x61, 0xD800, 0x62], "a\u{fffd}b"),
+            (vec![0x61, 0x62, 0x63, 0x00E9, 0x64, 0x65], "abc\u{e9}de"),
+            (vec![0x61, 0x62, 0xD83D, 0xDE00, 0x63], "ab\u{1f600}c"),
         ] {
             let wide: Vec<u8> = units
                 .iter()
