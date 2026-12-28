@@ -80,6 +80,19 @@ def received_tokens(server):
     return [info.access_token for info in server.get_connections()]
 
 
+def assert_token_not_leaked(error, token):
+    """Checks the formatted traceback for ``FIRST_TOKEN`` and for the supplied
+    token as text (which also covers a bytes repr) and as hex."""
+    rendered = "".join(traceback.format_exception(error))
+    forms = {FIRST_TOKEN, FIRST_TOKEN.encode().hex()}
+    if isinstance(token, str) and token:
+        token = token.encode()
+    if isinstance(token, bytes) and token:
+        forms |= {token.decode("utf-8", "replace"), token.hex()}
+    for form in forms:
+        assert form not in rendered
+
+
 @pytest.fixture
 def server():
     if mssql_mock_tds is None:
@@ -236,7 +249,7 @@ class ForbiddenProvider:
         ({}, {"managed_identity_principal_id": CLIENT_ID}),
         ({"access_token": ""}, {}),
         ({"access_token": 5}, {}),
-        ({"access_token": b"bytes-token"}, {}),
+        ({"access_token": FIRST_TOKEN.encode()}, {}),
     ],
     ids=[
         "authentication", "sql-password-mode", "user", "password", "trusted",
@@ -258,7 +271,7 @@ def test_invalid_combinations_fail_before_io_without_the_token(
         async with raw_pool(acquire_timeout=1) as active:
             with pytest.raises(mssql_py_core.InterfaceError) as caught:
                 await connect(context, token, active if pooled else None, **arguments)
-            assert FIRST_TOKEN not in "".join(traceback.format_exception(caught.value))
+            assert_token_not_leaked(caught.value, token)
             try:
                 accepted, _ = await asyncio.wait_for(
                     asyncio.get_running_loop().sock_accept(listener), 0.25
@@ -285,7 +298,7 @@ def test_unsupported_pooled_options_fail_before_io(silent_listener, options):
         async with raw_pool(acquire_timeout=1) as active:
             with pytest.raises(mssql_py_core.InterfaceError) as caught:
                 await connect(context, FIRST_TOKEN, active)
-        assert FIRST_TOKEN not in "".join(traceback.format_exception(caught.value))
+        assert_token_not_leaked(caught.value, FIRST_TOKEN)
 
     asyncio.run(run())
 
