@@ -35,6 +35,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); both release a live OUTPUT handle with `>= 3` args, echo the request's handle name, and answer `590` on `NoExecFlag` |
 | `MS-TDS` | `2.2.6.6` | RPC parameter name length | Count names in UTF-16 code units and reject names over 128 units before writing the RPC, which also keeps the `NoExecFlag`/`BatchFlag` counts `0xFE`/`0xFF` off the wire |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
+| `MS-TDS` | `2.2.6.9` | Zero-length `TM_PROPAGATE_XACT` cookie | An empty `US_VARBYTE` cookie unenlists the connection rather than enlisting it; keep the bytes and document the meaning |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
 | `MS-TDS` | `2.2.7.7` | Token after a procedure call's `EXEC` `DONEINPROC` | SQL Server follows a prepared or parameterized batch's `EXEC` `DONEINPROC` (no count) with the wrapper's `RETURNSTATUS`/`RETURNVALUE` tail, not a `DONEPROC` or `DONEINPROC`; the RPC-tail look-ahead reads through a count-less, error-free one |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
@@ -457,6 +458,30 @@ for empty-name rejection.
 `rejected_transaction_names_leave_connection_usable`, `test_req_savepoint`,
 `test_req_commit_new_transaction_named`, and `test_req_rollback_new_transaction_named`
 in `mssql-tds`.
+
+## MS-TDS 2.2.6.9 — Zero-length `TM_PROPAGATE_XACT` cookie
+
+**What the spec says / leaves open.** The `TM_PROPAGATE_XACT` payload is a
+`US_VARBYTE` described only as an opaque buffer the server uses to enlist in a
+DTC transaction. The section does not say what a zero-length buffer means.
+
+**What really happens.** Reference drivers send a zero-length payload to
+unenlist: `System.Data.SqlClient` `SqlInternalConnection.EnlistNull` calls
+`PropagateTransactionCookie(null)`, and `Microsoft.Data.SqlClient` writes a
+`null` cookie as a zero `USHORT` length with no bytes. This rests on
+reference-driver source, not a live SQL Server wire capture.
+
+**Resolution (what we do).** Encode an empty cookie as a zero length with no
+bytes, and document on the public variant that it unenlists rather than
+enlists.
+
+**Authoritative source.**
+[`SqlInternalConnection.cs:559-578`](https://github.com/microsoft/referencesource/blob/3b1eaf5203992df69de44c783a3eda37d3d4cd10/System.Data/System/Data/SqlClient/SqlInternalConnection.cs#L559-L578)
+(`EnlistNull`) and
+[`TdsParser.cs:10077-10086`](https://github.com/dotnet/SqlClient/blob/8efcac7868a8820cfca06e34ab2cfd8eb815e8bc/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs#L10077-L10086)
+(the `Propagate` request writer).
+
+**Pinned by.** `propagate_writes_cookie_as_us_varbyte` in `mssql-tds`.
 
 ## MS-TDS 2.2.6.9 — `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact`
 

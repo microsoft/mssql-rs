@@ -347,6 +347,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   bodies fail explicitly rather than silently returning `false`. Callers should
   propagate the error (`?`) or map it explicitly (e.g. `.unwrap_or(false)`);
   this is a breaking public API change for `mssql-mock-tds`.
+- `mssql-tds`: `TransactionManagementType::Propagate` now holds the DTC
+  propagation cookie as `Vec<u8>` and sends it unchanged with its 16-bit byte
+  count, as MS-TDS 2.2.6.9 defines (`US_VARBYTE`). Before, it took a `String`,
+  sent UTF-16LE text, and derived the length from the UTF-8 byte count.
+  Cookies over 65,535 bytes return `Error::UsageError` before any request
+  bytes are written. An empty cookie still sends a zero length, which reference
+  drivers use to unenlist. Code that constructs or matches `Propagate` must change;
+  this is a breaking public API change (#1174).
+
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
   vector v1, as a parameter or by bulk copy, returns the new
   `Error::VectorVersionUnsupported { version, operation }` instead of
