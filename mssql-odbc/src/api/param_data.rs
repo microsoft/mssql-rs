@@ -2556,7 +2556,8 @@ mod tests {
     fn a_streamed_wide_value_sends_only_whole_code_units() {
         use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
         use crate::api::odbc_types::{
-            SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SUCCESS, SQL_WVARCHAR,
+            SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SS_XML, SQL_SUCCESS,
+            SQL_WVARCHAR, SqlSmallInt,
         };
         use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
 
@@ -2568,7 +2569,14 @@ mod tests {
             (&[1, 1, 1, 1, 1], ab),
             (&[3, 3], &abc),
         ];
-        for column_size in [0, 10] {
+        // xml streams the same untranscoded UTF-16, after the byte-order mark the
+        // driver normalizes it to.
+        let targets: [(SqlSmallInt, usize, &[u8]); 3] = [
+            (SQL_WVARCHAR, 0, &[]),
+            (SQL_WVARCHAR, 10, &[]),
+            (SQL_SS_XML, 0, &[0xFF, 0xFE]),
+        ];
+        for (sql_type, column_size, prefix) in targets {
             for (pieces, expected) in cases {
                 let h = TestHandles::with_env_dbc_stmt();
                 h.mark_dbc_connected();
@@ -2589,7 +2597,7 @@ mod tests {
                             1,
                             SQL_PARAM_INPUT,
                             SQL_C_WCHAR,
-                            SQL_WVARCHAR,
+                            sql_type,
                             column_size,
                             0,
                             (&raw mut parameter_token).cast(),
@@ -2623,18 +2631,18 @@ mod tests {
                     } else {
                         SQL_SUCCESS
                     },
-                    "column size {column_size}, pieces {pieces:?}: {:?}",
+                    "{sql_type} column size {column_size}, pieces {pieces:?}: {:?}",
                     stmt.inner.lock().unwrap().diag_records
                 );
                 assert_eq!(
                     odd_wide_warnings(stmt),
                     if total % 2 == 1 { vec![(1, 1)] } else { vec![] },
-                    "column size {column_size}, pieces {pieces:?}"
+                    "{sql_type} column size {column_size}, pieces {pieces:?}"
                 );
                 assert_eq!(
                     streamed_wide_payload(&sent.lock().unwrap()),
-                    expected,
-                    "column size {column_size}, pieces {pieces:?}"
+                    [prefix, expected].concat(),
+                    "{sql_type} column size {column_size}, pieces {pieces:?}"
                 );
             }
         }
