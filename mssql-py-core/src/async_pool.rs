@@ -3,7 +3,8 @@
 
 //! Internal Python adapter; scheduling and physical ownership stay in the Rust pool.
 //! Exact-token preparation stays crate-private; a caller-owned `token_provider`
-//! is the only mode that resolves a token before lookup.
+//! and a driver-owned `ActiveDirectoryDefault` credential are the only modes
+//! that resolve a token before lookup.
 
 use std::collections::HashMap;
 use std::future::Future;

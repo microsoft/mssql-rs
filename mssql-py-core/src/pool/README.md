@@ -3,11 +3,12 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
-managed identity, client-secret service principal and caller-owned
-`token_provider` pooling. It exposes no Deadpool objects or caller-supplied keys.
-For a `token_provider`, the same private boundary resolves one opaque token per
-logical connect and freezes it into a key/open specification. Raw token and
-default credential pooling remain gated.
+managed identity, client-secret service principal, caller-owned
+`token_provider` and driver-owned `ActiveDirectoryDefault` pooling. It exposes
+no Deadpool objects or caller-supplied keys. For a `token_provider` or an
+`ActiveDirectoryDefault` credential, the same private boundary resolves one
+opaque token per logical connect, before lookup, and freezes it into a key/open
+specification. Raw token pooling remains gated.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
@@ -48,7 +49,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` is the only admitted exact-token source. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open. The admitted exact-token sources are a caller-owned `token_provider` and a driver-owned `DefaultAzureCredential` for `ActiveDirectoryDefault`, both resolved before lookup. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -292,9 +293,10 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 Pooled admission supports SQL password, system- or user-assigned managed
 identity and client-secret service principal authentication in Azure Public,
-and two exact-token sources keyed by the token they resolve: a caller-owned
-async `token_provider` and a driver-owned `DefaultAzureCredential` for
-`ActiveDirectoryDefault` with a trusted `entra_tenant`. Raw access tokens,
+and two exact-token sources, each resolved before lookup and keyed by the
+token it resolves: a caller-owned async `token_provider` and a driver-owned
+`DefaultAzureCredential` for `ActiveDirectoryDefault` with a trusted
+`entra_tenant`. Raw access tokens,
 certificate credentials, other Entra and trusted modes stay gated.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
