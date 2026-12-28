@@ -316,6 +316,7 @@ def test_disabled_admission_opens_directly_with_one_resolution_per_connect(conte
         ({"trusted_connection": "maybe"}, {}),
         ({"access_token": "raw-token"}, {}),
         ({"entra_id_token_factory": object()}, {}),
+        ({}, {"entra_tenant": "test-tenant"}),
         ({}, {"managed_identity_tenant": "test-tenant"}),
         ({}, {"managed_identity_principal_id": "31111111-2222-3333-4444-555555555555"}),
         ({"connect_retry_count": 1}, {}),
@@ -327,9 +328,9 @@ def test_disabled_admission_opens_directly_with_one_resolution_per_connect(conte
     ],
     ids=[
         "authentication", "default-authentication", "user", "password", "trusted",
-        "invalid-trusted", "access-token", "token-factory", "mi-tenant", "mi-principal",
-        "retry-count", "bool-retry-count", "packet-size", "unknown-option", "encryption",
-        "empty-server",
+        "invalid-trusted", "access-token", "token-factory", "entra-tenant", "mi-tenant",
+        "mi-principal", "retry-count", "bool-retry-count", "packet-size", "unknown-option",
+        "encryption", "empty-server",
     ],
 )
 def test_invalid_combinations_fail_before_provider_or_io(silent_listener, options, arguments):
