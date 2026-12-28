@@ -2829,19 +2829,23 @@ mod tests {
 
     /// A sequence abandoned after closing an odd value (`SQLCancel`,
     /// `SQLFreeStmt`) leaves its parameter noted; the next execution starts
-    /// without it, as msodbcsql's `ClearOddWideInput` does.
+    /// without it, as msodbcsql's `ClearOddWideInput` does. A streamed first
+    /// parameter parks through `park_dae_client`, a collected one through
+    /// `park_deferred_dae`.
     #[test]
     fn a_new_sequence_drops_warnings_noted_by_an_abandoned_one() {
-        use crate::api::odbc_types::SQL_WVARCHAR;
+        use crate::api::odbc_types::{SQL_WCHAR, SQL_WVARCHAR};
         use mssql_tds::test_client_support::done_no_more;
 
         let even: Vec<u8> = "ab".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner.lock().unwrap().odd_wide_params = vec![1];
-        let codes = execute_wide_at_exec(&h, &[(SQL_WVARCHAR, &even)], vec![done_no_more()]);
-        assert_eq!(codes, [SQL_SUCCESS]);
-        assert!(odd_wide_warnings(stmt).is_empty());
+        for sql_type in [SQL_WVARCHAR, SQL_WCHAR] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().odd_wide_params = vec![1];
+            let codes = execute_wide_at_exec(&h, &[(sql_type, &even)], vec![done_no_more()]);
+            assert_eq!(codes, [SQL_SUCCESS], "{sql_type}");
+            assert!(odd_wide_warnings(stmt).is_empty(), "{sql_type}");
+        }
     }
 
     /// A transcoded value warns as well: msodbcsql judges the application's
