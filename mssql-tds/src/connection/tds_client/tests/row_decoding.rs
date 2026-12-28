@@ -1281,28 +1281,43 @@ async fn peek_past_current_row_reports_end_of_set_and_releases_batch() {
 
 #[tokio::test]
 async fn complete_current_result_drains_rpc_tail_and_captures_prepared_handle() {
-    let transport = TestTransport::with_tokens(vec![
-        done_in_proc_more(),
-        Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
-        Tokens::ReturnStatus(ReturnStatusToken { value: 0 }),
-        done_proc_no_more(),
-    ]);
-    let mut client = create_test_client_with_transport(transport);
-    client.current_metadata = Some(stale_metadata());
-    client.current_result_set_has_been_read_till_end = false;
-    client.execution_context.set_has_open_batch(true);
-    client.pending_capture = Some(sid(1));
+    // The second DONEINPROC is the EXEC statement of a prepared procedure call:
+    // no count, so navigation would skip it and the tail reads through it. A
+    // counted one (an assignment under NOCOUNT OFF) stops the read, as in
+    // msodbcsql 18.07, and the next advance reaches the return tokens.
+    for assignment in [false, true] {
+        let mut tokens = vec![done_in_proc_more(), done_in_proc_more()];
+        if assignment {
+            tokens.push(done_in_proc_assignment());
+        }
+        tokens.extend([
+            Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
+            Tokens::ReturnStatus(ReturnStatusToken { value: 0 }),
+            done_proc_no_more(),
+        ]);
+        let transport = TestTransport::with_tokens(tokens);
+        let mut client = create_test_client_with_transport(transport);
+        client.current_metadata = Some(stale_metadata());
+        client.current_result_set_has_been_read_till_end = false;
+        client.execution_context.set_has_open_batch(true);
+        client.pending_capture = Some(sid(1));
 
-    assert!(!client.peek_past_current_row().await.unwrap());
-    assert!(client.has_open_batch(), "DONE_MORE keeps the RPC open");
-    assert!(client.complete_current_result().await.unwrap());
+        assert!(!client.peek_past_current_row().await.unwrap());
+        assert!(client.has_open_batch(), "DONE_MORE keeps the RPC open");
+        assert_eq!(client.complete_current_result().await.unwrap(), !assignment);
+        if assignment {
+            assert!(client.has_open_batch());
+            assert!(matches!(client.last_return_status, ReturnStatus::NotReceived));
+            assert_eq!(client.advance().await.unwrap(), StatementResult::End);
+        }
 
-    assert!(!client.has_open_batch());
-    assert_eq!(client.prepared_handles.get(&sid(1)).copied(), Some(9));
-    assert!(matches!(
-        client.last_return_status,
-        ReturnStatus::Received(0)
-    ));
+        assert!(!client.has_open_batch());
+        assert_eq!(client.prepared_handles.get(&sid(1)).copied(), Some(9));
+        assert!(matches!(
+            client.last_return_status,
+            ReturnStatus::Received(0)
+        ));
+    }
 }
 
 #[tokio::test]
