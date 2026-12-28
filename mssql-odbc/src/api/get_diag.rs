@@ -1154,14 +1154,14 @@ mod tests {
 
     #[test]
     fn diag_field_column_number_refused_on_non_stmt_handles() {
-        let env = alloc_env();
-        push_diag(env, *b"HY024", 0, "some error");
+        let h = crate::test_support::TestHandles::with_env();
+        push_diag(h.env, *b"HY024", 0, "some error");
 
         let mut column_number: SqlInteger = 0;
         let ret = unsafe {
             sql_get_diag_field_w(
                 SQL_HANDLE_ENV,
-                env,
+                h.env,
                 1,
                 -1247,
                 &mut column_number as *mut SqlInteger as SqlPointer,
@@ -1170,7 +1170,6 @@ mod tests {
             )
         };
         assert_eq!(ret, SQL_ERROR);
-        unsafe { sql_free_handle(SQL_HANDLE_ENV, env) };
     }
 
     #[test]
