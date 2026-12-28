@@ -264,6 +264,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- `cargo fmt` formats only files it reaches through `mod` declarations, so a file pulled in with
+  `include!` (such as `connection/tds_client/tests/*.rs`) is never checked. *Audit question:* is
+  any changed file reached only through `include!`? Run `rustfmt --edition 2024 --check <file>` on
+  each such file and format the lines the change adds, keeping a trailing newline.
 - A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE and
   route every read, decode or unexpected-token failure through `retire_after_failed_drain` (which
   exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead`. Precedence of

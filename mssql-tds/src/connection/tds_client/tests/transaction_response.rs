@@ -383,7 +383,11 @@ impl NonBeginRequest {
         match self {
             Self::Save => client.save_transaction("point".into()).await,
             Self::Commit => client.commit_transaction(None, None).await,
-            Self::Rollback => client.rollback_transaction(Some("point".into()), None).await,
+            Self::Rollback => {
+                client
+                    .rollback_transaction(Some("point".into()), None)
+                    .await
+            }
         }
     }
 }
