@@ -247,7 +247,7 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    let done = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    let (done, _) = self.drain_result_set_rows(metadata, &mut errors).await?;
                     self.reject_unexplained_batch_error(&done, &errors)?;
                     if !done.has_more() {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);

@@ -332,7 +332,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   return that stops mid-response abort the transport, including rejections made newly reachable
   by widening a shared predicate such as `has_error()`? Does it judge "response ended" from the
   token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
-  not from MORE alone? *Required test shape:* over a real duplex
+  not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
+  any rejection after it needs the same check. *Required test shape:* over a real duplex
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
   the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.

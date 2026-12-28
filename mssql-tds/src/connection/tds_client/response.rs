@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// What [`TdsClient::drain_stream_flagging_done_errors`] read.
+struct DrainedStream {
+    errors: Vec<SqlErrorInfo>,
+    saw_error_done: bool,
+    /// Whether the token that stopped the drain ended the response; when it did
+    /// not, the rest of the response is still unread.
+    ended_response: bool,
+}
+
 impl TdsClient {
     /// Collects a return value. While an `sp_prepexec` is in flight (an armed
     /// `pending_capture`) the `@handle` (RETURNVALUE ordinal 0) is diverted into
@@ -192,16 +201,22 @@ impl TdsClient {
         match self.drain_stream_flagging_done_errors().await {
             // Callers decide success from the collected ERROR tokens alone, so an
             // error-flagged DONE (DONE_ERROR, or DONE_SRVERROR in its place for a
-            // severe error, MS-TDS 2.2.7.6) with none would read as success. The
-            // drain reached the terminal DONE, so the stream stays synchronized.
-            Ok((errors, true)) if errors.is_empty() => {
+            // severe error, MS-TDS 2.2.7.6) with none would read as success.
+            Ok(drained) if drained.saw_error_done && drained.errors.is_empty() => {
                 self.execution_context.set_has_open_batch(false);
                 self.current_result_set_has_been_read_till_end = true;
+                if !drained.ended_response {
+                    // The drain stops when MORE is clear, which a DONEINPROC or
+                    // RPC_IN_BATCH token can be without ending the response. Drop
+                    // the stream: `save_transaction` and `get_dtc_address` send
+                    // without checking liveness and would read the rest as theirs.
+                    self.transport.abort_transport();
+                }
                 Err(crate::error::Error::ProtocolError(
                     "Server reported error in DONE token without preceding ERROR token".to_string(),
                 ))
             }
-            Ok((errors, _)) => Ok(errors),
+            Ok(drained) => Ok(drained.errors),
             Err(error) => {
                 self.execution_context.set_has_open_batch(false);
                 self.retire_after_failed_drain(&error);
@@ -225,12 +240,13 @@ impl TdsClient {
     /// form: that error's DONE still carries the error flag, which the
     /// collected-errors list no longer explains.
     pub(in crate::connection) async fn drain_stream(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
-        Ok(self.drain_stream_flagging_done_errors().await?.0)
+        Ok(self.drain_stream_flagging_done_errors().await?.errors)
     }
 
     /// [`Self::drain_stream`], also reporting whether any drained DONE-family
-    /// token carried an error flag ([`DoneToken::has_error`]).
-    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<(Vec<SqlErrorInfo>, bool)> {
+    /// token carried an error flag ([`DoneToken::has_error`]) and whether the
+    /// token that stopped the drain ended the response.
+    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<DrainedStream> {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
         let mut saw_error_done = false;
@@ -243,8 +259,9 @@ impl TdsClient {
         let parser_context = ParserContext::ColumnEncryption(
             self.negotiated_settings.is_column_encryption_supported(),
         );
-        loop {
+        let ended_response = loop {
             let token = self.next_response_token(&parser_context).await?;
+            let in_proc = matches!(token, Tokens::DoneInProc(_));
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
@@ -259,14 +276,14 @@ impl TdsClient {
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
                         }
-                        break;
+                        break !in_proc && done.ends_response();
                     }
                 }
                 Tokens::ColMetadata(colmetadata) => {
                     // A row-returning result set began. Consume its rows via the
                     // row-decoding path; the trailing DONE tells us whether the
                     // batch continues.
-                    let done = self
+                    let (done, ends_response) = self
                         .drain_result_set_rows(colmetadata, &mut collected_errors)
                         .await?;
                     saw_error_done |= done.has_error();
@@ -276,18 +293,24 @@ impl TdsClient {
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
                         }
-                        break;
+                        break ends_response;
                     }
                 }
                 other => self.apply_drain_side_effect(other, &mut collected_errors)?,
             }
-        }
-        Ok((collected_errors, saw_error_done))
+        };
+        Ok(DrainedStream {
+            errors: collected_errors,
+            saw_error_done,
+            ended_response,
+        })
     }
 
     /// Consumes every ROW/NBCROW token of one result set (given its
     /// `metadata`), discarding the decoded values, and returns the DONE token
-    /// that ends it, so the caller sees both its MORE flag and its error flags.
+    /// that ends it, so the caller sees both its MORE flag and its error flags,
+    /// and whether that token ended the response: a DONEINPROC never does, nor
+    /// does MORE or RPC_IN_BATCH (MS-TDS 2.2.7.6-2.2.7.8).
     ///
     /// Rows are read with [`ColumnPolicy::SkipAll`] into a [`DiscardRowWriter`],
     /// so `receive_row_into` fully consumes each row — including PLP payloads —
@@ -296,7 +319,7 @@ impl TdsClient {
         &mut self,
         metadata: Arc<ColMetadataToken>,
         collected_errors: &mut Vec<SqlErrorInfo>,
-    ) -> TdsResult<DoneToken> {
+    ) -> TdsResult<(DoneToken, bool)> {
         // Rows are skipped, so no cell decryptor is resolved: encrypted columns
         // are consumed as raw ciphertext bytes without decoding. Resolving a
         // decryptor here would add key-store round trips and decryption
@@ -345,12 +368,20 @@ impl TdsClient {
                 RowReadResult::Token(token) => {
                     self.retire_on_server_error_done(&token);
                     match token {
-                        Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
+                        Tokens::Done(done) | Tokens::DoneProc(done) => {
                             info!(
                                 ?done,
                                 discarded_rows, "Draining DONE token ending result set"
                             );
-                            return Ok(done);
+                            let ends_response = done.ends_response();
+                            return Ok((done, ends_response));
+                        }
+                        Tokens::DoneInProc(done) => {
+                            info!(
+                                ?done,
+                                discarded_rows, "Draining DONE token ending result set"
+                            );
+                            return Ok((done, false));
                         }
                         Tokens::ColMetadata(_) => {
                             return Err(crate::error::Error::ProtocolError(

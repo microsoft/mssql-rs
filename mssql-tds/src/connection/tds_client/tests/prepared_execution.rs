@@ -466,6 +466,66 @@ async fn request_drain_rejects_either_error_flag_without_an_error_token() {
     }
 }
 
+/// The drain stops at the first DONE with MORE clear, which a DONEINPROC or an
+/// RPC_IN_BATCH token can be mid-response (MS-TDS 2.2.7.6-2.2.7.8). Rejecting
+/// there must drop the stream, or a follow-up that skips the liveness check
+/// reads the abandoned DONEPROC as its own reply.
+#[tokio::test]
+async fn request_drain_rejection_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let unfinished: [(fn() -> TokenType, DoneStatus); 3] = [
+        (|| TokenType::DoneInProc, DoneStatus::empty()),
+        (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
+        (|| TokenType::DoneProc, DoneStatus::RPC_IN_BATCH),
+    ];
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for (kind, status) in unfinished {
+            for row_set in [false, true] {
+                for next_request in [Next::Save, Next::DtcAddress] {
+                    let case = format!(
+                        "{:?} {status:?} {flag:?} row_set={row_set} {next_request:?}",
+                        kind()
+                    );
+                    let mut tokens = Vec::new();
+                    if row_set {
+                        tokens.extend(colmetadata_single_int_bytes("a"));
+                        tokens.extend(row_int_bytes(1));
+                    }
+                    tokens.extend(tail_done_bytes(kind(), status | flag));
+                    tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                    let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                    client.execution_context.set_has_open_batch(true);
+
+                    assert!(
+                        matches!(
+                            client.drain_stream_or_retire().await,
+                            Err(crate::error::Error::ProtocolError(_))
+                        ),
+                        "{case}"
+                    );
+
+                    let next = tokio::time::timeout(Duration::from_secs(5), async {
+                        match next_request {
+                            Next::Save => client.save_transaction("point".into()).await,
+                            Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                    assert!(
+                        matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: the follow-up read the rejected drain's final DONEPROC: {next:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Live SQL Server 2025 order for an `sp_prepexec` whose prepare succeeds but
 /// whose statement fails at run time (divide by zero): ERROR,
 /// DONEINPROC(MORE | ERROR), RETURNVALUE(@handle), DONEPROC, with COLMETADATA
