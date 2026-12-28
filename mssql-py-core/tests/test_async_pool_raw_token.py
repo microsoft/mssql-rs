@@ -60,6 +60,22 @@ async def wait_for_peer_close(sock):
         pass
 
 
+async def hold_while_waiting(tasks, duration):
+    """Gives waiters a bounded window while capacity is held, failing fast with a
+    task's error and failing if any waiter was granted a session early."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + duration
+    while loop.time() < deadline:
+        done = next((task for task in tasks if task.done()), None)
+        if done is not None:
+            for task in tasks:
+                task.cancel()
+            if done.cancelled() or done.exception():
+                done.result()
+            pytest.fail("a waiter completed while max_size capacity was checked out")
+        await asyncio.sleep(0.01)
+
+
 def received_tokens(server):
     return [info.access_token for info in server.get_connections()]
 
@@ -338,28 +354,46 @@ def test_interrupted_open_restores_capacity(silent_listener, interrupt):
     asyncio.run(run())
 
 
-def test_concurrent_same_token_connects_respect_max_size_and_fifo(context, server):
+def test_concurrent_same_token_connects_respect_max_size_and_reuse(context, server):
+    # Python cannot observe native queue registration, so this case checks
+    # capacity and reuse only. Waiter order is covered deterministically in Rust by
+    # pool::manager::tests::queue_limit_counts_queued_not_assigned_grants_and_preserves_fifo,
+    # pool::manager::tests::exact_token_retirement_preserves_fifo_and_max_waiting and
+    # pool::fit::cancellation_before_and_after_assignment_preserves_fifo.
     async def run():
-        order = []
+        completed = []
+        active_sessions = 0
+        peak_sessions = 0
         async with raw_pool(max_size=1) as active:
             holder = await connect(context, FIRST_TOKEN, active)
+            active_sessions = peak_sessions = 1
 
             async def borrow(index):
+                nonlocal active_sessions, peak_sessions
                 connection = await connect(context, FIRST_TOKEN, active)
-                order.append(index)
-                await select_one(connection)
-                await connection.close()
+                active_sessions += 1
+                peak_sessions = max(peak_sessions, active_sessions)
+                try:
+                    await select_one(connection)
+                finally:
+                    active_sessions -= 1
+                    await connection.close()
+                completed.append(index)
 
-            tasks = []
-            for index in range(3):
-                tasks.append(asyncio.create_task(borrow(index)))
-                await asyncio.sleep(0.1)
-            assert order == []
+            tasks = [asyncio.create_task(borrow(index)) for index in range(3)]
+            try:
+                await hold_while_waiting(tasks, 0.3)
+            except BaseException:
+                await holder.close()
+                raise
+            assert completed == []
+            active_sessions -= 1
             await holder.close()
             await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-        assert order == [0, 1, 2]
-        assert server.connection_count() == 1
+        assert sorted(completed) == [0, 1, 2]
+        assert peak_sessions == 1
+        assert received_tokens(server) == [FIRST_TOKEN]
 
     asyncio.run(run())
 
