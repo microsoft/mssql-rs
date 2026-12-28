@@ -93,6 +93,17 @@ def assert_token_not_leaked(error, token):
         assert form not in rendered
 
 
+async def assert_no_connection_attempt(listener):
+    try:
+        accepted, _ = await asyncio.wait_for(
+            asyncio.get_running_loop().sock_accept(listener), 0.25
+        )
+    except asyncio.TimeoutError:
+        return
+    accepted.close()
+    pytest.fail("invalid raw-token configuration opened a socket")
+
+
 @pytest.fixture
 def server():
     if mssql_mock_tds is None:
@@ -272,15 +283,7 @@ def test_invalid_combinations_fail_before_io_without_the_token(
             with pytest.raises(mssql_py_core.InterfaceError) as caught:
                 await connect(context, token, active if pooled else None, **arguments)
             assert_token_not_leaked(caught.value, token)
-            try:
-                accepted, _ = await asyncio.wait_for(
-                    asyncio.get_running_loop().sock_accept(listener), 0.25
-                )
-            except asyncio.TimeoutError:
-                pass
-            else:
-                accepted.close()
-                pytest.fail("invalid raw-token configuration opened a socket")
+            await assert_no_connection_attempt(listener)
 
     asyncio.run(run())
 
@@ -298,7 +301,8 @@ def test_unsupported_pooled_options_fail_before_io(silent_listener, options):
         async with raw_pool(acquire_timeout=1) as active:
             with pytest.raises(mssql_py_core.InterfaceError) as caught:
                 await connect(context, FIRST_TOKEN, active)
-        assert_token_not_leaked(caught.value, FIRST_TOKEN)
+            assert_token_not_leaked(caught.value, FIRST_TOKEN)
+            await assert_no_connection_attempt(listener)
 
     asyncio.run(run())
 
