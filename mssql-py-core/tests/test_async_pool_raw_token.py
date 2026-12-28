@@ -379,3 +379,17 @@ def test_caller_dictionary_is_not_mutated(context, server):
         assert received_tokens(server) == [FIRST_TOKEN]
 
     asyncio.run(run())
+
+
+def test_national_cloud_host_is_not_rejected_for_a_raw_token():
+    # The driver requests no scope for a raw token, so the Azure Public guard
+    # for pooled token providers does not apply; the call is admitted.
+    async def run():
+        context = {"server": "tcp:raw-token-guard.database.chinacloudapi.cn,1433"}
+        async with raw_pool() as active:
+            future = connect(context, FIRST_TOKEN, active)
+            future.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await future
+
+    asyncio.run(run())

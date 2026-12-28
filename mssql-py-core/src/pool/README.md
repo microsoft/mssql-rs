@@ -310,7 +310,9 @@ until another token of that family is admitted, and callers alternating several
 principals' tokens on identical options open a new login at each switch; busy
 sessions are never interrupted. The same rules
 reject other authentication sources on the direct path, which reports
-`InterfaceError` before any socket opens.
+`InterfaceError` before any socket opens. The driver requests no scope for a
+raw token and sends it as supplied, so the national cloud guard below does not
+apply: a caller holding a sovereign-audience token can pool it.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
 exactly once per logical connect, before lookup and including on hits, through
