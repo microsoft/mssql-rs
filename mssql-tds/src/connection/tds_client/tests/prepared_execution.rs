@@ -411,6 +411,61 @@ async fn drain_ending_on_either_error_flag_aborts_pending_prepare_capture() {
     }
 }
 
+/// Request-level drains decide success from the collected ERROR tokens, so an
+/// error-flagged DONE with none must fail the request, whichever flag it
+/// carries and wherever it sits (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn request_drain_rejects_either_error_flag_without_an_error_token() {
+    use crate::connection::cursor_ops::CursorClient;
+
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let expected = "Server reported error in DONE token without preceding ERROR token";
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let severe = flag == DoneStatus::SERVER_ERROR;
+        for tokens in [
+            vec![done(flag)],
+            vec![done(DoneStatus::MORE | flag), done(DoneStatus::empty())],
+            vec![int_col_metadata(1), done(flag)],
+        ] {
+            let mut client = create_test_client_with_tokens(tokens);
+            client.execution_context.set_has_open_batch(true);
+
+            let error = client.drain_stream_or_retire().await.unwrap_err();
+
+            assert!(
+                matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+                "{flag:?}: {error:?}"
+            );
+            assert!(!client.execution_context.has_open_batch(), "{flag:?}");
+            assert_eq!(client.transport.connection_known_dead(), severe, "{flag:?}");
+        }
+
+        let mut client = create_test_client_with_tokens(vec![done(flag)]);
+        client.prepared_handles.insert(sid(1), 7);
+        let error = client
+            .execute_sp_unprepare(sid(1), false, ())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+            "unprepare {flag:?}: {error:?}"
+        );
+
+        let mut client = create_test_client_with_tokens(vec![done(flag)]);
+        let error = client.cursor_close(1, None, None).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+            "cursor_close {flag:?}: {error:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn next_row_error_aborts_pending_prepare_capture() {
     let mut client = create_test_client();

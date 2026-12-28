@@ -29,7 +29,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.6.6` | RPC parameter name length | Count names in UTF-16 code units and reject names over 128 units before writing the RPC, which also keeps the `NoExecFlag`/`BatchFlag` counts `0xFE`/`0xFF` off the wire |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | Zero-length `TM_PROPAGATE_XACT` cookie | An empty `US_VARBYTE` cookie unenlists the connection rather than enlisting it; keep the bytes and document the meaning |
-| `MS-TDS` | `2.2.7.6` | Session state after `DONE_SRVERROR` | SqlClient treats every `DONE_SRVERROR` as fatal, so it fails the request like `DONE_ERROR` and every reader marks the connection known-dead, even after a non-fatal ERROR |
+| `MS-TDS` | `2.2.7.6` | Session state after `DONE_SRVERROR` | SqlClient treats `DONE_SRVERROR` as fatal except on its attention and reader-close drains; we fail the request like `DONE_ERROR` and every reader, those drains included, marks the connection known-dead, even after a non-fatal ERROR |
 | `MS-TDS` | `2.2.7.7` | Token after a procedure call's `EXEC` `DONEINPROC` | SQL Server follows a prepared or parameterized batch's `EXEC` `DONEINPROC` (no count) with the wrapper's `RETURNSTATUS`/`RETURNVALUE` tail, not a `DONEPROC` or `DONEINPROC`; the RPC-tail look-ahead reads through a count-less, error-free one |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
@@ -149,13 +149,19 @@ an error occurred on the current SQL statement, which is severe enough to requir
 if any, to be discarded." The section does not say whether the session survives, nor that the flag
 can arrive after a non-fatal ERROR token or with no ERROR token at all.
 
-**What really happens.** `Microsoft.Data.SqlClient` adds a `FATAL_ERROR_CLASS` (20) error for every
+**What really happens.** `Microsoft.Data.SqlClient` adds a `FATAL_ERROR_CLASS` (20) error for a
 `DONE_SRVERROR`, whether or not ERROR tokens preceded it, with the note "the server will always break
-the connection in this case". This rests on reference-driver source, not a live SQL Server capture.
+the connection in this case". It skips that branch on `RunBehavior.Clean` runs (`Clean` = 5, which
+`Attention` = 13 also contains): the attention settlement in `ProcessAttention` and the reader-close
+drain in `DrainData`. This rests on reference-driver source, not a live SQL Server capture.
 
 **Resolution (what we do).** `DoneToken::has_error()` treats `DONE_SRVERROR` as a failure like
 `DONE_ERROR`, and every token reader marks the transport known-dead on a DONE, DONEPROC or
-DONEINPROC carrying it, so a broken session is never returned to a pool.
+DONEINPROC carrying it, so a broken session is never returned to a pool. This deliberately goes
+further than SqlClient on its attention and drain paths: those paths also retire, because the
+server is documented to break the session whichever path reads the flag. The cost is that a
+cancelled request whose settlement carries `DONE_SRVERROR` is not treated as settled, so session
+recovery is disarmed for that connection where SqlClient would keep it.
 
 **Authoritative source.**
 [`Microsoft.Data.SqlClient` `TdsParser.TryProcessDone`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)

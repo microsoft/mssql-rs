@@ -313,7 +313,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   can a severe-error DONE with no ERROR token complete the request as success? Audit every site
   that consumes a DONE-family token, not only `has_error()` callers, and in every read mode: a
   checker that runs only in one mode (for example only while per-row state is retained) leaves
-  the other modes' DONE arms unchecked. *Required test
+  the other modes' DONE arms unchecked. A caller of a shared drain helper that decides success
+  from collected ERROR tokens alone is such a site: the helper must report the error flags and
+  that caller must reject a flagged DONE with no ERROR token. *Required test
   shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
   exact failure, and falsify with an ERROR-only mutant; repeat with the DONE ending a row-returning
   result set when the path drains one, and repeat per read mode for each DONE kind the mode

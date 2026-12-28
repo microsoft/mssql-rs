@@ -393,7 +393,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   fixture for each flag (also after `DONE_MORE`, on the DONE ending a drained row set, and on each
   standalone DONE kind per mode), and an
   ERROR-only mutant. Then ask whether the connection outlives it: `DONE_SRVERROR` breaks the session
-  (SqlClient `TryProcessDone`), so require a not-reusable assertion per token reader.
+  (SqlClient `TryProcessDone`; it skips its attention and reader-close drains, which we retire on
+  too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
+  caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

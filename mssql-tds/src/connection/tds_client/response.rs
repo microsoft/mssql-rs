@@ -189,8 +189,19 @@ impl TdsClient {
     pub(in crate::connection) async fn drain_stream_or_retire(
         &mut self,
     ) -> TdsResult<Vec<SqlErrorInfo>> {
-        match self.drain_stream().await {
-            Ok(errors) => Ok(errors),
+        match self.drain_stream_flagging_done_errors().await {
+            // Callers decide success from the collected ERROR tokens alone, so an
+            // error-flagged DONE (DONE_ERROR, or DONE_SRVERROR in its place for a
+            // severe error, MS-TDS 2.2.7.6) with none would read as success. The
+            // drain reached the terminal DONE, so the stream stays synchronized.
+            Ok((errors, true)) if errors.is_empty() => {
+                self.execution_context.set_has_open_batch(false);
+                self.current_result_set_has_been_read_till_end = true;
+                Err(crate::error::Error::ProtocolError(
+                    "Server reported error in DONE token without preceding ERROR token".to_string(),
+                ))
+            }
+            Ok((errors, _)) => Ok(errors),
             Err(error) => {
                 self.execution_context.set_has_open_batch(false);
                 self.retire_after_failed_drain(&error);
@@ -209,9 +220,20 @@ impl TdsClient {
     /// only be parsed with the preceding COLMETADATA in the parser context.
     /// Skipping that step would leave unparsed row bytes in the transport and
     /// corrupt the connection for reuse.
+    ///
+    /// Callers that run after the request's error was already surfaced use this
+    /// form: that error's DONE still carries the error flag, which the
+    /// collected-errors list no longer explains.
     pub(in crate::connection) async fn drain_stream(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
+        Ok(self.drain_stream_flagging_done_errors().await?.0)
+    }
+
+    /// [`Self::drain_stream`], also reporting whether any drained DONE-family
+    /// token carried an error flag ([`DoneToken::has_error`]).
+    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<(Vec<SqlErrorInfo>, bool)> {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        let mut saw_error_done = false;
         // A COLMETADATA reached at the top level of the drain must be parsed with
         // the same Always Encrypted awareness as advance_to_result_boundary: when
         // column encryption is negotiated the token carries a CEK-table prefix
@@ -228,6 +250,7 @@ impl TdsClient {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
                     info!(?done.status);
+                    saw_error_done |= done.has_error();
                     if !done.has_more() {
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
@@ -242,6 +265,7 @@ impl TdsClient {
                     let done = self
                         .drain_result_set_rows(colmetadata, &mut collected_errors)
                         .await?;
+                    saw_error_done |= done.has_error();
                     if !done.has_more() {
                         if !collected_errors.is_empty() || done.has_error() {
                             self.abort_pending_prepare_capture();
@@ -252,7 +276,7 @@ impl TdsClient {
                 other => self.apply_drain_side_effect(other, &mut collected_errors)?,
             }
         }
-        Ok(collected_errors)
+        Ok((collected_errors, saw_error_done))
     }
 
     /// Consumes every ROW/NBCROW token of one result set (given its
