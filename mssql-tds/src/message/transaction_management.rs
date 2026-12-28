@@ -34,6 +34,16 @@ fn name_byte_length(name: Option<&str>) -> TdsResult<u8> {
     Ok((units * 2) as u8)
 }
 
+fn cookie_byte_length(cookie: &[u8]) -> TdsResult<u16> {
+    // MS-TDS 2.2.6.9: the cookie is a US_VARBYTE with a USHORT byte count.
+    u16::try_from(cookie.len()).map_err(|_| {
+        UsageError(format!(
+            "Distributed transaction propagation cookies must not exceed {} bytes.",
+            u16::MAX
+        ))
+    })
+}
+
 async fn write_name(
     writer: &mut PacketWriter<'_>,
     name: Option<&str>,
@@ -117,7 +127,6 @@ pub(crate) struct TransactionPayloadLengths {
 impl TransactionManagementType {
     /// Validates every length-prefixed field so a rejected request writes nothing.
     pub(crate) fn payload_lengths(&self) -> TdsResult<TransactionPayloadLengths> {
-        let mut cookie = 0;
         let (name, next_name) = match self {
             Self::Begin(params) => (params.name.as_deref(), None),
             // A zero-length rollback name means full rollback (MS-TDS 2.2.6.9).
@@ -147,22 +156,15 @@ impl TransactionManagementType {
                 }
                 (Some(name.as_str()), None)
             }
-            Self::Propagate(payload) => {
-                // MS-TDS 2.2.6.9: the cookie is a US_VARBYTE with a USHORT byte count.
-                cookie = u16::try_from(payload.len()).map_err(|_| {
-                    UsageError(format!(
-                        "Distributed transaction propagation cookies must not exceed {} bytes.",
-                        u16::MAX
-                    ))
-                })?;
-                (None, None)
-            }
-            Self::GetDtcAddress | Self::Promote => (None, None),
+            Self::GetDtcAddress | Self::Propagate(_) | Self::Promote => (None, None),
         };
         Ok(TransactionPayloadLengths {
             name: name_byte_length(name)?,
             next_name: name_byte_length(next_name)?,
-            cookie,
+            cookie: match self {
+                Self::Propagate(cookie) => cookie_byte_length(cookie)?,
+                _ => 0,
+            },
         })
     }
 }
