@@ -112,7 +112,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   entry helper skips that reset and inherits the finished request's cancel handle and remaining
   timeout. *Audit question:* does every sibling API in the request family go through the shared
   entry? *Required test shape:* leave an already-cancelled cancel handle and a zero remaining
-  timeout from a completed request, then assert each sibling succeeds and clears both. Test the
+  timeout from a completed request, then assert each sibling succeeds, clears both, and that every
+  response read received the sibling's own budget rather than the stale one (record the budget
+  the transport's read was given; an in-memory transport never expires a zero budget, so a
+  cleared field alone cannot fail). Test the
   release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.

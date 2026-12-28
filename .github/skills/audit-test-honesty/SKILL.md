@@ -241,6 +241,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     following "it waited" assertion still separates a join from no join.
     *Falsify:* a mutant that waits where the test expects no wait must fail within the release
     timeout, and one that skips a required wait must fail the positive assertion.
+16. **Post-state oracle for an in-flight value.** A test sets up stale state the operation must
+    replace before it does its work, then asserts only the state after the operation returns. When
+    the operation also clears that state on exit, or the test harness ignores the stale value (an
+    in-memory transport that never expires a zero timeout), skipping the replacement leaves the
+    after-state unchanged and the test passes.
+    *Audit question:* does the oracle observe the value the operation used while it ran, or only
+    one that cleanup sets anyway?
+    *Fix:* record the value at the point of use (the budget each read received, the handle a send
+    carried) and assert it, alongside the after-state.
+    *Falsify:* keep the stale value at entry while leaving the exit cleanup intact; the test must
+    fail.
 
 ## Falsification protocol
 

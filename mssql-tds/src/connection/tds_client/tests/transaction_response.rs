@@ -427,10 +427,13 @@ async fn non_begin_requests_ignore_a_finished_batch_cancel_and_timeout() {
         assert!(result.is_ok(), "{request:?} with stale cancel: {result:?}");
         assert!(client.cancel_handle.is_none(), "{request:?}");
 
-        let (mut client, _) = create_capturing_client(vec![done_no_more()]);
+        // The in-memory transport never expires a zero budget, so assert the
+        // budget the response read received, not only the cleared field.
+        let (mut client, observed) = create_timeout_observing_client(vec![done_no_more()]);
         client.remaining_request_timeout = Some(Duration::ZERO);
         let result = request.send(&mut client).await;
         assert!(result.is_ok(), "{request:?} with stale timeout: {result:?}");
+        assert_eq!(*observed.lock().unwrap(), vec![None], "{request:?}");
         assert!(client.remaining_request_timeout.is_none(), "{request:?}");
     }
 }
