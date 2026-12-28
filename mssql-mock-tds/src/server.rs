@@ -518,6 +518,7 @@ impl ConnectionProcessor {
                 self.login_details = LoginDetails {
                     data_classification_requested: auth_info.data_classification_version,
                     recovery_login: recovery.carries_session_state,
+                    read_only_intent: packet_body.get(26).is_some_and(|flags| flags & 0x20 != 0),
                 };
 
                 // Check if redirection is configured
@@ -959,6 +960,8 @@ pub struct LoginDetails {
     pub data_classification_requested: Option<u8>,
     /// Whether Login7 carried session-recovery state, i.e. was a reconnect.
     pub recovery_login: bool,
+    /// Whether Login7 set `fReadOnlyIntent` (TypeFlags `0x20`, MS-TDS 2.2.6.4).
+    pub read_only_intent: bool,
 }
 
 /// Snapshot of received authentication and request state.
