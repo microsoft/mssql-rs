@@ -112,6 +112,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      acknowledgement, cross poll-then-drop after commit with re-entry into every cancellation and
      outbound send path (same-path and cross-path) while the first acknowledgement is queued,
      asserting rejection, zero duplicate wire bytes, and connection retirement.
+     For callers that soften per-item errors, cross conversion and internal
+     failure with single-item, partial, empty and already-exhausted paths.
    - **Teardown entry point:** cross graceful close, abort, owner drop and failure with active
      and idle work. Can detachment make later cleanup ineffective, or a caller mask a missing
      cleanup? Assert shared state at each boundary before the fallback runs, even after I/O
