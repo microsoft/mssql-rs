@@ -373,6 +373,39 @@ def test_provider_without_get_token_is_rejected_before_io(silent_listener):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "x.database.chinacloudapi.cn",
+        "tcp:x.database.usgovcloudapi.net,1433",
+        "X.Database.ChinaCloudAPI.cn.",
+    ],
+)
+def test_non_public_server_fails_before_provider_or_io(context, server, host, disabled):
+    async def run():
+        provider = Provider()
+        async with provider_pool() as active:
+            if disabled:
+                active.disable()
+            # The pooled built-in modes map this guard the same way after FEDAUTHINFO.
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect({**context, "server": host}, active, provider)
+            assert caught.value.pool_reason == "PoolError"
+            assert isinstance(caught.value.__cause__, ValueError)
+            assert "Azure Public SQL scope" in str(caught.value.__cause__)
+            assert provider.scopes == []
+            assert server.connection_count() == 0
+
+            # Nothing was admitted, so a public target still connects.
+            connection = await pooled_connect(context, active, provider)
+            await connection.close()
+        assert provider.scopes == [SCOPE]
+        assert received_tokens(server) == [FIRST_TOKEN]
+
+    asyncio.run(run())
+
+
 def _raise_private_failure():
     try:
         raise RuntimeError("private-provider-inner-diagnostic " + LATE_TOKEN)

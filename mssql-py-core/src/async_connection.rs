@@ -228,6 +228,12 @@ impl PyAsyncConnection {
     /// on the caller's loop and contextvars, for the Azure Public SQL scope
     /// before pool lookup, including on hits. The resulting token keys the
     /// lookup and is reused for any physical miss; no other identity is tried.
+    /// Because that scope is fixed, a server in a national cloud DNS zone (for
+    /// example `*.database.chinacloudapi.cn` or `*.database.usgovcloudapi.net`)
+    /// fails before the provider is awaited or any socket opens, with the same
+    /// `OperationalError` the pooled built-in modes raise for a non-public
+    /// FEDAUTHINFO resource. For sovereign clouds, connect without `pool`, which
+    /// requests the server-advertised resource, until a scope override exists.
     /// An integer `expires_on` is checked against the pool's refresh margin; a
     /// missing or `None` value means unknown expiry with no refresh promise.
     /// Pooled reuse requires the provider to cache and return the identical

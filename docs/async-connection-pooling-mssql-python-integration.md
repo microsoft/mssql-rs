@@ -841,7 +841,8 @@ here does not mean live or platform qualified; those gates stay separate
 (section 6.6). Unsupported fields, trusted/raw-token authentication, other Entra
 modes, MARS, and Always Encrypted are rejected before network I/O, including when
 a manager is disabled. A pooled `token_provider` combined with another
-authentication source is rejected before the provider is called.
+authentication source, or aimed at a national cloud server, is rejected before
+the provider is called.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in
