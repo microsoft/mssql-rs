@@ -13,7 +13,7 @@
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 
-use mssql_tds::connection::tds_client::{ServerSpid, TdsClient};
+use mssql_tds::connection::tds_client::{TdsClient, TdsServerSpid};
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub(crate) enum LeaseReturn {
 pub(crate) struct ConnectionWire {
     // Allocate once per connection, not a large client move on every rowset.
     client: Option<Box<TdsClient>>,
-    server_spid: Option<ServerSpid>,
+    server_spid: Option<TdsServerSpid>,
     owner: Option<WireOwner>,
     lease: Option<u64>,
     next_lease_id: u64,
@@ -63,7 +63,7 @@ pub(crate) struct ConnectionWire {
 impl ConnectionWire {
     /// The current session ID, even while the client is checked out.
     pub(crate) fn server_spid(&self) -> Option<u16> {
-        self.server_spid.as_ref().map(ServerSpid::get)
+        self.server_spid.as_ref().map(TdsServerSpid::get)
     }
 
     pub(crate) fn install(&mut self, mut client: TdsClient) {

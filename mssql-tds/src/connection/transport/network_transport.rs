@@ -5,7 +5,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
-use crate::connection::tds_client::ServerSpid;
+use crate::connection::tds_client::TdsServerSpid;
 use crate::connection::transport::buffers::TdsReadBuffer;
 use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
@@ -1492,7 +1492,7 @@ pub(crate) struct NetworkTransport {
     encryption_setting: EncryptionSetting,
     tds_read_buffer: TdsReadBuffer,
     server_spid: u16,
-    shared_server_spid: Option<ServerSpid>,
+    shared_server_spid: Option<TdsServerSpid>,
     use_tds74_tls_wrapping: bool,
     /// Handle to extract the underlying stream when disabling TLS.
     /// This is set during enable_ssl and used during disable_ssl for "Login Only" mode.
@@ -2129,7 +2129,7 @@ impl NetworkTransport {
         self.server_spid
     }
 
-    pub(crate) fn publish_session_spid(&mut self, spid: &ServerSpid) {
+    pub(crate) fn publish_session_spid(&mut self, spid: &TdsServerSpid) {
         spid.update(self.server_spid);
         self.shared_server_spid = Some(spid.clone());
     }
@@ -5407,7 +5407,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let (mut transport, mut server) = create_readable_network_transport(&context);
-        let shared_spid = ServerSpid::default();
+        let shared_spid = TdsServerSpid::default();
 
         let mut first = tabular_packet(b"first", false);
         first[4..6].copy_from_slice(&0xABCD_u16.to_be_bytes());

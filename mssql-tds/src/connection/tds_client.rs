@@ -682,9 +682,9 @@ impl ResultSetDescription {
 
 /// A read-only view of the current TDS session ID for a logical client.
 #[derive(Clone, Debug, Default)]
-pub struct ServerSpid(Arc<AtomicU16>);
+pub struct TdsServerSpid(Arc<AtomicU16>);
 
-impl ServerSpid {
+impl TdsServerSpid {
     /// Reads the last packet header's SPID without borrowing the client or doing I/O.
     pub fn get(&self) -> u16 {
         self.0.load(Ordering::Relaxed)
@@ -702,7 +702,7 @@ impl ServerSpid {
 #[derive(Debug)]
 pub struct TdsClient {
     pub(crate) transport: AnyTransport,
-    shared_server_spid: Option<ServerSpid>,
+    shared_server_spid: Option<TdsServerSpid>,
     pub(crate) negotiated_settings: NegotiatedSettings,
     pub(crate) execution_context: ExecutionContext,
     pub(crate) recovery_context: Box<RecoveryContext>,
@@ -1642,10 +1642,10 @@ impl TdsClient {
 
     /// Shares the cached SPID so it can be read while another operation owns
     /// the client. A successful transparent reconnect updates the same view.
-    pub fn share_server_spid(&mut self) -> ServerSpid {
+    pub fn share_server_spid(&mut self) -> TdsServerSpid {
         self.shared_server_spid
             .get_or_insert_with(|| {
-                let spid = ServerSpid::default();
+                let spid = TdsServerSpid::default();
                 self.transport.publish_session_spid(&spid);
                 spid
             })
