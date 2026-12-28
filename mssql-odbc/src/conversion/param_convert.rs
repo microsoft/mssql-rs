@@ -1645,7 +1645,7 @@ impl AppText {
                     .flat_map(u16::to_le_bytes)
                     .collect(),
             ),
-            (Self::Utf16(bytes), false) => Self::Utf8(decode_utf16le(&bytes).into_bytes()),
+            (Self::Utf16(bytes), false) => Self::Utf8(utf16le_into_utf8(bytes)),
         }
     }
 
@@ -1675,10 +1675,41 @@ impl AppText {
     }
 }
 
+/// UTF-16LE to UTF-8 for a narrow target, as [`decode_utf16le`] does.
+///
+/// ASCII is compacted in place instead: each unit's low byte is then its own
+/// UTF-8 encoding, so the buffer `read_wchar_bytes` already allocated becomes
+/// the result. Decoding builds a second buffer a character at a time, which
+/// dominated the conversion of a short ASCII parameter (AB#52238). An odd
+/// trailing byte is dropped either way.
+///
+/// Compaction runs in the same pass as the ASCII check, so text that turns
+/// non-ASCII late decodes only its remainder rather than walking the prefix
+/// twice. No surrogate pair spans the split: the unit before it is ASCII.
+fn utf16le_into_utf8(mut bytes: Vec<u8>) -> Vec<u8> {
+    let units = bytes.len() / 2;
+    for unit in 0..units {
+        let (low, high) = (bytes[2 * unit], bytes[2 * unit + 1]);
+        if high != 0 || !low.is_ascii() {
+            let mut text = String::with_capacity(bytes.len());
+            text.extend(bytes[..unit].iter().map(|&ascii| char::from(ascii)));
+            text.extend(utf16le_chars(&bytes[2 * unit..]));
+            return text.into_bytes();
+        }
+        bytes[unit] = low;
+    }
+    bytes.truncate(units);
+    bytes
+}
+
 /// Lossy UTF-16LE decode. An odd trailing byte is dropped: `read_wchar_bytes`
 /// already floors the length to whole units, so this only guards a caller that
 /// bypasses it.
 fn decode_utf16le(bytes: &[u8]) -> String {
+    utf16le_chars(bytes).collect()
+}
+
+fn utf16le_chars(bytes: &[u8]) -> impl Iterator<Item = char> + '_ {
     char::decode_utf16(
         bytes
             .as_chunks::<2>()
@@ -1687,7 +1718,6 @@ fn decode_utf16le(bytes: &[u8]) -> String {
             .map(|pair| u16::from_le_bytes(*pair)),
     )
     .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-    .collect()
 }
 
 /// Emits the character `SqlType` named by `ParameterType`, transcoding when the
@@ -7326,6 +7356,51 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
         let narrow = run_transcode(&transcode, &["caf\u{e9}".as_bytes()]).0;
         assert_eq!(narrow, b"caf\xe9");
+    }
+
+    /// Wide ASCII bound to a narrow target reuses the buffer it was read into
+    /// (AB#52238). The pointer check fails if the conversion allocates again.
+    #[test]
+    fn wide_ascii_to_narrow_reuses_the_read_buffer() {
+        let wide: Vec<u8> = [0x61u16, 0, 0x7E, 0x7F]
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .chain([0x62])
+            .collect();
+        let source = wide.as_ptr();
+        let AppText::Utf8(narrow) = AppText::Utf16(wide).transcode(false) else {
+            panic!("a narrow target transcodes to UTF-8");
+        };
+        assert_eq!(narrow, b"a\0\x7e\x7f");
+        assert_eq!(narrow.as_ptr(), source);
+    }
+
+    /// Anything outside ASCII takes the decoder, wherever it sits: the first
+    /// unit, the last, a low byte at 0x80, a high byte with an ASCII low byte,
+    /// and a lone surrogate (repaired to U+FFFD), each with an odd tail byte.
+    /// The ASCII prefix before it is kept as compacted, and a surrogate pair
+    /// straight after that prefix still decodes whole.
+    #[test]
+    fn wide_non_ascii_to_narrow_decodes() {
+        for (units, expected) in [
+            (vec![0x00E9, 0x61], "\u{e9}a"),
+            (vec![0x61, 0x00E9], "a\u{e9}"),
+            (vec![0x61, 0x0080], "a\u{80}"),
+            (vec![0x0161, 0x61], "\u{161}a"),
+            (vec![0x61, 0xD800, 0x62], "a\u{fffd}b"),
+            (vec![0x61, 0x62, 0x63, 0x00E9, 0x64, 0x65], "abc\u{e9}de"),
+            (vec![0x61, 0x62, 0xD83D, 0xDE00, 0x63], "ab\u{1f600}c"),
+        ] {
+            let wide: Vec<u8> = units
+                .iter()
+                .flat_map(|unit: &u16| unit.to_le_bytes())
+                .chain([0x41])
+                .collect();
+            let AppText::Utf8(narrow) = AppText::Utf16(wide).transcode(false) else {
+                panic!("a narrow target transcodes to UTF-8");
+            };
+            assert_eq!(narrow, expected.as_bytes(), "units {units:04X?}");
+        }
     }
 
     fn utf8_collation() -> SqlCollation {
