@@ -366,6 +366,29 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **A retired connection can still have a writable transport.** After a response-read failure
+  marks a connection dead, do any direct-send request paths skip the dead-state check and consume
+  trailing tokens from the failed response? Require a real-transport fixture with a queued final
+  DONE and a follow-up through each such sender; verify retirement drops the transport.
+- **Does every liveness reader see a new dead-state input?** A flag added to the cached
+  dead check can be missed by a forced probe or pre-send check that reads the transport flag
+  directly, including one that arrives through a merge. Require the state's regression to assert
+  each public reader reports dead over a healthy peer, falsified per reader.
+- **Does an error assertion pin the promised error kind?** When an API promises a specific
+  failure variant, could `is_err()` still pass for a timeout or protocol error? Require an exact
+  variant assertion and falsify it with an alternate-error mutant.
+- **Can a cleanup warning claim an action that was skipped?** Check exemption paths and assert
+  the logged outcome alongside the actual resource state.
+- **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
+  DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
+  fixture for each DONE kind.
+- **Does a DONE-family failure check see `DONE_SRVERROR`?** `has_error()` reads only
+  `DONE_ERROR`, so a severe-error DONE with no ERROR token completes as success. Require both
+  flags, a no-ERROR-token fixture for each (also after `DONE_MORE`), and an ERROR-only mutant.
+- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
+  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
+  returned error (a prefix match accepts an appended value) and a log capture that omits a
+  distinctive value.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
@@ -402,6 +425,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   attempt-specific artifact terminate correctly if the producer is not retried?
 - **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
   saved identity, and can it distinguish the current job attempt from a stale one?
+- **A diagnostic can be correct but reported on the wrong call.** Which ODBC call reads
+  the tokens that produce it, in each driver? Require an e2e oracle that pins the
+  reporting call per driver, not one that accepts the diagnostic from any call. When a
+  describe call's answer changes, do the other describe calls and the IRD agree?
+- **A per-item warning policy can hide an internal error.** Does a block
+  soften a failed descriptor read as if it were a conversion failure? Cross
+  both failure kinds with single-item, partial, empty and already-exhausted
+  fetches, and pin the return code, diagnostic and buffer.
 - **Normalization can conflate supplied and retained lengths.** When truncation,
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total

@@ -28,8 +28,9 @@ extern "C" {
 #define MSSQL_SQLCMD_TELEMETRY_TIMEOUT 6
 
 /* How the run ended: the end argument of mssql_sqlcmd_json_render. With the
-   exit code it decides executionStatus and operationOutcome. */
-#define MSSQL_SQLCMD_RUN_FINISHED 0           /* the exit code decides the outcome */
+   exit code and the errors recorded it decides executionStatus and
+   operationOutcome. */
+#define MSSQL_SQLCMD_RUN_FINISHED 0           /* the exit code and the errors recorded decide the outcome */
 #define MSSQL_SQLCMD_RUN_CANCELED 1           /* e.g. Ctrl+C */
 #define MSSQL_SQLCMD_RUN_INVALID_INVOCATION 2 /* the command line was rejected */
 
@@ -129,18 +130,36 @@ typedef struct MssqlSqlcmdColumn {
     int32_t nullable;            /* 0 no, 1 yes, anything else unknown */
 } MssqlSqlcmdColumn;
 
-/* The document's connection object. A NULL or empty text is unknown (null). */
+/* The document's connection object. A NULL or empty server or authentication
+   is unknown (null); an unknown database, user or encrypt_mode is left out. */
 typedef struct MssqlSqlcmdConnection {
     MssqlSqlcmdText server;
     MssqlSqlcmdText database;
     MssqlSqlcmdText authentication;
-    int32_t encrypt; /* non-zero when encrypted */
+    int32_t encrypt; /* 1 encrypted, 0 not, anything else (-1) unknown: left out */
+    MssqlSqlcmdText encrypt_mode; /* what was asked for: mandatory, optional or strict */
+    int32_t trust_server_certificate; /* 1 trusted unvalidated, 0 validated, anything else: left out */
+    MssqlSqlcmdText user; /* the login name of a SQL login; NULL or empty: left out */
 } MssqlSqlcmdConnection;
+
+/* MssqlSqlcmdMessage.category: the class of an error the caller knows. 0 leaves
+   it to the library, which derives it from the number, the SQLSTATE and where
+   the run is. Any other value than these is MSSQL_SQLCMD_INVALID_ARGUMENT, and
+   nothing is recorded. */
+#define MSSQL_SQLCMD_CATEGORY_DERIVE 0
+#define MSSQL_SQLCMD_CATEGORY_CONNECTION 1
+#define MSSQL_SQLCMD_CATEGORY_AUTHENTICATION 2
+#define MSSQL_SQLCMD_CATEGORY_QUERY 3
+#define MSSQL_SQLCMD_CATEGORY_CANCELLATION 4
+#define MSSQL_SQLCMD_CATEGORY_TIMEOUT 5
+#define MSSQL_SQLCMD_CATEGORY_UNSUPPORTED_OPERATION 6
 
 /* A message or error, with what the console shows for it. Every text but text
    is optional (NULL or empty when absent). */
 typedef struct MssqlSqlcmdMessage {
-    int32_t is_error;          /* non-zero for an error */
+    int32_t is_error;          /* non-zero for an error; an informational one (class 10 or lower, or a
+                                  01xxx SQLSTATE other than 01000 without a number) is not one, unless
+                                  category is set */
     int32_t number;            /* Msg; 0 when none */
     int32_t severity;          /* Level */
     int32_t state;
@@ -148,8 +167,10 @@ typedef struct MssqlSqlcmdMessage {
     MssqlSqlcmdText server;    /* the server that sent it */
     MssqlSqlcmdText procedure; /* the stored procedure it came from */
     MssqlSqlcmdText source;    /* who reported it when not the server: the driver, or "Sqlcmd" */
-    MssqlSqlcmdText sql_state; /* reserved for query output; ignored */
+    MssqlSqlcmdText sql_state; /* the ODBC SQLSTATE */
     MssqlSqlcmdText text;      /* required */
+    int32_t category;          /* MSSQL_SQLCMD_CATEGORY_*, for an error; a non-zero one makes the message
+                                  an error whatever its SQLSTATE or severity */
 } MssqlSqlcmdMessage;
 
 /* Opaque document handle. Not thread-safe: calls on one handle, including

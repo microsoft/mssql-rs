@@ -75,6 +75,7 @@ use mssql_tds::message::login_options::ApplicationIntent as LoginApplicationInte
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 
+use crate::formatter::contract::{DATABASE_ERRORS, LOGIN_ERRORS};
 use crate::i18n;
 use crate::server_info::RawServerInfo;
 use redact::Category;
@@ -1431,6 +1432,10 @@ pub struct ErrorRecord {
     pub superseded: bool,
     /// The classification relied on the message text: lower confidence.
     pub from_message_text: bool,
+    /// The error is that a time limit ran out before the step it names, when
+    /// its `code` does not say so (`notAttempted` has other causes, such as a
+    /// computer that would not create a socket).
+    pub time_limit_spent: bool,
 }
 
 impl ErrorRecord {
@@ -1451,6 +1456,7 @@ impl ErrorRecord {
             printed: None,
             superseded: false,
             from_message_text: false,
+            time_limit_spent: false,
         }
     }
 }
@@ -1516,6 +1522,10 @@ pub struct ServerInfo {
     pub encrypted: Option<bool>,
     /// From session validation: `SERVERPROPERTY('EngineEdition')`.
     pub engine_edition: Option<i32>,
+    /// How long the connection that opened this session took, in
+    /// milliseconds, from the connect itself: the check's own duration also
+    /// holds the diagnostics that follow it. `None` when it is not known.
+    pub connect_ms: Option<u64>,
 }
 
 impl ServerInfo {
@@ -1667,6 +1677,9 @@ pub struct Report {
     pub limitations: Vec<LocalizedText>,
     /// sqlcmd's own version, for the Client line; set by the caller.
     pub sqlcmd_version: Option<String>,
+    /// The names the current user is known by, which the report redacts where
+    /// an error or a finding quotes one; empty with local detail.
+    pub accounts: Vec<String>,
 }
 
 impl Report {
@@ -1875,7 +1888,14 @@ fn run_prepared(
                         () = wait_until(canceled) => true,
                         () = diagnosis.execute() => false,
                     };
-                    if stopped || canceled() {
+                    let was_canceled = stopped || canceled();
+                    if was_canceled {
+                        diagnosis.canceled().await;
+                    }
+                    diagnosis.resolve_accounts(canceled).await;
+                    // A cancel that came while the accounts were resolved
+                    // counts too.
+                    if !was_canceled && canceled() {
                         diagnosis.canceled().await;
                     }
                 }),
@@ -1943,6 +1963,14 @@ struct Diagnosis {
     /// Whether the evidence login the diagnostic client made after sqlcmd's
     /// own driver failed ended in a way that calls for looking its SPN up.
     evidence_wants_spn_lookup: bool,
+    /// The names the operating system knows the current user by, for
+    /// redacting an account an error or finding quotes: resolved once, within
+    /// a bound, by [`Diagnosis::resolve_accounts`].
+    accounts: Vec<String>,
+    /// The names the operating system knows the current user by, read on a
+    /// thread of its own (the argument says whether to ask for the user
+    /// principal name too); tests read them their own way.
+    account_lookup: fn(bool) -> Vec<String>,
     recorder: StageRecorder,
     target: Option<Target>,
     checks: Vec<Check>,
@@ -2169,6 +2197,8 @@ impl Diagnosis {
                 kerberos::spn_directory()
             },
             evidence_wants_spn_lookup: false,
+            accounts: Vec::new(),
+            account_lookup: identity::account_names,
             recorder: StageRecorder::new(),
             target: None,
             checks: Vec::new(),
@@ -2797,8 +2827,17 @@ impl Diagnosis {
             None => lookup_blocks.or(tcp_blocks),
             _ => None,
         };
-        // Preliminary client failures cannot replace the actual driver's result.
-        if let Some(skip) = blocked.filter(|_| driver.is_none()) {
+        // Preliminary client failures cannot replace the actual driver's
+        // result, with one exception: a named instance with no confirmed
+        // port. No port is guessed, so sqlcmd's own driver is not asked to
+        // connect either (FR-067): the attempt and every check after it are
+        // blocked by instance resolution, which asks for an explicit
+        // `host,port`. Except that a Windows client without a protocol prefix
+        // goes on to the instance's named pipe, which needs no port: the
+        // driver's attempt is then the evidence.
+        let pipes_follow = self.windows && target.protocol == Protocol::Default;
+        let port_required = blocked == Some(Skip::PortRequired) && !pipes_follow;
+        if let Some(skip) = blocked.filter(|_| driver.is_none() || port_required) {
             self.checks
                 .push(Check::skipped(CheckId::ConnectionAttempt, skip.clone()));
             self.skip_rest(CheckId::ConnectionAttempt, &skip);
@@ -3723,6 +3762,7 @@ impl Diagnosis {
                 let mut record = ErrorRecord::new("os", id, "");
                 record.message = address_message(&address, port, &why);
                 record.code = Some(TcpResult::NotAttempted.name().to_string());
+                record.time_limit_spent = limit_spent;
                 record.superseded = superseded;
                 records.push(record);
             }
@@ -4533,6 +4573,7 @@ impl Diagnosis {
                 encrypted: matches!(self.request.encrypt, Encrypt::Mandatory | Encrypt::Strict)
                     .then_some(true),
                 engine_edition: None,
+                connect_ms: Some(connect_ms),
             });
             // sqlcmd connected over another transport: the TCP path is not
             // its path, so what was found on it does not count.
@@ -6790,6 +6831,10 @@ impl Diagnosis {
                     database: client.database().to_string(),
                     encrypted: Some(client.is_encrypted()),
                     engine_edition: None,
+                    // The attempt's own time: the check's duration also holds
+                    // the credentials read and the SPN lookup of an integrated
+                    // login.
+                    connect_ms: Some(attempt_ms),
                 });
             }
             // Stopped: below this depth, so not reached.
@@ -7387,6 +7432,42 @@ impl Diagnosis {
         self.checks.push(check);
     }
 
+    /// Resolves the current user's account names, which the report redacts
+    /// where an error or a finding quotes one. The names that need no
+    /// directory are read at once; the user principal name can need a domain
+    /// controller, so it is asked for on its own thread within the time limit
+    /// (at most [`ACCOUNT_LOOKUP_BOUND`]) and not after a cancel, and only when
+    /// a text contains an `@`, the only place a user principal name can be
+    /// quoted. Nothing is read with local detail, which shows every name, or
+    /// when the run has no text to find one in.
+    async fn resolve_accounts(&mut self, canceled: &dyn Fn() -> bool) {
+        if self.request.local_detail || (self.errors.is_empty() && self.findings.is_empty()) {
+            return;
+        }
+        self.accounts = identity::environment_account_names();
+        if canceled() {
+            return;
+        }
+        let with_upn = report::free_texts(&self.errors, &self.findings)
+            .iter()
+            .any(|text| text.contains('@'));
+        let budget = self.request.timeout().min(ACCOUNT_LOOKUP_BOUND);
+        let caller = identity::CallerIdentity::capture();
+        let read = self.account_lookup;
+        let lookup = within(budget, move || {
+            caller.and_then(|caller| caller.run(|| read(with_upn))).ok()
+        });
+        tokio::select! {
+            biased;
+            () = wait_until(canceled) => {}
+            found = lookup => {
+                if let Some(Some(names)) = found {
+                    self.accounts = names;
+                }
+            }
+        }
+    }
+
     fn finish(mut self, start_unix_ms: u64, duration_ms: u64) -> Report {
         // The report describes the request; the password was only for logging
         // in, so it is not kept.
@@ -7451,6 +7532,7 @@ impl Diagnosis {
             outcome,
             limitations: self.limitations,
             sqlcmd_version: None,
+            accounts: self.accounts,
         }
     }
 }
@@ -8085,11 +8167,6 @@ fn error_records(error: &Error, plain: &LocalizedText, check: CheckId) -> Vec<Er
     }
 }
 
-/// Login errors whose cause is the login itself rather than the network.
-const LOGIN_ERRORS: [u32; 6] = [18456, 18452, 18470, 18486, 18487, 18488];
-/// The login succeeded but the database could not be opened.
-const DATABASE_ERRORS: [u32; 2] = [4060, 4064];
-
 /// A connection-attempt failure, classified.
 struct Classified {
     coverage: Coverage,
@@ -8326,6 +8403,10 @@ fn classify_connection_error(
         limitations: Vec::new(),
     }
 }
+
+/// The longest the user principal name lookup, which can need a domain
+/// controller, may take (see [`Diagnosis::resolve_accounts`]).
+const ACCOUNT_LOOKUP_BOUND: Duration = Duration::from_secs(2);
 
 /// Runs `work`, which may block (on DNS, say), on its own thread and waits
 /// for it at most `budget`, without blocking the runtime, so a cancel is
@@ -8761,6 +8842,7 @@ pub(crate) mod tests {
                 database: String::new(),
                 encrypted: Some(true),
                 engine_edition: Some(edition),
+                connect_ms: None,
             }
             .target_type()
         };
@@ -9342,7 +9424,8 @@ pub(crate) mod tests {
 
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        let check = value["checks"]
+        let checks = report::elements(&value, "check");
+        let check = checks
             .as_array()
             .unwrap()
             .iter()
@@ -9494,9 +9577,10 @@ pub(crate) mod tests {
         assert!(!text.contains("Settings:"), "{text}");
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(value["target"].get("sources").is_none(), "{json}");
-        let input_sources = &value["checks"][0]["sources"];
-        assert_eq!(value["checks"][0]["check"], "connectionInput");
+        assert!(value["connection"].get("sources").is_none(), "{json}");
+        let checks = report::elements(&value, "check");
+        let input_sources = &checks[0]["sources"];
+        assert_eq!(checks[0]["check"], "connectionInput");
         assert_eq!(
             input_sources["server"],
             serde_json::json!({ "source": "commandLine", "name": "-S" })
@@ -9510,7 +9594,7 @@ pub(crate) mod tests {
             serde_json::json!({ "source": "environment", "name": "SQLCMDUSER" })
         );
         assert!(
-            value["checks"]
+            checks
                 .as_array()
                 .unwrap()
                 .iter()
@@ -9571,7 +9655,8 @@ pub(crate) mod tests {
         );
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let input = &value["checks"][0];
+        let checks = report::elements(&value, "check");
+        let input = &checks[0];
         assert_eq!(input["dsn"], "SalesDsn", "{json}");
         for setting in ["server", "database", "authentication"] {
             assert_eq!(
@@ -9624,8 +9709,9 @@ pub(crate) mod tests {
         assert!(text.contains("sqlcmd diagnose: DSN SalesDsn\n"), "{text}");
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["checks"][0]["error"], code, "{json}");
-        assert_eq!(value["checks"][0]["dsn"], "SalesDsn", "{json}");
+        let checks = report::elements(&value, "check");
+        assert_eq!(checks[0]["error"], code, "{json}");
+        assert_eq!(checks[0]["dsn"], "SalesDsn", "{json}");
     }
 
     /// The driver connects to the data source name when the data source names
@@ -10360,13 +10446,11 @@ pub(crate) mod tests {
             "{json}"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["errors"][0]["source"], "sqlcmd");
-        assert_eq!(value["errors"][0]["code"], "invalidPort");
+        let errors = report::elements(&value, "error");
+        assert_eq!(errors[0]["source"], "sqlcmd");
+        assert_eq!(errors[0]["code"], "invalidPort");
         assert!(
-            value["errors"][0]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("[!!!"),
+            errors[0]["text"].as_str().unwrap().starts_with("[!!!"),
             "{json}"
         );
         let english = report::json(&report).unwrap();
@@ -10395,6 +10479,7 @@ pub(crate) mod tests {
         );
         let mut report = Report {
             sqlcmd_version: None,
+            accounts: Vec::new(),
             request: request("tcp:db01,1433", Depth::NetworkReachability),
             start_unix_ms: 0,
             duration_ms: 0,
@@ -10992,8 +11077,9 @@ pub(crate) mod tests {
         let report = diagnosis.finish(0, 0);
         let json: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert_eq!(json["errors"][0]["nativeError"], -2146893019i64);
-        assert!(json["errors"][0].get("number").is_none());
+        let errors = report::elements(&json, "error");
+        assert_eq!(errors[0]["nativeError"], -2146893019i64);
+        assert!(errors[0].get("number").is_none());
     }
 
     #[test]
@@ -11128,6 +11214,39 @@ pub(crate) mod tests {
         assert_eq!(server.version, None);
         assert_eq!(server.name, None);
         assert!(server.database.is_empty());
+    }
+
+    /// An established session reports the connection time the driver measured
+    /// for the connect, not the connection-attempt check's duration, which
+    /// also holds the diagnostics that follow it; and the name the server gave
+    /// itself, beside the `-S` value.
+    #[test]
+    fn a_session_reports_its_own_connect_time_and_server_name() {
+        // Serialized with the telemetry tests: a connected run records the
+        // server's edition in the process-wide session.
+        let _env = crate::telemetry::tests::TestEnv::new(None);
+        let (_listener, server) = silent_listener();
+        let outcome = driver::DriverOutcome {
+            connected: true,
+            connect_ms: 37,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        };
+        // The driver takes longer than the connect it measured.
+        let hook = driver::DriverHook::new(move |_query, _seconds| {
+            std::thread::sleep(Duration::from_millis(80));
+            outcome.clone()
+        });
+        let mut request = request(&server, Depth::SessionValidation);
+        request.driver = Some(hook);
+        let report = run(request);
+        let value: serde_json::Value =
+            serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+        let connection = &value["connection"];
+        assert_eq!(connection["connectMs"], 37, "{value:#}");
+        assert_eq!(connection["serverVersion"], "17.0.4085");
+        assert_eq!(connection["serverName"], "db01");
+        assert_eq!(connection["authenticationOutcome"], "succeeded");
     }
 
     #[test]
@@ -11517,6 +11636,31 @@ pub(crate) mod tests {
             assert!(!rendered.contains("SQL authentication"), "{rendered}");
             assert!(rendered.contains("Login failed for user"), "{rendered}");
             assert!(rendered.contains("Cannot open database"), "{rendered}");
+            // The JSON agrees with the diagnosis: the login succeeded, so no
+            // record of the chain is an authentication failure (the 18456 keeps
+            // its number and SQLSTATE), and with no session there is no
+            // connection time or other fact of one.
+            let value: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
+            for key in [
+                "connectMs",
+                "serverVersion",
+                "encrypt",
+                "targetType",
+                "serverName",
+            ] {
+                assert!(value["connection"].get(key).is_none(), "{key}: {value:#}");
+            }
+            let errors = report::elements(&value, "error");
+            let errors = errors.as_array().unwrap();
+            let refused = errors.iter().find(|e| e["number"] == 18456).unwrap();
+            assert_eq!(refused["sqlState"], "28000");
+            assert_eq!(refused["category"], "connection", "{refused}");
+            assert!(
+                errors.iter().all(|e| e["category"] != "authentication"),
+                "{errors:#?}"
+            );
         }
 
         // The SSPI refusal 18452 with a database error adds no limitation
@@ -11716,7 +11860,8 @@ pub(crate) mod tests {
             assert_eq!(rendered.matches("Review findings").count(), 0, "{rendered}");
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-            let texts: Vec<&str> = value["findings"]
+            let findings = report::elements(&value, "finding");
+            let texts: Vec<&str> = findings
                 .as_array()
                 .unwrap()
                 .iter()
@@ -14168,7 +14313,7 @@ pub(crate) mod tests {
         let phase_status = |report: &Report| {
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
-            let check = value["checks"]
+            let check = report::elements(&value, "check")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -15081,6 +15226,17 @@ pub(crate) mod tests {
                 "{failed:?}: {:#?}",
                 report.errors
             );
+            // The link was lost: the connection's, not a query's.
+            let json: serde_json::Value =
+                serde_json::from_str(&report::json(&report).unwrap()).unwrap();
+            let lost = report::elements(&json, "error")
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["code"] == "connectionClosed")
+                .cloned()
+                .unwrap();
+            assert_eq!(lost["category"], "connection", "{failed:?}: {lost}");
         }
     }
 
@@ -16000,21 +16156,107 @@ pub(crate) mod tests {
                 "{id:?}"
             );
             let line = format!(
-                "  {:<20}  SKIPPED                 blocked by Instance resolution: give an \
-                 explicit host,port for the named instance\n",
+                "  {:<20}  SKIPPED                 blocked by Instance resolution: SQL Server \
+                 Browser gave no usable port for the named instance; give an explicit host,port\n",
                 id.title_in("en-US")
             );
             assert!(text.contains(&line), "{line}{text}");
             let entry = format!(
-                "{{ \"check\": \"{}\", \"depth\": \"{}\", \"status\": \"skipped\", \
+                "{{ \"type\": \"check\", \"check\": \"{}\", \"depth\": \"{}\", \"status\": \"skipped\", \
                  \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \
-                 \"detail\": \"blocked by Instance resolution: give an explicit host,port for \
-                 the named instance\" }}",
+                 \"detail\": \"blocked by Instance resolution: SQL Server Browser gave no usable \
+                 port for the named instance; give an explicit host,port\" }}",
                 id.name(),
                 id.depth().name()
             );
             assert!(json.contains(&entry), "{entry}\n{json}");
         }
+    }
+
+    /// The report of a named instance whose Browser answer had no port, made
+    /// with a driver that fails the test when called.
+    fn without_a_port_with_a_driver(
+        server: &str,
+        windows: bool,
+        result: &str,
+    ) -> (Report, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let hook = driver::DriverHook::new(move |_, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            driver_failure("08001", -1, "The driver was called")
+        });
+        let mut diagnosis = Diagnosis::new(request(server, Depth::SessionValidation));
+        diagnosis.windows = windows;
+        diagnosis.credentials_lookup = None;
+        let target = input(&mut diagnosis).unwrap();
+        let ended = Ended::Failed(Error::ConnectionError("no endpoint".to_string()));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(diagnosis.observe(
+                &target,
+                no_port_stages(result).list,
+                &ended,
+                10,
+                None,
+                Some(hook),
+            ));
+        diagnosis.skip_rest(
+            CheckId::ConnectionAttempt,
+            &Skip::BlockedBy(CheckId::ConnectionAttempt),
+        );
+        (diagnosis.finish(0, 0), calls)
+    }
+
+    /// FR-067: no port is guessed, so sqlcmd's own driver is not asked to
+    /// connect to a named instance whose port is not confirmed: the attempt
+    /// and the session validation after it are skipped, blocked by instance
+    /// resolution, and the driver is never called.
+    #[test]
+    fn a_named_instance_without_a_port_never_calls_the_driver() {
+        for (server, windows) in [
+            (r"tcp:db01\SQL2022", true),
+            (r"tcp:db01\SQL2022", false),
+            (r"db01\SQL2022", false),
+        ] {
+            let (report, calls) = without_a_port_with_a_driver(server, windows, cs::NO_ENDPOINT);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{server} windows={windows}"
+            );
+            for id in [CheckId::ConnectionAttempt, CheckId::SessionValidation] {
+                let check = checked(&report, id);
+                assert_eq!(check.skip, Some(Skip::PortRequired), "{server} {check:#?}");
+                assert_eq!(check.coverage, Coverage::Skipped);
+            }
+            // The driver made no attempt: no login, and none of its errors.
+            assert_eq!(report.authentication, None);
+            assert!(
+                report.errors.iter().all(|e| e.source != "driver"),
+                "{:#?}",
+                report.errors
+            );
+            assert_port_requested(&report);
+            // A named instance whose Browser gave no usable port is a
+            // diagnosis of the Browser; one that gave no answer is not.
+            assert_eq!(report.outcome, DiagnosticOutcome::IssueDetected);
+        }
+        let (report, calls) =
+            without_a_port_with_a_driver(r"tcp:db01\SQL2022", true, "receiveFailed");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(report.outcome, DiagnosticOutcome::Inconclusive);
+        assert_eq!(report.exit_code(), 2);
+    }
+
+    /// A Windows client without a protocol prefix goes on to the instance's
+    /// named pipe, which needs no port: sqlcmd's own attempt is the evidence.
+    #[test]
+    fn a_windows_client_without_a_prefix_still_lets_the_driver_try_the_pipe() {
+        let (_, calls) = without_a_port_with_a_driver(r"db01\SQL2022", true, cs::NO_ENDPOINT);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// When this computer would not let the Browser request out, the run is
@@ -17020,7 +17262,8 @@ pub(crate) mod tests {
         // Both accounts are a JSON list, each pseudonymized.
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        let attempt = value["checks"]
+        let checks = report::elements(&value, "check");
+        let attempt = checks
             .as_array()
             .unwrap()
             .iter()
@@ -18096,7 +18339,7 @@ pub(crate) mod tests {
         } else {
             "security.authentication.kerberos"
         };
-        assert_eq!(LOGIN_ERRORS, [18456, 18452, 18470, 18486, 18487, 18488]);
+        assert_eq!(LOGIN_ERRORS, [18452, 18456, 18470, 18486, 18487, 18488]);
         assert_eq!(DATABASE_ERRORS, [4060, 4064]);
         for number in LOGIN_ERRORS {
             for (authentication, area) in [
@@ -19085,12 +19328,13 @@ pub(crate) mod tests {
         assert!(quoted.matches("[!!!").count() >= 2, "{server}: {quoted}");
         let value: serde_json::Value =
             serde_json::from_str(&report::json_in(report, "qps-ploc").unwrap()).unwrap();
-        let messages: Vec<&str> = value["errors"]
+        let errors = report::elements(&value, "error");
+        let messages: Vec<&str> = errors
             .as_array()
             .unwrap()
             .iter()
             .filter(|e| e["code"] == "timedOut")
-            .map(|e| e["message"].as_str().unwrap())
+            .map(|e| e["text"].as_str().unwrap())
             .collect();
         assert!(
             !messages.is_empty() && messages.iter().all(|m| m.starts_with("[!!!")),
@@ -20016,6 +20260,16 @@ pub(crate) mod tests {
             message,
             "10.0.0.2:1433: not tried: the connection attempt ended before it"
         );
+        // No time limit ran out: the record does not say so.
+        assert!(
+            report
+                .errors
+                .iter()
+                .filter(|e| e.code.as_deref() == Some("notAttempted"))
+                .all(|e| !e.time_limit_spent),
+            "{:#?}",
+            report.errors
+        );
         let pseudo = report
             .errors
             .iter()
@@ -20031,6 +20285,14 @@ pub(crate) mod tests {
         );
         assert!(
             untried(&report).contains("time limit was spent on earlier addresses"),
+            "{:#?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("notAttempted") && e.time_limit_spent),
             "{:#?}",
             report.errors
         );
@@ -20682,7 +20944,7 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         assert!(!json.contains("Contoso"), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let attempt = value["checks"]
+        let attempt = report::elements(&value, "check")
             .as_array()
             .unwrap()
             .iter()
@@ -21570,7 +21832,8 @@ pub(crate) mod tests {
         assert!(json.contains("\"tlsFailure\": \"trustChain\""), "{json}");
         assert!(plain::leaks(&json).is_empty(), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let record = value["errors"]
+        let errors = report::elements(&value, "error");
+        let record = errors
             .as_array()
             .unwrap()
             .iter()
@@ -21578,10 +21841,11 @@ pub(crate) mod tests {
             .unwrap();
         let reason = "the server's certificate chain was issued by an authority that is not \
                       trusted (SEC_E_UNTRUSTED_ROOT)";
-        assert_eq!(record["message"], reason, "{record}");
+        assert_eq!(record["text"], reason, "{record}");
         assert_eq!(record["code"], "SEC_E_UNTRUSTED_ROOT", "{record}");
         assert!(text.contains(reason), "{text}");
-        let texts: Vec<&str> = value["findings"]
+        let findings = report::elements(&value, "finding");
+        let texts: Vec<&str> = findings
             .as_array()
             .unwrap()
             .iter()
@@ -21878,13 +22142,14 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         assert!(plain::leaks(&json).is_empty(), "{json}");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let record = value["errors"]
+        let errors = report::elements(&value, "error");
+        let record = errors
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["source"] == "client")
             .unwrap_or_else(|| panic!("{json}"));
-        assert_eq!(record["message"], sentence, "{record}");
+        assert_eq!(record["text"], sentence, "{record}");
         let finding = report
             .findings
             .iter()
@@ -21937,13 +22202,14 @@ pub(crate) mod tests {
             assert!(plain::leaks(&json).is_empty(), "{json}");
             assert!(!json.contains("0x89C5"), "{json}");
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let record = value["errors"]
+            let errors = report::elements(&value, "error");
+            let record = errors
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|e| e["source"] == "os")
                 .unwrap_or_else(|| panic!("{json}"));
-            assert_eq!(record["message"], sentence, "{record}");
+            assert_eq!(record["text"], sentence, "{record}");
             assert_eq!(record["code"], code, "{record}");
         }
     }
@@ -21968,10 +22234,10 @@ pub(crate) mod tests {
             }
             let json = report::json(&report).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            for key in ["findings", "limitations"] {
-                for entry in value[key].as_array().unwrap() {
-                    let prose = entry.as_str().or_else(|| entry["text"].as_str()).unwrap();
-                    assert!(plain::leaks(prose).is_empty(), "{label}: {key}: {prose}");
+            for kind in ["finding", "limitation"] {
+                for entry in report::elements(&value, kind).as_array().unwrap() {
+                    let prose = entry["text"].as_str().unwrap();
+                    assert!(plain::leaks(prose).is_empty(), "{label}: {kind}: {prose}");
                 }
             }
         }
@@ -21993,14 +22259,16 @@ pub(crate) mod tests {
             let json = report::json(&report).unwrap();
             assert!(plain::leaks(&json).is_empty(), "{label}: {json}");
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let records = value["errors"].as_array().unwrap();
+            let errors = report::elements(&value, "error");
+            let records = errors.as_array().unwrap();
             assert!(!records.is_empty(), "{label}: {json}");
-            for record in records {
+            // The records come in the report's order.
+            for (record, kept) in records.iter().zip(&report.errors) {
                 // The summaries the driver adds have a wording of their own.
                 let own = matches!(record["source"].as_str(), Some("tls" | "sspi" | "gssapi"))
-                    || (record["source"] == "client" && record["text"].is_null());
+                    || (record["source"] == "client" && kept.text.is_none());
                 if own && record["superseded"].as_bool() != Some(true) {
-                    assert_eq!(record["message"], words.as_str(), "{label}: {record}");
+                    assert_eq!(record["text"], words.as_str(), "{label}: {record}");
                 }
             }
             if let Some(status) = status {
@@ -22698,14 +22966,13 @@ pub(crate) mod tests {
         );
         let json: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert_eq!(
-            json["login"],
-            serde_json::json!({ "method": "ActiveDirectoryMsi", "outcome": "succeeded" })
-        );
-        assert_eq!(json["target"].get("user"), None, "{json}");
-        let limitations = json["limitations"].as_array().unwrap();
+        assert_eq!(json["connection"]["authentication"], "ActiveDirectoryMsi");
+        assert_eq!(json["connection"]["authenticationOutcome"], "succeeded");
+        assert_eq!(json["connection"].get("user"), None, "{json}");
+        let limitations = report::elements(&json, "limitation");
+        let limitations = limitations.as_array().unwrap();
         assert!(
-            limitations.iter().any(|l| l
+            limitations.iter().any(|l| l["text"]
                 .as_str()
                 .unwrap()
                 .contains("Authentication=ActiveDirectoryMsi")),
@@ -23417,7 +23684,8 @@ pub(crate) mod tests {
         // superseded record, while the finding keeps the status.
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let listed = value["errors"].as_array().unwrap();
+        let errors = report::elements(&value, "error");
+        let listed = errors.as_array().unwrap();
         let printed: Vec<&ErrorRecord> = report
             .errors
             .iter()
@@ -23429,7 +23697,7 @@ pub(crate) mod tests {
             assert_eq!(record["source"], "driver", "{json}");
             assert!(record.get("superseded").is_none(), "{json}");
             assert_eq!(
-                record["message"],
+                record["text"],
                 error.message.render("en-US").as_str(),
                 "{json}"
             );
@@ -24228,7 +24496,7 @@ pub(crate) mod tests {
         }
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let target = &value["target"];
+        let target = &value["connection"];
         assert_eq!(target["serverSpn"], "MSSQLSvc/db01.contoso.com:1433");
         assert_eq!(target["attachDbFile"], "file-1");
         assert_eq!(target["serverCertificate"], "file-2");
@@ -24299,7 +24567,11 @@ pub(crate) mod tests {
         assert!(!report::text(&report).contains("; dedicated administrator connection"));
         let value: serde_json::Value =
             serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-        assert!(value["target"].get("dedicatedAdminConnection").is_none());
+        assert!(
+            value["connection"]
+                .get("dedicatedAdminConnection")
+                .is_none()
+        );
     }
 
     /// -M connects over TCP only: a server without a prefix is checked over
@@ -24400,13 +24672,17 @@ pub(crate) mod tests {
             serde_json::from_str(&report::json(report).unwrap()).unwrap()
         };
         let value = json(&report);
-        assert_eq!(value["target"]["applicationIntent"], "readOnly");
-        assert_eq!(value["target"]["multiSubnetFailover"], true);
-        assert_eq!(value["target"]["packetSize"], 8192);
-        assert_eq!(value["target"]["workstationName"], "WS01");
-        assert!(value["target"].get("dedicatedAdminConnection").is_none());
+        assert_eq!(value["connection"]["applicationIntent"], "readOnly");
+        assert_eq!(value["connection"]["multiSubnetFailover"], true);
+        assert_eq!(value["connection"]["packetSize"], 8192);
+        assert_eq!(value["connection"]["workstationName"], "WS01");
+        assert!(
+            value["connection"]
+                .get("dedicatedAdminConnection")
+                .is_none()
+        );
         assert_eq!(
-            value["checks"][0]["sources"]["packetSize"],
+            report::elements(&value, "check")[0]["sources"]["packetSize"],
             serde_json::json!({ "source": "environment", "name": "SQLCMDPACKETSIZE" })
         );
 
@@ -24419,8 +24695,8 @@ pub(crate) mod tests {
             report::text(&report)
         );
         let value = json(&report);
-        assert_eq!(value["target"]["dedicatedAdminConnection"], true);
-        assert_eq!(value["target"]["server"], "db01");
+        assert_eq!(value["connection"]["dedicatedAdminConnection"], true);
+        assert_eq!(value["connection"]["server"], "db01");
 
         let value = json(&run(request("tcp:db01,1433", Depth::ConnectionInput)));
         for key in [
@@ -24430,7 +24706,7 @@ pub(crate) mod tests {
             "dedicatedAdminConnection",
             "workstationName",
         ] {
-            assert!(value["target"].get(key).is_none(), "{key}: {value}");
+            assert!(value["connection"].get(key).is_none(), "{key}: {value}");
         }
     }
 
@@ -24770,7 +25046,7 @@ pub(crate) mod tests {
         let session_of = |report: &Report| -> serde_json::Value {
             let value: serde_json::Value =
                 serde_json::from_str(&report::json(report).unwrap()).unwrap();
-            value["checks"]
+            report::elements(&value, "check")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -25443,6 +25719,104 @@ pub(crate) mod tests {
         }
     }
 
+    /// A cancel that comes while the account names are being read still makes
+    /// the run canceled (exit code 4), and the run does not wait for a lookup
+    /// that is slow.
+    #[test]
+    fn a_cancel_during_the_account_lookup_cancels_the_run() {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        fn slow(_with_upn: bool) -> Vec<String> {
+            *STARTED_AT.lock().unwrap() = Some(Instant::now());
+            STARTED.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            Vec::new()
+        }
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.driver = Some(hook);
+        let report = run_prepared(request, &|| STARTED.load(Ordering::SeqCst), |diagnosis| {
+            diagnosis.account_lookup = slow
+        });
+        assert_eq!(
+            report.execution_status,
+            ExecutionStatus::Canceled,
+            "{report:#?}"
+        );
+        assert_eq!(report.exit_code(), 4);
+        // The latency of the cancel from the moment it was observable, not
+        // the time the run spent before the lookup (DNS, the transport).
+        let started = STARTED_AT.lock().unwrap().expect("the lookup started");
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+    }
+
+    /// The names the lookup finds are what the report redacts where a message
+    /// quotes one, here without the `for user` that names a login; and the
+    /// user principal name is asked for only when a text has an `@`.
+    #[test]
+    fn the_names_the_account_lookup_finds_are_redacted() {
+        static ASKED_UPN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn found(with_upn: bool) -> Vec<String> {
+            ASKED_UPN.store(with_upn, Ordering::SeqCst);
+            vec![
+                r"CONTOSO\alice".to_string(),
+                "alice@contoso.com".to_string(),
+            ]
+        }
+        for (message, with_upn) in [
+            (
+                r"The security package refused 'CONTOSO\alice' for this server",
+                false,
+            ),
+            (
+                "The security package refused 'alice@contoso.com' for this server",
+                true,
+            ),
+        ] {
+            let (hook, _) = fake_driver(driver_failure("08001", -1, message));
+            let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+            request.driver = Some(hook);
+            let report = run_prepared(request, &|| false, |diagnosis| {
+                diagnosis.account_lookup = found
+            });
+            assert_eq!(ASKED_UPN.load(Ordering::SeqCst), with_upn, "{message}");
+            let json = report::json(&report).unwrap();
+            let text = report::text(&report);
+            for shown in [&json, &text] {
+                assert!(shown.contains("security package refused"), "{shown}");
+                assert!(!shown.contains("alice"), "{message}: {shown}");
+            }
+        }
+    }
+
+    /// A lookup that outlasts the time limit does not hold the run: the report
+    /// keeps the names the environment gives.
+    #[test]
+    fn a_slow_account_lookup_leaves_the_environments_names() {
+        fn slow(_with_upn: bool) -> Vec<String> {
+            std::thread::sleep(Duration::from_secs(5));
+            vec![r"CONTOSO\alice".to_string()]
+        }
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18456,
+            "Login failed for user 'sa'.",
+        ));
+        let mut request = request("tcp:nosuchhost.invalid,1433", Depth::ConnectionAttempt);
+        request.driver = Some(hook);
+        request.login_timeout_seconds = 1;
+        let started = Instant::now();
+        let report = run_prepared(request, &|| false, |diagnosis| {
+            diagnosis.account_lookup = slow
+        });
+        assert_eq!(report.accounts, identity::environment_account_names());
+        assert!(started.elapsed() < Duration::from_millis(4_000));
+    }
+
     /// With sqlcmd's own driver connection, an ActiveDirectoryIntegrated login
     /// that succeeds passes. ODBC Driver 18 does not show whether it used
     /// Microsoft Entra or Windows authentication (Kerberos elsewhere): the
@@ -25472,9 +25846,10 @@ pub(crate) mod tests {
         let json = report::json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            value["login"],
-            serde_json::json!({ "method": "ActiveDirectoryIntegrated", "outcome": "succeeded" })
+            value["connection"]["authentication"],
+            "ActiveDirectoryIntegrated"
         );
+        assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
     }
 
     /// sqlcmd's driver failing to get a Microsoft Entra token (FA004) is a
@@ -26032,7 +26407,7 @@ pub(crate) mod tests {
             );
             let json: serde_json::Value =
                 serde_json::from_str(&report::json(&report).unwrap()).unwrap();
-            let in_json = json["errors"]
+            let in_json = report::elements(&json, "error")
                 .as_array()
                 .unwrap()
                 .iter()
@@ -26959,9 +27334,10 @@ pub(crate) mod tests {
         }
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            value["login"],
-            serde_json::json!({ "method": "ActiveDirectoryAccessToken", "outcome": "succeeded" })
+            value["connection"]["authentication"],
+            "ActiveDirectoryAccessToken"
         );
+        assert_eq!(value["connection"]["authenticationOutcome"], "succeeded");
     }
 
     /// A Microsoft Entra method that needs a credential provider for its
@@ -27032,7 +27408,8 @@ pub(crate) mod tests {
             );
             let json = report::json(&report).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let check = value["checks"]
+            let checks = report::elements(&value, "check");
+            let check = checks
                 .as_array()
                 .unwrap()
                 .iter()
@@ -27041,7 +27418,10 @@ pub(crate) mod tests {
             assert_eq!(check["status"], "skipped", "{json}");
             assert_eq!(check["reason"], "notSupported", "{json}");
             assert_eq!(check["phases"][0]["phase"], "prelogin", "{json}");
-            assert_eq!(value["login"]["outcome"], "notEvaluated", "{json}");
+            assert_eq!(
+                value["connection"]["authenticationOutcome"], "notEvaluated",
+                "{json}"
+            );
             assert_eq!(value["executionStatus"], "partial", "{json}");
             for rendered in [&text, &json] {
                 assert!(!rendered.contains("Sentinel"), "{rendered}");

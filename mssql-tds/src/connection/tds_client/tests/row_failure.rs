@@ -1552,9 +1552,9 @@ async fn client_before_buffered_rpc_tail() -> TdsClient {
 async fn sync_rpc_tail_leaves_a_parked_token_to_async() {
     let mut client = client_before_buffered_rpc_tail().await;
     client.parked_token = Some(Box::new(Tokens::DoneInProc(DoneToken {
-        status: DoneStatus::MORE,
-        cur_cmd: CurrentCommand::Select,
-        row_count: 0,
+        status: DoneStatus::MORE | DoneStatus::COUNT,
+        cur_cmd: CurrentCommand::Update,
+        row_count: 2,
     })));
 
     assert_eq!(
