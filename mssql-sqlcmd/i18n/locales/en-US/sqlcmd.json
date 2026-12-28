@@ -7936,6 +7936,62 @@
           "expr": "limit"
         }
       ]
+    },
+    {
+      "id": "modern.create.option_not_supported",
+      "message": "{option} cannot be used with the Azure SQL image {image}",
+      "translation": "{option} cannot be used with the Azure SQL image {image}",
+      "placeholders": [
+        {
+          "id": "option",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "option"
+        },
+        {
+          "id": "image",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.azure_sql_hint_using",
+      "message": "The Azure SQL image cannot restore a backup. Connect to the container and create the database with T-SQL",
+      "translation": "The Azure SQL image cannot restore a backup. Connect to the container and create the database with T-SQL",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.azure_sql_hint_user_database",
+      "message": "The Azure SQL image has one login, sa, whose default database cannot be changed. Connect as sa and run CREATE DATABASE",
+      "translation": "The Azure SQL image has one login, sa, whose default database cannot be changed. Connect as sa and run CREATE DATABASE",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.azure_sql_hint_collation",
+      "message": "The collation of the Azure SQL image is {collation} and cannot be set when the container is created",
+      "translation": "The collation of the Azure SQL image is {collation} and cannot be set when the container is created",
+      "placeholders": [
+        {
+          "id": "collation",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "collation"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.azure_sql_hint_errorlog_wait_line",
+      "message": "The Azure SQL image is ready when sa can log in, so its log is not waited on",
+      "translation": "The Azure SQL image is ready when sa can log in, so its log is not waited on",
+      "placeholders": []
     }
   ]
 }

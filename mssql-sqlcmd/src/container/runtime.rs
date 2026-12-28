@@ -94,7 +94,8 @@ pub struct RunSpec {
     pub image: String,
     pub name: Option<String>,
     pub hostname: Option<String>,
-    pub platform: Platform,
+    /// `None` leaves the choice to the runtime, which uses its own.
+    pub platform: Option<Platform>,
     pub env: Vec<EnvVar>,
     pub ports: Vec<PortBinding>,
     /// Allocates a terminal, which merges the container's stderr into the log
@@ -165,12 +166,12 @@ pub trait ContainerRuntime {
         })
     }
 
-    /// Downloads `image` for `platform`, handing the tool's progress lines to
-    /// `on_progress`.
+    /// Downloads `image` for `platform`, or for the runtime's own when there is
+    /// none, handing the tool's progress lines to `on_progress`.
     fn pull(
         &self,
         image: &str,
-        platform: &Platform,
+        platform: Option<&Platform>,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<(), ContainerError>;
 

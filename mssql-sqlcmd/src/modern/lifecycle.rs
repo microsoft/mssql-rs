@@ -15,6 +15,7 @@ use super::create::{connect_command, with_sqlconfig};
 use super::environment::Environment;
 use super::error::{CommandError, HintExample, describe_container_error};
 use super::output::Output;
+use super::profile::{MASTER_DATABASE_FILE, Profile};
 use super::ready::{self, READY_TIMEOUT, Wait};
 use super::secret::PasswordEncryption;
 use super::selection;
@@ -22,19 +23,6 @@ use super::shell::CommandLine;
 use super::sql::SqlLogin;
 use crate::container::{ContainerId, ContainerRuntime, Selected};
 use crate::i18n::tr;
-
-/// The databases SQL Server keeps for itself, which `delete` does not mind
-/// losing.
-const SYSTEM_DATABASE_FILES: [&str; 6] = [
-    "/var/opt/mssql/data/msdbdata.mdf",
-    "/var/opt/mssql/data/tempdb.mdf",
-    "/var/opt/mssql/data/model.mdf",
-    "/var/opt/mssql/data/model_msdbdata.mdf",
-    "/var/opt/mssql/data/model_replicatedmaster.mdf",
-    "/var/opt/mssql/data/master.mdf",
-];
-
-const MASTER_DATABASE_FILE: &str = "/var/opt/mssql/data/master.mdf";
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct Delete {
@@ -303,7 +291,14 @@ impl Delete {
             out.info(&tr("modern.delete.verifying", &[]));
             let login = saved_login(config.config(), &container.context)
                 .map_err(|reason| no_check(&reason))?;
-            user_database_safety_check(env, selected.runtime.as_ref(), &container.id, &login, out)?;
+            user_database_safety_check(
+                env,
+                selected.runtime.as_ref(),
+                &container.id,
+                Profile::of_image(&container.image),
+                &login,
+                out,
+            )?;
         }
         Ok(Plan::Remove(selected))
     }
@@ -468,6 +463,7 @@ fn user_database_safety_check(
     env: &Environment<'_>,
     runtime: &dyn ContainerRuntime,
     container: &ContainerId,
+    profile: Profile,
     login: &SqlLogin,
     out: &mut Output,
 ) -> Result<(), CommandError> {
@@ -525,7 +521,7 @@ fn user_database_safety_check(
     }
 
     let user_database = files.iter().find(|file| {
-        file.to_ascii_lowercase().ends_with(".mdf") && !SYSTEM_DATABASE_FILES.contains(file)
+        file.to_ascii_lowercase().ends_with(".mdf") && !profile.is_system_database_file(file)
     });
     match user_database {
         None => Ok(()),
@@ -1648,7 +1644,14 @@ mod tests {
             .runtime
             .exec_results
             .borrow_mut()
-            .push_back(mdf_files(&SYSTEM_DATABASE_FILES));
+            .push_back(mdf_files(&[
+                "/var/opt/mssql/data/msdbdata.mdf",
+                "/var/opt/mssql/data/tempdb.mdf",
+                "/var/opt/mssql/data/model.mdf",
+                "/var/opt/mssql/data/model_msdbdata.mdf",
+                "/var/opt/mssql/data/model_replicatedmaster.mdf",
+                MASTER_DATABASE_FILE,
+            ]));
         delete(
             &mut harness,
             &Delete {
@@ -1657,6 +1660,81 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    const AZURE_SQL_IMAGE: &str = "mcr.microsoft.com/mssql/azure-sql-db-server:latest";
+    const LOGICAL_MASTER: &str = "/var/opt/mssql/data/sqldbdev_logical_master.mdf";
+
+    /// A harness whose context is an Azure SQL container, which has `sa`.
+    fn with_azure_sql_context() -> Harness {
+        let mut harness = Harness::new();
+        harness
+            .config
+            .config_mut()
+            .add_container_context(NewContainerContext {
+                context_name: "mssql",
+                image: AZURE_SQL_IMAGE,
+                sql_address: "127.0.0.1",
+                port: 1433,
+                container_id: CONTAINER_ID,
+                runtime: None,
+                username: "sa",
+                password: "p@ss",
+                password_encryption: PasswordEncryption::None,
+            })
+            .unwrap();
+        harness.config.save().unwrap();
+        harness
+    }
+
+    #[test]
+    fn an_azure_sql_container_is_checked_as_sa_and_its_logical_master_is_not_a_user_database() {
+        let mut harness = with_azure_sql_context();
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, LOGICAL_MASTER]));
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        let login = harness.sql.logins.borrow()[0].clone();
+        assert_eq!(
+            (login.username.as_str(), login.password.as_str()),
+            ("sa", "p@ss")
+        );
+        assert!(
+            harness
+                .runtime
+                .events()
+                .contains(&format!("rm {CONTAINER_ID}"))
+        );
+    }
+
+    #[test]
+    fn the_logical_master_is_a_user_database_in_an_image_that_has_none() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, LOGICAL_MASTER]));
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(error.message().contains(LOGICAL_MASTER), "{error}");
+    }
+
+    #[test]
+    fn an_azure_sql_container_with_a_user_database_is_not_deleted() {
+        let mut harness = with_azure_sql_context();
+        *harness.sql.rows.borrow_mut() = vec!["sales".to_string()];
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(error.message().contains("sales"), "{error}");
+        assert!(harness.runtime.events().is_empty());
     }
 
     #[test]

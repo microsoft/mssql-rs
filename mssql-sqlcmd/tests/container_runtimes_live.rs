@@ -74,7 +74,7 @@ fn a_container_lives_its_whole_life_on_each_runtime() {
 
         let mut progress = 0;
         runtime
-            .pull(IMAGE, &platform, &mut |_| progress += 1)
+            .pull(IMAGE, Some(&platform), &mut |_| progress += 1)
             .expect("the image downloads");
         println!("pulled, {progress} progress lines");
 
@@ -84,7 +84,7 @@ fn a_container_lives_its_whole_life_on_each_runtime() {
             image: IMAGE.into(),
             name: Some(name),
             hostname: Some("livehost".into()),
-            platform,
+            platform: Some(platform),
             env: vec![EnvVar::new("SECRET_VALUE", "s3cr3t")],
             ports: vec![PortBinding {
                 host_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -159,7 +159,7 @@ fn an_image_that_does_not_exist_fails_the_download_with_a_reason() {
         .runtime
         .pull(
             "docker.io/library/sqlcmd-no-such-image-xyz:1",
-            &platform,
+            Some(&platform),
             &mut |_| {},
         )
         .unwrap_err();
