@@ -36,6 +36,7 @@ use crate::pool::error::{AcquireStage, OpenError};
 use crate::pool::error::{PoolError, PoolResult};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
+use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::message::transaction_management::TransactionIsolationLevel;
 
 pub(crate) fn isolation(value: Option<&str>) -> PyResult<Isolation> {
@@ -389,6 +390,43 @@ impl Drop for ConnectDelivery {
 
 /// Azure Public SQL resource requested for every pooled exact token.
 const SQL_RESOURCE_SPN: &str = "https://database.windows.net/";
+/// National cloud DNS zones and the SQL resource their servers advertise. A
+/// pooled provider is asked for [`SQL_RESOURCE_SPN`] before any I/O, so these
+/// servers would receive a wrong-audience token.
+const NATIONAL_CLOUD_SQL_RESOURCES: &[(&str, &str)] = &[
+    ("chinacloudapi.cn", "https://database.chinacloudapi.cn/"),
+    ("azure.cn", "https://database.chinacloudapi.cn/"),
+    ("usgovcloudapi.net", "https://database.usgovcloudapi.net/"),
+    ("cloudapi.de", "https://database.cloudapi.de/"),
+];
+
+/// The SQL resource a host advertises; hosts outside the national cloud zones,
+/// including aliases, IP addresses and loopback, are treated as Azure Public.
+fn server_sql_resource(host: &str) -> &'static str {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    NATIONAL_CLOUD_SQL_RESOURCES
+        .iter()
+        .find(|(zone, _)| {
+            host.strip_suffix(zone)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+        .map_or(SQL_RESOURCE_SPN, |(_, resource)| resource)
+}
+
+/// Fails closed before the provider is awaited or a socket opens, with the same
+/// guard and error mapping the pooled built-in modes apply to a non-public
+/// FEDAUTHINFO resource.
+fn validate_public_server(context: &ClientContext) -> PyResult<()> {
+    let host = context
+        .clone()
+        .parse_datasource(&context.data_source)
+        .map_err(|_| InterfaceError::new_err("Invalid or unsupported pooled connection options"))?
+        .server_name;
+    let scope = crate::async_entra_token_factory::token_scope(server_sql_resource(&host))?;
+    crate::async_entra_credentials::validate_public_scope(&scope)
+        .map_err(|error| map_pool_error(PoolError::Open(OpenError::Provider(Box::new(error)))))
+}
+
 /// No FEDAUTHINFO authority exists before lookup, and a caller-owned provider
 /// receives only its scope and keeps its own authority and tenant policy.
 /// The bridge never forwards this value to custom providers.
@@ -512,8 +550,9 @@ pub(crate) fn connect<'py>(
         Some(provider) => {
             // Fully validated before the provider is awaited or any socket opens.
             let context = crate::connection_key::prepare_exact_token_context(&options)
-                .map_err(|error| preparation_error(py, error))?
-                .into();
+                .map_err(|error| preparation_error(py, error))?;
+            validate_public_server(&context)?;
+            let context = context.into();
             // Captures the caller loop and contextvars; the driver never closes it.
             let adapter = AsyncPythonEntraIdTokenFactory::new(py, provider)?
                 // Pool shutdown waits for the provider task, even after the connect ends.

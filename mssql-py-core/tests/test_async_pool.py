@@ -139,6 +139,7 @@ def test_pool_rejects_unsupported_options_without_io(option, disabled):
     ({"access_token": "not-a-token"}, {}),
     ({"connect_retry_count": 1}, {}),
     ({"mars_enabled": True}, {}),
+    ({}, {"entra_tenant": "test-tenant"}),
     ({}, {"managed_identity_tenant": "test-tenant"}),
 ])
 def test_pool_rejects_conflicting_token_provider_before_invoking_it(

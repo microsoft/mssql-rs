@@ -88,6 +88,8 @@ fn sql_prepare_w_safe(stmt: &StmtHandle, sql: String) -> SqlReturn {
     debug!(sql = %sql, "SQLPrepareW: preparing");
 
     let dbc = stmt.parent_dbc();
+    // Read before the locks below: the ARD lock may not be taken beneath STMT.
+    let block_cursor = stmt.block_cursor_requested();
 
     // Lock parent (DBC) before child (STMT) per the crate's lock-ordering rule,
     // and hold both through the store: the state check and the store happen
@@ -117,6 +119,15 @@ fn sql_prepare_w_safe(stmt: &StmtHandle, sql: String) -> SqlReturn {
         post_diag(&mut stmt_state, ERR_CONNECTION_DOES_NOT_EXIST);
         return SQL_ERROR;
     }
+    let Ok(block_cursor) = block_cursor else {
+        post_sql_error(
+            &mut stmt_state,
+            SQLSTATE_HY000,
+            0,
+            "Internal error reading the row descriptor",
+        );
+        return SQL_ERROR;
+    };
 
     // Store the SQL text and defer the server-side prepare to SQLExecute.
     // Re-preparing discards any prior prepared text and stale result metadata.
@@ -142,12 +153,14 @@ fn sql_prepare_w_safe(stmt: &StmtHandle, sql: String) -> SqlReturn {
     stmt_state.parameter_metadata.clear();
     stmt_state.parameter_udt_names.clear();
     stmt_state.clear_result_metadata();
+    stmt_state.ended_batch_description = None;
     stmt_state.reset_row_stream();
     stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
     if let Some(trace) = &stmt.trace {
         trace.clear_execution();
     }
     stmt_state.call_returns_status = false;
+    stmt_state.prepared_block_cursor = block_cursor;
     stmt_state.set_state(STMT_STATE_PREPARED);
     drop(stmt_state);
     drop(dbc_state);
@@ -195,23 +208,40 @@ mod tests {
 
     #[test]
     fn prepare_stores_sql_and_sets_prepared_state() {
-        let h = TestHandles::with_env_dbc_stmt();
-        h.mark_dbc_connected();
+        for poison_ard in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            if poison_ard {
+                let ard = unsafe { handle_from_raw::<DescHandle>(h.ard()) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = ard.inner.lock().unwrap();
+                    panic!("poison the ard lock");
+                }));
+            }
 
-        let sql: Vec<u16> = "SELECT 1"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let ret = unsafe { sql_prepare_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
-        assert_eq!(ret, SQL_SUCCESS);
+            let sql: Vec<u16> = "SELECT 1"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ret = unsafe { sql_prepare_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
 
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let state = stmt.inner.lock().unwrap();
-        assert_eq!(
-            state.prepared.as_ref().map(|p| p.stmt.sql()),
-            Some("SELECT 1")
-        );
-        assert!(state.has_state(STMT_STATE_PREPARED));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            if poison_ard {
+                // A prepare that cannot read the rowset size changes nothing.
+                assert_eq!(ret, SQL_ERROR);
+                assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+                assert!(state.prepared.is_none());
+                assert!(!state.has_state(STMT_STATE_PREPARED));
+                continue;
+            }
+            assert_eq!(ret, SQL_SUCCESS);
+            assert_eq!(
+                state.prepared.as_ref().map(|p| p.stmt.sql()),
+                Some("SELECT 1")
+            );
+            assert!(state.has_state(STMT_STATE_PREPARED));
+        }
     }
 
     #[test]

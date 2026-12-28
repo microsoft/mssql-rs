@@ -370,7 +370,7 @@ impl ConnectCancellation {
     }
 }
 
-fn token_scope(spn: &str) -> PyResult<String> {
+pub(crate) fn token_scope(spn: &str) -> PyResult<String> {
     let resource = spn.trim_end_matches('/');
     if resource.is_empty()
         || resource

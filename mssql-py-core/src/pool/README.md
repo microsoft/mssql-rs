@@ -319,6 +319,25 @@ fails closed with `TokenExpired`. A missing or `None` `expires_on` is explicit
 with the driver's controlled `TypeError` cause. Rotation opens a new physical session in
 the same family; sessions are never reused across tokens.
 
+Pooled reuse is a caller contract: the provider must cache and return the
+identical token string until it rotates, as the Azure Identity SDK cache does.
+A provider that mints a fresh token per call, or a wrapper that bypasses the
+SDK cache, misses on every connect. Each new token also retires the previous
+generation's idle clients, so the pool silently degrades to one physical login
+per checkout with no error or warning.
+
+Because the pooled scope is fixed, the provider path fails closed against
+national clouds. Before the provider is awaited or any socket opens,
+`validate_public_server` derives the SQL resource from the data source host
+(`chinacloudapi.cn`, `azure.cn`, `usgovcloudapi.net` and `cloudapi.de` zones
+name their own resource) and runs it through `validate_public_scope`, the scope
+half of the `validate_public_target` guard the pooled built-in modes apply to
+FEDAUTHINFO. The rejection uses their mapping: `OperationalError` with
+`pool_reason="PoolError"` and the guard's `ValueError` cause. Other hosts,
+including aliases, IP addresses and loopback, are treated as Azure Public.
+Sovereign-cloud callers use a direct connection, which keeps the
+server-advertised FEDAUTHINFO resource, until a scope override exists.
+
 Provider failures chain the same sanitized `RuntimeError` used for managed
 identity, never the provider's message, traceback, nested chain or notes, and
 there is no fallback to another identity or an unpooled connect after

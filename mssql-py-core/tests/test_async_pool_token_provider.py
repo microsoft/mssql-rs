@@ -99,6 +99,24 @@ async def wait_for_peer_close(sock):
         pass
 
 
+async def wait_for_provider_calls(provider, count, tasks, timeout=10):
+    """Waits for provider calls, failing fast with a task's error instead of hanging."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while len(provider.scopes) < count:
+        failed = next(
+            (task for task in tasks if task.done() and (task.cancelled() or task.exception())),
+            None,
+        )
+        if failed is not None or loop.time() >= deadline:
+            for task in tasks:
+                task.cancel()
+            if failed is not None:
+                failed.result()
+            pytest.fail(f"provider reached {len(provider.scopes)} of {count} calls")
+        await asyncio.sleep(0.01)
+
+
 def received_tokens(server):
     return [info.access_token for info in server.get_connections()]
 
@@ -181,6 +199,23 @@ def test_rotation_opens_a_new_session_and_never_reuses_across_tokens(context, se
         assert provider.close_calls == 0
         # Rotation retires the previous settled generation of the same family.
         assert received_tokens(server) == [FIRST_TOKEN, SECOND_TOKEN, FIRST_TOKEN]
+
+    asyncio.run(run())
+
+
+def test_non_caching_provider_logs_in_on_every_connect(context, server):
+    async def run():
+        tokens = [f"pooled-provider-token-fresh-{index}-0000000000" for index in range(4)]
+        provider = Provider(tokens=tokens)
+        async with provider_pool() as active:
+            for _ in tokens:
+                connection = await pooled_connect(context, active, provider)
+                await select_one(connection)
+                await connection.close()
+
+        assert provider.scopes == [SCOPE] * len(tokens)
+        assert server.connection_count() == len(tokens)
+        assert received_tokens(server) == tokens
 
     asyncio.run(run())
 
@@ -281,6 +316,7 @@ def test_disabled_admission_opens_directly_with_one_resolution_per_connect(conte
         ({"trusted_connection": "maybe"}, {}),
         ({"access_token": "raw-token"}, {}),
         ({"entra_id_token_factory": object()}, {}),
+        ({}, {"entra_tenant": "test-tenant"}),
         ({}, {"managed_identity_tenant": "test-tenant"}),
         ({}, {"managed_identity_principal_id": "31111111-2222-3333-4444-555555555555"}),
         ({"connect_retry_count": 1}, {}),
@@ -292,9 +328,9 @@ def test_disabled_admission_opens_directly_with_one_resolution_per_connect(conte
     ],
     ids=[
         "authentication", "default-authentication", "user", "password", "trusted",
-        "invalid-trusted", "access-token", "token-factory", "mi-tenant", "mi-principal",
-        "retry-count", "bool-retry-count", "packet-size", "unknown-option", "encryption",
-        "empty-server",
+        "invalid-trusted", "access-token", "token-factory", "entra-tenant", "mi-tenant",
+        "mi-principal", "retry-count", "bool-retry-count", "packet-size", "unknown-option",
+        "encryption", "empty-server",
     ],
 )
 def test_invalid_combinations_fail_before_provider_or_io(silent_listener, options, arguments):
@@ -333,6 +369,39 @@ def test_provider_without_get_token_is_rejected_before_io(silent_listener):
         async with provider_pool(acquire_timeout=1) as active:
             with pytest.raises(mssql_py_core.InterfaceError, match="get_token"):
                 await pooled_connect({"server": address}, active, object())
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "x.database.chinacloudapi.cn",
+        "tcp:x.database.usgovcloudapi.net,1433",
+        "X.Database.ChinaCloudAPI.cn.",
+    ],
+)
+def test_non_public_server_fails_before_provider_or_io(context, server, host, disabled):
+    async def run():
+        provider = Provider()
+        async with provider_pool() as active:
+            if disabled:
+                active.disable()
+            # The pooled built-in modes map this guard the same way after FEDAUTHINFO.
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect({**context, "server": host}, active, provider)
+            assert caught.value.pool_reason == "PoolError"
+            assert isinstance(caught.value.__cause__, ValueError)
+            assert "Azure Public SQL scope" in str(caught.value.__cause__)
+            assert provider.scopes == []
+            assert server.connection_count() == 0
+
+            # Nothing was admitted, so a public target still connects.
+            connection = await pooled_connect(context, active, provider)
+            await connection.close()
+        assert provider.scopes == [SCOPE]
+        assert received_tokens(server) == [FIRST_TOKEN]
 
     asyncio.run(run())
 
@@ -583,8 +652,11 @@ def test_concurrent_same_token_connects_respect_max_size_and_reuse(context, serv
                 completed.append(index)
 
             tasks = [asyncio.create_task(borrow(index)) for index in range(3)]
-            while len(provider.scopes) < 4:
-                await asyncio.sleep(0.01)
+            try:
+                await wait_for_provider_calls(provider, 4, tasks)
+            except BaseException:
+                await holder.close()
+                raise
             assert completed == []
             active_sessions -= 1
             await holder.close()
