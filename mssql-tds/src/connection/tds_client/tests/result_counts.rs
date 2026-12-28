@@ -527,17 +527,20 @@ async fn prepared_batch_rejects_either_error_flag_without_an_error_token() {
                 row_count: 0,
             })
         };
-        let row_set_done = Tokens::DoneInProc(DoneToken {
-            status: DoneStatus::MORE | flag,
-            cur_cmd: CurrentCommand::Select,
-            row_count: 0,
-        });
+        let in_proc = |status| {
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::MORE | status,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            })
+        };
         for tokens in [
             vec![failed(flag)],
             vec![batch_done_in_proc(1), failed(flag)],
+            vec![in_proc(flag), batch_done_proc(false, false)],
             vec![
                 empty_col_metadata(),
-                row_set_done,
+                in_proc(flag),
                 batch_done_proc(false, false),
             ],
         ] {

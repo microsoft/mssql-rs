@@ -311,10 +311,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   consumes a DONE returns the token (or its error flags) to its caller, never a reduced value
   such as "batch ended", or the caller cannot apply the failure check. *Audit question:*
   can a severe-error DONE with no ERROR token complete the request as success? Audit every site
-  that consumes a DONE-family token, not only `has_error()` callers. *Required test
+  that consumes a DONE-family token, not only `has_error()` callers, and in every read mode: a
+  checker that runs only in one mode (for example only while per-row state is retained) leaves
+  the other modes' DONE arms unchecked. *Required test
   shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
   exact failure, and falsify with an ERROR-only mutant; repeat with the DONE ending a row-returning
-  result set when the path drains one.
+  result set when the path drains one, and repeat per read mode for each DONE kind the mode
+  consumes standalone (DONEINPROC as well as DONEPROC/DONE).
 - A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
   even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
   `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
