@@ -37,7 +37,9 @@ With `auto`, the first that applies is used, and nothing after it is looked at:
 2. The first runtime found at the addresses engines listen on by default, in the
    order Docker, Podman: on Windows the pipes `dockerDesktopLinuxEngine`,
    `docker_engine` and `podman-machine-default`; on Linux and macOS the sockets
-   that exist.
+   that exist (on macOS, the Podman machines' API sockets too: each is
+   `<machine>-api.sock` in `$TMPDIR/podman`, or `/tmp/podman` when `TMPDIR` is
+   not set).
 
 What answers at an address says what it is: the `Server` header of
 `GET /version` is `Docker/...` for Docker and `Libpod/...` for Podman. The name

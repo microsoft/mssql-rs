@@ -139,7 +139,8 @@ fn ensure_end_of_line(message: &str) -> String {
 /// Hides the secrets in the text that commands print when they show the
 /// statements they run: what follows `PASSWORD` or `PWD` and `=` or `:`, which is
 /// a quoted literal (`'...'`, `N'...'` or `"..."`, in whole, with a doubled
-/// quote inside it) or, after `=`, a word up to a `;` or a space, as in a
+/// quote inside it) or, after `=`, an ODBC value in braces (`{...}`, in whole,
+/// with a doubled `}` inside it) or a word up to a `;` or a space, as in a
 /// connection string.
 pub fn mask_secrets(text: &str) -> String {
     // ASCII uppercasing keeps every byte offset, so matches map back onto `text`.
@@ -189,10 +190,33 @@ fn secret_span(text: &str, from: usize) -> Option<(usize, usize)> {
     if separator != '=' {
         return None;
     }
+    // An ODBC value in braces holds `;` and spaces; `}}` is a `}` inside it.
+    if after.starts_with('{') {
+        let start = value + 1;
+        return Some((start, brace_end(text, start)));
+    }
     let length = after
         .find(|c: char| c == ';' || c.is_whitespace())
         .unwrap_or(after.len());
     (length > 0).then_some((value, value + length))
+}
+
+/// The offset of the `}` that closes the braced value opened before `from`, or
+/// the end of the text when it is never closed. A doubled `}` stays inside.
+fn brace_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index] == b'}' {
+            if bytes.get(index + 1) == Some(&b'}') {
+                index += 2;
+                continue;
+            }
+            return index;
+        }
+        index += 1;
+    }
+    bytes.len()
 }
 
 /// The offset of the quote that closes the literal opened before `from`, or
@@ -383,6 +407,31 @@ pub(crate) mod tests {
         assert_eq!(
             mask_secrets(r"WITH PASSWORD = N'a\', DEFAULT_LANGUAGE = N'us_english'"),
             r"WITH PASSWORD = N'********', DEFAULT_LANGUAGE = N'us_english'"
+        );
+    }
+
+    #[test]
+    fn a_braced_odbc_value_is_masked_whole() {
+        assert_eq!(
+            mask_secrets("Server=s;PWD={first;remaining};UID=sa"),
+            "Server=s;PWD={********};UID=sa"
+        );
+        assert_eq!(mask_secrets("PWD = {a b=c} ;x"), "PWD = {********} ;x");
+        // `}}` is a `}` inside the value.
+        assert_eq!(
+            mask_secrets("PWD={a}}b;c}}};UID=sa"),
+            "PWD={********};UID=sa"
+        );
+        assert_eq!(mask_secrets("pwd={}};x}"), "pwd={********}");
+        // An unterminated value is masked to the end.
+        assert_eq!(
+            mask_secrets("UID=sa;PWD={first;remaining"),
+            "UID=sa;PWD={********"
+        );
+        assert_eq!(mask_secrets("PWD={a}}"), "PWD={********");
+        assert_eq!(
+            mask_secrets("名前;PWD={pässwörd;密码};x"),
+            "名前;PWD={********};x"
         );
     }
 
