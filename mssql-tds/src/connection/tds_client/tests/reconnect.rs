@@ -1016,7 +1016,12 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
     transient_ctx.prepare_for_connect().unwrap();
     let err = tokio::time::timeout(
         Duration::from_secs(5),
-        reconnect_with_policy(&transient_ctx, &snapshot, Duration::from_secs(3), None),
+        Box::pin(reconnect_with_policy(
+            &transient_ctx,
+            &snapshot,
+            Duration::from_secs(3),
+            None,
+        )),
     )
     .await
     .expect("must not sleep through a 60s retry interval on a 3s budget")
