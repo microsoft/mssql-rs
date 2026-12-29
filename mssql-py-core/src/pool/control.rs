@@ -276,6 +276,7 @@ mod tests {
         .unwrap();
         let stages = [
             AcquireStage::Admission,
+            AcquireStage::ResolveIdentity,
             AcquireStage::Wait,
             AcquireStage::Open,
             AcquireStage::Reset,

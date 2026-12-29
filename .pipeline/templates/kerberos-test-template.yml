@@ -222,6 +222,7 @@ jobs:
           echo "Configuring Kerberos authentication (once)"
           echo "=============================================="
           
+          set -e
           cd kerberos-test
           ./configure-kerberos.sh
           
@@ -312,7 +313,7 @@ jobs:
           displayName: 'Publish results - ${{ profile }}'
           inputs:
             testResultsFormat: 'JUnit'
-            testResultsFiles: 'kerberos-test/test-results/${{ profile }}/junit.xml'
+            testResultsFiles: 'kerberos-test/test-results/${{ profile }}/*.xml'
             testRunTitle: 'Kerberos Tests - ${{ profile }}'
             failTaskOnFailedTests: false
 

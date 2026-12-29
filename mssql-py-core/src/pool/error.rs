@@ -13,6 +13,8 @@ pub(crate) type PoolResult<T> = Result<T, PoolError>;
 pub(crate) enum AcquireStage {
     ResolveToken,
     Admission,
+    /// Reading the caller's integrated-authentication identity before lookup.
+    ResolveIdentity,
     Wait,
     Open,
     Reset,
@@ -174,6 +176,7 @@ mod tests {
         for stage in [
             AcquireStage::ResolveToken,
             AcquireStage::Admission,
+            AcquireStage::ResolveIdentity,
             AcquireStage::Wait,
             AcquireStage::Open,
             AcquireStage::Reset,

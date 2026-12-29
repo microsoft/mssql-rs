@@ -16,8 +16,8 @@
 //! All FFI functions are inherently unsafe. The safe wrappers in `GssapiContext`
 //! should be used instead of calling these directly.
 
-use std::ffi::CString;
-use std::os::raw::c_void;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -263,6 +263,70 @@ type GssAcquireCredFn = unsafe extern "C" fn(
     time_rec: *mut GssOmUint32,
 ) -> GssOmUint32;
 
+/// `gss_key_value_element_desc`: one entry of a credential store.
+#[repr(C)]
+struct GssKeyValueElement {
+    key: *const c_char,
+    value: *const c_char,
+}
+
+/// `gss_key_value_set_desc`: the credential store an acquisition reads.
+#[repr(C)]
+struct GssKeyValueSet {
+    count: GssOmUint32,
+    elements: *mut GssKeyValueElement,
+}
+
+type GssAcquireCredFromFn = unsafe extern "C" fn(
+    minor_status: *mut GssOmUint32,
+    desired_name: GssNameT,
+    time_req: GssOmUint32,
+    desired_mechs: *mut GssOidDesc,
+    cred_usage: i32,
+    cred_store: *const GssKeyValueSet,
+    output_cred_handle: *mut GssCredIdT,
+    actual_mechs: *mut *mut GssOidDesc,
+    time_rec: *mut GssOmUint32,
+) -> GssOmUint32;
+
+/// The krb5 calls that name a credential cache, which GSSAPI cannot. The
+/// GSSAPI library links libkrb5, so its handle resolves them.
+struct Krb5CacheApi {
+    init_context: unsafe extern "C" fn(*mut *mut c_void) -> i32,
+    free_context: unsafe extern "C" fn(*mut c_void),
+    cc_default: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
+    cc_close: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    cc_get_full_name: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_char) -> i32,
+    cc_get_principal: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32,
+    free_principal: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    unparse_name: unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_char) -> i32,
+    free_unparsed_name: unsafe extern "C" fn(*mut c_void, *mut c_char),
+    free_string: unsafe extern "C" fn(*mut c_void, *mut c_char),
+}
+
+impl Krb5CacheApi {
+    #[allow(clippy::missing_transmute_annotations)]
+    fn load(symbol: impl Fn(&str) -> *mut c_void) -> Option<Self> {
+        let required = |name: &str| Some(symbol(name)).filter(|symbol| !symbol.is_null());
+        // SAFETY (for each transmute): the named libkrb5 function has the
+        // signature of the field it is stored in.
+        Some(Self {
+            init_context: unsafe { std::mem::transmute(required("krb5_init_context")?) },
+            free_context: unsafe { std::mem::transmute(required("krb5_free_context")?) },
+            cc_default: unsafe { std::mem::transmute(required("krb5_cc_default")?) },
+            cc_close: unsafe { std::mem::transmute(required("krb5_cc_close")?) },
+            cc_get_full_name: unsafe { std::mem::transmute(required("krb5_cc_get_full_name")?) },
+            cc_get_principal: unsafe { std::mem::transmute(required("krb5_cc_get_principal")?) },
+            free_principal: unsafe { std::mem::transmute(required("krb5_free_principal")?) },
+            unparse_name: unsafe { std::mem::transmute(required("krb5_unparse_name")?) },
+            free_unparsed_name: unsafe {
+                std::mem::transmute(required("krb5_free_unparsed_name")?)
+            },
+            free_string: unsafe { std::mem::transmute(required("krb5_free_string")?) },
+        })
+    }
+}
+
 type GssReleaseCredFn = unsafe extern "C" fn(
     minor_status: *mut GssOmUint32,
     cred_handle: *mut GssCredIdT,
@@ -432,6 +496,9 @@ struct GssapiLibrary {
     gss_display_status: GssDisplayStatusFn,
     gss_acquire_cred: GssAcquireCredFn,
     gss_release_cred: GssReleaseCredFn,
+    /// Optional: only needed to bind a login to one credential cache.
+    gss_acquire_cred_from: Option<GssAcquireCredFromFn>,
+    krb5_cache: Option<Krb5CacheApi>,
     /// Optional: only needed to read the default principal name, so a library
     /// without it still serves TDS integrated authentication.
     gss_inquire_cred: Option<GssInquireCredFn>,
@@ -517,6 +584,7 @@ impl GssapiLibrary {
         let gss_display_status = load_sym("gss_display_status");
         let gss_acquire_cred = load_sym("gss_acquire_cred");
         let gss_release_cred = load_sym("gss_release_cred");
+        let gss_acquire_cred_from = load_sym("gss_acquire_cred_from");
         let gss_inquire_cred = load_sym("gss_inquire_cred");
         let gss_display_name = load_sym("gss_display_name");
         let gss_oid_to_str = load_sym("gss_oid_to_str");
@@ -582,6 +650,9 @@ impl GssapiLibrary {
             gss_display_status: unsafe { std::mem::transmute(gss_display_status) },
             gss_acquire_cred: unsafe { std::mem::transmute(gss_acquire_cred) },
             gss_release_cred: unsafe { std::mem::transmute(gss_release_cred) },
+            gss_acquire_cred_from: (!gss_acquire_cred_from.is_null())
+                .then(|| unsafe { std::mem::transmute(gss_acquire_cred_from) }),
+            krb5_cache: Krb5CacheApi::load(load_sym),
             gss_inquire_cred: (!gss_inquire_cred.is_null())
                 .then(|| unsafe { std::mem::transmute(gss_inquire_cred) }),
             gss_display_name: (!gss_display_name.is_null())
@@ -1182,6 +1253,155 @@ pub fn default_principal_name() -> Result<String, crate::security::SecurityError
         .to_string();
     unsafe { (lib.gss_release_buffer)(&mut release_minor, &mut buffer) };
     Ok(principal)
+}
+
+/// Acquires initiator credentials for `name` from `credential_cache` alone.
+/// Fails when that cache holds another principal's tickets.
+///
+/// # Safety
+///
+/// `name` must be a name this library imported.
+pub(super) unsafe fn acquire_cred_from_cache(
+    name: GssNameT,
+    credential_cache: &CStr,
+) -> Result<GssCredIdT, crate::security::SecurityError> {
+    let acquire = get_gssapi_lib()
+        .ok_or_else(library_missing)?
+        .gss_acquire_cred_from
+        .ok_or_else(|| unsupported("gss_acquire_cred_from"))?;
+    let mut element = GssKeyValueElement {
+        key: c"ccache".as_ptr(),
+        value: credential_cache.as_ptr(),
+    };
+    let store = GssKeyValueSet {
+        count: 1,
+        elements: &mut element,
+    };
+    let mut minor: GssOmUint32 = 0;
+    let mut credential: GssCredIdT = GSS_C_NO_CREDENTIAL;
+    // SAFETY: the caller vouches for `name`; the store and its strings outlive
+    // the call; `credential` receives a handle the caller owns on success.
+    let major = unsafe {
+        acquire(
+            &mut minor,
+            name,
+            0,               // GSS_C_INDEFINITE
+            ptr::null_mut(), // GSS_C_NO_OID_SET: default mechanisms
+            1,               // GSS_C_INITIATE
+            &store,
+            &mut credential,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if major != GSS_S_COMPLETE {
+        // The library's own text can name the principal and the cache.
+        return Err(crate::security::SecurityError::GssapiError {
+            major,
+            minor,
+            message: "No Kerberos credentials for the required principal in its credential cache"
+                .to_string(),
+        });
+    }
+    Ok(credential)
+}
+
+/// The principal of the default credential cache, and that cache's full name.
+/// A collection (`DIR:`, `KCM:`, `KEYRING:`) resolves to the cache in it that
+/// is primary now, so switching the primary changes the name.
+pub(crate) fn default_credential_cache() -> Result<(String, String), crate::security::SecurityError>
+{
+    let api = get_gssapi_lib()
+        .ok_or_else(library_missing)?
+        .krb5_cache
+        .as_ref()
+        .ok_or_else(|| unsupported("the krb5 credential cache functions"))?;
+    let check = |code: i32| match code {
+        0 => Ok(()),
+        // The library's own text can name the cache.
+        code => Err(crate::security::SecurityError::GssapiError {
+            major: GSS_S_NO_CRED,
+            minor: code as GssOmUint32,
+            message: format!("Could not read the default Kerberos credential cache (krb5 {code})"),
+        }),
+    };
+
+    /// Frees what the calls below return, in reverse order of acquisition.
+    struct Owned<'a> {
+        api: &'a Krb5CacheApi,
+        context: *mut c_void,
+        cache: *mut c_void,
+        principal: *mut c_void,
+        /// From `krb5_unparse_name`, freed with `krb5_free_unparsed_name`.
+        principal_name: *mut c_char,
+        /// From `krb5_cc_get_full_name`, freed with `krb5_free_string`.
+        cache_name: *mut c_char,
+    }
+    impl Drop for Owned<'_> {
+        fn drop(&mut self) {
+            // SAFETY: each non-null pointer came from the matching call with
+            // this context, and is freed once, before the context.
+            unsafe {
+                if !self.cache_name.is_null() {
+                    (self.api.free_string)(self.context, self.cache_name);
+                }
+                if !self.principal_name.is_null() {
+                    (self.api.free_unparsed_name)(self.context, self.principal_name);
+                }
+                if !self.principal.is_null() {
+                    (self.api.free_principal)(self.context, self.principal);
+                }
+                if !self.cache.is_null() {
+                    (self.api.cc_close)(self.context, self.cache);
+                }
+                if !self.context.is_null() {
+                    (self.api.free_context)(self.context);
+                }
+            }
+        }
+    }
+
+    let mut owned = Owned {
+        api,
+        context: ptr::null_mut(),
+        cache: ptr::null_mut(),
+        principal: ptr::null_mut(),
+        principal_name: ptr::null_mut(),
+        cache_name: ptr::null_mut(),
+    };
+    // SAFETY: each call gets the context and cache the previous ones returned,
+    // and writes an owned pointer that `owned` frees.
+    unsafe {
+        check((api.init_context)(&mut owned.context))?;
+        check((api.cc_default)(owned.context, &mut owned.cache))?;
+        check((api.cc_get_principal)(
+            owned.context,
+            owned.cache,
+            &mut owned.principal,
+        ))?;
+        check((api.unparse_name)(
+            owned.context,
+            owned.principal,
+            &mut owned.principal_name,
+        ))?;
+        check((api.cc_get_full_name)(
+            owned.context,
+            owned.cache,
+            &mut owned.cache_name,
+        ))?;
+    }
+    let [principal, cache] = [owned.principal_name, owned.cache_name].map(|string| {
+        // SAFETY: both calls succeeded, so each is a NUL-terminated string.
+        unsafe { CStr::from_ptr(string) }
+            .to_str()
+            .map(str::to_owned)
+    });
+    match (principal, cache) {
+        (Ok(principal), Ok(cache)) => Ok((principal, cache)),
+        _ => Err(crate::security::SecurityError::NotSupported(
+            "the Kerberos principal or credential cache name is not UTF-8".to_string(),
+        )),
+    }
 }
 
 // =============================================================================

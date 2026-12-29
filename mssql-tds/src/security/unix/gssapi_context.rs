@@ -47,15 +47,15 @@
 use super::gssapi_ffi::{
     self, GSS_C_CONF_FLAG, GSS_C_DELEG_FLAG, GSS_C_INTEG_FLAG, GSS_C_MUTUAL_FLAG,
     GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_CONTEXT, GSS_C_NO_CREDENTIAL, GSS_C_NO_OID,
-    GSS_C_SEQUENCE_FLAG, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc, GssCtxIdT, GssNameT,
-    GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error, gss_delete_sec_context,
-    gss_import_name, gss_init_sec_context, gss_release_buffer, gss_release_name,
-    kerberos_principal_name, spnego_mechanism,
+    GSS_C_SEQUENCE_FLAG, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc, GssCredIdT,
+    GssCtxIdT, GssNameT, GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
+    gss_delete_sec_context, gss_import_name, gss_init_sec_context, gss_release_buffer,
+    gss_release_cred, gss_release_name, kerberos_principal_name, spnego_mechanism,
 };
 use crate::security::error::gssapi_status;
 use crate::security::{
-    IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
-    spn::make_spn_canonicalized,
+    IntegratedAuthConfig, IntegratedIdentity, Negotiation, SecurityContext, SecurityError,
+    SspiAuthToken, spn::make_spn_canonicalized,
 };
 use std::ptr;
 
@@ -90,6 +90,67 @@ impl Default for GssNameHandle {
     }
 }
 
+/// Initiator credentials acquired for a required principal, released on drop.
+#[derive(Debug)]
+struct GssCredHandle(GssCredIdT);
+
+// SAFETY: GSSAPI is thread-safe and the handle is only used through FFI calls
+unsafe impl Send for GssCredHandle {}
+unsafe impl Sync for GssCredHandle {}
+
+impl GssCredHandle {
+    /// The identity's own credentials, from its own credential cache, so that
+    /// the login uses them whatever the default cache is by then. Fails when
+    /// that cache no longer holds the principal's tickets.
+    fn for_identity(identity: &IntegratedIdentity) -> Result<Self, SecurityError> {
+        let cache = std::ffi::CString::new(identity.credential_cache())
+            .ok()
+            .filter(|cache| !cache.is_empty())
+            .ok_or_else(|| {
+                SecurityError::InternalError(
+                    "the required Kerberos identity names no credential cache".to_string(),
+                )
+            })?;
+        let mut minor: GssOmUint32 = 0;
+        let mut name: GssNameT = ptr::null_mut();
+        let mut buffer = GssBufferDesc::from_str(identity.principal());
+        // SAFETY: `buffer` borrows the principal, which outlives the call;
+        // `name` receives a name this releases below.
+        let major = unsafe {
+            gss_import_name(
+                &mut minor,
+                &mut buffer,
+                kerberos_principal_name(),
+                &mut name,
+            )
+        };
+        if major != GSS_S_COMPLETE {
+            return Err(SecurityError::GssapiError {
+                major,
+                minor,
+                message: "Failed to import the required Kerberos principal".to_string(),
+            });
+        }
+        // SAFETY: `name` was imported above, and released once, after its use.
+        unsafe {
+            let credential = gssapi_ffi::acquire_cred_from_cache(name, &cache);
+            gss_release_name(&mut minor, &mut name);
+            credential.map(Self)
+        }
+    }
+}
+
+impl Drop for GssCredHandle {
+    fn drop(&mut self) {
+        if self.0.is_null() || !gssapi_ffi::is_gssapi_available() {
+            return;
+        }
+        let mut minor: GssOmUint32 = 0;
+        // SAFETY: a credential this acquired and has not released.
+        unsafe { gss_release_cred(&mut minor, &mut self.0) };
+    }
+}
+
 /// GSSAPI security context for Kerberos authentication.
 ///
 /// This struct manages the GSSAPI authentication state. It requires a valid
@@ -113,6 +174,10 @@ pub struct GssapiContext {
 
     /// GSSAPI target name (imported SPN)
     target_name: GssNameHandle,
+
+    /// Credentials for the identity [`bound`](Self::bound) names; `None` uses the
+    /// default credentials.
+    credential: Option<GssCredHandle>,
 
     /// Whether authentication is complete
     is_complete: bool,
@@ -198,6 +263,28 @@ impl GssapiContext {
         server: &str,
         port: u16,
     ) -> Result<Self, SecurityError> {
+        Self::for_login(config, None, server, port)
+    }
+
+    /// Like [`new`](Self::new), but the login uses `initiator`'s own
+    /// credentials, from the credential cache it names, instead of the default
+    /// ones (from kinit). Fails if that cache no longer holds the principal's
+    /// tickets, rather than authenticating as someone else.
+    pub fn bound(
+        config: &IntegratedAuthConfig,
+        initiator: &IntegratedIdentity,
+        server: &str,
+        port: u16,
+    ) -> Result<Self, SecurityError> {
+        Self::for_login(config, Some(initiator), server, port)
+    }
+
+    fn for_login(
+        config: &IntegratedAuthConfig,
+        initiator: Option<&IntegratedIdentity>,
+        server: &str,
+        port: u16,
+    ) -> Result<Self, SecurityError> {
         // Check GSSAPI availability first
         Self::check_availability()?;
 
@@ -205,6 +292,7 @@ impl GssapiContext {
             .server_spn
             .clone()
             .unwrap_or_else(|| make_spn_canonicalized(server, None, port));
+        let credential = initiator.map(GssCredHandle::for_identity).transpose()?;
         let (imported_name, target_name) = import_name(&spn)?;
 
         Ok(Self {
@@ -212,6 +300,7 @@ impl GssapiContext {
             imported_name,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
+            credential,
             is_complete: false,
             channel_bindings: config.channel_bindings.clone(),
             purpose: ContextPurpose::TdsLogin,
@@ -235,6 +324,7 @@ impl GssapiContext {
             spn,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
+            credential: None,
             is_complete: false,
             channel_bindings: None,
             purpose: ContextPurpose::HttpNegotiate,
@@ -255,6 +345,7 @@ impl GssapiContext {
             spn,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
+            credential: None,
             is_complete: false,
             channel_bindings: None,
             purpose: ContextPurpose::Directory,
@@ -335,6 +426,31 @@ impl GssapiContext {
         Ok(())
     }
 
+    /// Why gss_init_sec_context failed, with both codes: the minor one is the
+    /// mechanism's (Kerberos's) own, which says what failed. With credentials
+    /// bound to a required principal, only the codes: the library's text can
+    /// name that principal and its credential cache file.
+    fn init_failure(&self, major: GssOmUint32, minor: GssOmUint32) -> SecurityError {
+        let message = if self.credential.is_some() {
+            format!(
+                "Kerberos authentication with the required principal's credentials failed \
+                 (major=0x{major:08X}, minor=0x{minor:08X})"
+            )
+        } else if major & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
+            format!(
+                "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
+                get_gssapi_error(major, minor)
+            )
+        } else {
+            get_gssapi_error(major, minor)
+        };
+        SecurityError::GssapiError {
+            major,
+            minor,
+            message,
+        }
+    }
+
     /// Checks if GSSAPI is available on this system.
     ///
     /// # Login Flow
@@ -398,11 +514,17 @@ impl SecurityContext for GssapiContext {
         let req_flags = self.purpose.req_flags();
         let mut actual_mech: GssOid = ptr::null_mut();
 
+        // The required principal's credentials, else the default ones (from kinit).
+        let credential = self
+            .credential
+            .as_ref()
+            .map_or(GSS_C_NO_CREDENTIAL, |credential| credential.0);
+
         // Call gss_init_sec_context
         let major_status = unsafe {
             gss_init_sec_context(
                 &mut minor_status,
-                GSS_C_NO_CREDENTIAL, // Use default credentials (from kinit)
+                credential,
                 &mut self.ctx_handle.0,
                 self.target_name.0,
                 self.purpose.mechanism(),
@@ -422,24 +544,7 @@ impl SecurityContext for GssapiContext {
         let continue_needed = major_status == GSS_S_CONTINUE_NEEDED;
 
         if !is_complete && !continue_needed {
-            // Authentication failed - get error message
-            let error_msg = get_gssapi_error(major_status, minor_status);
-
-            // Both codes are kept: the minor one is the mechanism's (Kerberos's)
-            // own, which says what failed.
-            let message = if major_status & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
-                format!(
-                    "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
-                    error_msg
-                )
-            } else {
-                error_msg
-            };
-            return Err(SecurityError::GssapiError {
-                major: major_status,
-                minor: minor_status,
-                message,
-            });
+            return Err(self.init_failure(major_status, minor_status));
         }
 
         if let Some(oid) = gssapi_ffi::oid_to_string(actual_mech) {
@@ -722,6 +827,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_required_principal_without_credentials_makes_no_context() {
+        let identity = IntegratedIdentity::new("nobody-pooled@NO-SUCH-REALM.INVALID".to_string())
+            .with_credential_cache("FILE:/nonexistent/pooled-ccache".to_string());
+        match GssapiContext::bound(
+            &IntegratedAuthConfig::new(),
+            &identity,
+            "server.contoso.com",
+            1433,
+        ) {
+            Ok(_) => panic!("a principal without credentials must not yield a context"),
+            Err(SecurityError::GssapiError { message, .. }) => {
+                assert!(message.contains("required"), "{message}");
+                assert!(!message.contains("nobody-pooled"), "{message}");
+                assert!(!message.contains("pooled-ccache"), "{message}");
+            }
+            Err(SecurityError::LoadLibraryFailed(_) | SecurityError::NotSupported(_)) => {}
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+
+    /// A bound login whose token cannot be generated reports the codes only:
+    /// the library's text for the bound credentials could name the principal
+    /// and its cache file. An unbound login keeps the library's text.
+    #[test]
+    fn a_bound_token_failure_reports_only_the_codes() {
+        if !gssapi_ffi::is_gssapi_available() {
+            return;
+        }
+        let major = gssapi_ffi::GSS_S_NO_CRED;
+        let minor = 0x96C7_3A8D;
+        let mut bound = under_way(ContextPurpose::TdsLogin);
+        // A null handle is the default credential; drop releases nothing.
+        bound.credential = Some(GssCredHandle(GSS_C_NO_CREDENTIAL));
+        let SecurityError::GssapiError {
+            major: reported_major,
+            minor: reported_minor,
+            message,
+        } = bound.init_failure(major, minor)
+        else {
+            panic!("a GSSAPI failure");
+        };
+        assert_eq!((reported_major, reported_minor), (major, minor));
+        assert!(message.contains("required principal"), "{message}");
+        assert!(message.contains("0x96C73A8D"), "{message}");
+        assert!(!message.contains("Major:") && !message.contains("Minor:"));
+        assert!(!message.contains("kinit"), "{message}");
+
+        let unbound = under_way(ContextPurpose::TdsLogin);
+        let SecurityError::GssapiError { message, .. } = unbound.init_failure(major, minor) else {
+            panic!("a GSSAPI failure");
+        };
+        assert!(
+            message.contains(&get_gssapi_error(major, minor)),
+            "{message}"
+        );
+
+        // The same through token generation: the failure path is the bound one.
+        let (imported_name, target_name) =
+            import_name("MSSQLSvc/server.no-such-realm.invalid:1433").unwrap();
+        let mut generating = under_way(ContextPurpose::TdsLogin);
+        generating.imported_name = imported_name;
+        generating.target_name = GssNameHandle(target_name);
+        generating.credential = Some(GssCredHandle(GSS_C_NO_CREDENTIAL));
+        match generating.generate_token(None) {
+            Err(SecurityError::GssapiError { message, .. }) => {
+                assert!(message.contains("required principal"), "{message}");
+                assert!(!message.contains("Major:") && !message.contains("Minor:"));
+            }
+            other => panic!("no ticket for an invalid realm's service: {other:?}"),
+        }
+    }
+
     /// The mechanism gss_init_sec_context reports is named from the OID as
     /// the library writes it, MIT's braced form or a dotted one; one without
     /// a name is shown dotted.
@@ -860,6 +1038,7 @@ mod tests {
             imported_name: "ldap@dc.example.local".to_string(),
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle::default(),
+            credential: None,
             is_complete: false,
             channel_bindings: None,
             purpose,

@@ -24,6 +24,7 @@ use crate::async_entra_credentials::BuiltInEntraCredential;
 use crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory;
 use crate::async_errors::{InterfaceError, InternalError, map_pool_error};
 use crate::async_handle::{ConnHandle, LogicalConnection};
+use crate::connection_key::PendingIntegrated;
 use crate::connection_key::PreparedSqlConnection;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
@@ -34,6 +35,7 @@ use crate::pool::connection::{
 use crate::pool::control::AcquireControl;
 use crate::pool::error::{AcquireStage, OpenError};
 use crate::pool::error::{PoolError, PoolResult};
+use crate::pool::integrated::{IntegratedConnectionFactory, resolve_identity};
 use crate::pool::manager::AsyncPoolManager;
 use crate::pool::session::Isolation;
 use mssql_tds::connection::client_context::ClientContext;
@@ -444,6 +446,8 @@ enum PendingConnection {
         context: ClientContext,
         adapter: AsyncPythonEntraIdTokenFactory,
     },
+    /// The caller's OS identity is read off the event loop, before lookup.
+    Integrated(PendingIntegrated),
 }
 
 fn preparation_error(py: Python<'_>, error: PyErr) -> PyErr {
@@ -452,6 +456,37 @@ fn preparation_error(py: Python<'_>, error: PyErr) -> PyErr {
     } else {
         InternalError::new_err("Failed to prepare pooled connection options")
     }
+}
+
+fn is_trusted_connection(options: &Bound<'_, PyDict>) -> PyResult<bool> {
+    Ok(match options.get_item("trusted_connection")? {
+        Some(value) => value
+            .extract::<String>()
+            .is_ok_and(|value| value.eq_ignore_ascii_case("yes")),
+        None => false,
+    })
+}
+
+/// Validates integrated options on the calling thread, where impersonation is
+/// visible; the identity itself is read later, off the event loop.
+fn prepare_integrated(py: Python<'_>, options: &Bound<'_, PyDict>) -> PyResult<PendingIntegrated> {
+    // Qualified live: Windows (SSPI) and Linux (MIT Kerberos, see
+    // kerberos-test/run-kerberos-tests.sh). Others are refused before any I/O.
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err(InterfaceError::new_err(
+            "Pooled integrated authentication is supported only on Windows and Linux",
+        ));
+    }
+    // A login on the pool's threads would not use the impersonated identity.
+    let impersonating = mssql_tds::security::current_thread_impersonates()
+        .map_err(|_| InternalError::new_err("Failed to read the calling thread's identity"))?;
+    if impersonating {
+        return Err(InterfaceError::new_err(
+            "Pooled integrated authentication is not supported on a thread that impersonates another identity",
+        ));
+    }
+    crate::connection_key::prepare_integrated_connection(options)
+        .map_err(|error| preparation_error(py, error))
 }
 
 /// Resolves on the adapter's captured caller loop, then freezes that one token
@@ -551,6 +586,17 @@ pub(crate) fn connect<'py>(
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
             PendingConnection::ExactToken { context, adapter }
         }
+        None if is_trusted_connection(&options)? => {
+            if entra_tenant.is_some()
+                || managed_identity_tenant.is_some()
+                || managed_identity_principal_id.is_some()
+            {
+                return Err(InterfaceError::new_err(
+                    "Invalid or unsupported pooled connection options",
+                ));
+            }
+            PendingConnection::Integrated(prepare_integrated(py, &options)?)
+        }
         None => {
             let prepared = crate::connection_key::prepare_connection(
                 &options,
@@ -648,6 +694,20 @@ pub(crate) fn connect<'py>(
                 drop(adapter);
                 let (key, spec) = prepared?.into_parts();
                 let factory: Box<dyn ConnectionFactory> = Box::new(ExactTokenConnectionFactory);
+                (key, spec, factory)
+            }
+            PendingConnection::Integrated(pending) => {
+                let identity = control
+                    .run(AcquireStage::ResolveIdentity, resolve_identity())
+                    .await
+                    .map_err(map_pool_error)?;
+                let (key, spec) = pending
+                    .bind(identity)
+                    .map_err(|_| {
+                        InternalError::new_err("Failed to prepare pooled connection options")
+                    })?
+                    .into_parts();
+                let factory: Box<dyn ConnectionFactory> = Box::new(IntegratedConnectionFactory);
                 (key, spec, factory)
             }
         };
