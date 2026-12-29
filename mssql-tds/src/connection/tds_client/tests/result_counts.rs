@@ -714,6 +714,17 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                 matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
                 "{case}: {failed:?}"
             );
+            if matches!(read, Read::BeginThenRows) {
+                // A failed row read leaves the batch open; close it as a caller
+                // would so the follow-up reaches the wire instead of the busy guard.
+                let closed = client.close_query().await;
+                assert!(
+                    matches!(&closed, Err(crate::error::Error::ProtocolError(m))
+                        if m == "Unexpected prepared batch completion"),
+                    "{case}: {closed:?}"
+                );
+                assert!(client.is_connection_dead(), "{case}");
+            }
 
             let next = tokio::time::timeout(Duration::from_secs(5), async {
                 match next_request {
@@ -723,13 +734,8 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             })
             .await
             .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
-            // A failed row read leaves the batch open, so both follow-ups are
-            // refused as busy before they send; never the abandoned DONEPROC
-            // read as success.
-            let refused_as_busy = matches!(read, Read::BeginThenRows)
-                && matches!(next, Err(crate::error::Error::UsageError(_)));
             assert!(
-                refused_as_busy || matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
                 "{case}: the follow-up read the rejected batch's final DONEPROC: {next:?}"
             );
         }
