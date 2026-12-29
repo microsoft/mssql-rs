@@ -2022,7 +2022,8 @@ msodbcsql build is measured.
     `SQL_SUCCESS_WITH_INFO` (`NoteOddWideInput`/`PostOddWideInput` in
     `odbc/sqlccmd.cpp`; msodbcsql bugs 50590 and 50982). This driver writes
     every byte the application supplies to the PLP stream of an untranscoded
-    `nvarchar` or `xml` parameter, so SQL Server fails the statement:
+    `nvarchar` or `xml` parameter, also when an earlier data-at-execution
+    parameter delays the request, so SQL Server fails the statement:
     `nvarchar` reports `42000`, native 8028 ("The incoming tabular data
     stream (TDS) remote procedure call (RPC) protocol stream is incorrect"),
     and `xml` reports `42000`, native 9420 (an XML parse error). The
@@ -2030,10 +2031,16 @@ msodbcsql build is measured.
     application streams; the error surfaces the invalid UTF-16 input instead
     of storing a shortened value. The server numbers the parameter within the
     RPC, after the procedure's own parameters, so a prepared statement's
-    first parameter is reported as parameter 4 of `sp_prepexec`. Bound values
-    with an odd length, and `SQL_C_WCHAR` input converted to `varchar` or
-    `text`, drop the byte without a diagnostic; msodbcsql drops it and warns.
-    A `json` parameter fails the closing `SQLParamData` with `22026`.
-    Measured against msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided
-    by the change author for
+    first parameter is reported as parameter 4 of `sp_prepexec`. Three other
+    cases drop the byte without a diagnostic, where msodbcsql drops it and
+    warns: a bound value with an odd length, a data-at-execution value for a
+    fixed-length target such as `nchar`, and `SQL_C_WCHAR` input converted to
+    `varchar` or `text`. A `json` parameter fails the closing
+    `SQLParamData` with `22026`. Measured against msodbcsql on SQL Server 2022
+    and 2025 LocalDB. Pinned by
+    `a_streamed_wide_value_sends_an_odd_trailing_byte` in
+    `src/api/param_data.rs` and the e2e
+    `CharConversionLiveTest.OddByteCountStreamedValueIsSentWhole` in
+    `tests/e2e/tests/param_char_conversions_test.cpp`, which asserts each
+    driver's result. Decided by the change author for
     [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).

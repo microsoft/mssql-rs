@@ -2446,4 +2446,122 @@ mod tests {
         );
         assert!(!state.needs_data());
     }
+
+    /// The bytes of the last streamed PLP value in `sent`, the parameter's
+    /// (`sp_executesql` streams its statement text first).
+    fn last_plp_payload(sent: &[u8]) -> Vec<u8> {
+        const UNKNOWN_PLP_LENGTH: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let start = sent
+            .windows(UNKNOWN_PLP_LENGTH.len())
+            .rposition(|window| window == UNKNOWN_PLP_LENGTH)
+            .expect("a streamed PLP value")
+            + UNKNOWN_PLP_LENGTH.len();
+        let mut rest = &sent[start..];
+        let mut payload = Vec::new();
+        loop {
+            let (length, tail) = rest.split_at(4);
+            let length = usize::try_from(u32::from_le_bytes(length.try_into().unwrap())).unwrap();
+            if length == 0 {
+                return payload;
+            }
+            payload.extend_from_slice(&tail[..length]);
+            rest = &tail[length..];
+        }
+    }
+
+    /// Parity registry entry 59: an untranscoded streamed `SQL_C_WCHAR` value
+    /// goes to the wire with every byte the application supplied, including a
+    /// trailing half code unit, bounded or not, whole or in pieces. SQL Server
+    /// then rejects the statement; msodbcsql drops the byte instead.
+    #[test]
+    fn a_streamed_wide_value_sends_an_odd_trailing_byte() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_NTS, SQL_PARAM_INPUT, SQL_SS_XML, SQL_SUCCESS,
+            SQL_WVARCHAR, SqlSmallInt,
+        };
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+
+        let abc: Vec<u8> = "abc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let odd = &abc[..5];
+        // xml is normalized to one leading byte-order mark.
+        let targets: [(SqlSmallInt, usize, &[u8]); 3] = [
+            (SQL_WVARCHAR, 0, &[]),
+            (SQL_WVARCHAR, 10, &[]),
+            (SQL_SS_XML, 0, &[0xFF, 0xFE]),
+        ];
+        for (sql_type, column_size, prefix) in targets {
+            for pieces in [&[5usize][..], &[3, 2]] {
+                let case = format!("{sql_type} column size {column_size}, pieces {pieces:?}");
+                let h = TestHandles::with_env_dbc_stmt();
+                h.mark_dbc_connected();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let (client, sent) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+                stmt.parent_dbc()
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(client);
+                let mut parameter_token = 0u8;
+                let mut indicator = SQL_DATA_AT_EXEC;
+                assert_eq!(
+                    unsafe {
+                        SQLBindParameter(
+                            h.stmt,
+                            1,
+                            SQL_PARAM_INPUT,
+                            SQL_C_WCHAR,
+                            sql_type,
+                            column_size,
+                            0,
+                            (&raw mut parameter_token).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS,
+                    "{case}"
+                );
+                let sql: Vec<u16> = "SELECT ?".encode_utf16().chain([0]).collect();
+                assert_eq!(
+                    unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+                    SQL_NEED_DATA,
+                    "{case}"
+                );
+                let mut token = std::ptr::null_mut();
+                assert_eq!(
+                    unsafe { crate::api::exports::SQLParamData(h.stmt, &mut token) },
+                    SQL_NEED_DATA,
+                    "{case}"
+                );
+                let mut offset = 0;
+                for &piece in pieces {
+                    let mut bytes = odd[offset..offset + piece].to_vec();
+                    offset += piece;
+                    assert_eq!(
+                        unsafe {
+                            SQLPutData(
+                                h.stmt,
+                                bytes.as_mut_ptr().cast(),
+                                SqlLen::try_from(piece).unwrap(),
+                            )
+                        },
+                        SQL_SUCCESS,
+                        "{case}"
+                    );
+                }
+                assert_eq!(
+                    unsafe { crate::api::exports::SQLParamData(h.stmt, &mut token) },
+                    SQL_SUCCESS,
+                    "{case}"
+                );
+                assert_eq!(
+                    last_plp_payload(&sent.lock().unwrap()),
+                    [prefix, odd].concat(),
+                    "{case}"
+                );
+            }
+        }
+    }
 }
