@@ -314,6 +314,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   treats `DONE_MORE` as a statement boundary inside one RPC, add the combined
   `DONE_MORE | DONE_RPCINBATCH` status, both ending a row set and at the top level, assert that the
   next RPC is accounted separately, and falsify by deleting the `DONE_RPCINBATCH` check.
+- Routing a token that a special-case path used to consume (such as a row set's ending DONE)
+  back through the shared token arms gives it every side effect of those arms: row counts, error
+  rejection, message filing. *Audit question:* which effects of the shared arms did the special
+  path skip, and are they listed as behavior changes? *Required test shape:* per DONE kind the
+  path can see, one case per newly applied effect (for counts, a counted DML token and an
+  uncounted SELECT control), falsified by restoring the special-case skip.
 - A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
   `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error).
   `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. A helper that

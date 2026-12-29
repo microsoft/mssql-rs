@@ -789,6 +789,51 @@ async fn prepared_batch_drain_advances_at_a_done_proc_with_more_and_rpc_in_batch
     assert!(!client.is_connection_dead());
 }
 
+/// Row-returning DML (`INSERT ... OUTPUT`) ends its row set with a counted
+/// DONEINPROC. The drained batch counts it, as `observe_prepared_batch_done`
+/// does on the row-preserving path, and keeps a SELECT row set uncounted.
+#[tokio::test]
+async fn prepared_batch_drain_counts_a_row_set_done_in_proc_from_dml() {
+    let in_proc = |cur_cmd, row_count| {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::MORE | DoneStatus::COUNT,
+            cur_cmd,
+            row_count,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Insert, 2),
+        rpc_done(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Select, 5),
+        rpc_done(DoneStatus::empty()),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new())), Ok((1, Vec::new()))])
+        .await
+        .unwrap();
+
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, Some(2)), (1, true, None)]);
+    assert!(!client.is_connection_dead());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());
