@@ -304,7 +304,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   alone. *Audit question:* does every DONE-family arm agree with `ends_response` on which token
   ends the response? *Required test shape:* for each DONE kind, put a non-`MORE` intermediate
   (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
-  assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
+  assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant. Where a consumer also
+  treats `DONE_MORE` as a statement boundary inside one RPC, add the combined
+  `DONE_MORE | DONE_RPCINBATCH` status, both ending a row set and at the top level, assert that the
+  next RPC is accounted separately, and falsify by deleting the `DONE_RPCINBATCH` check.
 - A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
   `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error), not
   `has_error()` alone. *Audit question:* can a severe-error DONE with no ERROR token complete the

@@ -610,6 +610,54 @@ async fn prepared_batch_drain_reads_past_a_row_set_done_in_proc_without_more() {
     assert!(!client.is_connection_dead());
 }
 
+/// DONE_RPCINBATCH, not MORE, says another RPC follows: a DONEPROC carrying
+/// both, whether it ends a row set or arrives on its own, files its parameter
+/// set and moves to the next one rather than reading the next RPC's tokens
+/// into it.
+#[tokio::test]
+async fn prepared_batch_drain_advances_at_a_done_proc_with_more_and_rpc_in_batch() {
+    let rpc_done = |status, row_count| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count,
+        })
+    };
+    let next_rpc = DoneStatus::MORE | DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH;
+    let tokens = vec![
+        empty_col_metadata(),
+        rpc_done(next_rpc, 1),
+        rpc_done(next_rpc, 2),
+        empty_col_metadata(),
+        rpc_done(DoneStatus::COUNT, 3),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![
+                Ok((0, Vec::new())),
+                Ok((1, Vec::new())),
+                Ok((2, Vec::new())),
+            ],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(
+        sets,
+        [(0, true, Some(1)), (1, false, Some(2)), (2, true, Some(3))]
+    );
+    assert!(!client.is_connection_dead());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());

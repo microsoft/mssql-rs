@@ -1596,10 +1596,10 @@ impl TdsClient {
             self.execution_context.set_has_open_batch(false);
         }
         // Errors collected from the row set under `Continue` are returned now,
-        // together, once the DONE that ends it has been processed: the row set is
-        // closed and the batch state reflects whether its DONE ended the
-        // response. The failed
-        // row set's count is not reported; its outcome is the `Err`.
+        // together, once the DONE that ends it has been processed: the row set
+        // is closed and the batch state reflects whether its DONE ended the
+        // response. The failed row set's count is not reported; its outcome is
+        // the `Err`.
         if !self.row_set_errors.is_empty() {
             self.last_result_row_count = None;
             return Err(crate::error::Error::from_sql_errors(

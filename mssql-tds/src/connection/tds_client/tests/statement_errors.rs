@@ -1839,3 +1839,36 @@ async fn drain_after_statement_error_captures_handle_after_done_in_proc() {
         assert!(!client.has_open_batch(), "returns_handle={returns_handle}");
     }
 }
+
+/// A capture still pending at the end of a drain is aborted when any DONE of
+/// the response failed, including an earlier DONEINPROC flagged ERROR or
+/// SRVERROR (MS-TDS 2.2.7.6) with no ERROR token. Called directly: the
+/// statement-error path's caller aborts the capture on `Err` itself.
+#[tokio::test]
+async fn drain_aborts_a_pending_capture_after_any_failed_done() {
+    for (shape, status, aborted) in [
+        ("DONE_ERROR", DoneStatus::ERROR, true),
+        ("DONE_SRVERROR", DoneStatus::SERVER_ERROR, true),
+        ("control: clean DONEINPROC", DoneStatus::empty(), false),
+    ] {
+        let mut client = create_test_client_with_tokens(vec![
+            Tokens::DoneInProc(DoneToken {
+                status,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            }),
+            done_proc_no_more(),
+        ]);
+        let statement = StatementId::from_raw_for_test(5);
+        client.pending_capture = Some(statement);
+
+        let errors = client.drain_stream().await.unwrap();
+
+        assert!(errors.is_empty(), "{shape}");
+        assert_eq!(
+            client.pending_capture,
+            (!aborted).then_some(statement),
+            "{shape}"
+        );
+    }
+}

@@ -150,6 +150,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       test that counts polls or wakes through the guard can pass while the future never yielded;
     - a gate or check whose failure path no test executes, so a green run says nothing about
       whether it can fail;
+    - the caller repeats the cleanup under test: a callee's reset or abort is asserted through an
+      outer API whose own error path performs the same reset, so deleting the callee's guard
+      leaves the end state unchanged. *Audit question:* does any caller on the asserted path
+      redo this cleanup on the same outcome? *Required test shape:* drive the callee directly, or
+      through a caller that does not repeat it, with a control where the cleanup must not happen,
+      and falsify by deleting each operand of the callee's guard;
     - a fail-closed guard keyed on a flag that a script sets partway through, checked only by
       asserting the source order of the flag and the guard, so an earlier successful exit that
       skips setting the flag also skips the guard;

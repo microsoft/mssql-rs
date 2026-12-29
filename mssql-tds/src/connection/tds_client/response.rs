@@ -236,7 +236,11 @@ impl TdsClient {
             match &token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
-                    saw_error_done |= done.has_error();
+                    // MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for
+                    // a severe error.
+                    saw_error_done |= done
+                        .status
+                        .intersects(DoneStatus::ERROR | DoneStatus::SERVER_ERROR);
                 }
                 _ => {
                     self.apply_drain_side_effect(token, &mut collected_errors)?;
@@ -715,10 +719,11 @@ impl TdsClient {
                         return Ok(ResultBoundaryKind::End);
                     }
 
-                    // More of the response follows. For no-row statements (PRINT / RAISERROR / DDL / DML) there
-                    // is no ColMetadata; in result-set navigation (and for
-                    // collapsed no-op statements above) we skip over their DONE
-                    // token to find the next result set with ColMetadata (SELECT).
+                    // More of the response follows. For no-row statements
+                    // (PRINT / RAISERROR / DDL / DML) there is no ColMetadata;
+                    // in result-set navigation (and for collapsed no-op
+                    // statements above) we skip over their DONE token to find
+                    // the next result set with ColMetadata (SELECT).
                     info!(
                         "More result sets available (has_more=true), continuing to look for ColMetadata"
                     );
