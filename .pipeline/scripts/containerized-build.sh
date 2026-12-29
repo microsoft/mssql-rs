@@ -31,6 +31,10 @@ fi
 
 if [ "$BUILD_TYPE" = "Release" ] || [ "$BUILD_TYPE" = "Both" ]; then
   echo '==> Building release...'
+  # Unpublished workspace compile smoke check (falls back to codegen-units = 1
+  # without LTO). Shipped Linux mssqlodbc drops build via `cargo rustc --release
+  # --lib --crate-type cdylib` in build_e2e.sh, build-odbc-driver-only.sh, and
+  # containerized-odbc-swap-build.sh.
   cargo build --frozen --release
   bash mssql-odbc/scripts/finalize-artifact.sh release
 fi

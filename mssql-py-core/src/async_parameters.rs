@@ -736,7 +736,7 @@ fn execute_parameter(
         let declaration = tvp.get();
         let metadata = sql_type_metadata(&SqlType::Table(declaration.type_name.clone(), None));
         let parameter = RpcParameter::data_at_exec_table(
-            Some(name.clone()),
+            Some(name.clone().into()),
             StatusFlags::NONE,
             declaration.type_name.clone(),
             declaration.wire_columns(),
@@ -803,7 +803,10 @@ fn rpc_parameter(
         )
     };
     let signature = sql_type_metadata(&value);
-    Ok((RpcParameter::new(Some(name), status, value), signature))
+    Ok((
+        RpcParameter::new(Some(name.into()), status, value),
+        signature,
+    ))
 }
 
 /// Rewrites DB-API parameter markers to collision-free SQL Server RPC names.

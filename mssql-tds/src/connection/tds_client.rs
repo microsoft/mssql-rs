@@ -460,7 +460,7 @@ pub enum StreamedParamStatus {
     /// [`TdsClient::end_execute_prepared_param`] for a prepared stream).
     NeedData {
         /// Name of the streamed parameter now awaiting its value chunks.
-        param_name: String,
+        param_name: ParameterName,
     },
     /// All streamed parameters have been written, and the server response has
     /// been positioned exactly as after a normal execute call.
