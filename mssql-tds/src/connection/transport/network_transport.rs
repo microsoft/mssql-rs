@@ -1727,7 +1727,7 @@ impl NetworkTransport {
             packet_size: template.packet_size,
             encryption_setting: template.encryption_setting,
             tds_read_buffer: TdsReadBuffer::new(read_buffer_size),
-            server_spid: 0,
+            server_spid: template.server_spid,
             shared_server_spid: None,
             use_tds74_tls_wrapping: template.use_tds74_tls_wrapping,
             extractable_stream_handle: None,
@@ -1754,6 +1754,7 @@ impl NetworkTransport {
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size,
+            server_spid: 0,
             encryption_setting,
             use_tds74_tls_wrapping,
             column_encryption_supported: false,
@@ -2704,7 +2705,14 @@ impl NetworkTransport {
         )
         .await
         {
-            Ok(Ok(settlement)) => {
+            Ok(Ok((settlement, saw_fatal_error))) => {
+                if saw_fatal_error {
+                    // A class-20+ ERROR or DONE_SRVERROR breaks the physical
+                    // connection (and on `[MC-SMP]`, all sibling sessions),
+                    // even if settlement token retention overflowed or no
+                    // client later replays `attention_settlement`.
+                    self.mark_connection_broken();
+                }
                 if matches!(self.stream, Some(TransportIo::Smp(_))) {
                     // The acknowledgement ends the cancelled request, so a
                     // framing tail that fails ends this session only. Packets
@@ -2773,6 +2781,7 @@ impl NetworkTransport {
     fn apply_attention_token(
         context: &mut AttentionDrainContext,
         settlement: &mut AttentionSettlement,
+        saw_fatal_error: &mut bool,
         token: Tokens,
     ) -> bool {
         match token {
@@ -2786,21 +2795,37 @@ impl NetworkTransport {
             Tokens::DataClassification(_) => false,
             Tokens::Done(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    *saw_fatal_error = true;
+                }
                 context.metadata = None;
                 settlement.push(Tokens::Done(done));
                 acknowledged
             }
             Tokens::DoneProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    *saw_fatal_error = true;
+                }
                 context.metadata = None;
                 settlement.push(Tokens::DoneProc(done));
                 acknowledged
             }
             Tokens::DoneInProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    *saw_fatal_error = true;
+                }
                 context.metadata = None;
                 settlement.push(Tokens::DoneInProc(done));
                 acknowledged
+            }
+            Tokens::Error(err) => {
+                if err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY {
+                    *saw_fatal_error = true;
+                }
+                settlement.push(Tokens::Error(err));
+                false
             }
             token => {
                 settlement.push(token);
@@ -2965,14 +2990,20 @@ impl NetworkTransport {
         &mut self,
         parser_context: &ParserContext,
         first_token: Option<Tokens>,
-    ) -> TdsResult<AttentionSettlement> {
+    ) -> TdsResult<(AttentionSettlement, bool)> {
         let mut context = self.attention_drain_context(parser_context);
         let mut settlement = AttentionSettlement::default();
+        let mut saw_fatal_error = false;
 
         if let Some(token) = first_token
-            && Self::apply_attention_token(&mut context, &mut settlement, token)
+            && Self::apply_attention_token(
+                &mut context,
+                &mut settlement,
+                &mut saw_fatal_error,
+                token,
+            )
         {
-            return Ok(settlement);
+            return Ok((settlement, saw_fatal_error));
         }
 
         loop {
@@ -2992,9 +3023,14 @@ impl NetworkTransport {
                 self.nbc_bitmap_scratch = nbc_bitmap_scratch;
 
                 if let Some(token) = self.discard_interrupted_row_result(result?).await?
-                    && Self::apply_attention_token(&mut context, &mut settlement, token)
+                    && Self::apply_attention_token(
+                        &mut context,
+                        &mut settlement,
+                        &mut saw_fatal_error,
+                        token,
+                    )
                 {
-                    return Ok(settlement);
+                    return Ok((settlement, saw_fatal_error));
                 }
                 continue;
             }
@@ -3002,8 +3038,13 @@ impl NetworkTransport {
             let parser_context =
                 ParserContext::ColumnEncryption(context.column_encryption_supported);
             let token = receive_token_internal(self, &*PARSER_REGISTRY, &parser_context).await?;
-            if Self::apply_attention_token(&mut context, &mut settlement, token) {
-                return Ok(settlement);
+            if Self::apply_attention_token(
+                &mut context,
+                &mut settlement,
+                &mut saw_fatal_error,
+                token,
+            ) {
+                return Ok((settlement, saw_fatal_error));
             }
         }
     }
@@ -4398,6 +4439,10 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     fn mark_known_dead(&mut self) {
         self.smp_request.ended_cleanly = false;
         self.set_known_dead();
+    }
+
+    fn mark_connection_broken(&mut self) {
+        NetworkTransport::mark_connection_broken(self);
     }
 
     fn last_response_at(&self) -> Option<std::time::Instant> {

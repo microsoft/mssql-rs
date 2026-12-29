@@ -13,7 +13,9 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
-use crate::connection::transport::network_transport::{NetworkTransport, SharedStream, Stream};
+use crate::connection::transport::network_transport::{
+    AttentionSettlement, NetworkTransport, SharedStream, Stream,
+};
 use crate::connection::transport::smp::{SendOptions, SmpSession, SmpSessionState};
 use crate::core::{EncryptionSetting, NegotiatedEncryptionSetting, TdsResult};
 use crate::error::Error::TimeoutError;
@@ -21,7 +23,7 @@ use crate::error::TimeoutErrorType;
 use crate::io::packet_writer::PacketWriter;
 use crate::message::messages::{PacketStatusFlags, PacketType, ResetConnectionMode};
 use crate::token::data_classification::DataClassificationVersion;
-use crate::token::tokens::{DoneStatus, TokenType};
+use crate::token::tokens::{DoneStatus, TokenType, Tokens};
 
 /// Out-of-band handle for transmitting TDS `ATTENTION` while a parser future
 /// holds `&mut NetworkTransport`.
@@ -157,6 +159,7 @@ pub(super) enum TransportIo {
 pub(crate) struct SmpTransportTemplate {
     pub(crate) encryption: Option<NegotiatedEncryptionSetting>,
     pub(crate) packet_size: u32,
+    pub(crate) server_spid: u16,
     pub(crate) encryption_setting: EncryptionSetting,
     pub(crate) use_tds74_tls_wrapping: bool,
     pub(crate) column_encryption_supported: bool,
@@ -360,6 +363,38 @@ pub(super) enum UnparsedEnd {
 /// A DONE-family token's length (`MS-TDS 2.2.7.6`).
 pub(super) const DONE_TOKEN_LEN: usize = 13;
 
+/// Decodes the status flags of a 13-byte DONE-family token (`MS-TDS 2.2.7.6`)
+/// sitting at the end of `bytes`, if `bytes` ends with one.
+fn trailing_done_status(bytes: &[u8]) -> Option<DoneStatus> {
+    let tail = bytes
+        .len()
+        .checked_sub(DONE_TOKEN_LEN)
+        .map(|i| &bytes[i..])?;
+    if [
+        TokenType::Done as u8,
+        TokenType::DoneProc as u8,
+        TokenType::DoneInProc as u8,
+    ]
+    .contains(&tail[0])
+    {
+        Some(DoneStatus::from(u16::from_le_bytes([tail[1], tail[2]])))
+    } else {
+        None
+    }
+}
+
+/// Whether `settlement` retains a fatal server error (`severity >= 20`) or a
+/// `DONE_SRVERROR` token (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.6`).
+fn settlement_has_fatal_error(settlement: &AttentionSettlement) -> bool {
+    settlement.tokens.iter().any(|token| match token {
+        Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
+            done.status.contains(DoneStatus::SERVER_ERROR)
+        }
+        Tokens::Error(err) => err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY,
+        _ => false,
+    })
+}
+
 /// Whether `message`, a whole response, answers a message withdrawn with
 /// `EOM | IGNORE`: a DONE with DONE_ERROR and without MORE, ATTN or SRVERROR,
 /// which shows the server discarded the message and any reset it carried
@@ -504,6 +539,7 @@ impl NetworkTransport {
         SmpTransportTemplate {
             encryption: self.encryption,
             packet_size: self.packet_size,
+            server_spid: self.server_spid,
             encryption_setting: self.encryption_setting,
             use_tds74_tls_wrapping: self.use_tds74_tls_wrapping,
             column_encryption_supported: self.column_encryption_supported,
@@ -677,11 +713,53 @@ impl NetworkTransport {
     /// may not have decided yet whether it recovers, and the request releases its
     /// admission once the session is gone.
     #[cold]
+    /// Whether `tds_read_buffer` holds unread bytes of an already-complete
+    /// (`EOM`) response whose trailing 13-byte `DONE`-family token carries
+    /// `DONE_SRVERROR`.
+    fn unread_complete_message_has_server_error(&self) -> bool {
+        self.tds_read_buffer.end_of_message
+            && self.tds_read_buffer.get_remaining_byte_count() > 0
+            && trailing_done_status(
+                &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length],
+            )
+            .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
+    }
+
+    /// Whether unread buffered state on this transport carries a fatal server
+    /// error (`DONE_SRVERROR` at the end of a complete response, or a fatal
+    /// `ERROR`/`DONE_SRVERROR` retained in an unapplied `attention_settlement`).
+    fn unread_has_fatal_error(&self) -> bool {
+        self.unread_complete_message_has_server_error()
+            || self
+                .attention_settlement
+                .as_deref()
+                .is_some_and(settlement_has_fatal_error)
+    }
+
+    fn retire_for_fatal_error(session: &SmpSession) {
+        if session.is_dead() {
+            debug!(
+                sid = session.sid(),
+                "Marking a failed MARS connection retired: server reported a fatal session error"
+            );
+        } else {
+            warn!(
+                sid = session.sid(),
+                "Retiring the MARS connection: server reported a fatal session error"
+            );
+        }
+        session.retire_connection();
+    }
+
     #[inline(never)]
     pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
             return;
         };
+        if self.unread_has_fatal_error() {
+            Self::retire_for_fatal_error(session);
+            return;
+        }
         let unvalidated_withdrawal = self.smp_request.withdrawal_owed;
         if !unvalidated_withdrawal
             && (session.state() != SmpSessionState::Established
@@ -703,6 +781,20 @@ impl NetworkTransport {
             );
         }
         session.retire_connection();
+    }
+
+    /// Marks this transport dead and, on `[MC-SMP]`, retires the shared
+    /// physical connection immediately (as after a class-20+ `ERROR` or
+    /// `DONE_SRVERROR`: SQL Server kills the whole MARS connection, taking up
+    /// to ~2 s when a sibling is blocked mid-result).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_connection_broken(&mut self) {
+        self.smp_request.ended_cleanly = false;
+        if let Some(session) = self.smp_session() {
+            Self::retire_for_fatal_error(session);
+        }
+        self.known_dead = true;
     }
 
     /// Marks this transport dead. A `[MC-SMP]` session whose request may still
@@ -887,8 +979,16 @@ impl NetworkTransport {
     #[allow(dead_code)]
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
         let initial = self.smp_settlement();
+        let unread_fatal = self.unread_has_fatal_error();
         // Kept for a client that is gone; settling discards them unread.
         let discarded_attention_settlement = self.attention_settlement.take().is_some();
+        if unread_fatal {
+            self.mark_connection_broken();
+            self.tds_read_buffer.reset_to_length(0);
+            return Err(crate::error::Error::ConnectionClosed(
+                "The MARS session cannot be settled".to_string(),
+            ));
+        }
         let result = match initial {
             SmpSettlement::Clean => Ok(()),
             SmpSettlement::Discard => {
@@ -936,10 +1036,18 @@ impl NetworkTransport {
 
     /// Discards the unread rest of a response whose final packet was read
     /// ([`SmpSettlement::Discard`]).
+    ///
+    /// Inspects any complete-response trailing `DONE` or unapplied
+    /// `attention_settlement` before clearing, retiring the shared `[MC-SMP]`
+    /// connection if a fatal server error or `DONE_SRVERROR` was unread.
     #[allow(dead_code)]
     pub(crate) fn discard_unread(&mut self) {
+        let fatal = self.unread_has_fatal_error();
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
+        if fatal {
+            self.mark_connection_broken();
+        }
     }
 
     /// Tokens an ATTENTION drain kept for its client that no client applied:
@@ -1142,18 +1250,30 @@ impl NetworkTransport {
                 "A MARS session holds response data where none can be".to_string(),
             ));
         }
+        let mut last = [0u8; DONE_TOKEN_LEN];
+        let mut last_len = 0usize;
+        if end == UnparsedEnd::AttentionAck
+            && self.tds_read_buffer.buffer_length > 0
+            && !self.tds_read_buffer.end_of_message
+        {
+            // Keep the trailing bytes of the buffered non-EOM packet so a
+            // `DONE_SRVERROR` split across it and the EOM packet (or followed
+            // by an empty EOM) is still recognized at EOM.
+            let buffered =
+                &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length];
+            let tail = &buffered[buffered.len().saturating_sub(DONE_TOKEN_LEN)..];
+            last[..tail.len()].copy_from_slice(tail);
+            last_len = tail.len();
+        }
         let mut guard = DrainUnparsedGuard {
             transport: self,
             consumed_packet: end == UnparsedEnd::AckTail,
             retire_on_incomplete: end == UnparsedEnd::Withdrawal,
             completed: false,
         };
-        let mut last = [0u8; DONE_TOKEN_LEN];
-        let mut last_len = 0usize;
         let mut message_len = 0usize;
         let mut answer = Vec::new();
         let mut packets = 0u32;
-        let mut saw_server_error = false;
         loop {
             // A server that keeps packets ready never parks the read, so neither
             // the timeout nor other tasks would get a turn otherwise.
@@ -1193,19 +1313,7 @@ impl NetworkTransport {
             if !guard.transport.tds_read_buffer.end_of_message {
                 continue;
             }
-            let done = (last_len == DONE_TOKEN_LEN
-                && [
-                    TokenType::Done as u8,
-                    TokenType::DoneProc as u8,
-                    TokenType::DoneInProc as u8,
-                ]
-                .contains(&last[0]))
-            .then(|| DoneStatus::from(u16::from_le_bytes([last[1], last[2]])));
-            if end == UnparsedEnd::AttentionAck
-                && done.is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
-            {
-                saw_server_error = true;
-            }
+            let done = trailing_done_status(&last[..last_len]);
             let settled = match end {
                 // Nothing may follow the final DONE.
                 UnparsedEnd::FramingTail | UnparsedEnd::AckTail => {
@@ -1225,19 +1333,35 @@ impl NetworkTransport {
                     }
                     true
                 }
-                UnparsedEnd::AttentionAck => done.is_some_and(|status| {
-                    status.contains(DoneStatus::ATTN) && !status.contains(DoneStatus::MORE)
-                }),
+                UnparsedEnd::AttentionAck => {
+                    // Require all 13 bytes of DONE(ATTN) to arrive after the
+                    // ATTENTION was sent so bytes seeded from the skipped
+                    // pre-ATTENTION packet cannot spoof an acknowledgement.
+                    let acked = message_len >= DONE_TOKEN_LEN
+                        && done.is_some_and(|status| {
+                            status.contains(DoneStatus::ATTN) && !status.contains(DoneStatus::MORE)
+                        });
+                    if done.is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR)) {
+                        if acked {
+                            guard.transport.note_attention_acknowledged();
+                        }
+                        // SQL Server breaks the whole MARS connection on
+                        // `DONE_SRVERROR` (`docs/protocols/spec-ambiguities.md`,
+                        // `MS-TDS 2.2.7.6`), so retire it immediately instead of
+                        // waiting for an ack or pipe close.
+                        guard.transport.mark_connection_broken();
+                        guard.transport.tds_read_buffer.reset_to_length(0);
+                        guard.completed = true;
+                        return Err(crate::error::Error::ConnectionClosed(
+                            "Server reported DONE_SRVERROR while settling MARS session".to_string(),
+                        ));
+                    }
+                    acked
+                }
             };
             if settled {
                 if end == UnparsedEnd::AttentionAck {
                     guard.transport.note_attention_acknowledged();
-                    if saw_server_error {
-                        // MS-TDS 2.2.7.6: DONE_SRVERROR signals a fatal session
-                        // error even on an ATTENTION acknowledgement (see
-                        // docs/protocols/spec-ambiguities.md).
-                        guard.transport.set_known_dead();
-                    }
                 }
                 guard.transport.tds_read_buffer.reset_to_length(0);
                 guard.completed = true;

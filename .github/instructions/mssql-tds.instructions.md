@@ -392,10 +392,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   consumes standalone (DONEINPROC as well as DONEPROC/DONE).
 - A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
   even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
-  `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
-  row-set drain, attention settlement) consume a severe-error DONE and leave the connection
-  pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
-  `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
+  `docs/protocols/spec-ambiguities.md`). On a multiplexed transport, both a fatal ERROR
+  (`severity >= 20`) and `DONE_SRVERROR` break the shared physical connection (retiring sibling
+  sessions immediately, even after end-of-message or peer session close), including across parsed
+  cancellation drains (even when token retention overflows), unparsed settlement/discard of an
+  unread complete response, skipped unread packet tails before EOM, and teardown. *Audit question:*
+  can any parsed reader, cancellation drain, unparsed settlement/discard path, or teardown consume,
+  overflow, or drop a fatal ERROR / severe-error DONE and leave the session or shared sibling
+  handles alive? *Required test shape:* per reader, cancellation drain (including overflow), and
+  settlement/teardown path, drive a fatal ERROR and a severity-16 ERROR + `DONE_SRVERROR`
+  (including split across a skipped unread packet tail and inside unread EOM / retained
+  cancellation buffers) asserting local death and sibling failure, paired with `DONE_ERROR`
+  controls asserting liveness and sibling survival.
+- Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
+  protocol capabilities) must flow through its multiplexed session template into both live and
+  parked sibling transports rather than zero-initializing per session. *Audit question:* when a
+  new connection-scoped field is added to the transport struct (or arrives by merge), does the
+  session template capture it and do live and parked transports publish it before their first
+  packet arrives? *Required test shape:* assert round-trip preservation and immediate observation
+  on both live and parked template-built transports before any packet is read, and falsify by
+  zero-initializing the field in the shared constructor.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early

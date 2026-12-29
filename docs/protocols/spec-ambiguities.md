@@ -656,7 +656,11 @@ the connection in this case". It skips that branch on `RunBehavior.Clean` runs (
 `Attention` = 13 also contains): the attention settlement in `ProcessAttention` and the reader-close
 drain in `DrainData`. Live on SQL Server 2025 (17.x), a sysadmin's `RAISERROR('...', 20, 1) WITH LOG`
 returns ERROR 50000 (class 20), ERROR 2745 (class 16), ERROR 596 (class 21), then
-`DONE(ERROR | SRVERROR)`, and the server closes the session; class 18 returns only `DONE(ERROR)`. No
+`DONE(ERROR | SRVERROR)`, and the server closes the session; class 18 returns only `DONE(ERROR)`.
+Under MARS on SQL Server 2025 LocalDB (`17.0.4025.3`, named pipes, plaintext after login), the same
+`RAISERROR` on one `[MC-SMP]` session ends with `DONE(ERROR | SRVERROR)` and `SMUX_FIN` and kills
+the entire physical connection (<1 ms if siblings are idle, ~2 s if a sibling is blocked mid-result,
+during which requests sent on a sibling silently never execute). No
 reproducible statement sent the flag without ERROR tokens, so that case is pinned with injected tokens.
 msodbcsql reads a different signal: its `OnMessage` in `sqlctokn.cpp` marks the connection dead for an ERROR
 token of class `MINFATALERR` (20) or higher, and `DONE_SRVERROR` only fails the statement. This comes from
@@ -664,8 +668,14 @@ a review of that source, which was not checked here. Because the server sent the
 ERROR, the two signals agree in the cases observed.
 
 **Resolution (what we do).** `DoneToken::has_error()` treats `DONE_SRVERROR` as a failure like
-`DONE_ERROR`, and every token reader marks the transport known-dead on a DONE, DONEPROC or
-DONEINPROC carrying it, so a broken session is never returned to a pool. This deliberately goes
+`DONE_ERROR`, and every token reader calls `mark_connection_broken()` on a DONE, DONEPROC or
+DONEINPROC carrying it (and on a class-20+ `ERROR` token), so a broken session is never returned to
+a pool and, on `[MC-SMP]`, the shared physical connection is retired immediately so sibling sessions
+cannot keep sending onto a doomed pipe. Unparsed `[MC-SMP]` settlement and teardown also inspect
+every guaranteed `DONE` boundary — complete unread responses (`Discard`, `Close` after `FinReceived`,
+`Drop`/`close`/`abort`), unapplied `attention_settlement` tokens, and `AttentionAck` EOM tails
+(including unread non-EOM packet tails) — and retire the shared connection immediately on
+`DONE_SRVERROR` or a retained class-20+ `ERROR`. This deliberately goes
 further than SqlClient on its attention and drain paths: those paths also retire, because the
 server is documented to break the session whichever path reads the flag. The cost is that a
 cancelled request whose settlement carries `DONE_SRVERROR` is not treated as settled, so session
@@ -673,12 +683,17 @@ recovery is disarmed for that connection where SqlClient would keep it.
 
 **Authoritative source.**
 [`Microsoft.Data.SqlClient` `TdsParser.TryProcessDone`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
-(the `DONE_SRVERROR` branch).
+(the `DONE_SRVERROR` branch); live SQL Server 2025 LocalDB (`17.0.4025.3`) MARS `RAISERROR(..., 20, 1) WITH LOG` probes.
 
 **Pinned by.** `done_token_has_error_reads_both_error_flags`,
 `a_server_error_done_retires_the_connection_on_every_read_path`,
-`a_server_error_done_ending_a_row_set_retires_the_connection` and
-`completing_a_failed_row_set_accepts_an_error_flagged_done_proc` in `mssql-tds`, and live by
+`a_server_error_done_ending_a_row_set_retires_the_connection`,
+`completing_a_failed_row_set_accepts_an_error_flagged_done_proc`,
+`settle_smp_session_retires_on_attention_ack_with_server_error`,
+`smp_parsed_attention_drain_retires_connection_on_fatal_error`,
+`smp_discard_and_drop_retire_connection_on_unread_fatal_error`, and
+`tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection` in `mssql-tds`
+(`mssql-tds/src/connection/transport/network_transport/smp_io.rs`), and live by
 `test_server_error_done_fails_and_retires_the_connection`.
 
 ## MS-TDS 2.2.7.7 — Token after a procedure call's `EXEC` `DONEINPROC`

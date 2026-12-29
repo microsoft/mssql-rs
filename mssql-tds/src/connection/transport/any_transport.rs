@@ -591,6 +591,17 @@ impl AnyTransport {
         }
     }
 
+    /// Marks the physical connection broken without touching the socket,
+    /// retiring the shared `[MC-SMP]` multiplexer on MARS transports. See
+    /// [`TdsTransport::mark_connection_broken`].
+    pub(crate) fn mark_connection_broken(&mut self) {
+        match self {
+            Self::Network(transport) => TdsTransport::mark_connection_broken(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.mark_connection_broken(),
+        }
+    }
+
     pub(crate) fn last_response_at(&self) -> Option<std::time::Instant> {
         match self {
             Self::Network(transport) => TdsTransport::last_response_at(transport),

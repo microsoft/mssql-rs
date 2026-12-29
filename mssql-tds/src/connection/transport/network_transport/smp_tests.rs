@@ -213,6 +213,7 @@ fn parked_smp_transport_defers_its_read_buffer() {
     let template = SmpTransportTemplate {
         encryption: None,
         packet_size: 4096,
+        server_spid: 0,
         encryption_setting: EncryptionSetting::PreferOff,
         use_tds74_tls_wrapping: false,
         column_encryption_supported: false,
@@ -249,6 +250,7 @@ async fn create_smp_network_transport_with_window(
     let template = SmpTransportTemplate {
         encryption: None,
         packet_size,
+        server_spid: 0,
         encryption_setting: EncryptionSetting::PreferOff,
         use_tds74_tls_wrapping: false,
         column_encryption_supported: false,
@@ -291,6 +293,7 @@ async fn closing_a_smp_session_does_not_wait_for_its_fin_to_reach_the_wire() {
     let template = SmpTransportTemplate {
         encryption: None,
         packet_size: 4096,
+        server_spid: 0,
         encryption_setting: EncryptionSetting::PreferOff,
         use_tds74_tls_wrapping: false,
         column_encryption_supported: false,
@@ -1116,6 +1119,7 @@ async fn fragmented_smp_reads_share_one_budget_per_outer_poll() {
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 512,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -4374,6 +4378,7 @@ async fn dropped_eom_send_reconciles_facts_and_attention_never_arms_bulk_load() 
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 512,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -4736,6 +4741,7 @@ async fn connection_known_dead_reflects_smp_driver_eof_and_sibling_retirement() 
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 4096,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -6568,6 +6574,7 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 512,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -6704,6 +6711,7 @@ async fn a_connection_failing_while_a_request_start_is_written_keeps_its_facts()
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 512,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -7112,6 +7120,7 @@ async fn a_send_failing_after_peer_fin_marks_the_session_dead_and_spares_sibling
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 512,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -7304,6 +7313,7 @@ async fn multi_packet_smp_reads_yield_cooperatively_to_siblings_and_deadlines() 
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
@@ -7631,13 +7641,14 @@ async fn a_smp_transport_keeps_every_setting_of_its_template() {
     let template = SmpTransportTemplate {
         encryption: Some(NegotiatedEncryptionSetting::Mandatory),
         packet_size: 8192,
+        server_spid: 0x0042,
         encryption_setting: EncryptionSetting::Strict,
         use_tds74_tls_wrapping: true,
         column_encryption_supported: true,
         data_classification_version: Some(DataClassificationVersion::Version2),
     };
 
-    for (label, transport) in [
+    for (label, mut transport) in [
         (
             "live",
             NetworkTransport::from_smp_session(session, &template),
@@ -7652,6 +7663,17 @@ async fn a_smp_transport_keeps_every_setting_of_its_template() {
         assert_eq!(
             got.packet_size, template.packet_size,
             "{label}: packet_size"
+        );
+        assert_eq!(
+            got.server_spid, template.server_spid,
+            "{label}: server_spid"
+        );
+        let shared_spid = crate::connection::tds_client::TdsServerSpid::default();
+        transport.publish_session_spid(&shared_spid);
+        assert_eq!(
+            shared_spid.get(),
+            template.server_spid,
+            "{label}: immediate publish_session_spid before first packet"
         );
         assert_eq!(
             got.encryption_setting, template.encryption_setting,
@@ -7803,53 +7825,182 @@ async fn smp_transport_updates_server_spid_only_on_complete_packets() {
     .expect("payload queued");
     assert!(transport.try_read_tds_packet().unwrap());
     assert_eq!(shared_spid.get(), 0x1234);
+
+    // `smp_transport_template()` carries the learned SPID so new live and
+    // parked MARS session transports publish it immediately before their
+    // first packet arrives.
+    let learned = transport.smp_transport_template();
+    assert_eq!(learned.server_spid, 0x1234);
+
+    let mut parked = NetworkTransport::from_smp_template_parked(&learned);
+    let parked_spid = crate::connection::tds_client::TdsServerSpid::default();
+    parked.publish_session_spid(&parked_spid);
+    assert_eq!(parked_spid.get(), 0x1234);
+
+    let mux = transport.smp_session_for_test().multiplexer();
+    let sibling_session = mux.open_session().unwrap();
+    let mut sibling = NetworkTransport::from_smp_session(sibling_session, &learned);
+    let sibling_spid = crate::connection::tds_client::TdsServerSpid::default();
+    sibling.publish_session_spid(&sibling_spid);
+    assert_eq!(sibling_spid.get(), 0x1234);
 }
 
-/// Unparsed `ATTENTION` settlement (`settle_smp_session`) marks the session
-/// dead and fails settlement when a drained message ends in `DONE_SRVERROR`
-/// (`MS-TDS 2.2.7.6`), even after a non-fatal ERROR token or on the final
-/// `DONE(ATTN | SRVERROR)`, while `DONE(ATTN | ERROR)` settles cleanly.
+/// Unparsed `ATTENTION` settlement (`settle_smp_session`) retires the whole
+/// shared `[MC-SMP]` connection (killing live sibling sessions too) when any
+/// drained EOM message ends in `DONE_SRVERROR` (`MS-TDS 2.2.7.6`, see
+/// `docs/protocols/spec-ambiguities.md`) — including when that `DONE_SRVERROR`
+/// lies partly or wholly in the unread non-EOM packet tail skipped on entry —
+/// while `DONE(ATTN | ERROR)` settles cleanly and spares siblings.
 #[tokio::test(start_paused = true)]
 async fn settle_smp_session_retires_on_attention_ack_with_server_error() {
-    // Minimal severity-16 ERROR token (MS-TDS 2.2.7.9): Msg 50000, State 1, Class 16.
+    // Minimal severity-16 ERROR token (MS-TDS 2.2.7.10): Msg 50000, State 1, Class 16.
     let sev16_error: [u8; 17] = [
         0xAA, 0x0E, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00,
     ];
-    let cases: [(&str, Vec<Vec<u8>>, bool); 3] = [
-        (
-            "sev16 ERROR + DONE(ATTN | SRVERROR)",
-            vec![tabular_packet(
+    let srverr_done = done_token(0x0100);
+    let err_done = done_token(0x0002);
+    let attn_done = done_token(0x0020);
+
+    struct Case {
+        label: &'static str,
+        pre_read: Option<(Vec<u8>, Option<usize>)>,
+        packets: Vec<Vec<u8>>,
+        expect_retired: bool,
+    }
+    let cases = [
+        Case {
+            label: "sev16 ERROR + DONE(ATTN | SRVERROR)",
+            pre_read: None,
+            packets: vec![tabular_packet(
                 &[&sev16_error[..], &done_token(0x0120)].concat(),
                 true,
             )],
-            true,
-        ),
-        (
-            "earlier EOM DONE(SRVERROR) then DONE(ATTN)",
-            vec![
-                tabular_packet(&done_token(0x0100), true),
-                tabular_packet(&done_token(0x0020), true),
+            expect_retired: true,
+        },
+        Case {
+            label: "earlier EOM DONE(SRVERROR) then DONE(ATTN)",
+            pre_read: None,
+            packets: vec![
+                tabular_packet(&srverr_done, true),
+                tabular_packet(&attn_done, true),
             ],
-            true,
-        ),
-        (
-            "control: sev16 ERROR + DONE(ATTN | ERROR)",
-            vec![tabular_packet(
-                &[&sev16_error[..], &done_token(0x0022)].concat(),
-                true,
-            )],
-            false,
-        ),
+            expect_retired: true,
+        },
+        Case {
+            label: "earlier EOM DONE(SRVERROR) alone (peer stalls/FINs without DONE(ATTN))",
+            pre_read: None,
+            packets: vec![tabular_packet(&srverr_done, true)],
+            expect_retired: true,
+        },
+        Case {
+            label: "DONE(SRVERROR) split across skipped unread non-EOM packet and EOM packet",
+            pre_read: Some((
+                tabular_packet(&[b"row".as_slice(), &srverr_done[..5]].concat(), false),
+                None,
+            )),
+            packets: vec![
+                tabular_packet(&srverr_done[5..], true),
+                tabular_packet(&attn_done, true),
+            ],
+            expect_retired: true,
+        },
+        Case {
+            label: "DONE(SRVERROR) split across partially-read non-EOM packet (0xFD consumed) and EOM",
+            pre_read: Some((
+                tabular_packet(&[b"row".as_slice(), &srverr_done[..5]].concat(), false),
+                Some(4),
+            )),
+            packets: vec![
+                tabular_packet(&srverr_done[5..], true),
+                tabular_packet(&attn_done, true),
+            ],
+            expect_retired: true,
+        },
+        Case {
+            label: "DONE(SRVERROR) wholly in skipped unread non-EOM packet before empty EOM",
+            pre_read: Some((
+                tabular_packet(&[b"row".as_slice(), &srverr_done].concat(), false),
+                None,
+            )),
+            packets: vec![tabular_packet(&[], true), tabular_packet(&attn_done, true)],
+            expect_retired: true,
+        },
+        Case {
+            label: "control: pre-ATTENTION DONE(ATTN)-shaped unread tail + empty EOM waits for real ack",
+            pre_read: Some((
+                tabular_packet(&[b"row".as_slice(), &attn_done].concat(), false),
+                None,
+            )),
+            packets: vec![tabular_packet(&[], true), tabular_packet(&attn_done, true)],
+            expect_retired: false,
+        },
+        Case {
+            label: "control: sev16 ERROR + split DONE(ERROR) + DONE(ATTN | ERROR) spares siblings",
+            pre_read: Some((
+                tabular_packet(&[&sev16_error[..], &err_done[..5]].concat(), false),
+                None,
+            )),
+            packets: vec![
+                tabular_packet(&err_done[5..], true),
+                tabular_packet(&done_token(0x0022), true),
+            ],
+            expect_retired: false,
+        },
     ];
 
-    for (label, packets, expect_dead) in cases {
+    for Case {
+        label,
+        pre_read,
+        packets,
+        expect_retired,
+    } in cases
+    {
         let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(
+            (syn.flags, syn.sid),
+            (SmpFlags::Syn, sibling_sid),
+            "{label}"
+        );
+
         transport
             .send(&tabular_packet(b"query", true))
             .await
             .unwrap();
         let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let mut next_seq = 1u32;
+        if let Some((first_pkt, consume_len)) = pre_read {
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, first_pkt.len(), next_seq, 8).unwrap(),
+                &first_pkt,
+            )
+            .await;
+            next_seq += 1;
+            timeout(Duration::from_secs(5), transport.read_tds_packet())
+                .await
+                .expect("pre-read packet")
+                .unwrap();
+            assert!(!transport.tds_read_buffer.end_of_message, "{label}");
+            if let Some(n) = consume_len {
+                let mut sink = vec![0u8; n];
+                TdsPacketReader::read_bytes(&mut transport, &mut sink)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                transport.tds_read_buffer.get_remaining_byte_count() > 0,
+                "{label}"
+            );
+        }
+
         assert_eq!(
             transport.smp_settlement(),
             SmpSettlement::Attention,
@@ -7859,16 +8010,17 @@ async fn settle_smp_session_retires_on_attention_ack_with_server_error() {
         let settle = settle_in_background(transport).await;
         let (attn, _) = read_peer_frame(&mut server).await.unwrap();
         assert_eq!(attn.flags, SmpFlags::Data, "{label}");
-        for (i, packet) in packets.iter().enumerate() {
+        for packet in &packets {
             write_smp_frame(
                 &mut server,
-                SmpHeader::data(0, packet.len(), (i + 1) as u32, 8).unwrap(),
+                SmpHeader::data(0, packet.len(), next_seq, 8).unwrap(),
                 packet,
             )
             .await;
+            next_seq += 1;
         }
         let (transport, result) = settle.await.unwrap();
-        if expect_dead {
+        if expect_retired {
             assert!(
                 matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
                 "{label}: expected ConnectionClosed, got {result:?}"
@@ -7878,6 +8030,18 @@ async fn settle_smp_session_retires_on_attention_ack_with_server_error() {
                 "{label}: DONE_SRVERROR must mark transport known-dead"
             );
             assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{label}");
+            assert!(
+                mux.is_dead(),
+                "{label}: DONE_SRVERROR must retire the shared MARS connection"
+            );
+            assert!(
+                TdsTransport::connection_known_dead(&sibling),
+                "{label}: sibling must observe shared retirement immediately"
+            );
+            assert!(
+                sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                "{label}: sibling send must fail after fatal DONE_SRVERROR"
+            );
         } else {
             result.unwrap_or_else(|e| panic!("{label}: control must settle cleanly: {e:?}"));
             assert!(
@@ -7885,6 +8049,594 @@ async fn settle_smp_session_retires_on_attention_ack_with_server_error() {
                 "{label}: control must stay alive"
             );
             assert_eq!(transport.smp_settlement(), SmpSettlement::Clean, "{label}");
+            assert!(!mux.is_dead(), "{label}: control must spare shared mux");
+            assert!(
+                !TdsTransport::connection_known_dead(&sibling),
+                "{label}: control must keep sibling alive"
+            );
+            let ping = tabular_packet(b"sib", true);
+            sibling.send(&ping).await.expect(label);
+            loop {
+                let (hdr, body) = read_peer_frame(&mut server).await.expect(label);
+                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                    assert_eq!(body, ping, "{label}");
+                    break;
+                }
+            }
+        }
+    }
+
+    // Spoof check: a pre-ATTENTION non-EOM packet ending in DONE(ATTN)-shaped
+    // bytes followed only by an empty EOM must NOT settle as an ack; without a
+    // full 13-byte post-ATTENTION DONE(ATTN) the drain must time out.
+    let (mut transport, mut server) = create_smp_network_transport(512).await;
+    transport
+        .send(&tabular_packet(b"query", true))
+        .await
+        .unwrap();
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    let first_pkt = tabular_packet(&[b"row".as_slice(), &attn_done].concat(), false);
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, first_pkt.len(), 1, 8).unwrap(),
+        &first_pkt,
+    )
+    .await;
+    timeout(Duration::from_secs(5), transport.read_tds_packet())
+        .await
+        .expect("pre-read packet")
+        .unwrap();
+    let settle = settle_in_background(transport).await;
+    let (attn, _) = read_peer_frame(&mut server).await.unwrap();
+    assert_eq!(attn.flags, SmpFlags::Data);
+    let empty_eom = tabular_packet(&[], true);
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, empty_eom.len(), 2, 8).unwrap(),
+        &empty_eom,
+    )
+    .await;
+    let (_, result) = settle.await.unwrap();
+    assert!(
+        matches!(result, Err(crate::error::Error::TimeoutError(_))),
+        "empty EOM after pre-ATTENTION DONE(ATTN) bytes must not spoof ack: {result:?}"
+    );
+}
+
+/// Parsed `ATTENTION` cancellation drain (`wait_for_attention_ack` via
+/// `receive_token`) retires the shared `[MC-SMP]` connection immediately when
+/// the drain encounters `DONE_SRVERROR` or a class-20+ `ERROR` — including
+/// when token retention overflows (>1024 prior tokens) or when no client
+/// replays `attention_settlement` before `settle_smp_session` — while
+/// `DONE(ATTN | ERROR)` with a class-16 `ERROR` settles cleanly and spares
+/// sibling sessions.
+#[tokio::test(start_paused = true)]
+async fn smp_parsed_attention_drain_retires_connection_on_fatal_error() {
+    let error_bytes = |severity: u8| -> [u8; 17] {
+        [
+            0xAA, 0x0E, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, severity, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ]
+    };
+    let info_bytes: [u8; 17] = [
+        0xAB, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    let mut overflow_payload = Vec::with_capacity(1025 * info_bytes.len() + 13);
+    for _ in 0..1025 {
+        overflow_payload.extend_from_slice(&info_bytes);
+    }
+    overflow_payload.extend_from_slice(&done_token(0x0120));
+    let max_payload = 8192 - PacketWriter::PACKET_HEADER_SIZE;
+    let overflow_packets: Vec<Vec<u8>> = overflow_payload
+        .chunks(max_payload)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let is_last = (i + 1) * max_payload >= overflow_payload.len();
+            tabular_packet(chunk, is_last)
+        })
+        .collect();
+    assert!(overflow_packets.len() <= INITIAL_SMP_WINDOW as usize);
+
+    let cases: [(&str, Vec<Vec<u8>>, bool, bool); 4] = [
+        (
+            "parsed drain DONE(ATTN | SRVERROR)",
+            vec![tabular_packet(
+                &[&error_bytes(16)[..], &done_token(0x0120)].concat(),
+                true,
+            )],
+            true,
+            false,
+        ),
+        (
+            "parsed drain class-20 ERROR + DONE(ATTN | ERROR)",
+            vec![tabular_packet(
+                &[&error_bytes(20)[..], &done_token(0x0022)].concat(),
+                true,
+            )],
+            true,
+            false,
+        ),
+        (
+            "parsed drain overflow (>1024 INFO) + DONE(ATTN | SRVERROR)",
+            overflow_packets,
+            true,
+            true,
+        ),
+        (
+            "control: parsed drain class-16 ERROR + DONE(ATTN | ERROR)",
+            vec![tabular_packet(
+                &[&error_bytes(16)[..], &done_token(0x0022)].concat(),
+                true,
+            )],
+            false,
+            false,
+        ),
+    ];
+
+    for (label, packets, expect_retired, expect_overflow) in cases {
+        let (mut transport, mut server) = create_smp_network_transport(8192).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(
+            (syn.flags, syn.sid),
+            (SmpFlags::Syn, sibling_sid),
+            "{label}"
+        );
+
+        transport
+            .send(&tabular_packet(b"query", true))
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.cancel_token.clone();
+        let read_task = tokio::spawn(async move {
+            let res = transport
+                .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                .await;
+            (transport, res)
+        });
+        tokio::task::yield_now().await;
+        cancel_trigger.cancel();
+
+        let (attn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((attn.flags, attn.sid), (SmpFlags::Data, 0), "{label}");
+        for (i, packet) in packets.iter().enumerate() {
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, packet.len(), (i + 1) as u32, 8).unwrap(),
+                packet,
+            )
+            .await;
+        }
+
+        let (mut transport, read_res) = read_task.await.unwrap();
+        assert!(
+            matches!(
+                read_res,
+                Err(crate::error::Error::OperationCancelledError(_))
+            ),
+            "{label}: expected OperationCancelledError, got {read_res:?}"
+        );
+        assert!(
+            transport.has_unapplied_attention_settlement(),
+            "{label}: attention_settlement retained"
+        );
+        if expect_overflow {
+            assert!(
+                transport.attention_settlement.as_ref().unwrap().overflowed,
+                "{label}: expected overflowed settlement"
+            );
+        }
+
+        assert_eq!(
+            TdsTransport::connection_known_dead(&transport),
+            expect_retired,
+            "{label}: known_dead right after wait_for_attention_ack"
+        );
+        assert_eq!(mux.is_dead(), expect_retired, "{label}: mux.is_dead");
+        assert_eq!(
+            TdsTransport::connection_known_dead(&sibling),
+            expect_retired,
+            "{label}: sibling cached liveness"
+        );
+        assert_eq!(
+            transport.smp_settlement(),
+            if expect_retired {
+                SmpSettlement::Close
+            } else {
+                SmpSettlement::Discard
+            },
+            "{label}: settlement before settle_smp_session"
+        );
+
+        let settle_res = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await;
+        if expect_retired {
+            assert!(
+                matches!(settle_res, Err(crate::error::Error::ConnectionClosed(_))),
+                "{label}: settle_smp_session must fail: {settle_res:?}"
+            );
+            assert!(
+                sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                "{label}: sibling send must fail"
+            );
+        } else {
+            settle_res.unwrap_or_else(|e| panic!("{label}: control must settle: {e:?}"));
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Clean, "{label}");
+            let ping = tabular_packet(b"sib", true);
+            sibling.send(&ping).await.expect(label);
+            loop {
+                let (hdr, body) = read_peer_frame(&mut server).await.expect(label);
+                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                    assert_eq!(body, ping, "{label}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Unread complete responses ending in `DONE_SRVERROR` (`SmpSettlement::Discard`
+/// or `Close` after `FinReceived`) and unapplied `attention_settlement` tokens
+/// holding `DONE_SRVERROR` or a class-20+ `ERROR` must retire the shared
+/// `[MC-SMP]` connection across `settle_smp_session`, `discard_unread`, `Drop`,
+/// `close_transport`, and `abort_transport`, while `DONE_ERROR` / class-16
+/// controls keep siblings alive.
+#[tokio::test(start_paused = true)]
+async fn smp_discard_and_drop_retire_connection_on_unread_fatal_error() {
+    use crate::token::tokens::{CurrentCommand, DoneToken, ErrorToken};
+
+    let make_error_token = |severity: u8| ErrorToken {
+        number: 50000,
+        state: 1,
+        severity,
+        message: "probe".to_string(),
+        server_name: String::new(),
+        proc_name: String::new(),
+        line_number: 1,
+    };
+
+    // 1. Unread EOM response in `tds_read_buffer`: Discard vs FinReceived +
+    //    settle_smp_session / discard_unread / drop / close / abort.
+    for action in [
+        "settle_discard",
+        "settle_fin_received",
+        "direct_discard_unread",
+        "drop_transport",
+        "close_transport",
+        "abort_transport",
+    ] {
+        for (label, status_bits, expect_retired) in [
+            ("DONE_SRVERROR", 0x0102u16, true),
+            ("control: DONE_ERROR", 0x0002u16, false),
+        ] {
+            let case = format!("{action} / {label}");
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            let template = transport.smp_transport_template();
+            let sibling_session = mux.open_session().unwrap();
+            let sibling_sid = sibling_session.sid();
+            let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+            let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
+
+            transport
+                .send(&tabular_packet(b"SELECT 5; RAISERROR", true))
+                .await
+                .unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+
+            let reply = tabular_packet(
+                &[b"first-result", &done_token(status_bits)[..]].concat(),
+                true,
+            );
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, reply.len(), 1, 8).unwrap(),
+                &reply,
+            )
+            .await;
+            timeout(Duration::from_secs(5), transport.read_tds_packet())
+                .await
+                .expect("complete EOM reply")
+                .unwrap();
+            assert!(transport.tds_read_buffer.end_of_message, "{case}");
+            assert!(!transport.smp_response_owed(), "{case}");
+
+            if action == "settle_fin_received" {
+                write_smp_frame(&mut server, SmpHeader::fin(0, 1, 8), &[]).await;
+                timeout(Duration::from_secs(5), async {
+                    while !transport.smp_closed_by_server() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("peer FIN observed");
+                assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
+            } else {
+                assert_eq!(transport.smp_settlement(), SmpSettlement::Discard, "{case}");
+            }
+
+            match action {
+                "settle_discard" | "settle_fin_received" => {
+                    let res = transport
+                        .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                        .await;
+                    if expect_retired || action == "settle_fin_received" {
+                        assert!(
+                            matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                            "{case}: {res:?}"
+                        );
+                        assert!(TdsTransport::connection_known_dead(&transport), "{case}");
+                    } else {
+                        res.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!(transport.smp_settlement(), SmpSettlement::Clean, "{case}");
+                    }
+                }
+                "direct_discard_unread" => {
+                    transport.discard_unread();
+                    assert_eq!(
+                        TdsTransport::connection_known_dead(&transport),
+                        expect_retired,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        transport.smp_settlement(),
+                        if expect_retired {
+                            SmpSettlement::Close
+                        } else {
+                            SmpSettlement::Clean
+                        },
+                        "{case}"
+                    );
+                }
+                "drop_transport" => drop(transport),
+                "close_transport" => {
+                    let _ = transport.close_transport().await;
+                }
+                "abort_transport" => transport.abort_transport(),
+                _ => unreachable!(),
+            }
+
+            assert_eq!(mux.is_dead(), expect_retired, "{case}: mux.is_dead");
+            assert_eq!(
+                TdsTransport::connection_known_dead(&sibling),
+                expect_retired,
+                "{case}: sibling cached liveness"
+            );
+            if expect_retired {
+                assert!(
+                    sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                    "{case}: sibling send must fail"
+                );
+            } else {
+                let ping = tabular_packet(b"sib", true);
+                sibling.send(&ping).await.expect(&case);
+                loop {
+                    let (hdr, body) = read_peer_frame(&mut server).await.expect(&case);
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                        assert_eq!(body, ping, "{case}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Unapplied `attention_settlement` holding DONE(SRVERROR) or class-20 ERROR
+    //    (vs class-16 + DONE(ERROR) control) across settle_smp_session,
+    //    discard_unread, and drop.
+    for action in [
+        "settle_smp_session",
+        "direct_discard_unread",
+        "drop_transport",
+    ] {
+        for (label, tokens, expect_retired) in [
+            (
+                "attention_settlement DONE(ATTN | SRVERROR)",
+                vec![Tokens::Done(DoneToken {
+                    status: DoneStatus::ATTN | DoneStatus::SERVER_ERROR,
+                    cur_cmd: CurrentCommand::None,
+                    row_count: 0,
+                })],
+                true,
+            ),
+            (
+                "attention_settlement fatal ERROR (class 20)",
+                vec![
+                    Tokens::Error(make_error_token(20)),
+                    Tokens::Done(DoneToken {
+                        status: DoneStatus::ATTN | DoneStatus::ERROR,
+                        cur_cmd: CurrentCommand::None,
+                        row_count: 0,
+                    }),
+                ],
+                true,
+            ),
+            (
+                "control: attention_settlement class 16 + DONE(ATTN | ERROR)",
+                vec![
+                    Tokens::Error(make_error_token(16)),
+                    Tokens::Done(DoneToken {
+                        status: DoneStatus::ATTN | DoneStatus::ERROR,
+                        cur_cmd: CurrentCommand::None,
+                        row_count: 0,
+                    }),
+                ],
+                false,
+            ),
+        ] {
+            let case = format!("{action} / {label}");
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            let template = transport.smp_transport_template();
+            let sibling_session = mux.open_session().unwrap();
+            let sibling_sid = sibling_session.sid();
+            let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+            let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
+
+            transport.attention_settlement = Some(Box::new(AttentionSettlement {
+                tokens,
+                overflowed: false,
+            }));
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Discard, "{case}");
+
+            match action {
+                "settle_smp_session" => {
+                    let res = transport
+                        .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                        .await;
+                    assert_eq!(res.is_err(), expect_retired, "{case}: {res:?}");
+                }
+                "direct_discard_unread" => transport.discard_unread(),
+                "drop_transport" => drop(transport),
+                _ => unreachable!(),
+            }
+
+            assert_eq!(mux.is_dead(), expect_retired, "{case}: mux.is_dead");
+            assert_eq!(
+                TdsTransport::connection_known_dead(&sibling),
+                expect_retired,
+                "{case}: sibling cached liveness"
+            );
+            if expect_retired {
+                assert!(
+                    sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                    "{case}: sibling send must fail"
+                );
+            } else {
+                let ping = tabular_packet(b"sib", true);
+                sibling.send(&ping).await.expect(&case);
+                loop {
+                    let (hdr, body) = read_peer_frame(&mut server).await.expect(&case);
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                        assert_eq!(body, ping, "{case}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// On `[MC-SMP]`, both a class-20+ `ERROR` token (`record_error_token`) and a
+/// `DONE_SRVERROR` token (`retire_on_server_error_done`) must retire the shared
+/// physical connection immediately via `mark_connection_broken()` even when EOM
+/// has already been framed, whereas a class-16 `ERROR` + `DONE_ERROR` leaves
+/// the shared connection and sibling sessions alive.
+#[tokio::test(start_paused = true)]
+async fn tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection() {
+    use crate::connection::execution_context::ExecutionContext;
+    use crate::connection::tds_client::TdsClient;
+    use crate::connection::transport::any_transport::AnyTransport;
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+
+    // Minimal ERROR token (MS-TDS 2.2.7.10): Msg 50000, State 1, given severity.
+    let error_bytes = |severity: u8| -> [u8; 17] {
+        [
+            0xAA, 0x0E, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, severity, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ]
+    };
+
+    for (label, severity, done_flags, expect_retired) in [
+        (
+            "class-20 ERROR + DONE_ERROR (after EOM)",
+            20u8,
+            0x0002u16,
+            true,
+        ),
+        (
+            "class-16 ERROR + DONE_SRVERROR (after EOM)",
+            16u8,
+            0x0100u16,
+            true,
+        ),
+        (
+            "control: class-16 ERROR + DONE_ERROR",
+            16u8,
+            0x0002u16,
+            false,
+        ),
+    ] {
+        let (transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(
+            (syn.flags, syn.sid),
+            (SmpFlags::Syn, sibling_sid),
+            "{label}"
+        );
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::default(),
+            Vec::new(),
+        );
+
+        let reply = tabular_packet(
+            &[&error_bytes(severity)[..], &done_token(done_flags)].concat(),
+            true,
+        );
+        let server_task = tokio::spawn(async move {
+            let (req_hdr, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((req_hdr.flags, req_hdr.sid), (SmpFlags::Data, 0));
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, reply.len(), 1, 8).unwrap(),
+                &reply,
+            )
+            .await;
+            server
+        });
+
+        let err = client
+            .execute("SELECT 1".to_string(), ())
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(err, crate::error::Error::SqlServerError { .. }),
+            "{label}: expected SqlServerError, got {err:?}"
+        );
+        let mut server = server_task.await.unwrap();
+
+        assert_eq!(client.is_connection_dead(), expect_retired, "{label}");
+        assert_eq!(mux.is_dead(), expect_retired, "{label}: mux.is_dead");
+        assert_eq!(
+            TdsTransport::connection_known_dead(&sibling),
+            expect_retired,
+            "{label}: sibling cached liveness"
+        );
+        if expect_retired {
+            assert!(
+                sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                "{label}: sibling send must fail immediately"
+            );
+        } else {
+            let ping = tabular_packet(b"sib", true);
+            sibling.send(&ping).await.expect(label);
+            loop {
+                let (hdr, body) = read_peer_frame(&mut server).await.expect(label);
+                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                    assert_eq!(body, ping, "{label}");
+                    break;
+                }
+            }
         }
     }
 }

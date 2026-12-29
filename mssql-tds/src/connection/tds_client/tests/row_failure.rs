@@ -1433,6 +1433,7 @@ async fn sync_buffered_tail_tracks_smp_ends_response_across_rows_and_rpc() {
         let template = SmpTransportTemplate {
             encryption: None,
             packet_size: 4096,
+            server_spid: 0,
             encryption_setting: EncryptionSetting::PreferOff,
             use_tds74_tls_wrapping: false,
             column_encryption_supported: false,
