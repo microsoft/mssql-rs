@@ -161,7 +161,15 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       passes a smoke assertion by coincidence;
     - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
       also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
-      can take the weaker arm and still pass.
+      can take the weaker arm and still pass;
+    - a later cleanup on the same path (a close, retire or drop) produces the same end state as
+      the guard under test, so reverting the guard alone still passes; or the fixture lacks the
+      precondition the case names (a case "after a collected statement error" whose stream
+      carries no ERROR token). *Audit question:* would the asserted outcome still hold with the
+      guard reverted once later cleanup runs, and does the fixture carry every state the case
+      name claims? *Required test shape:* observe the guard's own effect when it fires (peer EOF
+      right after a rejection, before any cleanup call), and build each named precondition into
+      the fixture.
 
     **Audit question:** could the configuration or branch fail while the host-dependent outcome
     still satisfies the assertion? **Required test shape:** pin the selector independently of

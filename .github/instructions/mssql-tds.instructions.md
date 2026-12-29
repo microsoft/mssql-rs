@@ -349,10 +349,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,
-  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. A site whose error
-  also reaches `retire_after_failed_drain` survives the dead-flag mutant alone: revert both
-  together to show the case discriminates. A follow-up refused as busy proves only the busy
-  guard: when the rejection leaves the batch open, call `close_query()` first, as a caller would.
+  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Converting a
+  pre-existing dead-flag return re-derives its gate rather than keeping it: a MORE-only gate there
+  aborts a response that already ended, so switch it to `ends_response()` and give that site the
+  terminal control too. A site whose error later reaches `retire_after_failed_drain` or
+  `close_query()` survives the dead-flag mutant alone: read the peer to EOF right after the
+  rejection, before any cleanup, so each site discriminates on its own. A follow-up refused as
+  busy proves only the busy guard: when the rejection leaves the batch open, call
+  `close_query()` first, as a caller would.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

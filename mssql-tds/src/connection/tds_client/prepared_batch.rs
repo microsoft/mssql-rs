@@ -247,7 +247,7 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    let (done, _) = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    let (done, ended) = self.drain_result_set_rows(metadata, &mut errors).await?;
                     self.reject_unexplained_batch_error(&done, &errors)?;
                     if !done.has_more() {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);
@@ -259,10 +259,13 @@ impl TdsClient {
                             has_info: self.info_messages.len() != info_count,
                         });
                         // The DONE that ended this result set carried no MORE.
-                        // If sets are still outstanding it ended the stream
-                        // early, so there are unread tokens: drop the stream
-                        // so a request that skips the liveness check cannot
-                        // read them.
+                        // If it also ended the response (MS-TDS 2.2.7.6), the
+                        // reply is short but nothing is left unread: report it
+                        // as incomplete, as the DONE arm below does. Otherwise
+                        // (a DONEINPROC, or RPC_IN_BATCH) tokens remain, so
+                        // with sets still outstanding drop the stream so a
+                        // request that skips the liveness check cannot read
+                        // them.
                         //
                         // This arm keys off MORE while the DONE arm below keys
                         // off RPC_IN_BATCH, on the assumption that the server
@@ -270,7 +273,7 @@ impl TdsClient {
                         // carrying RPC_IN_BATCH with MORE clear would fail here
                         // rather than continue - loudly, but on a healthy
                         // connection. No server has been observed doing it.
-                        if row_indices.next().is_some() {
+                        if !ended && row_indices.next().is_some() {
                             self.transport.abort_transport();
                             return Err(crate::error::Error::ProtocolError(
                                 "Batched RPC result set ended before every set reported"

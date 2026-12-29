@@ -626,6 +626,7 @@ async fn prepared_batch_rejection_drops_the_stream_before_a_followup_send() {
 
 #[tokio::test]
 async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send() {
+    use tokio::io::AsyncReadExt;
     #[derive(Debug, Clone, Copy)]
     enum Read {
         Drain,
@@ -639,7 +640,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
     }
     let row_set = || [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat();
     let done_proc = |status| tail_done_bytes(TokenType::DoneProc, status);
-    let cases: [(Read, usize, Vec<u8>, &str); 6] = [
+    // A row set ended by a DONE that leaves the response unfinished: a
+    // DONEINPROC even with MORE clear, or RPC_IN_BATCH with MORE clear.
+    let short_row_set = |kind, status| [row_set(), tail_done_bytes(kind, status)].concat();
+    let cases: [(Read, usize, Vec<u8>, &str); 8] = [
         (
             Read::Drain,
             1,
@@ -655,11 +659,13 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         (
             Read::Drain,
             2,
-            [
-                row_set(),
-                tail_done_bytes(TokenType::Done, DoneStatus::empty()),
-            ]
-            .concat(),
+            short_row_set(TokenType::DoneInProc, DoneStatus::empty()),
+            "Batched RPC result set ended before every set reported",
+        ),
+        (
+            Read::Drain,
+            2,
+            short_row_set(TokenType::Done, DoneStatus::RPC_IN_BATCH),
             "Batched RPC result set ended before every set reported",
         ),
         (
@@ -680,49 +686,63 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             [row_set(), done_proc(DoneStatus::RPC_IN_BATCH)].concat(),
             "Batched RPC continuation does not match the submitted parameter sets",
         ),
+        (
+            Read::BeginThenRows,
+            1,
+            [row_set(), done_proc(DoneStatus::MORE)].concat(),
+            "Batched RPC results ended without a final DONE",
+        ),
     ];
     for (read, sets, response, expected) in cases {
         for next_request in [Next::Save, Next::DtcAddress] {
             let case = format!("{read:?} sets={sets} {expected:?} {next_request:?}");
             let tokens = [response.clone(), done_proc(DoneStatus::empty())].concat();
-            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+            let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
             let statement_id = client.register_prepared_handle_for_test(42);
             let rows: Vec<_> = (0..sets).map(|set| Ok((set, Vec::new()))).collect();
+            let mut statement =
+                PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
 
-            let failed = async {
-                match read {
-                    Read::Drain => {
-                        client
-                            .execute_sp_execute_batch_for_test(statement_id, rows)
-                            .await?;
+            let failed = match read {
+                Read::Drain => client
+                    .execute_sp_execute_batch_for_test(statement_id, rows)
+                    .await
+                    .map(|_| ()),
+                Read::Begin => client
+                    .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
+                    .await
+                    .map(|_| ()),
+                Read::BeginThenRows => {
+                    client
+                        .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: begin failed: {error:?}"));
+                    async {
+                        while client.next_row().await?.is_some() {}
+                        Ok::<_, crate::error::Error>(())
                     }
-                    Read::Begin | Read::BeginThenRows => {
-                        let mut statement =
-                            PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
-                        client
-                            .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
-                            .await?;
-                        if matches!(read, Read::BeginThenRows) {
-                            while client.next_row().await?.is_some() {}
-                        }
-                    }
+                    .await
                 }
-                Ok::<_, crate::error::Error>(())
-            }
-            .await;
+            };
             assert!(
                 matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
                 "{case}: {failed:?}"
             );
+            // The reject site itself dropped the stream: the peer sees EOF
+            // before any later cleanup could close it.
+            let eof = tokio::time::timeout(
+                Duration::from_millis(500),
+                peer.read_to_end(&mut Vec::new()),
+            )
+            .await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{case}: the rejection left the stream open"
+            );
             if matches!(read, Read::BeginThenRows) {
                 // A failed row read leaves the batch open; close it as a caller
                 // would so the follow-up reaches the wire instead of the busy guard.
-                let closed = client.close_query().await;
-                assert!(
-                    matches!(&closed, Err(crate::error::Error::ProtocolError(m))
-                        if m == "Unexpected prepared batch completion"),
-                    "{case}: {closed:?}"
-                );
+                assert!(client.close_query().await.is_err(), "{case}");
                 assert!(client.is_connection_dead(), "{case}");
             }
 
@@ -740,8 +760,37 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             );
         }
     }
-}
 
+    // Control: a row set whose DONE ends the response leaves nothing unread, so
+    // the short reply is reported as incomplete and the connection stays usable.
+    for kind in [TokenType::Done, TokenType::DoneProc] {
+        let case = format!("terminal {kind:?}");
+        let tokens = [
+            short_row_set(kind, DoneStatus::empty()),
+            done_proc(DoneStatus::empty()),
+        ]
+        .concat();
+        let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+        let statement_id = client.register_prepared_handle_for_test(42);
+        let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
+
+        let result = client
+            .execute_sp_execute_batch_for_test(statement_id, rows)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(!result.complete, "{case}");
+        assert_eq!(result.rows.len(), 1, "{case}");
+        assert!(result.rows[0].has_result_set, "{case}");
+        assert!(!client.is_connection_dead(), "{case}");
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.save_transaction("point".into()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+        assert!(next.is_ok(), "{case}: {next:?}");
+    }
+}
 #[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no

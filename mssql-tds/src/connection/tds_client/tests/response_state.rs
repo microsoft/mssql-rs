@@ -381,8 +381,8 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
             Read::Rows,
             vec![row_set.clone(), error.clone()],
         ),
-        (BatchErrorMode::Continue, Read::Execute, vec![]),
-        (BatchErrorMode::Continue, Read::Rows, vec![row_set]),
+        (BatchErrorMode::Continue, Read::Execute, vec![error.clone()]),
+        (BatchErrorMode::Continue, Read::Rows, vec![row_set, error]),
     ];
     for (mode, read, lead) in cases {
         for next_request in [Next::Save, Next::DtcAddress] {
