@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// SQL Server tags variable assignment as `SQLSELECT` and still sets
 /// `DONE_COUNT`, which is why a no-row `SQLSELECT` count is never an update
@@ -110,8 +111,7 @@ fn classification_never_covers_more_columns_than_the_result_set() {
     };
     let metadata = int_column_metadata(2);
     for (columns, kept) in [(0, true), (1, true), (2, true), (3, false)] {
-        let result =
-            TdsClient::check_classification_columns(classification(columns), &metadata);
+        let result = TdsClient::check_classification_columns(classification(columns), &metadata);
         assert_eq!(result.is_some(), kept, "{columns} columns: {result:?}");
     }
 }
@@ -406,8 +406,7 @@ async fn an_unreadable_token_in_the_prepared_batch_drain_retires_the_connection(
         let mut client = create_test_client_with_transport(transport);
         client.recovery_context.session_recovery_negotiated = true;
         let statement_id = client.register_prepared_handle_for_test(42);
-        let mut statement =
-            PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+        let mut statement = PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
 
         let error = client
             .execute_prepared_batch(&mut statement, vec![Ok((0, Vec::new()))], &mut None, ())
@@ -426,8 +425,8 @@ async fn an_unreadable_token_in_the_prepared_batch_drain_retires_the_connection(
 #[tokio::test]
 async fn draining_a_classification_logs_no_labels_or_information_types() {
     use crate::token::data_classification::{
-        ColumnSensitivity, DataClassificationMetadata, DataClassificationVersion,
-        InformationType, SensitivityLabel,
+        ColumnSensitivity, DataClassificationMetadata, DataClassificationVersion, InformationType,
+        SensitivityLabel,
     };
     use tracing::instrument::WithSubscriber;
 

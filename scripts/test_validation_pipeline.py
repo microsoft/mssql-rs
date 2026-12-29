@@ -3224,6 +3224,23 @@ def test_non_windows_format_installs_rustfmt_first():
     assert install["retryCountOnTaskFailure"] == 3
 
 
+def test_linux_pr_format_step_runs_cargo_format_regression():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage.get("stage") == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    template = "build-template-container.yml"
+    assert any(step.get("template") == template for step in linux["steps"])
+
+    steps = load_template(template)["steps"]
+    fmt = next(step for step in steps if step.get("displayName") == "Check Format")
+    assert fmt["condition"] == _PR
+    wrapper = ".pipeline/scripts/containerized-format.sh"
+    assert fmt["script"].splitlines()[-1].strip() == f"/workspace/{wrapper}"
+    assert "python3 scripts/test_cargo_format.py" in (
+        _ROOT / wrapper
+    ).read_text(encoding="utf-8").splitlines()
+
+
 def test_macos_pr_validation_builds_and_exercises_native_js_tooling():
     stages = load_template("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")

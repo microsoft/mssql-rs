@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 #[tokio::test]
 async fn reconnect_fails_when_not_negotiated() {
@@ -83,7 +84,10 @@ async fn reconnect_fails_with_zero_timeout() {
     client.recovery_context.session_recovery_negotiated = true;
 
     let err = client.reconnect(Duration::ZERO, None).await.unwrap_err();
-    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert!(
+        matches!(err, crate::error::Error::TimeoutError(_)),
+        "{err:?}"
+    );
     assert!(client.is_session_recovery_enabled());
 }
 
@@ -180,8 +184,16 @@ async fn check_and_reconnect_returns_error_when_dead_and_not_recoverable() {
     for block in [
         |c: &mut TdsClient| c.execution_context.set_transaction_descriptor(42),
         |c: &mut TdsClient| c.execution_context.set_has_open_batch(true),
-        |c: &mut TdsClient| c.recovery_context.session_state_table.update_state(5, 1, false, vec![1]),
-        |c: &mut TdsClient| c.recovery_context.session_state_table.master_recovery_disabled = true,
+        |c: &mut TdsClient| {
+            c.recovery_context
+                .session_state_table
+                .update_state(5, 1, false, vec![1])
+        },
+        |c: &mut TdsClient| {
+            c.recovery_context
+                .session_state_table
+                .master_recovery_disabled = true
+        },
     ] {
         let mut client = create_test_client();
         client.recovery_context.session_recovery_negotiated = true;
@@ -190,7 +202,10 @@ async fn check_and_reconnect_returns_error_when_dead_and_not_recoverable() {
 
         for _ in 0..2 {
             let err = client.check_and_reconnect(Some(5), None).await.unwrap_err();
-            assert!(matches!(err, crate::error::Error::ConnectionClosed(_)), "{err:?}");
+            assert!(
+                matches!(err, crate::error::Error::ConnectionClosed(_)),
+                "{err:?}"
+            );
         }
         assert_eq!(client.requests_admitted(), 0);
     }
@@ -253,14 +268,22 @@ fn a_response_is_recent_only_within_the_interval() {
     assert!(!response_is_recent(None, at, interval));
     assert!(response_is_recent(Some(at), at, interval));
     assert!(response_is_recent(Some(at), at + interval, interval));
-    assert!(!response_is_recent(Some(at), at + interval + Duration::from_nanos(1), interval));
+    assert!(!response_is_recent(
+        Some(at),
+        at + interval + Duration::from_nanos(1),
+        interval
+    ));
     assert!(response_is_recent(Some(at + interval), at, interval));
 }
 
 #[tokio::test]
 async fn zero_liveness_interval_polls_every_request() {
     let mut client = create_test_client();
-    assert_eq!(client.transport.last_response_at(), None, "no clock is read");
+    assert_eq!(
+        client.transport.last_response_at(),
+        None,
+        "no clock is read"
+    );
     client.recovery_context.session_recovery_negotiated = true;
     client.transport.close_transport().await.unwrap();
     client
@@ -364,7 +387,10 @@ async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_poll() {
     let before = Instant::now();
     let mut client = create_throttled_test_client();
     assert!(
-        client.transport.last_response_at().is_some_and(|at| at >= before),
+        client
+            .transport
+            .last_response_at()
+            .is_some_and(|at| at >= before),
         "login"
     );
 
@@ -384,7 +410,10 @@ async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_poll() {
         )
         .unwrap();
     assert!(
-        client.transport.last_response_at().is_some_and(|at| at >= before),
+        client
+            .transport
+            .last_response_at()
+            .is_some_and(|at| at >= before),
         "recovery"
     );
 }
@@ -634,7 +663,7 @@ fn connection_recovery_count_reflects_recovery_count() {
 
 // ── execute_prepared / unprepare: StatementId-keyed handle map ──
 
-fn sid(raw: u64) -> StatementId {
+pub(super) fn sid(raw: u64) -> StatementId {
     StatementId::from_raw_for_test(raw)
 }
 
@@ -958,14 +987,9 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
     // Already-cancelled handle aborts immediately before connecting.
     let cancel = CancelHandle::new();
     cancel.cancel();
-    let err = reconnect_with_policy(
-        &one_retry,
-        &snapshot,
-        Duration::from_secs(5),
-        Some(&cancel),
-    )
-    .await
-    .unwrap_err();
+    let err = reconnect_with_policy(&one_retry, &snapshot, Duration::from_secs(5), Some(&cancel))
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, crate::error::Error::OperationCancelledError(_)),
         "expected cancellation error, got: {err:?}"

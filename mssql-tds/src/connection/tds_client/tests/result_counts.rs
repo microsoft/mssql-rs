@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// Control: the same statement error followed by a *no-row* statement drains
 /// cleanly and surfaces the real SQL error.
@@ -249,7 +250,7 @@ async fn drain_applies_side_effects_of_control_tokens() {
 
 // ── Batched prepared RPC execution ──
 
-fn batch_done_in_proc(rows: u64) -> Tokens {
+pub(super) fn batch_done_in_proc(rows: u64) -> Tokens {
     Tokens::DoneInProc(DoneToken {
         status: DoneStatus::MORE | DoneStatus::COUNT,
         cur_cmd: CurrentCommand::Insert,
@@ -257,7 +258,7 @@ fn batch_done_in_proc(rows: u64) -> Tokens {
     })
 }
 
-fn batch_done_proc(more: bool, error: bool) -> Tokens {
+pub(super) fn batch_done_proc(more: bool, error: bool) -> Tokens {
     let mut status = if more {
         DoneStatus::RPC_IN_BATCH
     } else {
@@ -567,12 +568,8 @@ async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
 async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());
     let statement_id = client.register_prepared_handle_for_test(42);
-    let forced = RpcParameter::new(
-        Some("@P1".into()),
-        StatusFlags::NONE,
-        SqlType::Int(Some(1)),
-    )
-    .with_force_column_encryption(true);
+    let forced = RpcParameter::new(Some("@P1".into()), StatusFlags::NONE, SqlType::Int(Some(1)))
+        .with_force_column_encryption(true);
 
     let error = client
         .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, vec![forced]))])
@@ -625,7 +622,13 @@ async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
             .await
             .expect_err("float16 needs negotiated vector version 2");
         assert!(
-            matches!(&error, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
+            matches!(
+                &error,
+                crate::error::Error::VectorVersionUnsupported {
+                    operation: crate::error::VectorOperation::Parameters,
+                    ..
+                }
+            ),
             "{ack:?}"
         );
         assert!(sent.lock().unwrap().is_empty(), "{ack:?}");
@@ -640,7 +643,13 @@ async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
             .await
             .expect_err("a later float16 row must be rejected too");
         assert!(
-            matches!(&error, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
+            matches!(
+                &error,
+                crate::error::Error::VectorVersionUnsupported {
+                    operation: crate::error::VectorOperation::Parameters,
+                    ..
+                }
+            ),
             "{ack:?}"
         );
     }
@@ -1031,15 +1040,9 @@ async fn prepared_batch_streaming_rejects_invalid_completion_tokens() {
     ] {
         let (mut client, _) = create_capturing_client(vec![done]);
         let statement_id = client.register_prepared_handle_for_test(42);
-        let mut statement =
-            PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+        let mut statement = PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
         let result = client
-            .begin_execute_prepared_batch(
-                &mut statement,
-                vec![Ok((0, Vec::new()))],
-                &mut None,
-                (),
-            )
+            .begin_execute_prepared_batch(&mut statement, vec![Ok((0, Vec::new()))], &mut None, ())
             .await;
         assert!(matches!(result, Err(crate::error::Error::ProtocolError(_))));
         assert!(client.is_connection_dead());
@@ -1140,7 +1143,7 @@ async fn prepared_batch_preserves_unavailable_row_count() {
 
 /// Reassembles the TDS packet stream captured by the mock transport into the
 /// original contiguous request payload, stripping each 8-byte packet header.
-fn reassemble_sent(sent: &[u8]) -> Vec<u8> {
+pub(super) fn reassemble_sent(sent: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut off = 0;
     while off < sent.len() {
@@ -1153,15 +1156,15 @@ fn reassemble_sent(sent: &[u8]) -> Vec<u8> {
 
 /// The 8-byte little-endian `PLP_UNKNOWN_LEN` sentinel that opens every
 /// unknown-length PLP value on the wire.
-const PLP_UNKNOWN_LEN_BYTES: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+pub(super) const PLP_UNKNOWN_LEN_BYTES: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 /// The 4-byte PLP terminator (a zero-length chunk header) that closes a value.
-const PLP_TERMINATOR_BYTES: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+pub(super) const PLP_TERMINATOR_BYTES: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 /// The 8-byte little-endian `PLP_NULL` sentinel: a MAX-type value that is SQL
 /// NULL. No chunks or terminator follow it.
-const PLP_NULL_BYTES: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+pub(super) const PLP_NULL_BYTES: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
 /// Index of the last occurrence of `needle` in `haystack`, if any.
-fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(super) fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -1173,7 +1176,7 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// A data-at-execution `varbinary(max)` parameter template named `name`.
 /// varbinary keeps chunk bytes raw (no encoding), so tests can assert the
 /// exact wire bytes they streamed.
-fn streamed_varbinary(name: &str) -> RpcParameter {
+pub(super) fn streamed_varbinary(name: &str) -> RpcParameter {
     RpcParameter::data_at_exec(
         Some(name.into()),
         StatusFlags::NONE,
@@ -1181,12 +1184,8 @@ fn streamed_varbinary(name: &str) -> RpcParameter {
     )
 }
 
-fn streamed_xml(name: &str) -> RpcParameter {
-    RpcParameter::data_at_exec(
-        Some(name.into()),
-        StatusFlags::NONE,
-        StreamedSqlType::Xml,
-    )
+pub(super) fn streamed_xml(name: &str) -> RpcParameter {
+    RpcParameter::data_at_exec(Some(name.into()), StatusFlags::NONE, StreamedSqlType::Xml)
 }
 
 #[test]
@@ -1219,9 +1218,7 @@ async fn streamed_write_single_chunk_frames_value_and_terminator() {
         )
         .await
         .unwrap();
-    assert!(
-        matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@v")
-    );
+    assert!(matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@v"));
 
     let chunk = [0xAAu8; 6];
     client.write_streamed_chunk(&chunk).await.unwrap();

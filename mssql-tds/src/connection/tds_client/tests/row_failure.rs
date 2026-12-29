@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// The same inside a row set: the errors collected there are dropped with
 /// the batch, and the batch does not stay open.
@@ -146,7 +147,7 @@ fn assert_walk_ended(client: &TdsClient) {
     assert!(client.row_set_errors.is_empty(), "collected errors kept");
 }
 
-async fn execute_continue(client: &mut TdsClient) -> TdsResult<StatementResult> {
+pub(super) async fn execute_continue(client: &mut TdsClient) -> TdsResult<StatementResult> {
     client
         .execute(
             "q".to_string(),
@@ -894,9 +895,7 @@ fn batch_of_failing_statements(skipped: u32, units: usize) -> Vec<Tokens> {
     tokens
 }
 
-async fn close_query_after_a_failing_first_statement(
-    tokens: Vec<Tokens>,
-) -> (TdsClient, Vec<u32>) {
+async fn close_query_after_a_failing_first_statement(tokens: Vec<Tokens>) -> (TdsClient, Vec<u32>) {
     let mut client = create_test_client_with_tokens(tokens);
     assert!(
         client
@@ -923,8 +922,7 @@ async fn close_query_after_a_failing_first_statement(
 async fn close_query_keeps_at_most_the_error_bound_from_a_long_batch() {
     let skipped = MAX_ERRORS_PER_FAILED_STATEMENT as u32 + 5;
     let (client, numbers) =
-        close_query_after_a_failing_first_statement(batch_of_failing_statements(skipped, 10))
-            .await;
+        close_query_after_a_failing_first_statement(batch_of_failing_statements(skipped, 10)).await;
 
     let expected: Vec<u32> = (1..=MAX_ERRORS_PER_FAILED_STATEMENT as u32).collect();
     assert_eq!(numbers, expected, "the first errors, in order");
@@ -936,8 +934,7 @@ async fn close_query_keeps_at_most_the_error_bound_from_a_long_batch() {
 /// well before the count is reached.
 #[tokio::test]
 async fn close_query_keeps_at_most_the_error_text_bound_from_a_long_batch() {
-    let skipped =
-        (MAX_ERROR_TEXT_BYTES_PER_FAILED_STATEMENT / LONG_ERROR_MESSAGE_UNITS) as u32 + 5;
+    let skipped = (MAX_ERROR_TEXT_BYTES_PER_FAILED_STATEMENT / LONG_ERROR_MESSAGE_UNITS) as u32 + 5;
     let (client, numbers) = close_query_after_a_failing_first_statement(
         batch_of_failing_statements(skipped, LONG_ERROR_MESSAGE_UNITS),
     )
@@ -1289,10 +1286,8 @@ async fn sync_cursor_claims_parked_rows_without_advancing() {
         payload.push(TokenType::Row as u8);
         payload.extend_from_slice(&value.to_le_bytes());
     }
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(int_column_metadata(1));
@@ -1372,8 +1367,7 @@ async fn client_after_last_row(packets: &[Vec<u8>]) -> TdsClient {
 }
 
 fn tail_packet(payload: &[u8], last: bool) -> Vec<u8> {
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
     packet.append_bytes(payload);
     if !last {
         packet.continuation();
@@ -1586,7 +1580,12 @@ async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
 
 /// A RETURNVALUE token ([MS-TDS] 2.2.7.19) for an unencrypted output parameter.
 /// `rest` is TYPE_INFO's variable part followed by the value.
-fn tail_return_value_bytes(ordinal: u16, name: &str, data_type: TdsDataType, rest: &[u8]) -> Vec<u8> {
+fn tail_return_value_bytes(
+    ordinal: u16,
+    name: &str,
+    data_type: TdsDataType,
+    rest: &[u8],
+) -> Vec<u8> {
     let name = crate::test_packet_support::encode_utf16_le(name);
     let mut bytes = vec![TokenType::ReturnValue as u8];
     bytes.extend_from_slice(&ordinal.to_le_bytes());
@@ -1611,7 +1610,12 @@ fn tail_int_return_value_bytes(ordinal: u16, name: &str, value: i32) -> Vec<u8> 
 fn prepexec_tail() -> Vec<u8> {
     let mut tail = tail_int_return_value_bytes(0, "@handle", 9);
     tail.extend(tail_int_return_value_bytes(1, "", 42));
-    tail.extend(tail_return_value_bytes(2, "@flag", TdsDataType::BitN, &[1, 0]));
+    tail.extend(tail_return_value_bytes(
+        2,
+        "@flag",
+        TdsDataType::BitN,
+        &[1, 0],
+    ));
     tail.push(TokenType::ReturnStatus as u8);
     tail.extend_from_slice(&5_i32.to_le_bytes());
     tail.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
@@ -1660,7 +1664,10 @@ async fn sync_rpc_tail_reads_buffered_return_values_like_async() {
             client_before_rpc_tail(&[tail_packet(&payload, true)], capture).await;
         assert!(async_client.complete_current_result().await.unwrap());
 
-        assert_eq!(rpc_tail_outcome(&sync_client), rpc_tail_outcome(&async_client));
+        assert_eq!(
+            rpc_tail_outcome(&sync_client),
+            rpc_tail_outcome(&async_client)
+        );
         let values = sync_client.get_return_values();
         if capture.is_some() {
             assert_eq!(sync_client.prepared_handle_for_test(sid(1)), Some(9));
@@ -1671,7 +1678,10 @@ async fn sync_rpc_tail_reads_buffered_return_values_like_async() {
             assert!(matches!(values[0].value, ColumnValues::Int(9)));
         }
         let named = &values[values.len() - 2];
-        assert_eq!((named.param_ordinal, named.param_name.as_str()), (1, "@named"));
+        assert_eq!(
+            (named.param_ordinal, named.param_name.as_str()),
+            (1, "@named")
+        );
         assert!(matches!(named.value, ColumnValues::Int(42)));
         assert!(matches!(values[values.len() - 1].value, ColumnValues::Null));
         assert!(sync_client.pending_capture.is_none());
@@ -1719,7 +1729,12 @@ async fn sync_rpc_tail_leaves_an_unbuffered_return_value_type_to_async() {
     nvarchar.extend_from_slice(&[b'x', 0]);
     let mut payload = vec![0xff];
     payload.extend(tail_int_return_value_bytes(0, "@handle", 9));
-    payload.extend(tail_return_value_bytes(1, "@text", TdsDataType::NVarChar, &nvarchar));
+    payload.extend(tail_return_value_bytes(
+        1,
+        "@text",
+        TdsDataType::NVarChar,
+        &nvarchar,
+    ));
     payload.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
     let mut client = client_before_rpc_tail(&[tail_packet(&payload, true)], Some(sid(1))).await;
 

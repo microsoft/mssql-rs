@@ -218,6 +218,8 @@ Check these in addition to the general areas above.
   If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
   `cargo btest` pass. Flag a checked box that the CI run contradicts.
+  Check that split Rust test files are reached through `mod` declarations; `cargo bfmt`
+  does not follow `include!`.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
   redundant validation or duplicated logic.
 

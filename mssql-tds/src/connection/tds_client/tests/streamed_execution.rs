@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// Always Encrypted resolves parameter ciphertext from the complete value
 /// set before the request is built, which a value that only arrives in later
@@ -124,7 +125,7 @@ async fn write_streamed_chunk_resets_timeout_to_configured_budget() {
 
 /// Little-endian UTF-16 encoding of `s`, matching how parameter names are
 /// written on the wire (length-prefixed unicode).
-fn utf16le(s: &str) -> Vec<u8> {
+pub(super) fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
@@ -137,11 +138,8 @@ fn utf16le(s: &str) -> Vec<u8> {
 async fn streamed_write_mixes_materialized_and_data_at_exec() {
     let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
 
-    let materialized = RpcParameter::new(
-        Some("@id".into()),
-        StatusFlags::NONE,
-        SqlType::Int(Some(7)),
-    );
+    let materialized =
+        RpcParameter::new(Some("@id".into()), StatusFlags::NONE, SqlType::Int(Some(7)));
 
     let status = client
         .begin_sp_executesql(
@@ -151,9 +149,7 @@ async fn streamed_write_mixes_materialized_and_data_at_exec() {
         )
         .await
         .unwrap();
-    assert!(
-        matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@v")
-    );
+    assert!(matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@v"));
 
     let value = [0xCDu8; 8];
     client.write_streamed_chunk(&value).await.unwrap();
@@ -332,7 +328,10 @@ async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
     );
     assert!(matches!(
         client.end_streamed_param_with_deferred_value(value).await,
-        Err(crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. })
+        Err(crate::error::Error::VectorVersionUnsupported {
+            operation: crate::error::VectorOperation::Parameters,
+            ..
+        })
     ));
     {
         let wire = sent.lock().unwrap();
@@ -349,13 +348,9 @@ async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
 #[tokio::test]
 async fn deferred_value_cannot_start_streamed_rpc() {
     let (mut client, _sent) = create_capturing_client(Vec::new());
-    let deferred = RpcParameter::new(
-        Some("@b".into()),
-        StatusFlags::NONE,
-        SqlType::Int(None),
-    )
-    .into_deferred_data_at_exec()
-    .unwrap();
+    let deferred = RpcParameter::new(Some("@b".into()), StatusFlags::NONE, SqlType::Int(None))
+        .into_deferred_data_at_exec()
+        .unwrap();
     let result = client
         .begin_sp_executesql("SELECT @b".to_string(), vec![deferred], ())
         .await;
@@ -502,7 +497,7 @@ async fn reset_ack_injection_suppresses_only_one_ack_and_preserves_other_envchan
     assert_eq!(injection.clients_dropped(), 1);
 }
 
-fn error_token_with_severity(severity: u8) -> crate::token::tokens::ErrorToken {
+pub(super) fn error_token_with_severity(severity: u8) -> crate::token::tokens::ErrorToken {
     crate::token::tokens::ErrorToken {
         number: 4060,
         state: 1,
@@ -515,12 +510,12 @@ fn error_token_with_severity(severity: u8) -> crate::token::tokens::ErrorToken {
 }
 
 /// Longest message SQL Server itself sends, in characters.
-const SQL_SERVER_MESSAGE_UNITS: usize = 2_048;
+pub(super) const SQL_SERVER_MESSAGE_UNITS: usize = 2_048;
 
 /// A message near the protocol's 65,535-unit limit.
-const LONG_ERROR_MESSAGE_UNITS: usize = 60_000;
+pub(super) const LONG_ERROR_MESSAGE_UNITS: usize = 60_000;
 
-fn error_token_with_message_units(units: usize) -> crate::token::tokens::ErrorToken {
+pub(super) fn error_token_with_message_units(units: usize) -> crate::token::tokens::ErrorToken {
     crate::token::tokens::ErrorToken {
         message: "x".repeat(units),
         ..error_token_with_severity(16)
@@ -1126,8 +1121,8 @@ fn nonfatal_error_token_leaves_connection_alive() {
 /// `@params` declaration, as msodbcsql sends them.
 mod value_binding {
     use super::*;
-    use crate::message::parameters::rpc_parameters::ParameterName;
     use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTableData, TvpTypeName};
+    use crate::message::parameters::rpc_parameters::ParameterName;
     use crate::message::parameters::rpc_parameters::RpcEncryptionMetadata;
 
     /// B_VARCHAR name `@P1`: length 3, then UTF-16LE.
@@ -1340,8 +1335,7 @@ mod value_binding {
     /// its RPC ordinal (`@stmt` and `@params` are 0 and 1).
     #[tokio::test]
     async fn sp_executesql_output_is_reported_under_its_declared_name() {
-        let (mut client, _sent) =
-            create_capturing_client(vec![output_token(3, 8), done_no_more()]);
+        let (mut client, _sent) = create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         client
             .execute_sp_executesql(
                 "SET @P2 = @P1 + 1".to_string(),
@@ -1403,8 +1397,7 @@ mod value_binding {
     /// Streamed values extend the ordinal map past the materialized ones.
     #[tokio::test]
     async fn streamed_output_is_reported_under_its_declared_name() {
-        let (mut client, _sent) =
-            create_capturing_client(vec![output_token(3, 8), done_no_more()]);
+        let (mut client, _sent) = create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         let mut streamed = streamed_varbinary("@P2");
         streamed = RpcParameter::data_at_exec(
             streamed.name.take(),
@@ -1664,8 +1657,7 @@ mod value_binding {
     /// An output after a streamed value takes its caller-position ordinal.
     #[tokio::test]
     async fn output_after_a_streamed_value_is_reported_under_its_declared_name() {
-        let (mut client, _sent) =
-            create_capturing_client(vec![output_token(3, 8), done_no_more()]);
+        let (mut client, _sent) = create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         client
             .begin_sp_executesql(
                 "SET @P2 = 8".to_string(),
@@ -1677,7 +1669,10 @@ mod value_binding {
             )
             .await
             .unwrap();
-        assert_eq!(client.output_names_by_ordinal, [(3, ParameterName::Text("@P2".into()))]);
+        assert_eq!(
+            client.output_names_by_ordinal,
+            [(3, ParameterName::Text("@P2".into()))]
+        );
         client.end_streamed_param().await.unwrap();
         client.close_query().await.unwrap();
         let values = client.get_return_values();
@@ -1860,10 +1855,7 @@ mod value_binding {
                     RpcParameter::new(
                         Some("@P2".into()),
                         StatusFlags::NONE,
-                        SqlType::NVarchar(
-                            Some(SqlString::from_utf8_string(text.clone())),
-                            4000,
-                        ),
+                        SqlType::NVarchar(Some(SqlString::from_utf8_string(text.clone())), 4000),
                     ),
                     streamed_varbinary("@P3"),
                 ],
@@ -1975,8 +1967,7 @@ mod value_binding {
                     streamed_varbinary("@P1"),
                     encrypted(int_param("@P2", None, StatusFlags::BY_REF_VALUE)),
                 ],
-                ExecuteOptions::new()
-                    .column_encryption(ExecutionColumnEncryptionSetting::Enabled),
+                ExecuteOptions::new().column_encryption(ExecutionColumnEncryptionSetting::Enabled),
             )
             .await
             .unwrap_err();
@@ -2052,7 +2043,10 @@ mod value_binding {
             )
             .await
             .unwrap();
-        assert_eq!(client.output_names_by_ordinal, [(3, ParameterName::Text("@P2".into()))]);
+        assert_eq!(
+            client.output_names_by_ordinal,
+            [(3, ParameterName::Text("@P2".into()))]
+        );
 
         client.cursor_close(1, None, None).await.unwrap();
 
