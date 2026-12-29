@@ -323,8 +323,6 @@ impl TdsClient {
                         rows_affected = done.row_count;
                     }
 
-                    // MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or DONE_RPCINBATCH,
-                    // leaves tokens unread even with MORE clear.
                     if ends_response {
                         break;
                     }

@@ -278,11 +278,15 @@ async fn consume_done_token_ignores_uncounted_dones() {
 
 #[tokio::test]
 async fn consume_done_token_reads_past_dones_that_do_not_end_the_response() {
-    // MS-TDS 2.2.7.6-2.2.7.8: MORE clear does not end the response on a
-    // DONEINPROC or with DONE_RPCINBATCH; the terminal DONE's count wins.
+    // MS-TDS 2.2.7.7-2.2.7.8: MORE clear does not end the response on a
+    // DONEINPROC or a DONEPROC with DONE_RPCINBATCH; the terminal DONE's count
+    // wins.
     for (kind, status) in [
         ("DONEINPROC", DoneStatus::COUNT),
-        ("RPC_IN_BATCH DONE", DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH),
+        (
+            "RPC_IN_BATCH DONEPROC",
+            DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH,
+        ),
     ] {
         let unfinished = DoneToken {
             status,
@@ -292,7 +296,7 @@ async fn consume_done_token_reads_past_dones_that_do_not_end_the_response() {
         let unfinished = if kind == "DONEINPROC" {
             Tokens::DoneInProc(unfinished)
         } else {
-            Tokens::Done(unfinished)
+            Tokens::DoneProc(unfinished)
         };
         let mut client = create_test_client_with_tokens(vec![
             unfinished,

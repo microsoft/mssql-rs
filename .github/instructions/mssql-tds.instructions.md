@@ -298,12 +298,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* in the state's regression, assert each public reader (cached check and
   forced probe) reports dead over a healthy live peer, and falsify by reverting each reader to the
   transport flag.
-- A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE and DONEPROC
-  (clear of both `DONE_MORE` and `DONE_RPCINBATCH`, MS-TDS 2.2.7.6/2.2.7.8) and never ends on a
-  DONEINPROC (2.2.7.7), matching the shared parser's response-end bookkeeping, not `!has_more()`
-  alone. *Audit question:* does every DONE-family arm agree with `ends_response` on which token
-  ends the response? *Required test shape:* for each DONE kind, put a non-`MORE` intermediate
-  (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
+- A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE (clear of
+  `DONE_MORE`, MS-TDS 2.2.7.6) and DONEPROC (clear of both `DONE_MORE` and `DONE_RPCINBATCH`,
+  2.2.7.8) and never ends on a DONEINPROC (2.2.7.7), matching the shared parser's response-end
+  bookkeeping, not `!has_more()` alone. A code comment that claims which flags SQL Server actually
+  sets must come from a live capture, not from the spec text. *Audit question:* does every
+  DONE-family arm agree with `ends_response` on which token ends the response? *Required test
+  shape:* for each DONE kind, put a non-`MORE` intermediate
+  (DONEINPROC, or DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
   assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant. Where a consumer also
   treats `DONE_MORE` as a statement boundary inside one RPC, add the combined
   `DONE_MORE | DONE_RPCINBATCH` status, both ending a row set and at the top level, assert that the

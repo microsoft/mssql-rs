@@ -1588,9 +1588,7 @@ impl TdsClient {
         *count = count.saturating_add(done.row_count);
         self.current_result_set_has_been_read_till_end = true;
         self.current_result_ended_with_done_in_proc = ended_with_done_in_proc;
-        // MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or DONE_RPCINBATCH, leaves
-        // tokens unread even with MORE clear.
-        let ends_response = !ended_with_done_in_proc && done.ends_response();
+        let ends_response = Self::done_ends_response(&done, ended_with_done_in_proc);
         if ends_response && self.prepared_batch.is_none() {
             info!("No more rows for current command: {:?}", done.cur_cmd);
             self.execution_context.set_has_open_batch(false);

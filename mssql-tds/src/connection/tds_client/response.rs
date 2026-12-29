@@ -247,14 +247,10 @@ impl TdsClient {
                     continue;
                 }
             }
-            // MS-TDS 2.2.7.6-2.2.7.8: MORE clear alone does not end the
-            // response. A DONEINPROC never does, and DONE_RPCINBATCH on a DONE
-            // or DONEPROC means another RPC's tokens follow. Stopping there
-            // leaves them unread on a connection that still reports healthy.
             if Self::ends_response(&token) {
-                // Checked only here: sp_prepexec can return its `@handle`
-                // after a failed statement's DONEINPROC, and that capture must
-                // land before an unfulfilled one is aborted.
+                // Checked only here: sp_prepexec returns its `@handle` after a
+                // failed statement's DONEINPROC, and that capture must land
+                // before an unfulfilled one is aborted.
                 if !collected_errors.is_empty() || saw_error_done {
                     self.abort_pending_prepare_capture();
                 }
@@ -264,9 +260,21 @@ impl TdsClient {
         Ok(collected_errors)
     }
 
-    /// Whether `token` is a DONE or DONEPROC that ends the response.
+    /// Whether `token` is a DONE or DONEPROC that ends the response; see
+    /// [`done_ends_response`](Self::done_ends_response).
     pub(super) fn ends_response(token: &Tokens) -> bool {
-        matches!(token, Tokens::Done(done) | Tokens::DoneProc(done) if done.ends_response())
+        match token {
+            Tokens::Done(done) | Tokens::DoneProc(done) => Self::done_ends_response(done, false),
+            _ => false,
+        }
+    }
+
+    /// Whether a DONE-family token ends the response. MORE clear alone does
+    /// not: a DONEINPROC never does (MS-TDS 2.2.7.7), and DONE_RPCINBATCH on a
+    /// DONEPROC means another RPC's tokens follow (2.2.7.8). Stopping at either
+    /// leaves the rest unread on a connection that still reports healthy.
+    pub(super) fn done_ends_response(done: &DoneToken, is_done_in_proc: bool) -> bool {
+        !is_done_in_proc && done.ends_response()
     }
 
     /// Consumes every ROW/NBCROW token of one result set (given its
@@ -640,10 +648,7 @@ impl TdsClient {
                     self.current_result_set_has_been_read_till_end = true;
                     self.current_result_ended_with_done_in_proc = is_done_in_proc;
 
-                    // MS-TDS 2.2.7.6-2.2.7.8: MORE clear alone does not end the
-                    // response; a DONEINPROC never does, and DONE_RPCINBATCH
-                    // means another RPC's tokens follow.
-                    let is_last = !is_done_in_proc && done.ends_response();
+                    let is_last = Self::done_ends_response(&done, is_done_in_proc);
 
                     // Capture update counts for `SQLRowCount`. DONE_COUNT on a
                     // SQLSELECT command is not an update-count result.
@@ -724,18 +729,17 @@ impl TdsClient {
                     // in result-set navigation (and for collapsed no-op
                     // statements above) we skip over their DONE token to find
                     // the next result set with ColMetadata (SELECT).
-                    info!(
-                        "More result sets available (has_more=true), continuing to look for ColMetadata"
-                    );
+                    info!("The response continues, continuing to look for ColMetadata");
 
-                    // Prevent infinite loops from malicious inputs sending endless Done tokens with has_more=true
+                    // Prevent infinite loops from malicious inputs sending
+                    // endless DONE tokens that do not end the response.
                     if loop_count > 10000 {
                         error!(
                             loop_count,
                             "Excessive iterations in advance_to_result_boundary - possible malicious input or protocol violation"
                         );
                         return Err(crate::error::Error::UsageError(
-                            "Too many Done tokens with has_more=true without ColMetadata"
+                            "Too many DONE tokens that do not end the response without ColMetadata"
                                 .to_string(),
                         ));
                     }
@@ -1162,11 +1166,13 @@ impl TdsClient {
     /// Resolves whether an RPC response has anything left after the no-row
     /// result just positioned on, closing the batch when it does not.
     ///
-    /// Every `DONEINPROC` carries the MORE flag, because the RPC's own
-    /// `DONEPROC` still follows it, so the flag alone cannot tell "another
-    /// statement result is coming" from "that was the last one". Resolving that
-    /// ambiguity here lets every caller distinguish an exhausted RPC from one
-    /// with another result still available.
+    /// A `DONEINPROC` never ends the response, because the RPC's own `DONEPROC`
+    /// still follows it (MS-TDS 2.2.7.7), so it cannot tell "another statement
+    /// result is coming" from "that was the last one". SQL Server sets MORE on
+    /// every one, including a failed statement's (2019 and 2025 captures); the
+    /// look-ahead runs whatever the flag says. Resolving that ambiguity here
+    /// lets every caller distinguish an exhausted RPC from one with another
+    /// result still available.
     ///
     /// Anything that is not the terminator is parked for the next read, so the
     /// look-ahead never consumes a result the caller has yet to navigate to.
@@ -1564,7 +1570,7 @@ impl TdsClient {
         self.last_result_row_count = None;
         self.current_result_set_has_been_read_till_end = true;
         self.current_result_ended_with_done_in_proc = is_done_in_proc;
-        if !is_done_in_proc && done.ends_response() {
+        if Self::done_ends_response(done, is_done_in_proc) {
             self.execution_context.set_has_open_batch(false);
         }
         Ok(())

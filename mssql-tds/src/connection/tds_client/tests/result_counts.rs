@@ -540,6 +540,30 @@ async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     );
 }
 
+/// A row set ending at the response's final DONEPROC with sets outstanding
+/// is the same short reply as above, not a desynchronized socket.
+#[tokio::test]
+async fn prepared_batch_reports_a_short_reply_ending_in_a_row_set() {
+    let tokens = vec![empty_col_metadata(), batch_done_proc(false, false)];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+    let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
+
+    let result = client
+        .execute_sp_execute_batch_for_test(statement_id, rows)
+        .await
+        .expect("a short batch is reported, not rejected");
+    assert!(!result.complete, "one of two commands reported");
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set))
+        .collect();
+    assert_eq!(sets, [(0, true)]);
+    assert!(!client.is_connection_dead());
+    assert!(!client.has_open_batch());
+}
+
 #[tokio::test]
 async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
     let tokens = vec![

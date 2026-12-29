@@ -1507,7 +1507,7 @@ async fn a_cancellation_during_a_procedure_tail_read_ends_the_look_ahead_after_i
     ));
 }
 
-/// MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or a DONE or DONEPROC with
+/// MS-TDS 2.2.7.7-2.2.7.8: a DONEINPROC, or a DONEPROC with
 /// DONE_RPCINBATCH, does not end the response even with MORE clear. The
 /// drain after a surfaced statement error must read on to the real end, or
 /// the next request reads the leftover DONEPROC as its own reply (#1220).
@@ -1610,7 +1610,7 @@ fn insert_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
 }
 
 /// MS-TDS 2.2.7.6-2.2.7.8: navigation ends the batch only at a DONE or
-/// DONEPROC that ends the response. A DONEINPROC, or a DONE_RPCINBATCH token,
+/// DONEPROC that ends the response. A DONEINPROC, or a DONE_RPCINBATCH DONEPROC,
 /// with MORE clear leaves the next request to read the leftover DONEPROC as
 /// its own reply (#1220).
 #[tokio::test]
@@ -1792,21 +1792,24 @@ async fn completing_a_failed_statement_reads_to_the_done_that_ends_the_response(
     }
 }
 
-/// SQL Server 2025 returns sp_prepexec's `@handle` after the failed
-/// statement's DONEINPROC; the drain must capture it before the response ends.
+/// SQL Server returns sp_prepexec's `@handle` after the failed statement's
+/// DONEINPROC, which 2019 and 2025 flag `MORE | ERROR`; the drain must capture
+/// it before the response ends, also when MORE is clear (MS-TDS 2.2.7.7).
 #[tokio::test]
 async fn drain_after_statement_error_captures_handle_after_done_in_proc() {
-    let failed_statement = || {
-        Tokens::DoneInProc(DoneToken {
-            status: DoneStatus::ERROR,
-            cur_cmd: CurrentCommand::Select,
-            row_count: 0,
-        })
-    };
-    for returns_handle in [true, false] {
+    for (in_proc_status, returns_handle) in [
+        (DoneStatus::MORE | DoneStatus::ERROR, true),
+        (DoneStatus::ERROR, true),
+        (DoneStatus::MORE | DoneStatus::ERROR, false),
+    ] {
+        let shape = format!("{in_proc_status:?} returns_handle={returns_handle}");
         let mut tokens = vec![
             Tokens::Error(error_token_with_severity(16)),
-            failed_statement(),
+            Tokens::DoneInProc(DoneToken {
+                status: in_proc_status,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            }),
         ];
         if returns_handle {
             tokens.push(Tokens::ReturnValue(ae_return_value_token(
@@ -1819,24 +1822,23 @@ async fn drain_after_statement_error_captures_handle_after_done_in_proc() {
         let mut client = create_test_client_with_tokens(tokens);
         let mut statement = PreparedStatement::new("SELECT 1");
 
-        let result = client
+        let error = client
             .execute_prepared(&mut statement, Vec::new(), &mut None, ())
-            .await;
+            .await
+            .expect_err(&shape);
 
-        assert!(result.is_err(), "returns_handle={returns_handle}");
+        let numbers: Vec<_> = expect_sql_error(error)
+            .errors
+            .iter()
+            .map(|e| e.number)
+            .collect();
+        assert_eq!(numbers, [4060], "{shape}");
         let captured = statement
             .id()
             .and_then(|id| client.prepared_handles.get(&id).copied());
-        assert_eq!(
-            captured,
-            returns_handle.then_some(9),
-            "returns_handle={returns_handle}"
-        );
-        assert!(
-            client.pending_capture.is_none(),
-            "returns_handle={returns_handle}"
-        );
-        assert!(!client.has_open_batch(), "returns_handle={returns_handle}");
+        assert_eq!(captured, returns_handle.then_some(9), "{shape}");
+        assert!(client.pending_capture.is_none(), "{shape}");
+        assert!(!client.has_open_batch(), "{shape}");
     }
 }
 
