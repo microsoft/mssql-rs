@@ -111,6 +111,9 @@ impl CursorCleanup {
                 Ok::<(), Error>(())
             }
             .await;
+            if let Err(error) = &result {
+                client.observe_error(error);
+            }
             let has_open_batch = client.has_open_batch();
             let info_messages = if result.is_err() {
                 client.take_info_messages()
