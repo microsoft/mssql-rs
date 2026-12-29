@@ -748,7 +748,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             if matches!(read, Read::BeginThenRows) {
                 // A failed row read leaves the batch open; close it as a caller
                 // would so the follow-up reaches the wire instead of the busy guard.
-                assert!(client.close_query().await.is_err(), "{case}");
+                let closed = tokio::time::timeout(Duration::from_secs(5), client.close_query())
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: close_query hung"));
+                assert!(closed.is_err(), "{case}");
                 assert!(client.is_connection_dead(), "{case}");
             }
 

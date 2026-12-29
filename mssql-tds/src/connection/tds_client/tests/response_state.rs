@@ -390,7 +390,7 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
             let mut tokens = lead.concat();
             tokens.extend(undecodable);
             tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
-            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+            let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
 
             let failed = tokio::time::timeout(Duration::from_secs(5), async {
                 let result = client
@@ -427,6 +427,16 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
                 _ => panic!("{case}: {failed:?}"),
             }
             assert!(client.is_connection_dead(), "{case}: {failed:?}");
+            // Both modes reach the site under test, `retire_after_failed_drain`.
+            let eof = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut Vec::new()),
+            )
+            .await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{case}: the failed drain left the stream open"
+            );
 
             let next = tokio::time::timeout(Duration::from_secs(5), async {
                 match next_request {
@@ -462,7 +472,7 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
                 tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
             ]
             .concat();
-            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+            let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
             client.prepare_reset_connection(false);
 
             let failed = tokio::time::timeout(
@@ -477,6 +487,20 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
                     Err(crate::error::Error::ConnectionResetNotAcknowledged)
                 ),
                 "{case}: {failed:?}"
+            );
+            assert!(client.is_connection_dead(), "{case}");
+            // Peer EOF before the follow-up. The Abort legs pin the reset
+            // site's own abort; a Continue leg pins the public outcome only,
+            // because `end_walk_on_read_error` retires the connection on any
+            // non-SQL error before `execute` returns.
+            let eof = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut Vec::new()),
+            )
+            .await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{case}: the unacknowledged reset left the stream open"
             );
 
             let next = tokio::time::timeout(Duration::from_secs(5), async {

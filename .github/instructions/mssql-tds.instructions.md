@@ -357,9 +357,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `close_query()` survives the dead-flag mutant alone: read the peer to EOF right after the
   rejection, before any cleanup, so each site discriminates on its own. That isolates the site
   only when no cleanup runs inside the call after it: an entry point that retires the connection
-  before returning (an `advance_*` that calls an abandon helper) pins the public outcome only, so
-  reach the site through a path without internal cleanup, or drive it directly, and say in the
-  test which legs isolate which sites. A follow-up refused as
+  before returning (an `advance_*` that calls an abandon helper, or any `BatchErrorMode::Continue`
+  read, whose `end_walk_on_read_error` retires on every non-SQL error) pins the public outcome
+  only, so reach the site through a path without internal cleanup (an Abort-mode read), or drive
+  it directly, and say in the test which legs isolate which sites. Every leg that claims a site,
+  not only those whose follow-up would mask it, reads the peer to EOF before the follow-up. A
+  follow-up refused as
   busy proves only the busy guard: when the rejection leaves the batch open, call
   `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
   after the peer reads the follow-up request, never preloaded with the first response, and puts
