@@ -370,13 +370,13 @@ async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum NonBeginRequest {
+enum TransactionFollowUpRequest {
     Save,
     Commit,
     Rollback,
 }
 
-impl NonBeginRequest {
+impl TransactionFollowUpRequest {
     const ALL: [Self; 3] = [Self::Save, Self::Commit, Self::Rollback];
 
     async fn send(self, client: &mut TdsClient) -> TdsResult<()> {
@@ -393,8 +393,8 @@ impl NonBeginRequest {
 }
 
 #[tokio::test]
-async fn non_begin_requests_reject_known_dead_connection_before_sending() {
-    for request in NonBeginRequest::ALL {
+async fn follow_up_requests_reject_known_dead_connection_before_sending() {
+    for request in TransactionFollowUpRequest::ALL {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
         request.send(&mut client).await.unwrap();
         assert_eq!(
@@ -417,8 +417,8 @@ async fn non_begin_requests_reject_known_dead_connection_before_sending() {
 // A batch read to its end leaves its cancel handle and remaining timeout set;
 // a transaction request must not read its response under them.
 #[tokio::test]
-async fn non_begin_requests_ignore_a_finished_batch_cancel_and_timeout() {
-    for request in NonBeginRequest::ALL {
+async fn follow_up_requests_ignore_a_finished_batch_cancel_and_timeout() {
+    for request in TransactionFollowUpRequest::ALL {
         let (mut client, _) = create_capturing_client(vec![done_no_more()]);
         let cancellation = CancelHandle::new();
         client.cancel_handle = Some(cancellation.child_handle());
@@ -439,8 +439,8 @@ async fn non_begin_requests_ignore_a_finished_batch_cancel_and_timeout() {
 }
 
 #[tokio::test]
-async fn non_begin_request_send_failure_retires_transport() {
-    for request in NonBeginRequest::ALL {
+async fn follow_up_request_send_failure_retires_transport() {
+    for request in TransactionFollowUpRequest::ALL {
         let (mut client, fail) = create_failing_capturing_client(vec![done_no_more()]);
         fail.store(true, std::sync::atomic::Ordering::SeqCst);
 
