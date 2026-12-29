@@ -163,6 +163,21 @@ impl TdsHeader for TraceActivityHeader {
     }
 }
 
+/// EXPERIMENT (sync spike): the `ALL_HEADERS` bytes `write_headers` writes,
+/// when `headers` holds exactly one transaction descriptor header.
+pub(crate) fn encode_transaction_headers(headers: &[TdsHeaders]) -> Option<[u8; 22]> {
+    let [TdsHeaders::TransactionDescriptor(header)] = headers else {
+        return None;
+    };
+    let mut bytes = [0u8; 22];
+    bytes[..4].copy_from_slice(&(4 + header.calculate_length()).to_le_bytes());
+    bytes[4..8].copy_from_slice(&header.calculate_length().to_le_bytes());
+    bytes[8..10].copy_from_slice(&header.header_type().to_le_bytes());
+    bytes[10..18].copy_from_slice(&header.transaction_descriptor.to_le_bytes());
+    bytes[18..22].copy_from_slice(&header.outstanding_request_count.to_le_bytes());
+    Some(bytes)
+}
+
 /// Writes the set of headers to the packet writer.
 pub(crate) async fn write_headers(
     headers: &Vec<TdsHeaders>,

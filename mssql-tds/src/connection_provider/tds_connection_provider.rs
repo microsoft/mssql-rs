@@ -1208,6 +1208,19 @@ impl TdsConnectionProvider {
 
         match session_result {
             Ok((negotiated_settings, info_messages, session_state_tokens)) => {
+                if context.blocking_io {
+                    match transport.enter_blocking_io() {
+                        Ok(true) => info!("A0: transport switched to blocking I/O after login"),
+                        Ok(false) => {
+                            info!(
+                                "A0: transport cannot switch to blocking I/O; staying asynchronous"
+                            )
+                        }
+                        Err(err) => {
+                            return Err(finish_failed_login(&mut transport, recovering, err).await);
+                        }
+                    }
+                }
                 // Create execution context for the new connection
                 let execution_context =
                     crate::connection::execution_context::ExecutionContext::new();
