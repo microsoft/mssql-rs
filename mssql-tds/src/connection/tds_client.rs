@@ -1518,6 +1518,26 @@ impl TdsClient {
         error
     }
 
+    /// Marks the transport known-dead when `token` is a DONE carrying
+    /// `DONE_SRVERROR`. MS-TDS 2.2.7.6 reserves that flag for a severe error, and
+    /// SqlClient (`TdsParser.TryProcessDone`) reports it as a fatal-class error
+    /// whether or not an ERROR token came first, because the server breaks the
+    /// session. SqlClient skips that on its attention and reader-close drains;
+    /// every reader here retires anyway (see `docs/protocols/spec-ambiguities.md`,
+    /// MS-TDS 2.2.7.6). A preceding severity-16 ERROR would otherwise leave a
+    /// broken session eligible for pool reuse.
+    fn retire_on_server_error_done(&mut self, token: &Tokens) {
+        if let Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) = token
+            && done.status.contains(DoneStatus::SERVER_ERROR)
+        {
+            warn!(
+                token = Self::token_variant_name(token),
+                "DONE_SRVERROR received; marking connection dead"
+            );
+            self.transport.mark_known_dead();
+        }
+    }
+
     /// Returns the current database collation.
     ///
     /// If the collation changed after login (via an ENVCHANGE token), the
