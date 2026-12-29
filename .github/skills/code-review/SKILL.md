@@ -416,9 +416,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   then drops a stream whose response already ended. Require a terminal-DONE control per site.
   When the rejection is a protocol mismatch that leaves tokens unread, ask whether it also
   disarms session recovery (through `retire_after_failed_drain`): a bare abort lets later cleanup
-  read the dropped stream as transport loss, so a later command reconnects past the desync. Ask
-  the converse at the DONE that ended the response: the wire is in sync there, so disarming
-  recovery is a behaviour change. Require a recovery assertion on each side.
+  read the dropped stream as transport loss, so a later command reconnects past the desync. At
+  the DONE that ended the response, ask whether the change preserves the site's existing
+  retirement and recovery policy: the wire is in sync there, so the response boundary does not
+  decide it. Require a recovery assertion on each side.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

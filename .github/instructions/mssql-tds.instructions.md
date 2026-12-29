@@ -352,9 +352,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   drops the stream through `retire_after_failed_drain` with its `ProtocolError`, not a bare
   `abort_transport()`, so session recovery is disarmed too: a later close or drain that meets the
   dropped stream fails with `ConnectionClosed`, which reads as transport loss and leaves recovery
-  armed. A rejection at the DONE that ended the response leaves the wire in sync, so it drops the
-  stream but leaves recovery as it was. The test arms recovery and covers both sides: disarmed
-  right after a nonterminal rejection and after any cleanup call, still armed after a terminal one.
+  armed. At the DONE that ended the response the wire is in sync, so nothing on the wire decides
+  the outcome: keep the site's existing retirement and recovery policy rather than inferring one
+  from the response boundary. For example, a prepared batch drops the stream and leaves recovery
+  as it was, a statement's DONE validation keeps the connection, and a transaction-manager drain
+  retires and disarms. The test arms recovery and covers both sides: disarmed right after a
+  rejection that leaves tokens unread and after any cleanup call, and the site's own policy after
+  a terminal one. Vary the DONE kind and each continuation bit on every read path, rows included.
   Assert it in a leg with no internal cleanup after the site, because a cleanup path that retires
   on its own masks a missing disarm.
   *Audit question:* does every early return that stops mid-response abort the transport — new
@@ -372,8 +376,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
-  site, and a control where the rejected DONE ends the response and the connection stays usable,
-  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Converting a
+  site, and a control where the rejected DONE ends the response and asserts that site's existing
+  outcome, so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Where unread
+  tokens were the only reason to retire, that outcome is a usable connection. Converting a
   pre-existing dead-flag return re-derives its gate rather than keeping it: a MORE-only gate there
   aborts a response that already ended, so switch it to `ends_response()` and give that site the
   terminal control too. A site whose error later reaches `retire_after_failed_drain` or

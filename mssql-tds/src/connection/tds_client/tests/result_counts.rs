@@ -631,83 +631,107 @@ async fn prepared_batch_rejection_drops_the_stream_before_a_followup_send() {
     }
 }
 
-/// An unexplained error flag on the DONE that ends the response leaves
-/// nothing unread: the wire is in sync, so the rejection drops the stream but
-/// leaves session recovery as it was. The streaming path is covered through
-/// its row reader, because a failed `begin` retires on its own.
+/// An unexplained error flag on a prepared-batch DONE drops the stream on
+/// every path. Session recovery follows the response end: the DONE that ended
+/// it leaves the wire in sync, so recovery stays as it was; a DONEINPROC, MORE
+/// or RPC_IN_BATCH leaves tokens unread, a desync, so recovery is disarmed.
+/// Every path here rejects with no internal cleanup after the site (a failed
+/// streaming `begin` retires on its own, so its rows are read through
+/// `next_row`), and recovery is checked right after the rejection.
 #[tokio::test]
-async fn prepared_batch_terminal_rejection_keeps_session_recovery() {
+async fn prepared_batch_unexplained_error_recovery_follows_the_response_end() {
     use tokio::io::AsyncReadExt;
     #[derive(Debug, Clone, Copy)]
     enum Read {
         Drain,
+        DrainRows,
         BeginThenRows,
     }
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        Done,
+        DoneProc,
+        DoneInProc,
+    }
     for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
-        for done_proc in [false, true] {
-            for read in [Read::Drain, Read::BeginThenRows] {
-                let case = format!("{flag:?} done_proc={done_proc} {read:?}");
-                let kind = if done_proc {
-                    TokenType::DoneProc
-                } else {
-                    TokenType::Done
-                };
-                let terminal = tail_done_bytes(kind, flag);
-                let tokens = match read {
-                    Read::Drain => terminal,
-                    Read::BeginThenRows => [
-                        colmetadata_single_int_bytes("a"),
-                        row_int_bytes(1),
-                        terminal,
-                    ]
-                    .concat(),
-                };
-                let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
-                let statement_id = client.register_prepared_handle_for_test(42);
-                let rows = vec![Ok((0, Vec::new()))];
-
-                let failed = tokio::time::timeout(Duration::from_secs(5), async {
-                    match read {
-                        Read::Drain => client
-                            .execute_sp_execute_batch_for_test(statement_id, rows)
-                            .await
-                            .map(|_| ()),
-                        Read::BeginThenRows => {
-                            let mut statement = PreparedStatement::materialized_for_test(
-                                "SELECT @P1",
-                                statement_id,
-                            );
-                            client
-                                .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
-                                .await
-                                .unwrap_or_else(|error| panic!("{case}: begin failed: {error:?}"));
-                            let first = client.next_row().await;
-                            assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
-                            client.next_row().await.map(|_| ())
+        for kind in [Kind::Done, Kind::DoneProc, Kind::DoneInProc] {
+            for bit in [
+                DoneStatus::empty(),
+                DoneStatus::MORE,
+                DoneStatus::RPC_IN_BATCH,
+            ] {
+                for read in [Read::Drain, Read::DrainRows, Read::BeginThenRows] {
+                    let case = format!("{flag:?} {kind:?} {bit:?} {read:?}");
+                    let terminal = !matches!(kind, Kind::DoneInProc) && bit.is_empty();
+                    let token_type = match kind {
+                        Kind::Done => TokenType::Done,
+                        Kind::DoneProc => TokenType::DoneProc,
+                        Kind::DoneInProc => TokenType::DoneInProc,
+                    };
+                    let mut tokens = match read {
+                        Read::Drain => Vec::new(),
+                        Read::DrainRows | Read::BeginThenRows => {
+                            [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat()
                         }
+                    };
+                    tokens.extend(tail_done_bytes(token_type, flag | bit));
+                    if !terminal {
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
                     }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("{case}: the rejected read hung"));
-                assert!(
-                    matches!(&failed, Err(crate::error::Error::ProtocolError(m))
-                        if m == "Server reported an error for a batched RPC without an ERROR token"),
-                    "{case}: {failed:?}"
-                );
-                assert!(client.is_connection_dead(), "{case}");
-                let eof = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    peer.read_to_end(&mut Vec::new()),
-                )
-                .await;
-                assert!(
-                    matches!(eof, Ok(Ok(_))),
-                    "{case}: the rejection left the stream open"
-                );
-                assert!(
-                    client.recovery_context.session_recovery_negotiated,
-                    "{case}: a rejection with nothing unread disarmed session recovery"
-                );
+                    let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+                    let statement_id = client.register_prepared_handle_for_test(42);
+                    let rows = vec![Ok((0, Vec::new()))];
+
+                    let failed = tokio::time::timeout(Duration::from_secs(5), async {
+                        match read {
+                            Read::Drain | Read::DrainRows => client
+                                .execute_sp_execute_batch_for_test(statement_id, rows)
+                                .await
+                                .map(|_| ()),
+                            Read::BeginThenRows => {
+                                let mut statement = PreparedStatement::materialized_for_test(
+                                    "SELECT @P1",
+                                    statement_id,
+                                );
+                                client
+                                    .begin_execute_prepared_batch(
+                                        &mut statement,
+                                        rows,
+                                        &mut None,
+                                        (),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|error| {
+                                        panic!("{case}: begin failed: {error:?}")
+                                    });
+                                let first = client.next_row().await;
+                                assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
+                                client.next_row().await.map(|_| ())
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the rejected read hung"));
+                    assert!(
+                        matches!(&failed, Err(crate::error::Error::ProtocolError(m))
+                            if m == "Server reported an error for a batched RPC without an ERROR token"),
+                        "{case}: {failed:?}"
+                    );
+                    assert_eq!(
+                        client.recovery_context.session_recovery_negotiated, terminal,
+                        "{case}: session recovery after the rejection"
+                    );
+                    assert!(client.is_connection_dead(), "{case}");
+                    let eof = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        peer.read_to_end(&mut Vec::new()),
+                    )
+                    .await;
+                    assert!(
+                        matches!(eof, Ok(Ok(_))),
+                        "{case}: the rejection left the stream open"
+                    );
+                }
             }
         }
     }
