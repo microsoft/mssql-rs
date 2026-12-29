@@ -478,7 +478,7 @@ async fn send_tvp_rows(
         let position = execution
             .streams
             .iter()
-            .position(|(name, _)| *name == param_name)
+            .position(|(name, _)| param_name == name.as_str())
             .ok_or_else(|| {
                 Error::UsageError("No Python row source for streamed TVP".to_string())
             })?;
@@ -961,6 +961,9 @@ pub(crate) fn execute<'py>(
                 map_claim_error(error)
             })?;
             let result = execute_on_client(&mut client, &prepared_state, &claim, request).await;
+            if let Err(failure) = &result {
+                client.observe_error(&failure.error);
+            }
             let info_messages = if matches!(
                 result,
                 Err(ExecuteFailure {
@@ -1202,6 +1205,9 @@ pub(crate) fn executemany<'py>(
                 })?;
                 let result =
                     execute_many_on_client(&mut client, &prepared_state, &claim, request).await;
+                if let Err(failure) = &result {
+                    client.observe_error(&failure.failure.error);
+                }
                 let info_messages = if result.is_err() {
                     client.take_info_messages()
                 } else {

@@ -345,14 +345,22 @@ fi
 build_driver() {
     # Separate target directories keep the two Rust driver builds comparable and
     # prevent Cargo from reusing candidate artifacts for the pinned baseline.
+    # Pass `--lib --crate-type cdylib` for both candidate and baseline legs so
+    # Cargo honors `[profile.release] lto = true` despite `mssqlodbc` declaring
+    # `["cdylib", "rlib"]` (rust-lang/cargo#4611, #14612). Building both legs
+    # with full LTO keeps the 5% candidate-vs-baseline regression gate
+    # apples-to-apples instead of leaving a permanent LTO cushion over an
+    # un-LTO'd baseline; shipped LTO gains remain visible against Microsoft ODBC
+    # and prior nightly candidate medians.
     local source_root="$1"
     local target_dir="$2"
     local label="$3"
     echo ">>> Building $label mssql-odbc driver..."
     (
         cd "$source_root"
-        CARGO_TARGET_DIR="$target_dir" cargo build \
-            --manifest-path mssql-odbc/Cargo.toml --release
+        CARGO_TARGET_DIR="$target_dir" cargo rustc \
+            --manifest-path mssql-odbc/Cargo.toml --release \
+            --lib --crate-type cdylib
     )
 }
 
@@ -434,6 +442,7 @@ fi
 {
     echo "candidate_commit=$(git rev-parse HEAD)"
     echo "baseline_commit=$BASELINE_COMMIT"
+    echo "driver_crate_type=cdylib"
     echo "microsoft_driver_version=$MICROSOFT_VERSION"
     echo "microsoft_driver_package=$MICROSOFT_PACKAGE_VERSION"
     echo "microsoft_driver_path=$MICROSOFT_DRIVER"

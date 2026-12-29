@@ -206,12 +206,12 @@ mod client_based_iterators {
         let proc_name = "#test_proc".to_string();
         let named_parameters = vec![
             RpcParameter::new(
-                Some("@paramIn".to_string()),
+                Some("@paramIn".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             ),
             RpcParameter::new(
-                Some("@paramOut".to_string()),
+                Some("@paramOut".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),
@@ -501,6 +501,68 @@ mod client_based_iterators {
         assert_eq!(count, 1);
         client.close_query().await?;
 
+        Ok(())
+    }
+
+    /// Live `DONE_SRVERROR` (MS-TDS 2.2.7.6). On SQL Server 2025 (17.x) a
+    /// severity-20 `RAISERROR ... WITH LOG` kills the session and the response
+    /// is ERROR(50000, 20), ERROR(2745, 16), ERROR(596, 21), then
+    /// DONE(ERROR | SRVERROR). SQL Server sends the flag alongside ERROR tokens
+    /// and `DONE_ERROR` here; no reproducible scenario sends it alone, so the
+    /// flag-only false-success case is pinned by injected-token unit tests.
+    /// Severity 19+ needs sysadmin, so the test is skipped for other logins.
+    #[tokio::test]
+    async fn test_server_error_done_fails_and_retires_the_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tracing::instrument::WithSubscriber;
+
+        let provider = TdsConnectionProvider {};
+        let mut client = provider
+            .create_client(create_context(), &build_tcp_datasource(), None)
+            .await?;
+        client
+            .execute("SELECT IS_SRVROLEMEMBER('sysadmin')".to_string(), ())
+            .await?;
+        let sysadmin = matches!(
+            client.next_row().await?.as_deref(),
+            Some([ColumnValues::Int(1)])
+        );
+        client.close_query().await?;
+        if !sysadmin {
+            eprintln!("skipping: severity 20 RAISERROR needs a sysadmin login");
+            return Ok(());
+        }
+
+        let logs = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("off,mssql_tds=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.reopen()?)
+            .finish();
+        let error = client
+            .execute("RAISERROR('severe probe', 20, 1) WITH LOG".to_string(), ())
+            .with_subscriber(subscriber)
+            .await
+            .expect_err("a severity-20 error must fail the request");
+
+        match &error {
+            mssql_tds::error::Error::SqlServerError { diagnostics } => {
+                assert_eq!(diagnostics.errors[0].number, 50000, "{error}");
+                assert_eq!(diagnostics.errors[0].class, 20, "{error}");
+            }
+            other => panic!("expected the server's errors, got {other:?}"),
+        }
+        let logs = std::fs::read_to_string(logs.path())?;
+        assert!(
+            logs.contains("DONE_SRVERROR received; marking connection dead"),
+            "the response must carry DONE_SRVERROR: {logs}"
+        );
+        assert!(client.is_connection_dead());
+        assert!(
+            client.execute("SELECT 1".to_string(), ()).await.is_err(),
+            "the killed session must not be reused"
+        );
         Ok(())
     }
 

@@ -261,10 +261,17 @@ impl PyAsyncConnection {
     /// identity. System-assigned identity also requires its trusted current ARM
     /// `principalId` in `managed_identity_principal_id`. These values are part of
     /// the pool key; FEDAUTHINFO authorities must match the configured tenant.
+    /// With `pool` and SQL password authentication, the context's
+    /// `connect_retry_count` and `connect_retry_interval` (default 1 and 10
+    /// seconds) govern connect retry on a physical open and transparent session
+    /// recovery of the borrowed connection, as on a direct connection; zero
+    /// disables both. Pooled Entra connections are never recovered: an
+    /// omitted count means 0 and a nonzero count fails before any I/O.
     /// With `pool`, `token_provider` is awaited exactly once per logical connect,
     /// on the caller's loop and contextvars, for the Azure Public SQL scope
     /// before pool lookup, including on hits. The resulting token keys the
     /// lookup and is reused for any physical miss; no other identity is tried.
+    /// Such a connection is never recovered, as for pooled Entra connections.
     /// Because that scope is fixed, a server in a national cloud DNS zone (for
     /// example `*.database.chinacloudapi.cn` or `*.database.usgovcloudapi.net`)
     /// fails before the provider is awaited or any socket opens, with the same

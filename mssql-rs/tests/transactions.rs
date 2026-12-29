@@ -197,6 +197,18 @@ async fn live_drain_error_leaves_transaction_state_unchanged() {
     assert!(!client.is_connection_dead());
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
 
+    leave_unread_error(&mut client).await;
+    assert_sql_error(client.save_transaction("sp").await, 50001);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    assert_sql_error(
+        client
+            .simple_query("ROLLBACK TRANSACTION sp")
+            .await
+            .map(|_| ()),
+        6401,
+    );
+
     client
         .rollback_transaction()
         .await
@@ -329,4 +341,147 @@ async fn dropping_in_flight_transaction_requests_retires_the_session() {
         let conn = store.all().values().next().expect("connected client");
         assert_eq!(conn.transaction_manager_requests, expected);
     }
+}
+
+async fn count(client: &mut Client) -> i32 {
+    scalar(client, "SELECT COUNT(*) FROM #savepoints").await
+}
+
+async fn savepoint_client() -> Client {
+    let mut client = Client::connect(&common::live_config_or_exit())
+        .await
+        .expect("connect to SQL Server");
+    client
+        .execute("CREATE TABLE #savepoints (n int NOT NULL)", &[])
+        .await
+        .expect("create temp table");
+    client
+}
+
+fn assert_usage_error(result: Result<()>) {
+    assert!(
+        matches!(result, Err(Error::Tds(TdsError::UsageError(_)))),
+        "expected usage error, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_save_transaction_keeps_the_transaction_open() {
+    let mut client = savepoint_client().await;
+    let session = scalar(&mut client, "SELECT CAST(@@SPID AS int)").await;
+    assert_sql_error(client.save_transaction("sp").await, 628);
+    assert!(!client.is_connection_dead());
+
+    client.begin_transaction().await.expect("begin");
+    client
+        .execute("INSERT #savepoints VALUES (1)", &[])
+        .await
+        .expect("insert");
+    leave_unread_rows(&mut client).await;
+    client
+        .save_transaction("a]b'c\"[d ;--")
+        .await
+        .expect("save quoting-sensitive name");
+    client
+        .save_transaction("a]b'c\"[d ;--")
+        .await
+        .expect("reuse name");
+    assert_usage_error(client.save_transaction("").await);
+    assert_usage_error(client.save_transaction("x".repeat(33)).await);
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(count(&mut client).await, 1);
+    assert_eq!(
+        scalar(&mut client, "SELECT CAST(@@SPID AS int)").await,
+        session
+    );
+}
+
+async fn rollback_to_savepoint_in_sql(client: &mut Client, name: &str) {
+    client
+        .simple_query(&format!("ROLLBACK TRANSACTION {name}"))
+        .await
+        .expect("T-SQL rollback to savepoint");
+}
+
+async fn insert(client: &mut Client, n: i32) {
+    client
+        .execute(&format!("INSERT #savepoints VALUES ({n})"), &[])
+        .await
+        .expect("insert");
+}
+
+#[tokio::test]
+async fn live_save_transaction_creates_a_savepoint_in_each_transaction_kind() {
+    let mut client = savepoint_client().await;
+    let longest = "x".repeat(32);
+
+    client.begin_transaction().await.expect("begin");
+    insert(&mut client, 1).await;
+    client
+        .save_transaction(longest.as_str())
+        .await
+        .expect("save a 32-unit name");
+    insert(&mut client, 2).await;
+    rollback_to_savepoint_in_sql(&mut client, &longest).await;
+    assert_eq!(count(&mut client).await, 1);
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.commit_transaction().await.expect("commit");
+
+    client.begin_transaction().await.expect("outer begin");
+    client.begin_transaction().await.expect("inner begin");
+    insert(&mut client, 3).await;
+    client
+        .save_transaction("nested")
+        .await
+        .expect("nested save");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    insert(&mut client, 4).await;
+    rollback_to_savepoint_in_sql(&mut client, "nested").await;
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 2);
+    client.commit_transaction().await.expect("inner commit");
+    client.commit_transaction().await.expect("outer commit");
+    assert_eq!(count(&mut client).await, 2);
+
+    client
+        .simple_query("BEGIN TRANSACTION")
+        .await
+        .expect("T-SQL begin");
+    insert(&mut client, 5).await;
+    client
+        .save_transaction("tsql")
+        .await
+        .expect("save in T-SQL transaction");
+    insert(&mut client, 6).await;
+    rollback_to_savepoint_in_sql(&mut client, "tsql").await;
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .commit_transaction()
+        .await
+        .expect("commit T-SQL transaction");
+    assert_eq!(count(&mut client).await, 3);
+
+    client
+        .simple_query("SET IMPLICIT_TRANSACTIONS ON")
+        .await
+        .expect("implicit transactions on");
+    insert(&mut client, 7).await;
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .save_transaction("implicit")
+        .await
+        .expect("save in implicit transaction");
+    insert(&mut client, 8).await;
+    rollback_to_savepoint_in_sql(&mut client, "implicit").await;
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client
+        .commit_transaction()
+        .await
+        .expect("commit implicit transaction");
+    client
+        .simple_query("SET IMPLICIT_TRANSACTIONS OFF")
+        .await
+        .expect("implicit transactions off");
+    assert_eq!(count(&mut client).await, 4);
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
 }

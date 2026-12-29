@@ -531,14 +531,27 @@ pub(crate) fn connect<'py>(
     if options.contains("access_token")? {
         options.del_item("access_token")?;
     }
-    if let Some(value) = options.get_item("connect_retry_count")? {
-        if value.is_instance_of::<PyBool>() || value.extract::<u32>().ok() != Some(0) {
-            return Err(InterfaceError::new_err(
-                "Pooled connections require connect_retry_count=0",
-            ));
+    // Retry settings keep the direct defaults and are range-checked by
+    // connection_key. Only SQL password sessions recover: recovering an Entra
+    // or exact-token session (token_provider or raw access_token) would need a
+    // fresh credential, so their omitted count means 0.
+    if token_provider.is_some()
+        || raw_token.is_some()
+        || entra_tenant.is_some()
+        || managed_identity_tenant.is_some()
+    {
+        match options.get_item("connect_retry_count")? {
+            None => options.set_item("connect_retry_count", 0)?,
+            Some(value)
+                if !value.is_instance_of::<PyBool>()
+                    && value.extract::<u32>().is_ok_and(|count| count != 0) =>
+            {
+                return Err(InterfaceError::new_err(
+                    "Pooled Entra and token connections require connect_retry_count=0",
+                ));
+            }
+            Some(_) => {}
         }
-    } else {
-        options.set_item("connect_retry_count", 0)?;
     }
     // Preserve the async default instead of inheriting the key seam's ODBC default.
     let packet_size = match options.get_item("packet_size")? {

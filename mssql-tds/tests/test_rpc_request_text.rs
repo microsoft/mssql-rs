@@ -40,7 +40,7 @@ mod rpc_request_text {
     const SUPPLEMENTARY: &str = "𐐀😀";
 
     fn param(name: &str, flags: StatusFlags, value: SqlType) -> RpcParameter {
-        RpcParameter::new(Some(name.to_string()), flags, value)
+        RpcParameter::new(Some(name.into()), flags, value)
     }
 
     fn int_params(count: usize) -> Vec<RpcParameter> {
