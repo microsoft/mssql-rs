@@ -43,9 +43,8 @@ impl TdsClient {
             if is_done_in_proc || !done.ends_response() {
                 // The rest of the response is unread: a DONEINPROC never ends it,
                 // nor do MORE or RPC_IN_BATCH (MS-TDS 2.2.7.6-2.2.7.8). Drop the
-                // stream, not just the dead flag: `save_transaction` and
-                // `get_dtc_address` send without checking it and would read the
-                // abandoned tokens as their own reply.
+                // stream, not just the dead flag: `get_dtc_address` sends without
+                // checking it and would read the abandoned tokens as its own reply.
                 self.transport.abort_transport();
             }
             return Err(crate::error::Error::ProtocolError(

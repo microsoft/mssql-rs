@@ -115,7 +115,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   timeout from a completed request, then assert each sibling succeeds, clears both, and that every
   response read received the sibling's own budget rather than the stale one (record the budget
   the transport's read was given; an in-memory transport never expires a zero budget, so a
-  cleared field alone cannot fail). Test the
+  cleared field alone cannot fail). When a change routes an API through the shared entry, grep
+  comments that name it as a bypass (`git grep -n '<api>'`), including ones that arrive by merge
+  from a concurrent PR, and update them. Test the
   release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
