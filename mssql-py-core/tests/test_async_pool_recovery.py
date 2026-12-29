@@ -194,6 +194,8 @@ def test_borrowed_session_recovers_after_idle_disconnect(server, context, count,
                 await cursor.execute("SELECT 1", use_prepare=use_prepare)
                 assert await cursor.fetchone() == (1,)
                 assert await cursor.fetchone() is None
+                # Read the prepared reply's tail so the helper's cursor can run.
+                assert await cursor.nextset() is False
                 await drop_idle_session(server, connection)
                 await cursor.execute("SELECT 1", use_prepare=use_prepare)
                 assert await cursor.fetchone() == (1,)
