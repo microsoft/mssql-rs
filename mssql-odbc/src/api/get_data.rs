@@ -799,7 +799,10 @@ unsafe fn try_write_complete_buffered_number(
     };
     let mut formatted = [0_u8; DECIMAL_STR_LEN];
     let text = number.render(&mut formatted);
-    if !wide && !text_output.can_copy_utf8(text) {
+    debug_assert!(text.is_ascii());
+    // The rendered digits are ASCII, which any ASCII-compatible client encoding
+    // takes verbatim; this is `TextOutput::can_copy_utf8` without the scan.
+    if !wide && !text_output.encoding.is_ascii_compatible() {
         return false;
     }
     let unit = if wide {
