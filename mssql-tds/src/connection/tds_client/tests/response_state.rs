@@ -393,11 +393,19 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
             let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
 
             let failed = async {
-                client
+                let result = client
                     .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
-                    .await?;
+                    .await;
                 if matches!(read, Read::Rows) {
+                    // The failure must come from the row reader, not from
+                    // `execute`, so that leg is independent of the Execute one.
+                    let result = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    assert!(matches!(result, StatementResult::Rows), "{case}");
+                    let first = client.next_row().await;
+                    assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
                     while client.next_row().await?.is_some() {}
+                } else {
+                    result?;
                 }
                 Ok::<_, crate::error::Error>(())
             }
@@ -479,6 +487,117 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
                 matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
                 "{case}: the follow-up read the unacknowledged request's DONEPROC: {next:?}"
             );
+        }
+    }
+}
+
+/// A cancelled read whose ATTENTION goes unacknowledged leaves the response
+/// unread. The transport must drop the stream there: in `Abort` mode nothing
+/// on the client side retires it, and a follow-up that skips the liveness
+/// check would read the late reply as its own. An acknowledged ATTENTION is
+/// the control: the stream is in sync and the connection stays usable.
+#[tokio::test(start_paused = true)]
+async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
+    use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Execute,
+        Row,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let packet = |bytes: &[u8]| {
+        TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(bytes)
+            .build()
+    };
+    let final_done = || tail_done_bytes(TokenType::DoneProc, DoneStatus::empty());
+    for read in [Read::Execute, Read::Row] {
+        for acknowledged in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{read:?} acknowledged={acknowledged} {next_request:?}");
+                let first = match read {
+                    // The DONE with MORE is skipped, so `execute` blocks on its
+                    // next token read.
+                    Read::Execute => tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE),
+                    Read::Row => [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat(),
+                };
+                let (mut client, mut peer) = transaction_client_over_live_peer(&first).await;
+                let cancel = CancelHandle::new();
+                let token = cancel.cancel_token.clone();
+                let ack = packet(&done_bytes(DoneStatus::ATTN.bits()));
+                let late = packet(&final_done());
+                let reply = packet(&final_done());
+                let server = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    token.cancel();
+                    let mut received = Vec::new();
+                    let mut buffer = [0u8; 512];
+                    while !received.ends_with(&crate::test_packet_support::ATTENTION_PACKET) {
+                        let read = peer.read(&mut buffer).await.unwrap();
+                        assert_ne!(read, 0);
+                        received.extend_from_slice(&buffer[..read]);
+                    }
+                    if acknowledged {
+                        peer.write_all(&ack).await.unwrap();
+                        let read = peer.read(&mut buffer).await.unwrap();
+                        assert_ne!(read, 0, "the follow-up request never arrived");
+                        peer.write_all(&reply).await.unwrap();
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(ATTENTION_TIMEOUT_SECONDS + 1))
+                            .await;
+                        // The client may already have dropped its end.
+                        let _ = peer.write_all(&late).await;
+                    }
+                    std::future::pending::<()>().await;
+                });
+
+                let options = ExecuteOptions::new()
+                    .on_error(BatchErrorMode::Abort)
+                    .cancel(&cancel);
+                let interrupted = tokio::time::timeout(Duration::from_secs(30), async {
+                    let result = client.execute("q".to_string(), options).await?;
+                    if matches!(read, Read::Row) {
+                        assert!(matches!(result, StatementResult::Rows), "{case}");
+                        assert!(client.next_row().await?.is_some(), "{case}");
+                        client.next_row().await?;
+                    }
+                    Ok::<_, crate::error::Error>(())
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the interrupted read hung"));
+                assert!(
+                    matches!(
+                        interrupted,
+                        Err(crate::error::Error::OperationCancelledError(_))
+                    ),
+                    "{case}: {interrupted:?}"
+                );
+                assert_eq!(client.is_connection_dead(), !acknowledged, "{case}");
+                assert!(!client.command_is_busy(), "{case}");
+
+                let next = tokio::time::timeout(Duration::from_secs(30), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                if acknowledged {
+                    assert!(next.is_ok(), "{case}: {next:?}");
+                } else {
+                    assert!(
+                        matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: the follow-up read the cancelled request's late reply: {next:?}"
+                    );
+                }
+                server.abort();
+            }
         }
     }
 }

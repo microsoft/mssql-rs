@@ -336,8 +336,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   where the reader goes on to the response end or the wire is already in sync (DONE_ATTN).
   *Audit question:* does every early return that stops mid-response abort the transport — new
   ones, pre-existing ones (list every `mark_known_dead()` caller that returns before the terminal
-  DONE, including protocol-state checks such as count mismatches and an unacknowledged reset),
-  and rejections made newly reachable
+  DONE, including protocol-state checks such as count mismatches and an unacknowledged reset,
+  and every place the transport sets `known_dead` itself, such as an interrupted read or
+  ATTENTION send that never reached DONE_ATTN), and rejections made newly reachable
   by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
   widened predicate, shared validation helpers included, not only the reject sites the change
   adds. Does it judge "response ended" from the
@@ -354,9 +355,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   aborts a response that already ended, so switch it to `ends_response()` and give that site the
   terminal control too. A site whose error later reaches `retire_after_failed_drain` or
   `close_query()` survives the dead-flag mutant alone: read the peer to EOF right after the
-  rejection, before any cleanup, so each site discriminates on its own. A follow-up refused as
+  rejection, before any cleanup, so each site discriminates on its own. That isolates the site
+  only when no cleanup runs inside the call after it: an entry point that retires the connection
+  before returning (an `advance_*` that calls an abandon helper) pins the public outcome only, so
+  reach the site through a path without internal cleanup, or drive it directly, and say in the
+  test which legs isolate which sites. A follow-up refused as
   busy proves only the busy guard: when the rejection leaves the batch open, call
-  `close_query()` first, as a caller would.
+  `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
+  after the peer reads the follow-up request, never preloaded with the first response, or a
+  token left over from that response can satisfy it.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

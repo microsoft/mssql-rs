@@ -728,8 +728,13 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                 matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
                 "{case}: {failed:?}"
             );
-            // The reject site itself dropped the stream: the peer sees EOF
-            // before any later cleanup could close it.
+            // Peer EOF right after the rejection, before the `close_query`
+            // below. The Drain and BeginThenRows legs reach their reject site
+            // with no internal cleanup after it, so each pins that site's own
+            // abort. A Begin leg does not: `advance_prepared_batch` retires the
+            // connection through `abandon_prepared_batch` before returning, so
+            // it pins the public outcome only, and the BeginThenRows legs are
+            // the ones that isolate the `observe_prepared_batch_done` aborts.
             let eof = tokio::time::timeout(
                 Duration::from_millis(500),
                 peer.read_to_end(&mut Vec::new()),
@@ -763,14 +768,13 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
 
     // Control: a row set whose DONE ends the response leaves nothing unread, so
     // the short reply is reported as incomplete and the connection stays usable.
+    // The follow-up's reply is sent only after its request arrives, so it cannot
+    // be satisfied by a token left over from the first response.
     for kind in [TokenType::Done, TokenType::DoneProc] {
+        use tokio::io::AsyncWriteExt;
         let case = format!("terminal {kind:?}");
-        let tokens = [
-            short_row_set(kind, DoneStatus::empty()),
-            done_proc(DoneStatus::empty()),
-        ]
-        .concat();
-        let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+        let (mut client, mut peer) =
+            transaction_client_over_live_peer(&short_row_set(kind, DoneStatus::empty())).await;
         let statement_id = client.register_prepared_handle_for_test(42);
         let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
 
@@ -782,6 +786,35 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         assert_eq!(result.rows.len(), 1, "{case}");
         assert!(result.rows[0].has_result_set, "{case}");
         assert!(!client.is_connection_dead(), "{case}");
+
+        let reply = TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(&done_proc(DoneStatus::empty()))
+            .build();
+        let server = tokio::spawn(async move {
+            // Complete TDS messages received: packets whose status has EOM.
+            let messages = |bytes: &[u8]| {
+                let (mut count, mut at) = (0, 0);
+                while at + 8 <= bytes.len() {
+                    let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+                    if length < 8 || at + length > bytes.len() {
+                        break;
+                    }
+                    count += usize::from(bytes[at + 1] & 0x01 == 0x01);
+                    at += length;
+                }
+                count
+            };
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 512];
+            // The batch request, then the follow-up's.
+            while messages(&received) < 2 {
+                let read = peer.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                received.extend_from_slice(&buffer[..read]);
+            }
+            peer.write_all(&reply).await.unwrap();
+            std::future::pending::<()>().await;
+        });
         let next = tokio::time::timeout(
             Duration::from_secs(5),
             client.save_transaction("point".into()),
@@ -789,6 +822,7 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         .await
         .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
         assert!(next.is_ok(), "{case}: {next:?}");
+        server.abort();
     }
 }
 #[tokio::test]

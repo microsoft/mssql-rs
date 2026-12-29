@@ -1785,6 +1785,15 @@ impl NetworkTransport {
         self.known_dead = true;
     }
 
+    /// An interrupted read whose ATTENTION did not reach DONE_ATTN leaves the
+    /// rest of the response, and possibly the acknowledgement, unread. Drop the
+    /// stream rather than only flag it: `save_transaction` and
+    /// `get_dtc_address` send without consulting the dead flag and would read
+    /// those tokens as their own reply. No I/O, so it cannot fail or stall.
+    fn abandon_unsettled_response(&mut self) {
+        self.abort_transport();
+    }
+
     /// How many consecutive payload-free end-of-message packets a bulk read
     /// tolerates before giving up.
     ///
@@ -2353,9 +2362,10 @@ impl NetworkTransport {
     /// the send left of the deadline.
     ///
     /// Anything other than an acknowledgement leaves the stream parked at an
-    /// unknown point, so every such outcome marks the connection known-dead
-    /// here. Callers can then ignore the return value and still not reuse a
-    /// connection with an ATTENTION outstanding on it.
+    /// unknown point, so every such outcome drops the stream here
+    /// ([`Self::abandon_unsettled_response`]). Callers can then ignore the
+    /// return value and still not reuse a connection with an ATTENTION
+    /// outstanding on it.
     ///
     /// # Returns
     ///
@@ -2372,7 +2382,7 @@ impl NetworkTransport {
         match timeout_at(deadline, self.cancel_read_stream()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.known_dead = true;
+                self.abandon_unsettled_response();
                 return Err(e);
             }
             Err(_elapsed) => {
@@ -2382,7 +2392,7 @@ impl NetworkTransport {
                     timeout = ?attention_timeout,
                     "Timed out sending the attention packet; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
                 return Ok(false);
             }
         }
@@ -2397,11 +2407,11 @@ impl NetworkTransport {
                     timeout = ?attention_timeout,
                     "Attention went unacknowledged within the bound; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
                 Ok(false)
             }
             Err(e) => {
-                self.known_dead = true;
+                self.abandon_unsettled_response();
                 Err(e)
             }
         }
@@ -3524,7 +3534,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3534,13 +3544,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted token read"
                     );
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
@@ -3548,7 +3558,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted token read"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -3600,7 +3610,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3610,13 +3620,13 @@ impl NetworkTransport {
         match completed {
             Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted classification read"
                     );
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
@@ -3624,7 +3634,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted classification read"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -3674,7 +3684,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3684,15 +3694,15 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(?attention_error, "Failed to settle an interrupted row read");
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted row read");
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -3732,7 +3742,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3742,13 +3752,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted row header"
                     );
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
@@ -3756,7 +3766,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted row header"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -3794,7 +3804,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3804,13 +3814,13 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted row continuation"
                     );
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
@@ -3818,7 +3828,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted row continuation"
                 );
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -3852,7 +3862,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.abandon_unsettled_response();
             return Err(*error);
         };
 
@@ -3862,15 +3872,15 @@ impl NetworkTransport {
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.abandon_unsettled_response(),
                 Err(attention_error) => {
                     debug!(?attention_error, "Failed to settle an interrupted PLP read");
-                    self.known_dead = true;
+                    self.abandon_unsettled_response();
                 }
             },
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted PLP read");
-                self.known_dead = true;
+                self.abandon_unsettled_response();
             }
         }
         Err(*error)
@@ -8898,6 +8908,158 @@ pub(crate) mod tests {
             !is_known_dead(&transport),
             "draining the active PLP reached DONE_ATTN"
         );
+    }
+
+    /// Every interruptible read, and the explicit ATTENTION send, drops the
+    /// stream when DONE_ATTN never arrives: the response is still unread, and a
+    /// request that sends without checking the dead flag would read it as its
+    /// own reply. The peer therefore sees EOF once the bound has elapsed.
+    #[tokio::test(start_paused = true)]
+    async fn an_unacknowledged_attention_drops_the_stream_on_every_read() {
+        #[derive(Debug, Clone, Copy)]
+        enum Read {
+            Token,
+            Classification,
+            Row,
+            RowHeader,
+            ResumeRow,
+            ActivePlp,
+            SendAttention,
+        }
+        for read in [
+            Read::Token,
+            Read::Classification,
+            Read::Row,
+            Read::RowHeader,
+            Read::ResumeRow,
+            Read::ActivePlp,
+            Read::SendAttention,
+        ] {
+            let (client_side, mut peer) = duplex(MAX_BUFFER_SIZE);
+            let mut transport = build_duplex_transport(client_side);
+            transport.data_classification_version = Some(DataClassificationVersion::Version2);
+            let context = int4_row_context(1);
+            let cancel = cancelled_handle();
+            let row_pause_state = || RowPauseState {
+                next_column_index: 0,
+                metadata: match &context {
+                    ParserContext::ColumnMetadata(metadata, _) => Arc::clone(metadata),
+                    _ => unreachable!(),
+                },
+                nbc_null_bitmap: None,
+                decryptor: None,
+            };
+            let result = timeout(Duration::from_secs(600), async {
+                let cancelled = |result: TdsResult<()>| {
+                    assert!(
+                        matches!(result, Err(OperationCancelledError(_))),
+                        "{read:?}: {result:?}"
+                    );
+                };
+                match read {
+                    Read::Token => cancelled(
+                        transport
+                            .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                            .await
+                            .map(|_| ()),
+                    ),
+                    Read::Classification => cancelled(
+                        transport
+                            .receive_data_classification(&context, None, Some(&cancel))
+                            .await
+                            .map(|_| ()),
+                    ),
+                    Read::Row => cancelled(
+                        transport
+                            .receive_row_into(
+                                &context,
+                                None,
+                                Some(&cancel),
+                                ColumnPolicy::DecodeAll,
+                                &mut DefaultRowWriter::new(1),
+                            )
+                            .await
+                            .map(|_| ()),
+                    ),
+                    Read::RowHeader => cancelled(
+                        transport
+                            .receive_row_header(&context, None, Some(&cancel))
+                            .await
+                            .map(|_| ()),
+                    ),
+                    Read::ResumeRow => cancelled(
+                        transport
+                            .resume_row_into(
+                                row_pause_state(),
+                                None,
+                                Some(&cancel),
+                                ColumnPolicy::DecodeAll,
+                                &mut DefaultRowWriter::new(1),
+                            )
+                            .await
+                            .map(|_| ()),
+                    ),
+                    Read::ActivePlp => {
+                        let metadata = plp_varbinary_metadata();
+                        let (plp_stream, _) = PlpColumnStream::try_begin_buffered(
+                            &metadata.columns[0],
+                            &16_u64.to_le_bytes(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                        let mut plp_state = PlpPauseState {
+                            row_pause_state: RowPauseState {
+                                next_column_index: 1,
+                                metadata,
+                                nbc_null_bitmap: None,
+                                decryptor: None,
+                            },
+                            plp_stream: plp_stream.unwrap(),
+                        };
+                        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+                        cancelled(
+                            transport
+                                .read_active_plp_bytes(
+                                    &mut plp_state,
+                                    None,
+                                    Some(&cancel),
+                                    &mut ReadBuf::uninit(&mut storage),
+                                )
+                                .await
+                                .map(|_| ()),
+                        );
+                    }
+                    Read::SendAttention => {
+                        use crate::connection::transport::tds_transport::TdsTransport;
+                        let acknowledged = TdsTransport::send_attention_with_timeout(
+                            &mut transport,
+                            &ParserContext::None(()),
+                            Duration::from_secs(ATTENTION_TIMEOUT_SECONDS),
+                        )
+                        .await;
+                        assert!(
+                            matches!(acknowledged, Ok(false)),
+                            "{read:?}: {acknowledged:?}"
+                        );
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_ok(), "{read:?}: the read hung");
+            assert!(is_known_dead(&transport), "{read:?}");
+
+            let mut received = Vec::new();
+            let eof = timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{read:?}: the stream outlived the unacknowledged ATTENTION"
+            );
+            assert_eq!(
+                received.first(),
+                Some(&(PacketType::Attention as u8)),
+                "{read:?}: ATTENTION was never sent"
+            );
+        }
     }
 }
 

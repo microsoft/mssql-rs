@@ -168,8 +168,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       carries no ERROR token). *Audit question:* would the asserted outcome still hold with the
       guard reverted once later cleanup runs, and does the fixture carry every state the case
       name claims? *Required test shape:* observe the guard's own effect when it fires (peer EOF
-      right after a rejection, before any cleanup call), and build each named precondition into
-      the fixture.
+      right after a rejection, before any cleanup call, through an entry point with no cleanup
+      of its own after the guard), build each named precondition into the fixture, assert each
+      step the case names before the failing one (a "row path" leg reads a row first), and
+      send a reuse control's reply only after its request arrives.
 
     **Audit question:** could the configuration or branch fail while the host-dependent outcome
     still satisfies the assertion? **Required test shape:** pin the selector independently of

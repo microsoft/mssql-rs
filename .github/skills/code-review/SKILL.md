@@ -407,7 +407,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
   caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
   When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
-  and a real-transport follow-up send that skips the liveness check. When a change converts an
+  and a real-transport follow-up send that skips the liveness check. That includes dead flags the
+  transport sets itself, such as an ATTENTION that never reached DONE_ATTN, not only
+  `mark_known_dead()` callers. When a change converts an
   existing dead-flag return to an abort, ask whether its gate was ever right: a MORE-only gate
   then drops a stream whose response already ended. Require a terminal-DONE control per site.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
