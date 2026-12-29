@@ -23,11 +23,13 @@ parameters:
   default: mssql-tds/fuzz
 
 steps:
+# Nightly rustc 543beefeb fails to compile asn1-rs 0.7.2 (microsoft/mssql-rs#1219).
+# Keep in sync with containerized-build.sh and build-template.yml.
 - bash: |
-    echo "Installing Rust nightly toolchain..."
-    rustup toolchain install nightly
+    echo "Installing Rust nightly-2026-12-27 toolchain..."
+    rustup toolchain install nightly-2026-12-27
     echo "Installing cargo-fuzz..."
-    cargo +nightly install cargo-fuzz
+    cargo +nightly-2026-12-27 install cargo-fuzz
   displayName: Install Fuzz Dependencies
   condition: succeeded()
 
@@ -63,7 +65,7 @@ steps:
     
     # Run fuzzer and capture exit code
     set +e
-    RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz run ${{ parameters.fuzzTarget }} -- \
+    RUSTFLAGS="--cfg fuzzing" cargo +nightly-2026-12-27 fuzz run ${{ parameters.fuzzTarget }} -- \
       -max_total_time=${{ parameters.fuzzDurationSeconds }} \
       -timeout=10 \
       -fork=1 \
