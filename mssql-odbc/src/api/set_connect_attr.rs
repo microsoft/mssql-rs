@@ -187,7 +187,7 @@ unsafe fn sql_set_connect_attr_impl(
             attribute,
             SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME
         ) {
-        decode_vendor_string_replay(bytes, limit, attribute == SQL_COPT_SS_ATTACHDBFILENAME)
+        decode_vendor_string_replay(bytes, limit, attribute != SQL_COPT_SS_ATTACHDBFILENAME)
     } else {
         String::from_utf8_lossy(bytes)
             .encode_utf16()
@@ -231,21 +231,17 @@ unsafe fn bounded_strlen(ptr: *const u8, limit: usize) -> usize {
 }
 
 #[cfg(not(windows))]
-fn decode_vendor_string_replay(bytes: &[u8], limit: usize, is_attach_file: bool) -> Vec<SqlWChar> {
+fn decode_vendor_string_replay(
+    bytes: &[u8],
+    limit: usize,
+    allow_ansi_nul_padding: bool,
+) -> Vec<SqlWChar> {
     let (text, padding) = bytes.split_at(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
-    // Both ANSI and wide calls replay through the same symbol with no encoding tag.
-    // Prefer valid UTF-8 with optional NUL padding when the bytes are ambiguous.
-    // For attach files, also accept an isolated NUL between UTF-8 text runs.
-    // A one-byte prefix can be the first wide ASCII unit (e.g. "/" before a
-    // non-Latin path), so only use this exception for longer ANSI prefixes.
-    let ansi_attach_tail = is_attach_file
-        && text.len() > 1
-        && padding
-            .get(1..)
-            .and_then(|tail| std::str::from_utf8(tail).ok())
-            .is_some_and(|tail| !tail.is_empty() && !tail.chars().any(char::is_control));
+    // For attach files, follow native's memchr rule: any NUL inside an
+    // explicit byte count selects wide replay. Keep the existing padding
+    // exception for the other vendor attributes.
     if let Ok(ansi) = std::str::from_utf8(text)
-        && (padding.iter().all(|&b| b == 0) || ansi_attach_tail)
+        && (padding.is_empty() || (allow_ansi_nul_padding && padding.iter().all(|&b| b == 0)))
     {
         return ansi.encode_utf16().take(limit + 1).collect();
     }
@@ -2567,7 +2563,7 @@ mod tests {
             ),
             (
                 SQL_COPT_SS_ATTACHDBFILENAME,
-                b"/data/caf\xc3\xa9.mdf\0\0".to_vec(),
+                b"/data/caf\xc3\xa9.mdf".to_vec(),
                 "/data/caf\u{e9}.mdf",
             ),
             (
@@ -2577,13 +2573,18 @@ mod tests {
             ),
             (
                 SQL_COPT_SS_ATTACHDBFILENAME,
-                b"a.mdf\0tail".to_vec(),
-                "a.mdf",
+                wide_bytes("\u{4e2d}ab"),
+                "\u{4e2d}ab",
             ),
             (
                 SQL_COPT_SS_ATTACHDBFILENAME,
-                wide_bytes("\u{4e2d}ab"),
-                "\u{4e2d}ab",
+                wide_bytes("\u{4e2d}/\u{4f60}\u{597d}"),
+                "\u{4e2d}/\u{4f60}\u{597d}",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                wide_bytes("\u{4e2d}/\0"),
+                "\u{4e2d}/",
             ),
             (
                 SQL_COPT_SS_ATTACHDBFILENAME,
@@ -2619,6 +2620,50 @@ mod tests {
                 _ => &state.vendor_overrides.application_intent,
             };
             assert_eq!(actual.as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(all(not(windows), target_endian = "little"))]
+    #[test]
+    fn attach_file_replay_uses_native_nul_rule() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        for (input, ansi, wide) in [
+            (
+                b"a.mdf\0tail".as_slice(),
+                "a.mdf",
+                "\u{2e61}\u{646d}f\u{6174}\u{6c69}",
+            ),
+            (
+                b"C:\\data\\a.mdf\0tail\0".as_slice(),
+                "C:\\data\\a.mdf",
+                "\u{3a43}\u{645c}\u{7461}\u{5c61}\u{2e61}\u{646d}f\u{6174}\u{6c69}",
+            ),
+        ] {
+            let mut bytes = input.to_vec();
+            for (length, expected) in [
+                (ansi.len() as SqlInteger, ansi),
+                (SqlInteger::from(SQL_NTS), ansi),
+                (input.len() as SqlInteger, wide),
+            ] {
+                assert_eq!(
+                    unsafe {
+                        sql_set_connect_attr(
+                            h.dbc,
+                            SQL_COPT_SS_ATTACHDBFILENAME,
+                            bytes.as_mut_ptr().cast(),
+                            length,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(
+                    state.vendor_overrides.attach_db_file.as_deref(),
+                    Some(expected),
+                    "input {input:?}, length {length}"
+                );
+            }
         }
     }
 

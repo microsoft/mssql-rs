@@ -96,6 +96,12 @@ and attach-file setters check a non-null input's length before the state check
 18.07.0001 probe returned `HY090` for `-5` and `SQL_IS_POINTER` in both
 states, and `HY011` for a valid-length connected set.
 
+On Unix, unixODBC can replay wide pre-connect attributes through the
+unsuffixed `SQLSetConnectAttr` entry point. For `SQL_COPT_SS_ATTACHDBFILENAME`,
+an explicit byte length that includes a NUL selects wide replay, as in
+msodbcsql (`sqlcmisc.cpp`, the `memchr` check in `SQLSetConnectAttr`). ANSI
+callers should use `SQL_NTS` or a byte count that excludes the terminator.
+
 On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
 same entry point without identifying the encoding. When the bytes are valid UTF-8
 with optional trailing NUL padding, the driver interprets them as ANSI. Use
