@@ -1497,7 +1497,10 @@ async fn sync_tail_readers_keep_the_batch_open_past_dones_that_do_not_end_the_re
 
     let mut in_batch = vec![0xff];
     in_batch.extend(tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE));
-    in_batch.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::RPC_IN_BATCH));
+    in_batch.extend(tail_done_bytes(
+        TokenType::DoneProc,
+        DoneStatus::RPC_IN_BATCH,
+    ));
     in_batch.extend(&final_proc);
     let mut client = client_after_last_row(&[tail_packet(&in_batch, true)]).await;
     assert_eq!(

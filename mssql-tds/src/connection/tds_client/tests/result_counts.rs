@@ -820,7 +820,10 @@ async fn prepared_batch_drain_counts_a_row_set_done_in_proc_from_dml() {
     let statement_id = client.register_prepared_handle_for_test(42);
 
     let result = client
-        .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new())), Ok((1, Vec::new()))])
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
         .await
         .unwrap();
 

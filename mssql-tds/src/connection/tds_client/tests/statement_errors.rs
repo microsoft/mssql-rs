@@ -1808,7 +1808,10 @@ async fn completing_a_failed_statement_reads_to_the_done_that_ends_the_response(
             let options = || ExecuteOptions::new().on_error(BatchErrorMode::Continue);
 
             let error = match entry {
-                Entry::Execute => client.execute("q".to_string(), options()).await.unwrap_err(),
+                Entry::Execute => client
+                    .execute("q".to_string(), options())
+                    .await
+                    .unwrap_err(),
                 Entry::NextRow => {
                     client.execute("q".to_string(), options()).await.unwrap();
                     assert!(
@@ -1820,13 +1823,11 @@ async fn completing_a_failed_statement_reads_to_the_done_that_ends_the_response(
             };
             assert_eq!(expect_sql_error(error).errors[0].number, 1222, "{shape}");
 
-            let more = tokio::time::timeout(
-                Duration::from_secs(5),
-                client.complete_failed_statement(),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{shape}: completion hung"))
-            .unwrap();
+            let more =
+                tokio::time::timeout(Duration::from_secs(5), client.complete_failed_statement())
+                    .await
+                    .unwrap_or_else(|_| panic!("{shape}: completion hung"))
+                    .unwrap();
             if more {
                 let result = tokio::time::timeout(Duration::from_secs(5), client.advance())
                     .await
