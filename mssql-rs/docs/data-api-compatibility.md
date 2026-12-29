@@ -90,6 +90,9 @@ A rollback reaches the latest savepoint with that name and keeps the
 transaction open for more work, commit, or full rollback. It also removes that
 savepoint and any created after it: rolling back to the same name again
 reaches an earlier savepoint with that name, or returns 6401 if none remains.
+If the name also matches the enclosing transaction, the rollback after the
+last such savepoint undoes the whole transaction instead, which is reported as
+described below.
 
 SQL Server also accepts the enclosing transaction's name (from
 `BEGIN TRANSACTION name`) in a rollback request and then rolls back the whole

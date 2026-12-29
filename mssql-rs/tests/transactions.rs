@@ -617,3 +617,27 @@ async fn live_rollback_to_transaction_name_is_reported_as_full_rollback() {
     assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
     assert_eq!(count(&mut client).await, 0);
 }
+
+#[tokio::test]
+async fn live_savepoint_named_like_the_transaction_falls_through_to_it() {
+    let mut client = savepoint_client().await;
+    client
+        .execute("BEGIN TRANSACTION shared", &[])
+        .await
+        .expect("named begin");
+    insert(&mut client, 1).await;
+    client.save_transaction("shared").await.expect("save");
+    insert(&mut client, 2).await;
+
+    client
+        .rollback_to_savepoint("shared")
+        .await
+        .expect("rollback to the savepoint");
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    assert_eq!(count(&mut client).await, 1);
+
+    assert_usage_error(client.rollback_to_savepoint("shared").await);
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(count(&mut client).await, 0);
+}

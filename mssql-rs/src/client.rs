@@ -487,7 +487,9 @@ impl Client {
     /// so rolling back to it again needs another [`Self::save_transaction`].
     /// If the name was reused, each rollback removes the latest savepoint with
     /// that name, and the next one reaches the earlier savepoint; once none
-    /// remain, SQL Server returns error 6401.
+    /// remain, SQL Server returns error 6401, unless the name also matches the
+    /// enclosing transaction, which then rolls back entirely, as described
+    /// below.
     /// Unread results are drained first. Name rules, including collation-based
     /// matching, follow [`Self::save_transaction`], and an empty name is
     /// rejected rather than sent, because SQL Server treats it as a full

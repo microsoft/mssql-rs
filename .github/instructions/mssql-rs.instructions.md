@@ -52,7 +52,8 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
   by an outer rollback.
 - When documenting transaction state after a server error, name the session options that change
   it (`XACT_ABORT ON` can turn a statement-level error into a full rollback). When documenting an
-  operation on a named server object such as a savepoint, state whether it consumes the object.
+  operation on a named server object such as a savepoint, state whether it consumes the object and
+  what a repeated operation reaches once it is gone, including other objects sharing the name.
   Pin each claim live: once under each relevant option value, and by repeating the operation.
 
 ## Validation
