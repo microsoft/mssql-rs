@@ -343,6 +343,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
   the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
+  Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
+  site, and a control where the rejected DONE ends the response and the connection stays usable,
+  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

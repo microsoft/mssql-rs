@@ -1863,7 +1863,8 @@ async fn an_unexplained_error_done_mid_response_drops_the_stream_before_a_follow
         Advance,
         Rows,
     }
-    let unfinished: [(fn() -> TokenType, DoneStatus); 3] = [
+    let unfinished: [(fn() -> TokenType, DoneStatus); 4] = [
+        (|| TokenType::Done, DoneStatus::MORE),
         (|| TokenType::DoneInProc, DoneStatus::MORE),
         (|| TokenType::DoneInProc, DoneStatus::empty()),
         (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
@@ -1927,5 +1928,28 @@ async fn an_unexplained_error_done_mid_response_drops_the_stream_before_a_follow
                 }
             }
         }
+    }
+
+    // Control: a rejected DONE that ends the response leaves nothing unread, so
+    // the stream stays in sync and the connection stays usable.
+    for kind in [|| TokenType::Done, || TokenType::DoneProc] {
+        let (mut client, _peer) =
+            transaction_client_over_live_peer(&tail_done_bytes(kind(), DoneStatus::ERROR)).await;
+        let failed = client
+            .execute(
+                "q".to_string(),
+                ExecuteOptions::new().on_error(BatchErrorMode::Abort),
+            )
+            .await;
+        assert!(
+            matches!(failed, Err(crate::error::Error::ProtocolError(_))),
+            "{:?}: {failed:?}",
+            kind()
+        );
+        assert!(
+            !client.is_connection_dead(),
+            "{:?}: a rejected terminal DONE leaves the stream in sync",
+            kind()
+        );
     }
 }
