@@ -49,6 +49,131 @@ pub async fn dns_cache_fallback(
         .map(|resolution| resolution.addresses().to_vec())
 }
 
+/// Relays TDS between clients and `server`, withholding the login
+/// acknowledgement sent on the `connection`-th accepted connection (zero-based).
+///
+/// The first receiver completes once that acknowledgement has arrived from
+/// the server in full; sending on the returned sender then writes it to the
+/// client in one write. Together with [`WakeRecorder`] this lets a test learn
+/// that the client's own transport is ready to read it.
+pub async fn relay_holding_login_ack(
+    server: std::net::SocketAddr,
+    connection: usize,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (held_tx, held) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut hold = Some((held_tx, release_rx));
+        for accepted in 0.. {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = upstream.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                let _ = server_write.shutdown().await;
+            });
+            let mut withhold = if accepted == connection {
+                hold.take()
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                let mut messages = 0;
+                let mut withheld = Vec::new();
+                loop {
+                    let mut header = [0; 8];
+                    if server_read.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                    let mut packet = header.to_vec();
+                    packet.resize(length.max(header.len()), 0);
+                    if server_read
+                        .read_exact(&mut packet[header.len()..])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let end_of_message = header[1] & 0x01 != 0;
+                    // The pre-login response is message one; the login response is message two.
+                    if messages == 1
+                        && let Some((held, release)) = withhold.take()
+                    {
+                        withheld.extend_from_slice(&packet);
+                        if !end_of_message {
+                            withhold = Some((held, release));
+                            continue;
+                        }
+                        let _ = held.send(());
+                        if release.await.is_err() {
+                            break;
+                        }
+                        packet = std::mem::take(&mut withheld);
+                    }
+                    messages += usize::from(end_of_message);
+                    if client_write.write_all(&packet).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = client_write.shutdown().await;
+            });
+        }
+    });
+    (addr, held, release)
+}
+
+/// Records wakes of the context a future is polled with. A future left pending
+/// on a single socket read is woken once the runtime has seen that socket
+/// ready, after which the next poll reads without waiting.
+#[derive(Debug, Default)]
+pub struct WakeRecorder {
+    woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl WakeRecorder {
+    /// A waker that records into `self`.
+    pub fn waker(self: &std::sync::Arc<Self>) -> std::task::Waker {
+        std::task::Waker::from(std::sync::Arc::clone(self))
+    }
+
+    /// Forgets earlier wakes.
+    pub fn reset(&self) {
+        self.woken.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Completes once woken since the last [`reset`](Self::reset).
+    pub async fn woken(&self) {
+        while !self.woken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notified().await;
+        }
+    }
+}
+
+impl std::task::Wake for WakeRecorder {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
 /// Uses the declaration generator used by prepared RPCs, without a server.
 pub fn rpc_parameter_declaration(
     parameter: &crate::message::parameters::rpc_parameters::RpcParameter,

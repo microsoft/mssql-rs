@@ -3,6 +3,7 @@
 
 //! Revocable physical ownership shared by async connections, cursors, and work.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::{Error, TimeoutErrorType};
 use pyo3::prelude::*;
-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 use tokio::time::{Instant, timeout_at};
 use tracing::instrument::WithSubscriber;
 
@@ -64,11 +65,72 @@ pub(crate) enum ConnHandle {
 }
 
 impl ConnHandle {
+    pub(crate) fn client(&self) -> &TdsClient {
+        match self {
+            Self::Direct(client) => client,
+            Self::Pooled(lease) => lease.client(),
+        }
+    }
+
     /// Borrow the physical client without transferring ownership out of its handle.
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {
         match self {
             Self::Direct(client) => client,
             Self::Pooled(lease) => lease.client_mut(),
+        }
+    }
+}
+
+/// Exclusive physical access for one claimed operation.
+///
+/// A pooled lease whose client is known dead when the access ends, for example
+/// after failed, refused or interrupted session recovery, retires the logical
+/// connection: later operations fail and close discards the lease rather than
+/// retrying recovery on it.
+pub(crate) struct OperationAccess<'a> {
+    handle: MutexGuard<'a, Option<ConnHandle>>,
+    state: &'a AsyncConnectionState,
+}
+
+impl OperationAccess<'_> {
+    /// Records a recovery failure or refusal that left the client usable, so
+    /// that dropping the access retires a pooled lease.
+    pub(crate) fn observe_error(&mut self, error: &Error) {
+        if let Some(ConnHandle::Pooled(lease)) = self.handle.as_mut()
+            && matches!(
+                error,
+                Error::ConnectionClosed(_)
+                    | Error::SessionNotRecoverable(_)
+                    | Error::SessionRecoveryFailed { .. }
+                    | Error::ReconnectionValidationFailed { .. }
+            )
+        {
+            lease.client_mut().mark_connection_dead();
+        }
+    }
+}
+
+impl Deref for OperationAccess<'_> {
+    type Target = TdsClient;
+
+    fn deref(&self) -> &TdsClient {
+        self.handle.as_ref().expect("claimed handle").client()
+    }
+}
+
+impl DerefMut for OperationAccess<'_> {
+    fn deref_mut(&mut self) -> &mut TdsClient {
+        self.handle.as_mut().expect("claimed handle").client_mut()
+    }
+}
+
+impl Drop for OperationAccess<'_> {
+    fn drop(&mut self) {
+        if let Some(ConnHandle::Pooled(lease)) = self.handle.as_mut()
+            && lease.client().is_connection_dead()
+        {
+            lease.mark_discard();
+            self.state.mark_broken();
         }
     }
 }
@@ -249,13 +311,16 @@ impl LogicalConnection {
     pub(crate) async fn lock_operation(
         &self,
         operation_id: OperationId,
-    ) -> Result<MappedMutexGuard<'_, TdsClient>, ClaimError> {
+    ) -> Result<OperationAccess<'_>, ClaimError> {
         let handle = self.handle.lock().await;
-        let client =
-            MutexGuard::try_map(handle, |handle| handle.as_mut().map(ConnHandle::client_mut))
-                .map_err(|_| ClaimError::Closed)?;
+        if handle.is_none() {
+            return Err(ClaimError::Closed);
+        }
         self.state.validate_operation(operation_id)?;
-        Ok(client)
+        Ok(OperationAccess {
+            handle,
+            state: &self.state,
+        })
     }
 
     async fn finalize_handle(

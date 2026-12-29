@@ -399,6 +399,7 @@ async fn dropping_transactions_during_drain_retires_the_session_without_dispatch
         BeginWithIsolation,
         Commit,
         Rollback,
+        Save,
     }
 
     const SQL: &str = "SELECT 1 AS n";
@@ -407,9 +408,12 @@ async fn dropping_transactions_during_drain_retires_the_session_without_dispatch
         Transaction::BeginWithIsolation,
         Transaction::Commit,
         Transaction::Rollback,
+        Transaction::Save,
     ] {
-        let needs_active_transaction =
-            matches!(transaction, Transaction::Commit | Transaction::Rollback);
+        let needs_active_transaction = matches!(
+            transaction,
+            Transaction::Commit | Transaction::Rollback | Transaction::Save
+        );
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock server");
@@ -473,6 +477,7 @@ async fn dropping_transactions_during_drain_retires_the_session_without_dispatch
                         }
                         Transaction::Commit => client.commit_transaction().await,
                         Transaction::Rollback => client.rollback_transaction().await,
+                        Transaction::Save => client.save_transaction("sp").await,
                     }
                 });
                 assert!(
