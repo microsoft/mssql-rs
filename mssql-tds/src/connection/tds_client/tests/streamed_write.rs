@@ -1475,9 +1475,11 @@ async fn dropped_close_connection_releases_the_stream() {
     let transport = crate::test_packet_support::build_transport_over(Box::new(stream));
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
 
-    let pending =
-        tokio::time::timeout(Duration::from_millis(100), client.close_connection()).await;
-    assert!(pending.is_err(), "the graceful shutdown must still be pending");
+    let pending = tokio::time::timeout(Duration::from_millis(100), client.close_connection()).await;
+    assert!(
+        pending.is_err(),
+        "the graceful shutdown must still be pending"
+    );
 
     assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
     let next = tokio::time::timeout(Duration::from_secs(5), client.get_dtc_address())
