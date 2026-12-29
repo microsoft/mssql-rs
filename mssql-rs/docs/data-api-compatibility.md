@@ -81,7 +81,8 @@ it, committing the work only when it reaches zero; one rollback undoes all level
 
 Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
 need no escaping. Name matching, reuse, and the error outside a transaction are
-described on [`Client::save_transaction`](https://docs.rs/mssql-rs/latest/mssql_rs/struct.Client.html#method.save_transaction).
+described in the rustdoc for
+[`Client::save_transaction`](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/src/client.rs).
 
 ## Conversions and rows
 
