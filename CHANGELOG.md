@@ -495,6 +495,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- `mssql-tds`: a DONE, DONEPROC or DONEINPROC carrying `DONE_SRVERROR`, which
+  SQL Server sends in place of `DONE_ERROR` for a severe error (MS-TDS
+  2.2.7.6), now fails the request like `DONE_ERROR` does. Before, with no
+  ERROR token, bulk loads, prepared batches, statement results, RPC tails,
+  cursor RPCs and `sp_unprepare` completed as success, and a `DONE_ERROR`
+  with no ERROR token did the same on the cursor and `sp_unprepare` paths.
+  `DoneToken::has_error()` now reports either flag, and
+  a `DONE_SRVERROR` also marks the connection dead on every read path (SqlClient
+  does so except on its attention and reader-close drains), so the
+  broken session is not reused even when a non-fatal ERROR preceded it
+  (#1205, AB#52373).
+
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can
   be retried. Before, `execute_prepared` dropped the orphan and its cached
