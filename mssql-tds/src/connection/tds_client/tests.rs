@@ -26,13 +26,14 @@ use prepared_execution::*;
 use reconnect::sid;
 use response_state::{IntRow, ae_crypto_metadata, ae_return_value_token, insert_test_cek};
 use result_counts::*;
-use row_failure::execute_continue;
+use row_failure::{execute_continue, tail_done_bytes};
 use statement_errors::*;
 use std::collections::VecDeque;
 use streamed_execution::{
     LONG_ERROR_MESSAGE_UNITS, SQL_SERVER_MESSAGE_UNITS, error_token_with_message_units,
     error_token_with_severity, utf16le,
 };
+use transaction_response::transaction_client_over_live_peer;
 
 #[path = "tests/core.rs"]
 mod core;

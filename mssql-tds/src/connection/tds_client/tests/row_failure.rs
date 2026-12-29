@@ -1318,7 +1318,7 @@ async fn sync_cursor_claims_parked_rows_without_advancing() {
     assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
 }
 
-fn tail_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
+pub(super) fn tail_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
     let mut bytes = vec![kind as u8];
     bytes.extend_from_slice(&status.bits().to_le_bytes());
     bytes.extend_from_slice(&(CurrentCommand::Select as u16).to_le_bytes());

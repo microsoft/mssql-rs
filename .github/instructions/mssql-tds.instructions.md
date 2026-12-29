@@ -240,10 +240,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
-- `cargo fmt` (and `cargo bfmt`) skips files pulled in with `include!`, such as
-  `src/connection/tds_client/tests/*.rs`, and rustfmt leaves any statement it cannot fit in
-  `max_width` as written. After editing those files, run `rustfmt --edition 2024 --check` on them
-  and apply its changes to the lines you touched. Bind long `matches!` subjects to a local first.
+- rustfmt may leave statements that it cannot fit within `max_width` unchanged.
+  Bind long `matches!` subjects to a local first.
 - If a zero-length field means an omitted argument, can explicit empty input silently select a
   different operation? Test both inputs: assert the omitted form's wire bytes and reject the
   explicit empty form before changing command state or writing bytes. When an active resource
@@ -360,6 +358,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).
 - Declare checked-in Rust test sections with `mod`, not `include!`, so Cargo
   formatting checks discover them locally, in CI, and in the pre-commit hook.
+  After merging upstream changes into a module split, check whether incoming tests
+  assume a shared scope. Compile all test targets on the merged revision and run
+  the affected tests; formatting alone does not resolve names.
 - In a dark-launched (`#[allow(dead_code)]`) protocol module or multi-state machine, unit-test
   every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
   sequence/window tracking across multiple ignored frames and accepted control packets during

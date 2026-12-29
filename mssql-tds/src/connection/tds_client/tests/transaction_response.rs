@@ -241,7 +241,7 @@ async fn transaction_response_surfaces_error_chain_cut_by_eof() {
     assert!(client.is_session_recovery_enabled());
 }
 
-async fn transaction_client_over_live_peer(
+pub(super) async fn transaction_client_over_live_peer(
     first_response: &[u8],
 ) -> (TdsClient, tokio::io::DuplexStream) {
     use tokio::io::AsyncWriteExt;
