@@ -336,8 +336,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A multi-call delivery rule documented as if it held for every call.** When a diff documents
   how a value behaves across calls (a truncating first read, then follow-ups), does each stated
   rule name the call state it applies to, and does any general claim ("not returned in parts")
-  exclude the fallback paths that keep the older behavior? Match every documented outcome to a
-  test that drives that exact call sequence, including the fallback paths.
+  exclude the fallback paths that keep the older behavior? Cross each fallback path (null target,
+  declined client encoding) with each call state, and match every documented outcome to a test
+  that drives that exact call sequence.
 - **A generalized fast path whose gate moved into the helper.** When a diff widens a fast path to
   more types or targets, does the caller still reject everything else before calling it, or does
   the helper now run per value on workloads it never serves? Ask for an Ir-per-unit measurement

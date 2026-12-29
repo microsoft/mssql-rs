@@ -2022,7 +2022,9 @@ msodbcsql build is measured.
     and discards what does not fit, so after a `01004` the next `SQLGetData`
     on the column returns `SQL_SUCCESS` with length 0 (an empty string for a
     character target, nothing for another type), and the call after that
-    `SQL_NO_DATA`. This driver does the same. The exception is a first call
+    `SQL_NO_DATA`. A character follow-up with no room for the terminator
+    (`01004`, length 0) or to a type the number cannot convert to (`07006`)
+    leaves the column in that state. This driver does the same. The exception is a first call
     with `SQL_C_DEFAULT`, which for these types means `SQL_C_CHAR`: there
     msodbcsql's next call is `SQL_NO_DATA` at once. The cause is in
     `SQLGetData` (`odbc/sqlcdata.cpp`): after the conversion, a column is marked

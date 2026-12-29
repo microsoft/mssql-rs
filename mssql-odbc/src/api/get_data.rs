@@ -9018,6 +9018,32 @@ mod tests {
                     "{width} {buffer_length}"
                 );
             }
+
+            // A follow-up after a 01004 has nothing left whatever the target
+            // pointer: a null one reports length 0 like any other follow-up,
+            // and still `01004` with no room for the terminator.
+            number_row(&h, &number_value_dec("12.3400", 18, 4), width);
+            assert_eq!(
+                read_number(&h, SQL_C_CHAR, 3).rc,
+                SQL_SUCCESS_WITH_INFO,
+                "{width}"
+            );
+            for (buffer_length, expected) in [(0, SQL_SUCCESS_WITH_INFO), (10, SQL_SUCCESS)] {
+                let mut length = UNTOUCHED_LENGTH;
+                let rc = unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        std::ptr::null_mut(),
+                        buffer_length,
+                        &mut length,
+                    )
+                };
+                assert_eq!(rc, expected, "{width} {buffer_length}");
+                assert_eq!(length, 0, "{width} {buffer_length}");
+            }
+            assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA, "{width}");
         }
     }
 

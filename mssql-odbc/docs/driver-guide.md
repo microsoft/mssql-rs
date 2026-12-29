@@ -498,8 +498,9 @@ terminator). After a `22003` the column is consumed and the next call returns
 `SQL_NO_DATA`. A first call with `SQL_C_DEFAULT` that truncates is also
 followed by an empty success here, where msodbcsql returns `SQL_NO_DATA` at
 once ([parity deviation 59](parity-deviations.md)). A null `TargetValuePtr`
-(which the Windows Driver Manager rejects with `HY009`) reports the full
-length and consumes the column.
+(which the Windows Driver Manager rejects with `HY009`) on the first call
+reports the full length and consumes the column; on a follow-up after a
+`01004` it reports length 0 like any other follow-up.
 
 A narrow client code page that does not encode digits as ASCII, such as
 UTF-32LE, keeps the general character conversion for all of these APIs: plain

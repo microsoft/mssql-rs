@@ -148,9 +148,11 @@ on the `master` branch.
   behavior is easily left out of a general claim. Audit question: does each
   rule in the guide name the call state it applies to (first call, follow-up
   after a warning, after an error) and the paths it does not cover (null target,
-  a client encoding the fast path declines)? Required test shape: one test per
-  documented call state and per excluded path that drives the exported call
-  sequence and asserts the documented return code, indicator and bytes.
+  a client encoding the fast path declines), and does it hold for every pairing
+  of those paths with those call states? Required test shape: one test per
+  documented call state and per excluded path, crossed with each other, that
+  drives the exported call sequence and asserts the documented return code,
+  indicator and bytes.
 
 ### 2.2. ODBC version handling
 
