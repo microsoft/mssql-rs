@@ -158,8 +158,9 @@ where
         other => {
             return Err(crate::error::Error::ColumnEncryptionError(format!(
                 "Encrypted column '{}' was expected to arrive as varbinary cipher bytes, but \
-                 decoded as {other:?}",
-                metadata.column_name
+                 decoded as {}",
+                metadata.column_name,
+                other.variant_name()
             )));
         }
     };
@@ -5240,6 +5241,40 @@ mod test {
             assert_eq!(
                 buffered_value(&[4, 0x78, 0x56, 0x34, 0x12], &metadata),
                 (ColumnValues::Int(0x1234_5678), 5)
+            );
+        }
+
+        #[tokio::test]
+        async fn encrypted_column_type_error_names_the_variant_not_the_value() {
+            #[derive(Debug)]
+            struct UnreachableDecryptor;
+            impl crate::security::cell_decryptor::CellDecryptor for UnreachableDecryptor {
+                fn decrypt(
+                    &self,
+                    _: &crate::query::metadata::CryptoMetadata,
+                    _: &[u8],
+                ) -> TdsResult<ColumnValues> {
+                    unreachable!("a non-varbinary cipher is rejected before decryption")
+                }
+            }
+
+            let mut metadata = varlen_metadata(TdsDataType::IntN, 4);
+            metadata.column_name = "ssn".to_string();
+            let decryptor: std::sync::Arc<dyn crate::security::cell_decryptor::CellDecryptor> =
+                std::sync::Arc::new(UnreachableDecryptor);
+            let mut reader = ByteReader::new(vec![4, 0x78, 0x56, 0x34, 0x12]);
+            let err = crate::datatypes::decoder::decrypt_encrypted_column(
+                &GenericDecoder::default(),
+                &mut reader,
+                &metadata,
+                &decryptor,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Column encryption error: Encrypted column 'ssn' was expected to arrive as \
+                 varbinary cipher bytes, but decoded as Int"
             );
         }
 

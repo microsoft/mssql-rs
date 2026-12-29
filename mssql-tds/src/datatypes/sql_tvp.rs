@@ -408,9 +408,10 @@ pub(crate) fn validate_tvp_cell(
     let cell_result = (|| -> TdsResult<()> {
         if std::mem::discriminant(cell) != std::mem::discriminant(&column.column_type) {
             return Err(Error::UsageError(format!(
-                "TVP row {row} column {column_index} type mismatch: cell is {cell:?} \
-                 but the column is declared as {:?}",
-                column.column_type
+                "TVP row {row} column {column_index} type mismatch: cell is {} \
+                 but the column is declared as {}",
+                cell.variant_name(),
+                column.column_type.variant_name()
             )));
         }
 
@@ -1139,16 +1140,23 @@ mod tests {
     fn test_validate_cell_type_mismatch_rejected() {
         let data = TvpTableData::new(
             vec![TvpColumnDef::new(SqlType::Int(None))],
-            vec![vec![SqlType::BigInt(Some(1))]],
+            vec![vec![SqlType::BigInt(Some(0x1234_5678))]],
         );
-        assert!(matches!(
-            data.validate(),
-            Err(Error::TvpCellSerialization {
-                row: 1,
-                column: 1,
-                ..
-            })
-        ));
+        let Err(Error::TvpCellSerialization {
+            row: 1,
+            column: 1,
+            source,
+            ..
+        }) = data.validate()
+        else {
+            panic!("expected a TVP cell error at row 1, column 1");
+        };
+        // The cell is application data, so only its type is named.
+        assert_eq!(
+            source.to_string(),
+            "Usage Error: TVP row 0 column 0 type mismatch: cell is BigInt but the column is \
+             declared as Int"
+        );
     }
 
     #[test]

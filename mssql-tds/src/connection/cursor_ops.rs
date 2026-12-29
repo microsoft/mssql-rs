@@ -520,14 +520,7 @@ impl CursorClient for TdsClient {
                 "cursor fetch row is missing its trailing rowstat column".to_string(),
             )
         })?;
-        let bits = match rowstat {
-            ColumnValues::Int(v) => v as u32,
-            other => {
-                return Err(crate::error::Error::ProtocolError(format!(
-                    "expected an INT rowstat column at the end of a cursor fetch row, got {other:?}"
-                )));
-            }
-        };
+        let bits = rowstat_bits(rowstat)?;
         Ok(Some((row, FetchStatus::from_bits_truncate(bits))))
     }
 
@@ -1095,6 +1088,16 @@ impl CursorClient for TdsClient {
     }
 }
 
+fn rowstat_bits(rowstat: ColumnValues) -> TdsResult<u32> {
+    match rowstat {
+        ColumnValues::Int(v) => Ok(v as u32),
+        other => Err(crate::error::Error::ProtocolError(format!(
+            "expected an INT rowstat column at the end of a cursor fetch row, got {}",
+            other.variant_name()
+        ))),
+    }
+}
+
 /// Private cursor-response helpers used by the [`CursorClient`] implementation.
 impl TdsClient {
     /// Extracts an `i32` from the return values at the given index.
@@ -1108,7 +1111,8 @@ impl TdsClient {
         match &rv.value {
             ColumnValues::Int(v) => Ok(*v),
             other => Err(crate::error::Error::ProtocolError(format!(
-                "Expected Int return value at index {index}, got {other:?}"
+                "Expected Int return value at index {index}, got {}",
+                other.variant_name()
             ))),
         }
     }
@@ -1247,6 +1251,35 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_response_type_errors_name_the_variant_not_the_value() {
+        use crate::datatypes::sql_string::SqlString;
+        use crate::query::result::ReturnValue;
+        use crate::token::tokenitems::ReturnValueStatus;
+
+        let secret = || ColumnValues::String(SqlString::from_utf8_string("secret".to_string()));
+        assert_eq!(
+            rowstat_bits(secret()).unwrap_err().to_string(),
+            "Protocol Error: expected an INT rowstat column at the end of a cursor fetch row, \
+             got String"
+        );
+        assert_eq!(rowstat_bits(ColumnValues::Int(2)).unwrap(), 2);
+
+        let mut client = tds_client_from_tokens(Vec::new());
+        let mut metadata = crate::test_client_support::int_columns(1);
+        client.return_values.push(ReturnValue {
+            param_ordinal: 0,
+            param_name: String::new(),
+            value: secret(),
+            column_metadata: Box::new(metadata.remove(0)),
+            status: ReturnValueStatus::OutputParam,
+        });
+        assert_eq!(
+            client.extract_return_value_int(0).unwrap_err().to_string(),
+            "Protocol Error: Expected Int return value at index 0, got String"
+        );
     }
 
     #[tokio::test]

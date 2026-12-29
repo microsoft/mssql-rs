@@ -302,6 +302,50 @@ pub(crate) const NO_XML_SCHEMA: u8 = 0x00;
 const LEGACY_LOB_MAX_BYTES: usize = 0x7fff_ffff;
 
 impl SqlType {
+    /// The variant name, for diagnostics. A parameter or TVP cell carries
+    /// application data (plaintext, for an Always Encrypted parameter), so
+    /// errors name its type rather than formatting it with `Debug`.
+    pub(crate) fn variant_name(&self) -> &'static str {
+        match self {
+            SqlType::Bit(_) => "Bit",
+            SqlType::TinyInt(_) => "TinyInt",
+            SqlType::SmallInt(_) => "SmallInt",
+            SqlType::Int(_) => "Int",
+            SqlType::BigInt(_) => "BigInt",
+            SqlType::Real(_) => "Real",
+            SqlType::Float(_) => "Float",
+            SqlType::Decimal(_) => "Decimal",
+            SqlType::Numeric(_) => "Numeric",
+            SqlType::Money(_) => "Money",
+            SqlType::SmallMoney(_) => "SmallMoney",
+            SqlType::Time(_) => "Time",
+            SqlType::DateTime2(_) => "DateTime2",
+            SqlType::DateTimeOffset(_) => "DateTimeOffset",
+            SqlType::SmallDateTime(_) => "SmallDateTime",
+            SqlType::DateTime(_) => "DateTime",
+            SqlType::Date(_) => "Date",
+            SqlType::NVarchar(..) => "NVarchar",
+            SqlType::NVarcharMax(_) => "NVarcharMax",
+            SqlType::Varchar(..) => "Varchar",
+            SqlType::VarcharMax(_) => "VarcharMax",
+            SqlType::VarBinary(..) => "VarBinary",
+            SqlType::VarBinaryMax(_) => "VarBinaryMax",
+            SqlType::Binary(..) => "Binary",
+            SqlType::Char(..) => "Char",
+            SqlType::NChar(..) => "NChar",
+            SqlType::Text(_) => "Text",
+            SqlType::NText(_) => "NText",
+            SqlType::Image(_) => "Image",
+            SqlType::Json(_) => "Json",
+            SqlType::Xml(_) => "Xml",
+            SqlType::Uuid(_) => "Uuid",
+            SqlType::Vector(..) => "Vector",
+            SqlType::Variant(_) => "Variant",
+            SqlType::Table(..) => "Table",
+            SqlType::Udt(..) => "Udt",
+        }
+    }
+
     fn get_nullable_type(&self) -> NullableTdsType {
         match self {
             SqlType::Bit(_)
@@ -1846,6 +1890,58 @@ impl TryFrom<&SqlType> for FixedLengthTypes {
             _ => Err(Error::UsageError(
                 "SqlType is not a fixed length type.".to_string(),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod variant_name_tests {
+    use super::*;
+
+    #[test]
+    fn variant_name_matches_the_debug_variant_for_every_type() {
+        let types = [
+            SqlType::Bit(None),
+            SqlType::TinyInt(None),
+            SqlType::SmallInt(None),
+            SqlType::Int(None),
+            SqlType::BigInt(None),
+            SqlType::Real(None),
+            SqlType::Float(None),
+            SqlType::Decimal(None),
+            SqlType::Numeric(None),
+            SqlType::Money(None),
+            SqlType::SmallMoney(None),
+            SqlType::Time(None),
+            SqlType::DateTime2(None),
+            SqlType::DateTimeOffset(None),
+            SqlType::SmallDateTime(None),
+            SqlType::DateTime(None),
+            SqlType::Date(None),
+            SqlType::NVarchar(None, 1),
+            SqlType::NVarcharMax(None),
+            SqlType::Varchar(None, 1),
+            SqlType::VarcharMax(None),
+            SqlType::VarBinary(None, 1),
+            SqlType::VarBinaryMax(None),
+            SqlType::Binary(None, 1),
+            SqlType::Char(None, 1),
+            SqlType::NChar(None, 1),
+            SqlType::Text(None),
+            SqlType::NText(None),
+            SqlType::Image(None),
+            SqlType::Json(None),
+            SqlType::Xml(None),
+            SqlType::Uuid(None),
+            SqlType::Vector(None, 1, VectorBaseType::Float32),
+            SqlType::Variant(Box::new(SqlType::Int(None))),
+            SqlType::Table(TvpTypeName::new(None, "t".to_string()), None),
+            SqlType::Udt(UdtTypeName::new(None, None, "u".to_string()), None),
+        ];
+        for sql_type in types {
+            let debug = format!("{sql_type:?}");
+            let variant = debug.split('(').next().unwrap();
+            assert_eq!(sql_type.variant_name(), variant, "{debug}");
         }
     }
 }
