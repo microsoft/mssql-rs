@@ -172,6 +172,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       of its own after the guard), build each named precondition into the fixture, assert each
       step the case names before the failing one (a "row path" leg reads a row first), and
       send a reuse control's reply only after its request arrives.
+    - a fault trigger (a cancel, timeout or injected error) fires on a timer instead of after the
+      steps before the target succeed, and those steps propagate errors with `?`, so the
+      expected error can come from an earlier step and the target is never reached. *Audit
+      question:* could the asserted error be raised before the step the case names? *Required
+      test shape:* unwrap or assert every step before the target, then arm the trigger from the
+      test (a oneshot or `Notify`) once they have succeeded, so only the target can fail.
 
     **Audit question:** could the configuration or branch fail while the host-dependent outcome
     still satisfies the assertion? **Required test shape:** pin the selector independently of

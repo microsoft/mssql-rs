@@ -8913,7 +8913,10 @@ pub(crate) mod tests {
     /// Every interruptible read, and the explicit ATTENTION send, drops the
     /// stream when DONE_ATTN never arrives: the response is still unread, and a
     /// request that sends without checking the dead flag would read it as its
-    /// own reply. The peer therefore sees EOF once the bound has elapsed.
+    /// own reply. The peer therefore sees EOF once the bound has elapsed. Each
+    /// read runs twice, once with the in-flight read never finishing and once
+    /// with the peer finishing it after ATTENTION but withholding DONE_ATTN;
+    /// the explicit send also runs with its ATTENTION write stalled part-way.
     #[tokio::test(start_paused = true)]
     async fn an_unacknowledged_attention_drops_the_stream_on_every_read() {
         #[derive(Debug, Clone, Copy)]
@@ -8926,16 +8929,59 @@ pub(crate) mod tests {
             ActivePlp,
             SendAttention,
         }
-        for read in [
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Peer {
+            Silent,
+            CompletesRead,
+            StallsAttentionWrite,
+        }
+        let reads = [
             Read::Token,
             Read::Classification,
             Read::Row,
             Read::RowHeader,
             Read::ResumeRow,
             Read::ActivePlp,
-            Read::SendAttention,
-        ] {
-            let (client_side, mut peer) = duplex(MAX_BUFFER_SIZE);
+        ];
+        let legs = reads
+            .into_iter()
+            .flat_map(|read| [(read, Peer::Silent), (read, Peer::CompletesRead)])
+            .chain([
+                (Read::SendAttention, Peer::Silent),
+                (Read::SendAttention, Peer::StallsAttentionWrite),
+            ]);
+        for (read, peer_mode) in legs {
+            let case = format!("{read:?} {peer_mode:?}");
+            // What finishes each in-flight read once ATTENTION has been sent.
+            let completion = match read {
+                Read::Token | Read::Classification => done_token_message(DoneStatus::MORE.bits()),
+                Read::Row | Read::RowHeader => int4_row_message(TokenType::Row as u8, false, 42),
+                Read::ResumeRow => TestPacketBuilder::new(PacketType::TabularResult)
+                    .append_i32(42)
+                    .build(),
+                Read::ActivePlp => TestPacketBuilder::new(PacketType::TabularResult)
+                    .append_u32(16)
+                    .append_bytes(&[7; 16])
+                    .append_u32(0)
+                    .build(),
+                Read::SendAttention => Vec::new(),
+            };
+            let width = if peer_mode == Peer::StallsAttentionWrite {
+                1
+            } else {
+                MAX_BUFFER_SIZE
+            };
+            let (client_side, mut peer) = duplex(width);
+            let peer_task = tokio::spawn(async move {
+                let mut received = Vec::new();
+                if peer_mode == Peer::CompletesRead {
+                    let mut attention = [0_u8; PacketWriter::PACKET_HEADER_SIZE];
+                    peer.read_exact(&mut attention).await.unwrap();
+                    received.extend_from_slice(&attention);
+                    peer.write_all(&completion).await.unwrap();
+                }
+                (peer, received)
+            });
             let mut transport = build_duplex_transport(client_side);
             transport.data_classification_version = Some(DataClassificationVersion::Version2);
             let context = int4_row_context(1);
@@ -8953,7 +8999,7 @@ pub(crate) mod tests {
                 let cancelled = |result: TdsResult<()>| {
                     assert!(
                         matches!(result, Err(OperationCancelledError(_))),
-                        "{read:?}: {result:?}"
+                        "{case}: {result:?}"
                     );
                 };
                 match read {
@@ -9039,26 +9085,32 @@ pub(crate) mod tests {
                         .await;
                         assert!(
                             matches!(acknowledged, Ok(false)),
-                            "{read:?}: {acknowledged:?}"
+                            "{case}: {acknowledged:?}"
                         );
                     }
                 }
             })
             .await;
-            assert!(result.is_ok(), "{read:?}: the read hung");
-            assert!(is_known_dead(&transport), "{read:?}");
+            assert!(result.is_ok(), "{case}: the read hung");
+            assert!(is_known_dead(&transport), "{case}");
 
-            let mut received = Vec::new();
+            let (mut peer, mut received) = peer_task.await.unwrap();
             let eof = timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await;
             assert!(
                 matches!(eof, Ok(Ok(_))),
-                "{read:?}: the stream outlived the unacknowledged ATTENTION"
+                "{case}: the stream outlived the unacknowledged ATTENTION"
             );
             assert_eq!(
                 received.first(),
                 Some(&(PacketType::Attention as u8)),
-                "{read:?}: ATTENTION was never sent"
+                "{case}: ATTENTION was never sent"
             );
+            if peer_mode == Peer::StallsAttentionWrite {
+                assert!(
+                    received.len() < PacketWriter::PACKET_HEADER_SIZE,
+                    "{case}: the ATTENTION write completed, so the stall was not exercised"
+                );
+            }
         }
     }
 }

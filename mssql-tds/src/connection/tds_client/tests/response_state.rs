@@ -532,7 +532,12 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                 let ack = packet(&done_bytes(DoneStatus::ATTN.bits()));
                 let late = packet(&final_done());
                 let reply = packet(&final_done());
+                // The cancel fires only once the reads before the target read
+                // have succeeded, so the cancellation can come from nowhere
+                // else.
+                let (ready, armed) = tokio::sync::oneshot::channel::<()>();
                 let server = tokio::spawn(async move {
+                    armed.await.unwrap();
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     token.cancel();
                     let mut received = Vec::new();
@@ -560,13 +565,23 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                     .on_error(BatchErrorMode::Abort)
                     .cancel(&cancel);
                 let interrupted = tokio::time::timeout(Duration::from_secs(30), async {
-                    let result = client.execute("q".to_string(), options).await?;
-                    if matches!(read, Read::Row) {
-                        assert!(matches!(result, StatementResult::Rows), "{case}");
-                        assert!(client.next_row().await?.is_some(), "{case}");
-                        client.next_row().await?;
+                    match read {
+                        Read::Execute => {
+                            ready.send(()).unwrap();
+                            client.execute("q".to_string(), options).await.map(|_| ())
+                        }
+                        Read::Row => {
+                            let result = client.execute("q".to_string(), options).await;
+                            assert!(
+                                matches!(result, Ok(StatementResult::Rows)),
+                                "{case}: {result:?}"
+                            );
+                            let first_row = client.next_row().await;
+                            assert!(matches!(first_row, Ok(Some(_))), "{case}: {first_row:?}");
+                            ready.send(()).unwrap();
+                            client.next_row().await.map(|_| ())
+                        }
                     }
-                    Ok::<_, crate::error::Error>(())
                 })
                 .await
                 .unwrap_or_else(|_| panic!("{case}: the interrupted read hung"));

@@ -363,7 +363,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   busy proves only the busy guard: when the rejection leaves the batch open, call
   `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
   after the peer reads the follow-up request, never preloaded with the first response, or a
-  token left over from that response can satisfy it.
+  token left over from that response can satisfy it. An interruption has several failure arms
+  that each set the dead flag on their own (the read never finishes; it finishes but DONE_ATTN
+  never arrives; the ATTENTION write itself stalls); a silent peer reaches only the first, so
+  give the matrix a leg per arm (a peer that completes the read then withholds DONE_ATTN, and a
+  peer that never drains the ATTENTION) and falsify each arm's abort on its own.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
