@@ -363,6 +363,19 @@ pub(super) enum UnparsedEnd {
 /// A DONE-family token's length (`MS-TDS 2.2.7.6`).
 pub(super) const DONE_TOKEN_LEN: usize = 13;
 
+/// Maintains a rolling window of the last `DONE_TOKEN_LEN` payload bytes.
+fn push_trailing_bytes(last: &mut [u8; DONE_TOKEN_LEN], last_len: &mut usize, bytes: &[u8]) {
+    if bytes.len() >= DONE_TOKEN_LEN {
+        last.copy_from_slice(&bytes[bytes.len() - DONE_TOKEN_LEN..]);
+        *last_len = DONE_TOKEN_LEN;
+    } else if !bytes.is_empty() {
+        let keep = (DONE_TOKEN_LEN - bytes.len()).min(*last_len);
+        last.copy_within(*last_len - keep..*last_len, 0);
+        last[keep..keep + bytes.len()].copy_from_slice(bytes);
+        *last_len = keep + bytes.len();
+    }
+}
+
 /// Decodes the status flags of a 13-byte DONE-family token (`MS-TDS 2.2.7.6`)
 /// sitting at the end of `bytes`, if `bytes` ends with one.
 fn trailing_done_status(bytes: &[u8]) -> Option<DoneStatus> {
@@ -380,6 +393,99 @@ fn trailing_done_status(bytes: &[u8]) -> Option<DoneStatus> {
         Some(DoneStatus::from(u16::from_le_bytes([tail[1], tail[2]])))
     } else {
         None
+    }
+}
+
+/// Walks unframed TDS tabular packets across discontiguous inbound chunks
+/// (without allocating) and checks whether any complete `EOM` message ends in
+/// a 13-byte `DONE`-family token carrying `DONE_SRVERROR` (`MS-TDS 2.2.7.6`).
+struct UnframedTdsServerErrorScanner {
+    header: [u8; PacketWriter::PACKET_HEADER_SIZE],
+    header_len: usize,
+    payload_remaining: usize,
+    packet_eom: bool,
+    last: [u8; DONE_TOKEN_LEN],
+    last_len: usize,
+    found: bool,
+    malformed: bool,
+}
+
+impl UnframedTdsServerErrorScanner {
+    fn new(prior_non_eom_payload: &[u8]) -> Self {
+        let mut scanner = Self {
+            header: [0u8; PacketWriter::PACKET_HEADER_SIZE],
+            header_len: 0,
+            payload_remaining: 0,
+            packet_eom: false,
+            last: [0u8; DONE_TOKEN_LEN],
+            last_len: 0,
+            found: false,
+            malformed: false,
+        };
+        push_trailing_bytes(
+            &mut scanner.last,
+            &mut scanner.last_len,
+            prior_non_eom_payload,
+        );
+        scanner
+    }
+
+    fn check_eom(&mut self) {
+        if trailing_done_status(&self.last[..self.last_len])
+            .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
+        {
+            self.found = true;
+        }
+        self.last_len = 0;
+    }
+
+    fn feed(&mut self, mut chunk: &[u8]) {
+        if self.found || self.malformed {
+            return;
+        }
+        while !chunk.is_empty() {
+            if self.payload_remaining == 0 {
+                let need = PacketWriter::PACKET_HEADER_SIZE - self.header_len;
+                let take = chunk.len().min(need);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&chunk[..take]);
+                self.header_len += take;
+                chunk = &chunk[take..];
+                if self.header_len < PacketWriter::PACKET_HEADER_SIZE {
+                    break;
+                }
+                let pkt_type = self.header[0];
+                let is_eom = self.header[1] & PacketStatusFlags::Eom as u8 != 0;
+                let pkt_len = usize::from(u16::from_be_bytes([self.header[2], self.header[3]]));
+                if pkt_type != PacketType::TabularResult as u8
+                    || pkt_len < PacketWriter::PACKET_HEADER_SIZE
+                    || (pkt_len == PacketWriter::PACKET_HEADER_SIZE && !is_eom)
+                {
+                    self.malformed = true;
+                    return;
+                }
+                self.header_len = 0;
+                self.packet_eom = is_eom;
+                self.payload_remaining = pkt_len - PacketWriter::PACKET_HEADER_SIZE;
+                if self.payload_remaining == 0 {
+                    self.check_eom();
+                    if self.found {
+                        return;
+                    }
+                }
+                continue;
+            }
+            let take = chunk.len().min(self.payload_remaining);
+            push_trailing_bytes(&mut self.last, &mut self.last_len, &chunk[..take]);
+            chunk = &chunk[take..];
+            self.payload_remaining -= take;
+            if self.payload_remaining == 0 && self.packet_eom {
+                self.check_eom();
+                if self.found {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -701,18 +807,6 @@ impl NetworkTransport {
             || self.attention_outstanding()
     }
 
-    /// Ends the connection instead of leaving a live `[MC-SMP]` session whose
-    /// request may still be running to a `FIN` or to a later release, logging
-    /// `cause`. This is the backstop for every path that drops, closes or fails
-    /// such a session without settling it; the connection would fail on its next
-    /// request otherwise. It also retires the connection, whatever the session's
-    /// state, while a withdrawal's answer is owed: its plain `DONE_ERROR` was
-    /// never validated, so connection-wide state is unknown.
-    ///
-    /// A connection that already failed is marked retired too: its failure hook
-    /// may not have decided yet whether it recovers, and the request releases its
-    /// admission once the session is gone.
-    #[cold]
     /// Whether `tds_read_buffer` holds unread bytes of an already-complete
     /// (`EOM`) response whose trailing 13-byte `DONE`-family token carries
     /// `DONE_SRVERROR`.
@@ -725,8 +819,48 @@ impl NetworkTransport {
             .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
     }
 
-    /// Whether unread buffered state on this transport carries a fatal server
-    /// error (`DONE_SRVERROR` at the end of a complete response, or a fatal
+    /// When the peer already closed this `[MC-SMP]` session (`FinReceived`),
+    /// checks whether any unframed complete `EOM` response still sitting in
+    /// `tds_read_buffer.pending_bytes`, `smp.pending`, or the session's
+    /// receive queue ends in `DONE_SRVERROR`. SQL Server sends `SMUX_FIN`
+    /// immediately after a fatal reply, so teardown and settlement often run
+    /// before those queued frames are copied into `tds_read_buffer`.
+    fn unframed_fin_message_has_server_error(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        smp.session
+            .inspect_fin_recv_queue(|recv_queue| {
+                let seed = if !self.tds_read_buffer.end_of_message
+                    && self.tds_read_buffer.buffer_length > 0
+                {
+                    &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length]
+                } else {
+                    &[]
+                };
+                let mut scanner = UnframedTdsServerErrorScanner::new(seed);
+                if self.tds_read_buffer.pending_bytes > 0 {
+                    let start = self.tds_read_buffer.pending_bytes_offset;
+                    let end = start + self.tds_read_buffer.pending_bytes;
+                    scanner.feed(&self.tds_read_buffer.working_buffer[start..end]);
+                }
+                if smp.pending_offset < smp.pending.len() {
+                    scanner.feed(&smp.pending[smp.pending_offset..]);
+                }
+                for frame in recv_queue {
+                    scanner.feed(frame);
+                    if scanner.found || scanner.malformed {
+                        break;
+                    }
+                }
+                scanner.found
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether unread buffered or queued state on this transport carries a
+    /// fatal server error (`DONE_SRVERROR` at the end of a complete response
+    /// in `tds_read_buffer` or queued before `SMUX_FIN`, or a fatal
     /// `ERROR`/`DONE_SRVERROR` retained in an unapplied `attention_settlement`).
     fn unread_has_fatal_error(&self) -> bool {
         self.unread_complete_message_has_server_error()
@@ -734,6 +868,7 @@ impl NetworkTransport {
                 .attention_settlement
                 .as_deref()
                 .is_some_and(settlement_has_fatal_error)
+            || self.unframed_fin_message_has_server_error()
     }
 
     fn retire_for_fatal_error(session: &SmpSession) {
@@ -751,6 +886,19 @@ impl NetworkTransport {
         session.retire_connection();
     }
 
+    /// Ends the connection instead of leaving a live `[MC-SMP]` session whose
+    /// request may still be running to a `FIN` or to a later release, logging
+    /// `cause`. This is the backstop for every path that drops, closes or fails
+    /// such a session without settling it; the connection would fail on its next
+    /// request otherwise. It also retires the connection, whatever the session's
+    /// state, while a withdrawal's answer is owed (its plain `DONE_ERROR` was
+    /// never validated, so connection-wide state is unknown), or when unread
+    /// state holds a fatal server error / `DONE_SRVERROR`.
+    ///
+    /// A connection that already failed is marked retired too: its failure hook
+    /// may not have decided yet whether it recovers, and the request releases its
+    /// admission once the session is gone.
+    #[cold]
     #[inline(never)]
     pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
@@ -1261,9 +1409,7 @@ impl NetworkTransport {
             // by an empty EOM) is still recognized at EOM.
             let buffered =
                 &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length];
-            let tail = &buffered[buffered.len().saturating_sub(DONE_TOKEN_LEN)..];
-            last[..tail.len()].copy_from_slice(tail);
-            last_len = tail.len();
+            push_trailing_bytes(&mut last, &mut last_len, buffered);
         }
         let mut guard = DrainUnparsedGuard {
             transport: self,
@@ -1301,15 +1447,7 @@ impl NetworkTransport {
                 }
                 answer.extend_from_slice(payload);
             }
-            if payload.len() >= DONE_TOKEN_LEN {
-                last.copy_from_slice(&payload[payload.len() - DONE_TOKEN_LEN..]);
-                last_len = DONE_TOKEN_LEN;
-            } else if !payload.is_empty() {
-                let keep = (DONE_TOKEN_LEN - payload.len()).min(last_len);
-                last.copy_within(last_len - keep..last_len, 0);
-                last[keep..keep + payload.len()].copy_from_slice(payload);
-                last_len = keep + payload.len();
-            }
+            push_trailing_bytes(&mut last, &mut last_len, payload);
             if !guard.transport.tds_read_buffer.end_of_message {
                 continue;
             }

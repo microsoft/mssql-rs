@@ -8430,6 +8430,16 @@ async fn smp_parsed_attention_drain_retires_before_next_await_on_fatal_prefix() 
             true,
         ),
         (
+            "Direct DONEPROC(SRVERROR) + Pending/drop sets known_dead immediately",
+            tabular_packet(&done_of(TokenType::DoneProc, 0x0100), true),
+            true,
+        ),
+        (
+            "Direct DONEINPROC(SRVERROR) + Pending/drop sets known_dead immediately",
+            tabular_packet(&done_of(TokenType::DoneInProc, 0x0100), true),
+            true,
+        ),
+        (
             "Direct control: class-16 ERROR + Pending/drop leaves known_dead false",
             tabular_packet(&error_bytes(16), false),
             false,
@@ -8727,6 +8737,219 @@ async fn smp_discard_and_drop_retire_connection_on_unread_fatal_error() {
                 "{case}: sibling cached liveness"
             );
             if expect_retired {
+                assert!(
+                    sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                    "{case}: sibling send must fail"
+                );
+            } else {
+                let ping = tabular_packet(b"sib", true);
+                sibling.send(&ping).await.expect(&case);
+                loop {
+                    let (hdr, body) = read_peer_frame(&mut server).await.expect(&case);
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                        assert_eq!(body, ping, "{case}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Unframed fatal response sitting in the `[MC-SMP]` receive queue
+    //    behind `SMUX_FIN` (`FinReceived`, before `read_tds_packet` copies it
+    //    into `tds_read_buffer`) across settle, discard, drop, close, abort,
+    //    and interrupted read cancellation.
+    let srverr_done = done_token(0x0102);
+    let err_done = done_token(0x0002);
+    struct FinQueueCase {
+        label: &'static str,
+        pre_read: Option<Vec<u8>>,
+        frames: Vec<Vec<u8>>,
+        expect_retired: bool,
+    }
+    let split_pkt = tabular_packet(&[b"err-body", &srverr_done[..]].concat(), true);
+    let (split_a, split_b) = split_pkt.split_at(12);
+    // Single oversized SMP DATA frame carrying three TDS packets on a 512-byte
+    // transport (`working_buffer` = 1024 B): after framing packet 1 (512 B),
+    // packet 2 (500 B) and the first 12 bytes of packet 3 (25 B, EOM
+    // `DONE_SRVERROR`) fill `tds_read_buffer.pending_bytes`, while packet 3's
+    // remaining 13 bytes spill into `smp.pending`.
+    let big_p1 = tabular_packet(&[0x55u8; 504], false);
+    let big_p2 = tabular_packet(&[0x66u8; 492], false);
+    let big_p3 = tabular_packet(&[b"tail", &srverr_done[..]].concat(), true);
+    let combined_three_packets = [&big_p1[..], &big_p2[..], &big_p3[..]].concat();
+    assert!(combined_three_packets.len() > 1024);
+    let malformed_pkt = vec![0x01, 0x01, 0x00, 0x08, 0, 0, 0, 0];
+    let fin_cases = [
+        FinQueueCase {
+            label: "single queued EOM DONE_SRVERROR + FIN",
+            pre_read: None,
+            frames: vec![tabular_packet(&[b"fatal", &srverr_done[..]].concat(), true)],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "queued EOM DONE_SRVERROR followed by trailing frame + FIN",
+            pre_read: None,
+            frames: vec![
+                tabular_packet(&[b"fatal", &srverr_done[..]].concat(), true),
+                tabular_packet(&err_done, true),
+            ],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "DONE_SRVERROR split across two SMP DATA frames + FIN",
+            pre_read: None,
+            frames: vec![split_a.to_vec(), split_b.to_vec()],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "DONE_SRVERROR split across framed non-EOM buffer and queued EOM + FIN",
+            pre_read: Some(tabular_packet(
+                &[b"row".as_slice(), &srverr_done[..5]].concat(),
+                false,
+            )),
+            frames: vec![tabular_packet(&srverr_done[5..], true)],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "DONE_SRVERROR across pending_bytes + smp.pending + FIN",
+            pre_read: Some(combined_three_packets),
+            frames: vec![],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "DONE_SRVERROR in non-EOM packet followed by empty EOM + FIN",
+            pre_read: None,
+            frames: vec![
+                tabular_packet(&[b"row".as_slice(), &srverr_done[..]].concat(), false),
+                tabular_packet(&[], true),
+            ],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "control: queued EOM DONE_ERROR + FIN spares siblings",
+            pre_read: None,
+            frames: vec![tabular_packet(&[b"nonfatal", &err_done[..]].concat(), true)],
+            expect_retired: false,
+        },
+        FinQueueCase {
+            label: "control: truncated queued packet + FIN spares siblings",
+            pre_read: None,
+            frames: vec![split_a.to_vec()],
+            expect_retired: false,
+        },
+        FinQueueCase {
+            label: "control: malformed non-tabular packet stops scan before trailing frame + FIN",
+            pre_read: None,
+            frames: vec![
+                malformed_pkt,
+                tabular_packet(&[b"after-malformed", &srverr_done[..]].concat(), true),
+            ],
+            expect_retired: false,
+        },
+    ];
+
+    for action in [
+        "settle_smp_session",
+        "direct_discard_unread",
+        "drop_transport",
+        "close_transport",
+        "abort_transport",
+        "cancel_read",
+    ] {
+        for FinQueueCase {
+            label,
+            pre_read,
+            frames,
+            expect_retired,
+        } in &fin_cases
+        {
+            let case = format!("fin_queue/{action} / {label}");
+            let (mut transport, mut server) = create_smp_network_transport(512).await;
+            let mux = transport.smp_session_for_test().multiplexer();
+            let template = transport.smp_transport_template();
+            let sibling_session = mux.open_session().unwrap();
+            let sibling_sid = sibling_session.sid();
+            let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+            let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+            assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
+
+            transport
+                .send(&tabular_packet(b"SELECT 5; RAISERROR", true))
+                .await
+                .unwrap();
+            let _ = read_peer_frame(&mut server).await.unwrap();
+
+            let mut seq = 1u32;
+            if let Some(first_pkt) = pre_read {
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, first_pkt.len(), seq, 8).unwrap(),
+                    first_pkt,
+                )
+                .await;
+                seq += 1;
+                timeout(Duration::from_secs(5), transport.read_tds_packet())
+                    .await
+                    .expect("pre-read non-EOM")
+                    .unwrap();
+            }
+
+            for frame in frames {
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, frame.len(), seq, 8).unwrap(),
+                    frame,
+                )
+                .await;
+                seq += 1;
+            }
+            write_smp_frame(&mut server, SmpHeader::fin(0, seq - 1, 8), &[]).await;
+            timeout(Duration::from_secs(5), async {
+                while !transport.smp_closed_by_server() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer FIN observed");
+
+            match action {
+                "settle_smp_session" => {
+                    let res = transport
+                        .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                        .await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: {res:?}"
+                    );
+                }
+                "direct_discard_unread" => transport.discard_unread(),
+                "drop_transport" => drop(transport),
+                "close_transport" => {
+                    let _ = transport.close_transport().await;
+                }
+                "abort_transport" => transport.abort_transport(),
+                "cancel_read" => {
+                    let cancel = CancelHandle::new();
+                    cancel.cancel();
+                    let res = transport
+                        .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                        .await;
+                    assert!(
+                        matches!(res, Err(crate::error::Error::OperationCancelledError(_))),
+                        "{case}: {res:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(mux.is_dead(), *expect_retired, "{case}: mux.is_dead");
+            assert_eq!(
+                TdsTransport::connection_known_dead(&sibling),
+                *expect_retired,
+                "{case}: sibling cached liveness"
+            );
+            if *expect_retired {
                 assert!(
                     sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
                     "{case}: sibling send must fail"

@@ -384,6 +384,11 @@ impl SmpSessionCore {
         self.recv_queue.front().is_some_and(Bytes::is_empty)
     }
 
+    /// Read-only view of queued inbound `DATA` payloads.
+    pub(crate) fn recv_queue(&self) -> &VecDeque<Bytes> {
+        &self.recv_queue
+    }
+
     #[cfg(test)]
     pub(crate) fn recv_queue_len(&self) -> usize {
         self.recv_queue.len()

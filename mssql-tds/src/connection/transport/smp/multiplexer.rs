@@ -453,6 +453,20 @@ impl SmpSession {
             .has_queued_recv_bytes()
     }
 
+    /// Inspects queued inbound `DATA` payloads when the peer has already closed
+    /// this session (`FinReceived`). Returns `None` in every other state.
+    pub(crate) fn inspect_fin_recv_queue<R>(
+        &self,
+        f: impl FnOnce(&std::collections::VecDeque<Bytes>) -> R,
+    ) -> Option<R> {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (core.state() == SmpSessionState::FinReceived).then(|| f(core.recv_queue()))
+    }
+
     /// Receive-window growth this session holds, borrowed from its connection's
     /// pool, in packets.
     pub(crate) fn granted_growth(&self) -> u32 {

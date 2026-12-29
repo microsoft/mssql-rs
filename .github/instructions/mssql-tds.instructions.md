@@ -396,16 +396,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (`severity >= 20`) and `DONE_SRVERROR` break the shared physical connection (retiring sibling
   sessions immediately, even after end-of-message or peer session close), including across parsed
   cancellation drains (published as each fatal token is consumed, before the next `.await`, and
-  surviving token-retention overflow), unparsed settlement/discard of an unread complete response,
-  skipped unread packet tails before EOM, and teardown. *Audit question:* can any parsed reader,
-  cancellation drain (including when stalled, dropped, or closed by peer FIN before `DONE_ATTN`),
-  unparsed settlement/discard path, or teardown consume, defer, overflow, or drop a fatal ERROR /
-  severe-error DONE and leave the session or shared sibling handles alive? *Required test shape:*
-  per reader, cancellation drain (including overflow, fatal-prefix → `Pending`/drop, and
-  fatal-prefix → peer `FIN` without `DONE_ATTN`), and settlement/teardown path, drive a fatal
-  ERROR and a severity-16 ERROR + `DONE_SRVERROR` (including split across a skipped unread packet
-  tail and inside unread EOM / retained cancellation buffers) asserting local death and sibling
-  failure, paired with `DONE_ERROR` controls asserting liveness and sibling survival.
+  surviving token-retention overflow), unparsed settlement/discard of an unread complete response
+  (framed in the read buffer or still queued behind peer `FIN`), skipped unread packet tails before
+  EOM, and teardown. *Audit question:* can any parsed reader, cancellation drain (including when
+  stalled, dropped, or closed by peer FIN before `DONE_ATTN`), unparsed settlement/discard path
+  (including unframed packets queued behind peer `FIN`), or teardown consume, defer, overflow, or
+  drop a fatal ERROR / severe-error DONE and leave the session or shared sibling handles alive?
+  *Required test shape:* per reader, cancellation drain (including overflow, `DONE`/`DONEPROC`/
+  `DONEINPROC`, fatal-prefix → `Pending`/drop, and fatal-prefix → peer `FIN` without `DONE_ATTN`),
+  and settlement/teardown path, drive a fatal ERROR and a severity-16 ERROR + `DONE_SRVERROR`
+  (including split across a skipped unread packet tail, queued unframed behind peer `FIN`, and
+  inside unread EOM / retained cancellation buffers) asserting local death and sibling failure,
+  paired with `DONE_ERROR` controls asserting liveness and sibling survival.
 - Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
   protocol capabilities) must flow through its multiplexed session template into both live and
   parked sibling transports rather than zero-initializing per session. *Audit question:* when a
