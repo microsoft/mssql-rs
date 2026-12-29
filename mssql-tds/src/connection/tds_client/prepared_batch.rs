@@ -66,10 +66,7 @@ impl TdsClient {
             crate::error::Error::ProtocolError("Unexpected prepared batch completion".to_string())
         })?;
         if done.has_error() && row.errors.is_empty() {
-            self.transport.mark_known_dead();
-            return Err(crate::error::Error::ProtocolError(
-                "Server reported an error for a batched RPC without an ERROR token".to_string(),
-            ));
+            return Err(self.abandon_batch_with_unread_tokens());
         }
         if done.status.contains(DoneStatus::COUNT) && done.cur_cmd != CurrentCommand::Select {
             row.rows_affected = Some(
@@ -203,6 +200,30 @@ impl TdsClient {
         Ok(self.apply_result_boundary(ResultBoundaryKind::End))
     }
 
+    /// Fails a parameter set whose DONE-family token carries an error flag
+    /// (`has_error()`: DONE_ERROR or DONE_SRVERROR, MS-TDS 2.2.7.6) with no ERROR
+    /// token filed under it.
+    fn reject_unexplained_batch_error(
+        &mut self,
+        done: &DoneToken,
+        errors: &[SqlErrorInfo],
+    ) -> TdsResult<()> {
+        if done.has_error() && errors.is_empty() {
+            return Err(self.abandon_batch_with_unread_tokens());
+        }
+        Ok(())
+    }
+
+    /// Tokens for the rest of the batch are still unread. Drop the stream, not
+    /// just mark it dead: `save_transaction` and `get_dtc_address` send without
+    /// consulting the dead flag and would read those tokens as their own.
+    fn abandon_batch_with_unread_tokens(&mut self) -> crate::error::Error {
+        self.transport.abort_transport();
+        crate::error::Error::ProtocolError(
+            "Server reported an error for a batched RPC without an ERROR token".to_string(),
+        )
+    }
+
     pub(super) async fn drain_prepared_batch(
         &mut self,
         row_indices: Vec<usize>,
@@ -226,7 +247,9 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    if self.drain_result_set_rows(metadata, &mut errors).await? {
+                    let (done, _) = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    self.reject_unexplained_batch_error(&done, &errors)?;
+                    if !done.has_more() {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);
                         results.push(PreparedBatchRowResult {
                             row_index: current_index,
@@ -257,6 +280,7 @@ impl TdsClient {
                     }
                 }
                 Tokens::DoneInProc(done) => {
+                    self.reject_unexplained_batch_error(&done, &errors)?;
                     if done.status.contains(DoneStatus::COUNT)
                         && done.cur_cmd != CurrentCommand::Select
                     {
@@ -271,15 +295,7 @@ impl TdsClient {
                         rows_affected =
                             Some(rows_affected.unwrap_or(0u64).saturating_add(done.row_count));
                     }
-                    if done.has_error() && errors.is_empty() {
-                        // Tokens for the rest of the batch are still unread, so
-                        // this connection cannot be handed back to the pool.
-                        self.transport.mark_known_dead();
-                        return Err(crate::error::Error::ProtocolError(
-                            "Server reported an error for a batched RPC without an ERROR token"
-                                .to_string(),
-                        ));
-                    }
+                    self.reject_unexplained_batch_error(&done, &errors)?;
 
                     // msodbcsql treats any non-DONEINPROC DONE as the parameter
                     // set boundary (sqlctokn.cpp:2329) and uses DONE_RPCINBATCH

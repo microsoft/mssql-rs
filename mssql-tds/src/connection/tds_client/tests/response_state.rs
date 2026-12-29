@@ -277,6 +277,135 @@ async fn consume_done_token_ignores_uncounted_dones() {
     assert_eq!(rows_affected, 3000);
 }
 
+/// A severe error flags its DONE with DONE_SRVERROR in place of DONE_ERROR
+/// (MS-TDS 2.2.7.6); with no ERROR token to explain it, the bulk load fails.
+#[tokio::test]
+async fn consume_done_token_rejects_either_error_flag_without_an_error_token() {
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count: 0,
+        })
+    };
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for tokens in [vec![done(flag)], vec![done(DoneStatus::MORE), done(flag)]] {
+            let mut client = create_test_client_with_tokens(tokens);
+
+            match client.consume_done_token().await {
+                Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                    message,
+                    "Server reported error in DONE token without preceding ERROR token"
+                ),
+                other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// A bulk-load rejection on an error-flagged DONE with MORE leaves the rest of
+/// the response unread, so a follow-up that skips the liveness check must find
+/// the stream gone instead of reading the abandoned final DONE as its reply.
+#[tokio::test]
+async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    // Each leading DONE leaves the response unfinished: MORE, a DONEINPROC
+    // even with MORE clear, and RPC_IN_BATCH on DONE or DONEPROC.
+    let unfinished: [(fn() -> TokenType, DoneStatus); 4] = [
+        (|| TokenType::Done, DoneStatus::MORE),
+        (|| TokenType::DoneInProc, DoneStatus::empty()),
+        (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
+        (|| TokenType::DoneProc, DoneStatus::RPC_IN_BATCH),
+    ];
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for (kind, status) in unfinished {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{:?} {status:?} {flag:?} {next_request:?}", kind());
+                let tokens = [
+                    tail_done_bytes(kind(), status | flag),
+                    tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
+                ]
+                .concat();
+                let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+
+                let result = client.consume_done_token().await;
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{case}"
+                );
+
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the rejected bulk load's final DONE: {next:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A DONE with DONE_SRVERROR breaks the session even after a non-fatal ERROR
+/// explained it (MS-TDS 2.2.7.6; SqlClient `TdsParser.TryProcessDone` adds a
+/// fatal-class error for it), so every reader retires the connection. The
+/// same tokens with DONE_ERROR leave it reusable.
+#[tokio::test]
+async fn a_server_error_done_retires_the_connection_on_every_read_path() {
+    use crate::connection::transport::network_transport::AttentionSettlement;
+
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let error = || Tokens::Error(error_token_with_severity(16));
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let fatal = flag == DoneStatus::SERVER_ERROR;
+
+        let mut client = create_test_client_with_tokens(vec![error(), done(flag)]);
+        assert!(matches!(
+            client.advance_to_result_boundary().await,
+            Err(crate::error::Error::SqlServerError { .. })
+        ));
+        assert_eq!(client.is_connection_dead(), fatal, "token read, {flag:?}");
+
+        let mut client = create_test_client_with_tokens(vec![
+            error(),
+            done(DoneStatus::MORE | DoneStatus::ERROR),
+            int_col_metadata(1),
+            done(flag),
+        ]);
+        assert!(matches!(
+            client.advance_to_result_boundary().await,
+            Err(crate::error::Error::SqlServerError { .. })
+        ));
+        assert_eq!(
+            client.is_connection_dead(),
+            fatal,
+            "row-set drain, {flag:?}"
+        );
+
+        let mut client = create_test_client();
+        assert!(client.apply_attention_settlement(AttentionSettlement {
+            tokens: vec![done(DoneStatus::ATTN | (flag & DoneStatus::SERVER_ERROR))],
+            overflowed: false,
+        }));
+        assert_eq!(client.is_connection_dead(), fatal, "attention, {flag:?}");
+    }
+}
+
 /// A single-INT-column row used to drive the streaming bulk-load path.
 pub(super) struct IntRow(i32);
 
