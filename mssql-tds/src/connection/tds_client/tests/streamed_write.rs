@@ -1423,51 +1423,51 @@ async fn begin_execute_prepared_rejects_a_second_call_while_streaming() {
     assert!(matches!(err, UsageError(_)));
 }
 
-/// #1227: a partial-request abort marks the connection dead and closes it, but
-/// `get_dtc_address` sends without checking that flag, so a close whose
+/// #1227: retiring a connection marks it dead and closes it, but
+/// `get_dtc_address` sends without checking that flag (#982), so a close whose
 /// graceful shutdown fails must still leave no stream to write to.
 #[tokio::test]
-async fn failed_close_after_partial_request_abort_releases_the_stream() {
+async fn failed_close_on_retire_paths_releases_the_stream() {
     #[derive(Debug, Clone, Copy)]
-    enum Abort {
-        StreamedWrite,
-        PartialRequest,
+    enum Retire {
+        StreamedWriteAbort,
+        PartialRequestAbort,
         CloseConnection,
     }
-    for abort in [Abort::StreamedWrite, Abort::PartialRequest, Abort::CloseConnection] {
+    for retire in [
+        Retire::StreamedWriteAbort,
+        Retire::PartialRequestAbort,
+        Retire::CloseConnection,
+    ] {
         let (client_side, mut peer) = tokio::io::duplex(8192);
         let stream = crate::test_packet_support::FailingShutdownStream::new(client_side);
         let transport = crate::test_packet_support::build_transport_over(Box::new(stream));
         let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
 
-        match abort {
-            Abort::StreamedWrite => client.abort_streamed_write().await,
-            Abort::PartialRequest => client.abort_partial_request().await,
-            Abort::CloseConnection => {
+        match retire {
+            Retire::StreamedWriteAbort => client.abort_streamed_write().await,
+            Retire::PartialRequestAbort => client.abort_partial_request().await,
+            Retire::CloseConnection => {
                 client.close_connection().await.unwrap_err();
             }
         }
 
         let next = tokio::time::timeout(Duration::from_secs(5), client.get_dtc_address())
             .await
-            .unwrap_or_else(|_| panic!("{abort:?}: get_dtc_address reused the stream"));
+            .unwrap_or_else(|_| panic!("{retire:?}: get_dtc_address reused the stream"));
         assert!(
             matches!(next, Err(Error::ConnectionClosed(_))),
-            "{abort:?}: {next:?}"
+            "{retire:?}: {next:?}"
         );
-        let mut received = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received),
+        crate::test_packet_support::assert_peer_released_without_bytes(
+            &mut peer,
+            &format!("{retire:?}"),
         )
-        .await
-        .unwrap_or_else(|_| panic!("{abort:?}: the stream was not released"))
-        .unwrap();
-        assert!(received.is_empty(), "{abort:?}");
+        .await;
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropped_close_connection_releases_the_stream() {
     let (client_side, mut peer) = tokio::io::duplex(8192);
     let stream = crate::test_packet_support::FailingShutdownStream::hanging(client_side);
@@ -1484,13 +1484,6 @@ async fn dropped_close_connection_releases_the_stream() {
         .await
         .expect("get_dtc_address reused the stream");
     assert!(matches!(next, Err(Error::ConnectionClosed(_))), "{next:?}");
-    let mut received = Vec::new();
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received),
-    )
-    .await
-    .expect("the stream was not released")
-    .unwrap();
-    assert!(received.is_empty());
+    crate::test_packet_support::assert_peer_released_without_bytes(&mut peer, "dropped close")
+        .await;
 }

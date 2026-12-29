@@ -1779,8 +1779,6 @@ impl NetworkTransport {
     /// requests send without checking that flag, so no outcome may leave a
     /// stream to write to.
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
-        // Recorded first so pools see a closing connection as dead; the live
-        // `is_connection_dead()` poll also reports dead once the stream is gone.
         self.known_dead = true;
         let mut guard = AbortTransportUnlessClosed {
             transport: self,
@@ -4780,12 +4778,7 @@ pub(crate) mod tests {
         transport.extractable_stream_handle = Some(handle);
         TdsTransport::abort_transport(&mut transport);
         transport.close_transport().await.unwrap();
-        let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
-            .await
-            .expect("abort must release all stream owners")
-            .unwrap();
-        assert!(received.is_empty());
+        crate::test_packet_support::assert_peer_released_without_bytes(&mut peer, "abort").await;
         assert_eq!(*events.lock().unwrap(), [false, false, false, false, true]);
         assert!(transport.stream.is_none());
         assert!(transport.extractable_stream_handle.is_none());
@@ -4832,12 +4825,7 @@ pub(crate) mod tests {
                 ),
                 "{case}"
             );
-            let mut received = Vec::new();
-            tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
-                .await
-                .unwrap_or_else(|_| panic!("{case}: a failed close must release all stream owners"))
-                .unwrap();
-            assert!(received.is_empty(), "{case}");
+            crate::test_packet_support::assert_peer_released_without_bytes(&mut peer, &case).await;
         }
     }
 

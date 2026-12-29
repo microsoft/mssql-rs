@@ -294,8 +294,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
   instead of accepting that DONE.
-- Marking a connection dead does not stop transaction-manager requests that send without checking
-  that flag, so retiring after an incomplete request must leave no stream behind.
+- Until #982 lands, transaction-manager requests send without checking the dead flag, so retiring
+  after an incomplete request must leave no stream behind (the rule still holds after #982).
   `NetworkTransport::close_transport` aborts the stream when its graceful shutdown fails or its
   future is dropped. Keep that release in the transport rather than relying on callers that log or
   `?` the close error. *Audit question:* if this shutdown fails or is cancelled, can a later

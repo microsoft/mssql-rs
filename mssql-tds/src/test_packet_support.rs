@@ -195,6 +195,20 @@ pub(crate) fn build_transport_over(stream: Box<dyn Stream>) -> NetworkTransport 
     )
 }
 
+/// Waits for the client side of `peer` to be released and asserts that no
+/// bytes were written before it was.
+pub(crate) async fn assert_peer_released_without_bytes(peer: &mut DuplexStream, context: &str) {
+    let mut received = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        peer.read_to_end(&mut received),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{context}: the stream was not released"))
+    .unwrap();
+    assert!(received.is_empty(), "{context}: {received:?}");
+}
+
 /// Builds a `NetworkTransport` whose read side is pre-loaded with `data`.
 /// The writer half is dropped once `data` is written, so reads observe EOF
 /// after it is drained.
