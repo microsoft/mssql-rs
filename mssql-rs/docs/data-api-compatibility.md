@@ -101,6 +101,10 @@ returns error 628 for a save and 3903 for a rollback; an unknown savepoint,
 including a case mismatch on a case-sensitive database, returns 6401 and leaves
 the transaction active.
 
+When `client` has no active transaction, this example commits only id 1. Inside
+an outer transaction, the commit only decrements `@@TRANCOUNT`, so id 1 stays
+uncommitted until the outer transaction commits.
+
 ```rust
 async fn keep_first(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
     client.begin_transaction().await?;
@@ -108,7 +112,7 @@ async fn keep_first(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
     client.save_transaction("before_second").await?;
     client.execute("INSERT INTO items (id) VALUES (2)", &[]).await?;
     client.rollback_to_savepoint("before_second").await?;
-    client.commit_transaction().await // only id 1 is committed
+    client.commit_transaction().await
 }
 ```
 

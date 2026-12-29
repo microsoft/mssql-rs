@@ -46,9 +46,10 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
   when documenting reuse, exercise both nonfatal and fatal errors and check the next request.
 - Check cancellation both during a pending drain and after dispatch. Before dispatch, hold the
   previous response open and assert connection retirement without a new request on the wire.
-- If a transaction helper must own the outer transaction, document that it requires a session
-  with no active transaction. Test nesting against both the server's count and the persisted
-  rows after an inner commit followed by an outer rollback.
+- If a transaction helper or doc example must own the outer transaction, or states which work
+  is committed or undone, document that it requires a session with no active transaction. Test
+  nesting against both the server's count and the persisted rows after an inner commit followed
+  by an outer rollback.
 
 ## Validation
 
