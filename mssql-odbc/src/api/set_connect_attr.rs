@@ -123,18 +123,6 @@ pub(crate) unsafe fn sql_set_connect_attr(
     )
 }
 
-#[cfg(not(windows))]
-fn requires_ansi_transcoding(attribute: SqlInteger) -> bool {
-    matches!(
-        attribute,
-        SQL_ATTR_CURRENT_CATALOG
-            | SQL_COPT_SS_VECTOR_TYPE_SUPPORT
-            | SQL_COPT_SS_SERVER_SPN
-            | SQL_COPT_SS_APPLICATION_INTENT
-            | SQL_COPT_SS_ATTACHDBFILENAME
-    )
-}
-
 /// # Safety
 /// `connection_handle` must be null or point to a live `DbcHandle`. For
 /// character attributes, `value_ptr` must be readable for `string_length`
@@ -148,11 +136,20 @@ unsafe fn sql_set_connect_attr_impl(
     value_ptr: SqlPointer,
     string_length: SqlInteger,
 ) -> SqlReturn {
-    if connection_handle.is_null() || !requires_ansi_transcoding(attribute) || value_ptr.is_null() {
+    let replay = match attribute {
+        SQL_COPT_SS_SERVER_SPN => Some((MAX_SPN, Some(true))),
+        SQL_COPT_SS_APPLICATION_INTENT => Some((DEFAULT_APPLICATION_INTENT_ATTR.len(), Some(true))),
+        SQL_COPT_SS_ATTACHDBFILENAME => Some((MAX_ATTACH_DB_FILE_PATH, Some(false))),
+        SQL_ATTR_CURRENT_CATALOG | SQL_COPT_SS_VECTOR_TYPE_SUPPORT => Some((SYSNAMELEN, None)),
+        _ => None,
+    };
+    let Some((limit, vendor_padding)) =
+        replay.filter(|_| !connection_handle.is_null() && !value_ptr.is_null())
+    else {
         return unsafe {
             sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
         };
-    }
+    };
 
     // Like msodbcsql's Unix SQLSetConnectAttr, check the byte length before the
     // connection-state gate or any decoding.
@@ -176,18 +173,10 @@ unsafe fn sql_set_connect_attr_impl(
     // SAFETY: an explicit length requires that many readable bytes, and an
     // SQL_NTS string has `byte_len` bytes before its terminator.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(value_ptr.cast(), byte_len) };
-    let limit = match attribute {
-        SQL_COPT_SS_SERVER_SPN => MAX_SPN,
-        SQL_COPT_SS_APPLICATION_INTENT => DEFAULT_APPLICATION_INTENT_ATTR.len(),
-        SQL_COPT_SS_ATTACHDBFILENAME => MAX_ATTACH_DB_FILE_PATH,
-        _ => SYSNAMELEN,
-    };
-    let mut wide: Vec<SqlWChar> = if string_length >= 0
-        && matches!(
-            attribute,
-            SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME
-        ) {
-        decode_vendor_string_replay(bytes, limit, attribute != SQL_COPT_SS_ATTACHDBFILENAME)
+    let mut wide: Vec<SqlWChar> = if let Some(allow_ansi_nul_padding) = vendor_padding
+        && string_length >= 0
+    {
+        decode_vendor_string_replay(bytes, limit, allow_ansi_nul_padding)
     } else {
         String::from_utf8_lossy(bytes)
             .encode_utf16()
@@ -238,8 +227,8 @@ fn decode_vendor_string_replay(
 ) -> Vec<SqlWChar> {
     let (text, padding) = bytes.split_at(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
     // For attach files, follow native's memchr rule: any NUL inside an
-    // explicit byte count selects wide replay. Keep the existing padding
-    // exception for the other vendor attributes.
+    // explicit byte count selects wide replay. SPN and intent keep their
+    // existing ANSI padding exception, a divergence from native.
     if let Ok(ansi) = std::str::from_utf8(text)
         && (padding.is_empty() || (allow_ansi_nul_padding && padding.iter().all(|&b| b == 0)))
     {
@@ -703,17 +692,14 @@ unsafe fn set_server_spn(state: &mut DbcState, value_ptr: SqlPointer) -> SqlRetu
         return SQL_ERROR;
     }
 
-    let spn = &mut state.vendor_overrides.server_spn;
-    if value_ptr.is_null() {
-        *spn = Some(String::new());
-    } else if let Some(value) =
-        unsafe { read_bounded_conn_attr(value_ptr, SqlInteger::from(SQL_NTS), MAX_SPN) }
-    {
-        *spn = Some(value);
-    } else {
-        if let Some(previous) = spn {
-            previous.clear();
-        }
+    if !unsafe {
+        replace_bounded_conn_path(
+            &mut state.vendor_overrides.server_spn,
+            value_ptr,
+            SqlInteger::from(SQL_NTS),
+            MAX_SPN,
+        )
+    } {
         post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
         return SQL_ERROR;
     }
@@ -731,11 +717,7 @@ unsafe fn set_attach_db_file(
     value_ptr: SqlPointer,
     string_length: SqlInteger,
 ) -> SqlReturn {
-    if !value_ptr.is_null()
-        && string_length < 0
-        && string_length != SqlInteger::from(SQL_NTS)
-        && !(cfg!(not(windows)) && string_length == SqlInteger::from(SQL_NTS) * 2)
-    {
+    if invalid_vendor_wide_length(value_ptr, string_length) {
         post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
         return SQL_ERROR;
     }
@@ -753,17 +735,14 @@ unsafe fn set_attach_db_file(
     } else {
         string_length
     };
-    let attach = &mut state.vendor_overrides.attach_db_file;
-    if value_ptr.is_null() {
-        *attach = Some(String::new());
-    } else if let Some(value) =
-        unsafe { read_bounded_conn_attr(value_ptr, string_length, MAX_ATTACH_DB_FILE_PATH) }
-    {
-        *attach = Some(value);
-    } else {
-        if let Some(previous) = attach {
-            previous.clear();
-        }
+    if !unsafe {
+        replace_bounded_conn_path(
+            &mut state.vendor_overrides.attach_db_file,
+            value_ptr,
+            string_length,
+            MAX_ATTACH_DB_FILE_PATH,
+        )
+    } {
         post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
         return SQL_ERROR;
     }
@@ -803,11 +782,7 @@ unsafe fn set_application_intent(
 ) -> SqlReturn {
     // msodbcsql normalizes the length before rejecting connected sets
     // (`sqlcmisc.cpp:1657-1688`, then `:2637-2641`).
-    if !value_ptr.is_null()
-        && string_length < 0
-        && string_length != SqlInteger::from(SQL_NTS)
-        && !(cfg!(not(windows)) && string_length == SqlInteger::from(SQL_NTS) * 2)
-    {
+    if invalid_vendor_wide_length(value_ptr, string_length) {
         post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
         return SQL_ERROR;
     }
@@ -838,6 +813,39 @@ unsafe fn set_application_intent(
         }
     }
     SQL_SUCCESS
+}
+
+fn invalid_vendor_wide_length(value_ptr: SqlPointer, string_length: SqlInteger) -> bool {
+    let nts = SqlInteger::from(SQL_NTS);
+    !value_ptr.is_null()
+        && string_length < 0
+        && string_length != nts
+        && !(cfg!(not(windows)) && string_length == nts * 2)
+}
+
+/// # Safety
+/// A non-null pointer must meet `read_bounded_conn_attr`'s contract.
+unsafe fn replace_bounded_conn_path(
+    slot: &mut Option<String>,
+    value_ptr: SqlPointer,
+    string_length: SqlInteger,
+    max_units: usize,
+) -> bool {
+    let next = if value_ptr.is_null() {
+        Some(String::new())
+    } else {
+        unsafe { read_bounded_conn_attr(value_ptr, string_length, max_units) }
+    };
+    if next.is_some() {
+        *slot = next;
+        true
+    } else {
+        // A failed first set does not establish an explicit override.
+        if let Some(previous) = slot {
+            previous.clear();
+        }
+        false
+    }
 }
 
 /// # Safety

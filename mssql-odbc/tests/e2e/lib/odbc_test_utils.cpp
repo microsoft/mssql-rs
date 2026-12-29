@@ -250,7 +250,7 @@ std::string ODBCTestUtils::GetDiagMessage(SQLSMALLINT handleType,
     return found ? oss.str() : "(no diagnostic)";
 }
 
-SqlTString ODBCTestUtils::BuildConnectionString() {
+SqlTString ODBCTestUtils::BuildConnectionString(bool include_database) {
     auto& cfg = ODBCTestConfig::Instance();
 
     // If a full connection string override is provided, use it directly.
@@ -269,7 +269,9 @@ SqlTString ODBCTestUtils::BuildConnectionString() {
         cs << "Server=" << cfg.Server() << ";";
     }
 
-    cs << "Database=" << cfg.Database() << ";";
+    if (include_database) {
+        cs << "Database=" << cfg.Database() << ";";
+    }
     cs << "TrustServerCertificate=" << cfg.TrustCert() << ";";
 
     if (!cfg.Encrypt().empty()) {

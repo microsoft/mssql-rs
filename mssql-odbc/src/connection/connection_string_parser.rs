@@ -1578,12 +1578,19 @@ mod tests {
             parse_connection_string("ATTACHDBFILENAME=first;AttachDbFileName=second").unwrap();
         assert_eq!(p.attach_db_file.as_deref(), Some("first"));
 
-        let at_limit = "x".repeat(MAX_ATTACH_DB_FILE_PATH);
-        let (p, _) = parse_connection_string(&format!("AttachDBFileName={at_limit}")).unwrap();
-        assert_eq!(p.attach_db_file.as_deref(), Some(at_limit.as_str()));
+        for ch in ['x', '\u{4e2d}', '\u{1f600}'] {
+            let width = ch.len_utf16();
+            let at_limit = ch.to_string().repeat(MAX_ATTACH_DB_FILE_PATH / width)
+                + &"x".repeat(MAX_ATTACH_DB_FILE_PATH % width);
+            let (p, _) = parse_connection_string(&format!("AttachDBFileName={at_limit}"))
+                .unwrap_or_else(|err| panic!("at limit for {ch:?}: {err:?}"));
+            assert_eq!(p.attach_db_file.as_deref(), Some(at_limit.as_str()));
 
-        let err = parse_connection_string(&format!("AttachDBFileName={at_limit}x")).unwrap_err();
-        assert_eq!(err.key, "attachdbfilename");
+            let err =
+                parse_connection_string(&format!("AttachDBFileName={at_limit}x")).unwrap_err();
+            assert_eq!(err.key, "attachdbfilename");
+            assert!(err.expected[0].contains(&format!(" {MAX_ATTACH_DB_FILE_PATH} ")));
+        }
     }
 
     #[test]

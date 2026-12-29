@@ -225,6 +225,11 @@ keys stay silent. Notably, unlike ADO.NET / OLE DB, the msodbcsql ODBC parser do
 **not** recognize `Initial Catalog`, `User Id`, or `Password`; those are treated as
 unknown keys here, matching the driver.
 
+Known keyword-table follow-ups: native accepts `ConnectTimeout` (login timeout)
+and the aliases `MultipleActiveResultSets` and `WorkstationID`; the Rust parser
+currently reports them as unknown (`01S00`). `VectorTypeSupport` is mapped; its
+duplicate `KNOWN_IGNORED_KEYS` entry is not used.
+
 ## Intentional non-goals
 
 The C++ parser has a few behaviors that are artifacts of its fixed-size buffers

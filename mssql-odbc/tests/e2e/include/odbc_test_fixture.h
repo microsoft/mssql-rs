@@ -127,7 +127,7 @@ public:
     static std::string GetDiagMessage(SQLSMALLINT handleType, SQLHANDLE handle);
 
     /// Build a connection string from ODBCTestConfig.
-    static SqlTString BuildConnectionString();
+    static SqlTString BuildConnectionString(bool include_database = true);
 
     /// Convert narrow string to SQLTCHAR string (for ODBC API calls).
     static SqlTString ToSqlTStr(const std::string& s);

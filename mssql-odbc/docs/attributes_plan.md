@@ -102,14 +102,17 @@ an explicit byte length that includes a NUL selects wide replay, as in
 msodbcsql (`sqlcmisc.cpp`, the `memchr` check in `SQLSetConnectAttr`). ANSI
 callers should use `SQL_NTS` or a byte count that excludes the terminator.
 
-On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
-same entry point without identifying the encoding. When the bytes are valid UTF-8
-with optional trailing NUL padding, the driver interprets them as ANSI. Use
-`SQL_NTS` or the connection-string keywords to avoid ambiguous wide replay.
-As in msodbcsql, that entry point returns `HY090` before checking connection
-state or decoding when a string's byte length is negative or exceeds
-`FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing odd byte in wide
-replay is ignored.
+`SERVER_SPN` and `APPLICATION_INTENT` retain a pre-existing Unix divergence:
+explicit-length UTF-8 with only trailing NUL padding is treated as ANSI.
+Native applies the NUL-based wide replay rule to both as well. A follow-up
+should align those attributes and measure the impact on applications passing
+padded ANSI buffers. For ANSI values, use `SQL_NTS` or a byte count that excludes
+the terminator; connection-string keywords also avoid the replay ambiguity.
+
+As in msodbcsql, the unsuffixed entry point returns `HY090` before checking
+connection state or decoding when a string's byte length is negative (except
+`SQL_NTS`) or exceeds `FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing
+odd byte in wide replay is ignored.
 
 Authentication readback reports the native `SQL_AU_*` code, not the negotiated
 authentication method. Without an explicit attribute, a login attempt records

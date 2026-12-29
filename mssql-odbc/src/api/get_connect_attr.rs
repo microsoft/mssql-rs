@@ -147,40 +147,41 @@ fn sql_get_connect_attr_w_safe(
     };
     free_errors(&mut state);
 
-    match attribute {
-        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME => {
-            let settings = if state.connection_state == ConnectionState::Connected {
-                state.effective_vendor_settings.as_ref()
-            } else {
-                None
-            }
-            .unwrap_or(&state.vendor_overrides);
-            let value = match attribute {
-                SQL_COPT_SS_SERVER_SPN => settings.server_spn.as_deref().unwrap_or_default(),
-                SQL_COPT_SS_ATTACHDBFILENAME => {
-                    settings.attach_db_file.as_deref().unwrap_or_default()
-                }
-                _ => settings
-                    .application_intent
-                    .as_deref()
-                    .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR),
-            }
-            .to_owned();
-            let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
-                ((value.encode_utf16().count() + 1) * size_of::<SqlWChar>()) as SqlInteger
-            } else {
-                buffer_length
-            };
-            unsafe {
-                write_wide_attr(
-                    &mut *state,
-                    value_ptr.cast(),
-                    buffer_length,
-                    string_length_ptr,
-                    &value,
-                )
-            }
+    let settings = (state.connection_state == ConnectionState::Connected)
+        .then_some(state.effective_vendor_settings.as_ref())
+        .flatten()
+        .unwrap_or(&state.vendor_overrides);
+    let vendor_text = match attribute {
+        SQL_COPT_SS_SERVER_SPN => Some(settings.server_spn.as_deref().unwrap_or_default()),
+        SQL_COPT_SS_ATTACHDBFILENAME => {
+            Some(settings.attach_db_file.as_deref().unwrap_or_default())
         }
+        SQL_COPT_SS_APPLICATION_INTENT => Some(
+            settings
+                .application_intent
+                .as_deref()
+                .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR),
+        ),
+        _ => None,
+    };
+    if let Some(value) = vendor_text.map(str::to_owned) {
+        let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
+            ((value.encode_utf16().count() + 1) * size_of::<SqlWChar>()) as SqlInteger
+        } else {
+            buffer_length
+        };
+        return unsafe {
+            write_wide_attr(
+                &mut *state,
+                value_ptr.cast(),
+                buffer_length,
+                string_length_ptr,
+                &value,
+            )
+        };
+    }
+
+    match attribute {
         SQL_COPT_SS_AUTHENTICATION => {
             unsafe {
                 write_u32_attr(

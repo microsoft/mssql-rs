@@ -504,6 +504,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- `mssql-tds`: a request whose session recovery finishes as its `CancelHandle`
+  is cancelled now returns `OperationCancelledError` without being sent. Before,
+  a reconnect completing in the same poll that observed cancellation still
+  wrote the request, which the server could run before the cancellation's
+  ATTENTION arrived. The recovered session is kept (AB#50757).
 - `mssql-tds`: a DONE, DONEPROC or DONEINPROC carrying `DONE_SRVERROR`, which
   SQL Server sends in place of `DONE_ERROR` for a severe error (MS-TDS
   2.2.7.6), now fails the request like `DONE_ERROR` does. Before, with no
