@@ -128,9 +128,9 @@ applies requested isolation and creates fresh logical settings. Recovery values
 remain in the fingerprint, so pooled sessions are reused only with the same
 effective count and interval. The native AQE adapter validates them (count
 0-255, interval 1-60 seconds). SQL password keeps the connection-string defaults
-(count 1, interval 10) when they are omitted, and zero disables recovery. Entra
-and `token_provider` connections require a count of zero, which is also their
-default. See [pooled session recovery](#pooled-session-recovery).
+(count 1, interval 10) when they are omitted, and zero disables recovery. Entra,
+`token_provider` and raw `access_token` connections require a count of zero,
+which is also their default. See [pooled session recovery](#pooled-session-recovery).
 Managed identity uses the same physical-option classification with the identity
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout

@@ -445,25 +445,60 @@ ENTRA_MODES = {
 }
 
 
+RAW_TOKEN = "pooled-raw-token-must-stay-private"
+
+
 @pytest.mark.parametrize("count", [1, 255])
 @pytest.mark.parametrize("disabled", [False, True])
-@pytest.mark.parametrize("mode", [*ENTRA_MODES, "token-provider"])
+@pytest.mark.parametrize("mode", [*ENTRA_MODES, "token-provider", "raw-token"])
 def test_unrecovered_modes_reject_a_nonzero_retry_count_before_io(mode, disabled, count):
     class ForbiddenProvider:
         async def get_token(self, scope):
             pytest.fail("token provider reached")
 
     async def run():
-        options, arguments = ENTRA_MODES.get(mode, ({}, {"token_provider": ForbiddenProvider()}))
+        options, arguments = {
+            **ENTRA_MODES,
+            "token-provider": ({}, {"token_provider": ForbiddenProvider()}),
+            "raw-token": ({"access_token": RAW_TOKEN}, {}),
+        }[mode]
         async with pool() as manager:
             if disabled:
                 manager.disable()
-            with pytest.raises(core.InterfaceError, match="require connect_retry_count=0"):
+            with pytest.raises(core.InterfaceError, match="require connect_retry_count=0") as caught:
                 await connect(
                     {"server": "127.0.0.1,1", **options, "connect_retry_count": count},
                     manager,
                     **arguments,
                 )
+            assert RAW_TOKEN not in str(caught.value)
+
+    asyncio.run(run())
+
+
+def test_raw_token_sessions_are_not_recovered(server):
+    async def run():
+        context = {
+            "server": server.sql_address,
+            "database": "master",
+            "encryption": "Optional",
+            "access_token": RAW_TOKEN,
+        }
+        async with pool() as manager:
+            connection = await connect(context, manager)
+            await connection.close()
+            # Omission and an explicit 0 share the key, so the session is reused.
+            connection = await connect(dict(context, connect_retry_count=0), manager)
+            assert server.connection_count() == 1
+            await drop_idle_session(server, connection)
+            cursor = connection.cursor()
+            with pytest.raises(core.OperationalError):
+                await cursor.execute("SELECT 1", use_prepare=False)
+            with pytest.raises(core.InterfaceError, match="broken"):
+                connection.cursor()
+            await connection.close()
+        assert recovery_logins(server) == 0
+        assert [info.access_token for info in server.get_connections()] == [RAW_TOKEN]
 
     asyncio.run(run())
 
