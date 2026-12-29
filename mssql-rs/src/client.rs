@@ -406,13 +406,10 @@ impl Client {
     /// See [drain errors](Self#transaction-drain-errors) and
     /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn begin_transaction_with_isolation(&mut self, level: IsolationLevel) -> Result<()> {
-        let mut operation = Operation::new(&mut self.inner)?;
-        let result = async {
-            operation.close_query().await?;
-            operation.begin_transaction(level.into_native(), None).await
-        }
-        .await;
-        operation.complete(result.map_err(Error::Tds))
+        self.drain_then_send_transaction(async move |client| {
+            client.begin_transaction(level.into_native(), None).await
+        })
+        .await
     }
 
     /// Commit the current transaction after draining any unread results.
@@ -421,13 +418,8 @@ impl Client {
     /// See [drain errors](Self#transaction-drain-errors) and
     /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn commit_transaction(&mut self) -> Result<()> {
-        let mut operation = Operation::new(&mut self.inner)?;
-        let result = async {
-            operation.close_query().await?;
-            operation.commit_transaction(None, None).await
-        }
-        .await;
-        operation.complete(result.map_err(Error::Tds))
+        self.drain_then_send_transaction(async |client| client.commit_transaction(None, None).await)
+            .await
     }
 
     /// Roll back the current transaction after draining any unread results.
@@ -436,13 +428,10 @@ impl Client {
     /// See [drain errors](Self#transaction-drain-errors) and
     /// [transaction deadlines](Self#transaction-deadlines).
     pub async fn rollback_transaction(&mut self) -> Result<()> {
-        let mut operation = Operation::new(&mut self.inner)?;
-        let result = async {
-            operation.close_query().await?;
-            operation.rollback_transaction(None, None).await
-        }
-        .await;
-        operation.complete(result.map_err(Error::Tds))
+        self.drain_then_send_transaction(async |client| {
+            client.rollback_transaction(None, None).await
+        })
+        .await
     }
 
     /// Create a named savepoint in the current transaction.
@@ -468,10 +457,20 @@ impl Client {
     pub async fn save_transaction<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
         let name = name.into();
         validate_savepoint_name(&name)?;
+        self.drain_then_send_transaction(async move |client| {
+            client.save_transaction(name.into_owned()).await
+        })
+        .await
+    }
+
+    async fn drain_then_send_transaction(
+        &mut self,
+        request: impl AsyncFnOnce(&mut TdsClient) -> mssql_tds::core::TdsResult<()>,
+    ) -> Result<()> {
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
             operation.close_query().await?;
-            operation.save_transaction(name.into_owned()).await
+            request(&mut operation).await
         }
         .await;
         operation.complete(result.map_err(Error::Tds))
