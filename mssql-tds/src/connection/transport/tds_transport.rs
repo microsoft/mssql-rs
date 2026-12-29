@@ -34,7 +34,9 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     fn packet_size(&self) -> u32;
 
     /// Close the transport connection.
-    /// This should cleanly shut down any underlying network connections.
+    /// This should cleanly shut down any underlying network connections. If
+    /// that shutdown fails, or this future is dropped before it finishes, the
+    /// connection must still be released as by [`Self::abort_transport`].
     async fn close_transport(&mut self) -> TdsResult<()>;
 
     /// Drop the connection without a protocol or TLS shutdown.

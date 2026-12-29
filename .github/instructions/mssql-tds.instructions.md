@@ -290,6 +290,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
   instead of accepting that DONE.
+- Marking a connection dead does not stop transaction-manager requests that send without checking
+  that flag, so retiring after an incomplete request must leave no stream behind.
+  `NetworkTransport::close_transport` aborts the stream when its graceful shutdown fails or its
+  future is dropped. Keep that release in the transport rather than relying on callers that log or
+  `?` the close error. *Audit question:* if this shutdown fails or is cancelled, can a later
+  `get_dtc_address` write onto the old stream? *Required test shape:* run the close over a real
+  `NetworkTransport` whose stream's `poll_shutdown` fails (and one where it stays `Pending`, with
+  the close future dropped). Then assert `get_dtc_address` returns `Error::ConnectionClosed(_)` and
+  the peer receives zero bytes. Falsify by skipping the abort.
 - A new cached dead-state input (a pending-response flag, a retirement marker) must feed every
   public liveness reader, not only `is_connection_dead`: forced probes and pre-send checks that
   read `connection_known_dead()` directly bypass it, and a socket peek sees the abandoned bytes as

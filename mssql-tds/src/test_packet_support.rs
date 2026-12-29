@@ -10,12 +10,19 @@
 //! module's tests depend on the other. Reader tests, transport tests, and the
 //! token parser tests all pull from here instead.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
+
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::connection::client_context::ClientContext;
-use crate::connection::transport::network_transport::NetworkTransport;
+use crate::connection::transport::network_transport::{NetworkTransport, Stream};
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::message::messages::{PacketStatusFlags, PacketType};
 
@@ -100,9 +107,84 @@ pub(crate) fn encode_utf16_le(value: &str) -> Vec<u8> {
 }
 
 pub(crate) fn build_duplex_transport(client_side: DuplexStream) -> NetworkTransport {
+    build_transport_over(Box::new(client_side))
+}
+
+/// A duplex stream whose graceful shutdown fails, as on a socket whose last
+/// write just failed, or never completes. `aborted` records whether the stream
+/// was aborted.
+pub(crate) struct FailingShutdownStream {
+    inner: DuplexStream,
+    shutdown_hangs: bool,
+    pub(crate) aborted: Arc<AtomicBool>,
+}
+
+impl FailingShutdownStream {
+    pub(crate) fn new(inner: DuplexStream) -> Self {
+        Self {
+            inner,
+            shutdown_hangs: false,
+            aborted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn hanging(inner: DuplexStream) -> Self {
+        Self {
+            shutdown_hangs: true,
+            ..Self::new(inner)
+        }
+    }
+}
+
+impl AsyncRead for FailingShutdownStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FailingShutdownStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.shutdown_hangs {
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "synthetic shutdown failure",
+        )))
+    }
+}
+
+impl Stream for FailingShutdownStream {
+    fn tls_handshake_starting(&mut self) {}
+    fn tls_handshake_completed(&mut self) {}
+    fn abort(&mut self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+    fn delimits_writes(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn build_transport_over(stream: Box<dyn Stream>) -> NetworkTransport {
     let context = ClientContext::default();
     NetworkTransport::new(
-        Box::new(client_side),
+        stream,
         SslHandler {
             server_host_name: context.transport_context.get_server_name().clone(),
             encryption_options: context.encryption_options.clone(),
