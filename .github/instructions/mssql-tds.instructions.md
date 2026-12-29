@@ -355,10 +355,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   armed. At the DONE that ended the response the wire is in sync, so nothing on the wire decides
   the outcome: keep the site's existing retirement and recovery policy rather than inferring one
   from the response boundary. For example, a prepared batch drops the stream and leaves recovery
-  as it was, a statement's DONE validation keeps the connection, and a transaction-manager drain
-  retires and disarms. The test arms recovery and covers both sides: disarmed right after a
-  rejection that leaves tokens unread and after any cleanup call, and the site's own policy after
-  a terminal one. Vary the DONE kind and each continuation bit on every read path, rows included.
+  as it was, a statement's DONE validation in Abort mode keeps the connection for a terminal
+  `DONE_ERROR` (`DONE_SRVERROR` and Continue mode retire it on other grounds), and a
+  transaction-manager drain retires and disarms. The test arms recovery and covers both sides:
+  disarmed right after a rejection that leaves tokens unread and after any cleanup call, and the
+  site's own policy after a terminal one. Vary the DONE kind and each continuation bit on every
+  read path, rows included.
   Assert it in a leg with no internal cleanup after the site, because a cleanup path that retires
   on its own masks a missing disarm.
   *Audit question:* does every early return that stops mid-response abort the transport — new
