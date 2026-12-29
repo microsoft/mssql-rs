@@ -171,7 +171,8 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       right after a rejection, before any cleanup call, through an entry point with no cleanup
       of its own after the guard), build each named precondition into the fixture, assert each
       step the case names before the failing one (a "row path" leg reads a row first), and
-      send a reuse control's reply only after its request arrives.
+      send a reuse control's reply only after its request arrives, carrying a token only that
+      reply has (a distinctive INFO) that the test asserts was received.
     - a fault trigger (a cancel, timeout or injected error) fires on a timer instead of after the
       steps before the target succeed, and those steps propagate errors with `?`, so the
       expected error can come from an earlier step and the target is never reached. *Audit

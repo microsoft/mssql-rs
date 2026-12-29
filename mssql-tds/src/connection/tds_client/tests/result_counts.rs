@@ -791,7 +791,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         assert!(result.rows[0].has_result_set, "{case}");
         assert!(!client.is_connection_dead(), "{case}");
 
+        // Only the follow-up's reply carries this INFO, so a leftover batch
+        // token cannot satisfy the follow-up.
         let reply = TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(&info_token_bytes(50_001, "follow-up reply"))
             .append_bytes(&done_proc(DoneStatus::empty()))
             .build();
         let server = tokio::spawn(async move {
@@ -826,6 +829,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         .await
         .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
         assert!(next.is_ok(), "{case}: {next:?}");
+        assert!(
+            client.info_messages().iter().any(|m| m.number == 50_001),
+            "{case}: the follow-up did not read its own reply"
+        );
         server.abort();
     }
 }

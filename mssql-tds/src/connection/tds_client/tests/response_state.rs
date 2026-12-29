@@ -535,7 +535,10 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                 let token = cancel.cancel_token.clone();
                 let ack = packet(&done_bytes(DoneStatus::ATTN.bits()));
                 let late = packet(&final_done());
-                let reply = packet(&final_done());
+                // Only the follow-up's reply carries this INFO, so a reused
+                // connection that answered from a leftover token cannot pass.
+                let reply =
+                    packet(&[info_token_bytes(50_001, "follow-up reply"), final_done()].concat());
                 // The cancel fires only once the reads before the target read
                 // have succeeded, so the cancellation can come from nowhere
                 // else.
@@ -609,6 +612,10 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                 .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
                 if acknowledged {
                     assert!(next.is_ok(), "{case}: {next:?}");
+                    assert!(
+                        client.info_messages().iter().any(|m| m.number == 50_001),
+                        "{case}: the follow-up did not read its own reply"
+                    );
                 } else {
                     assert!(
                         matches!(next, Err(crate::error::Error::ConnectionClosed(_))),

@@ -9109,7 +9109,10 @@ pub(crate) mod tests {
             assert!(result.is_ok(), "{case}: the read hung");
             assert!(is_known_dead(&transport), "{case}");
 
-            let (mut peer, mut received) = peer_task.await.unwrap();
+            let (mut peer, mut received) = timeout(Duration::from_secs(1), peer_task)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the peer never saw ATTENTION or EOF"))
+                .unwrap();
             let eof = timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await;
             assert!(
                 matches!(eof, Ok(Ok(_))),

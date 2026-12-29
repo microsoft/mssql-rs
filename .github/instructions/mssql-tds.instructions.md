@@ -362,16 +362,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   test which legs isolate which sites. A follow-up refused as
   busy proves only the busy guard: when the rejection leaves the batch open, call
   `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
-  after the peer reads the follow-up request, never preloaded with the first response, or a
-  token left over from that response can satisfy it. An interruption has several failure arms
+  after the peer reads the follow-up request, never preloaded with the first response, and puts
+  a token only that reply carries (a distinctive INFO) before its DONE, asserting the client
+  received it: a success status alone is satisfied by any leftover DONE, DONE_ATTN included. An
+  interruption has several failure arms
   that each set the dead flag on their own (the read starts on a transport already known dead
   and sends no ATTENTION; the read never finishes; it finishes but DONE_ATTN never arrives; the
   ATTENTION write itself stalls); a silent peer on a live transport reaches only the second, so
   give the matrix a leg per arm (a transport marked dead first, asserting nothing was sent; a
   peer that completes the read then withholds DONE_ATTN; a peer that never drains the
-  ATTENTION) and falsify each arm's abort on its own. Bound every awaited client call in these
-  tests with a timeout whose message names the regression, so a reader that runs past the
-  response end fails instead of hanging. When a gate changes, rewrite the comment that explains
+  ATTENTION) and falsify each arm's abort on its own. Bound every awaited client call and every
+  peer-task join in these tests with a timeout whose message names the regression, so a reader
+  that runs past the response end, or a client that neither writes nor closes, fails instead of
+  hanging. When a gate changes, rewrite the comment that explains
   it as one rule rather than appending a clause that contradicts the old one.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
