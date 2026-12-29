@@ -2033,7 +2033,6 @@ msodbcsql build is measured.
     odd length and `SQL_C_WCHAR` input converted to `varchar` or `text` still
     drop the byte without a diagnostic; msodbcsql also drops it but warns.
     `json` fails the closing `SQLParamData` with `22026`. Measured against
-    msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided by Nandana Rao
-    Lingampelli on 2026-12-29, in place of matching msodbcsql in
-    [PR #1191](https://github.com/microsoft/mssql-rs/pull/1191); see
-    [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
+    msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided by the change author
+    for [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277);
+    maintainer sign-off is pending review.
