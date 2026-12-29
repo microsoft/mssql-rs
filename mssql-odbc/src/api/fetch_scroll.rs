@@ -3262,6 +3262,10 @@ unsafe fn deliver_number(
 /// # Safety
 /// `slot` is null or writable for `capacity` target elements; `indicator` and
 /// `octet_length` follow [`clear_stale_null_indicator`]'s contract.
+// Forced: with `SQLGetData` as a second caller LLVM outlined it, which cost
+// bound fetch +20 instructions per row (Linux callgrind, `bound_rowset_1000`)
+// and +0.5 to +2.4 % process CPU on the `fetch/rowset_*` benchmarks.
+#[inline(always)]
 pub(crate) unsafe fn deliver_number_text(
     slot: *mut u8,
     capacity: usize,
