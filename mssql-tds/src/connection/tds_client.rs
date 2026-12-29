@@ -1640,12 +1640,6 @@ impl TdsClient {
         self.negotiated_settings.client_connection_id
     }
 
-    /// Returns the server session ID from the last received TDS packet header
-    /// on the current transport, without network I/O.
-    pub fn server_spid(&self) -> u16 {
-        self.transport.server_spid()
-    }
-
     /// Shares the cached SPID so it can be read while another operation owns
     /// the client. A successful transparent reconnect updates the same view.
     pub fn share_server_spid(&mut self) -> TdsServerSpid {

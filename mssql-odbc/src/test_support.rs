@@ -812,7 +812,7 @@ pub(crate) fn connect_mock_client(
         .expect("mock client failed to connect");
 
     let mut state = dbc.inner.lock().unwrap();
-    state.wire.put_client_for_test(client);
+    state.wire.install(client);
     state.connection_state = ConnectionState::Connected;
 }
 

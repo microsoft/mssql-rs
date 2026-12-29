@@ -800,7 +800,6 @@ async fn server_spid_snapshot_tracks_the_recovered_transport() {
             &[],
         )
         .unwrap();
-    assert_eq!(client.server_spid(), 0xABCD);
     assert_eq!(spid.get(), 0xABCD);
 }
 

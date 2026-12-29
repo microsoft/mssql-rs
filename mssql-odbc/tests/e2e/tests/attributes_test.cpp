@@ -3021,10 +3021,6 @@ TEST_F(AttributesTest, ConnectRetryAttributesAreNotSettable) {
 
 ODBC_TEST_F(AttributesTest, SpidGetterMatchesServerSession) {
     constexpr SQLINTEGER kSpidAttr = 1401;
-    SQLTCHAR version[32] = {};
-    ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
-                  SQL_HANDLE_DBC, dbc_);
-    RecordProperty("driver_version", ODBCTestUtils::ToNarrow(SqlTString(version)));
 
     SQLUINTEGER spid[2] = {0, 0xDEADBEEF};
     SQLINTEGER length = -1;

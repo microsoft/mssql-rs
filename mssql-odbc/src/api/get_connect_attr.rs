@@ -1902,7 +1902,6 @@ mod tests {
             .wire
             .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
             .unwrap();
-        assert_eq!(lease.server_spid(), 0xABCD);
 
         let mut out = [u32::MAX; 2];
         let mut len = -1;

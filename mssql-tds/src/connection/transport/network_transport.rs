@@ -2125,10 +2125,6 @@ impl NetworkTransport {
         Ok(bytes_available)
     }
 
-    pub(crate) fn server_spid(&self) -> u16 {
-        self.server_spid
-    }
-
     pub(crate) fn publish_session_spid(&mut self, spid: &TdsServerSpid) {
         spid.update(self.server_spid);
         self.shared_server_spid = Some(spid.clone());
@@ -5413,7 +5409,6 @@ pub(crate) mod tests {
         first[4..6].copy_from_slice(&0xABCD_u16.to_be_bytes());
         server.write_all(&first).await.unwrap();
         transport.read_tds_packet().await.unwrap();
-        assert_eq!(transport.server_spid(), 0xABCD);
         assert_eq!(shared_spid.get(), 0);
         transport.publish_session_spid(&shared_spid);
         assert_eq!(shared_spid.get(), 0xABCD);
@@ -5423,12 +5418,10 @@ pub(crate) mod tests {
         let (header, payload) = second.split_at(PacketWriter::PACKET_HEADER_SIZE);
         server.write_all(header).await.unwrap();
         assert!(!transport.try_read_tds_packet().unwrap());
-        assert_eq!(transport.server_spid(), 0xABCD);
         assert_eq!(shared_spid.get(), 0xABCD);
 
         server.write_all(payload).await.unwrap();
         assert!(transport.try_read_tds_packet().unwrap());
-        assert_eq!(transport.server_spid(), 0x1234);
         assert_eq!(shared_spid.get(), 0x1234);
     }
 

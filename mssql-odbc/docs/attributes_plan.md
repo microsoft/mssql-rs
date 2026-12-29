@@ -660,12 +660,11 @@ values, so they shipped as getters under AB#52141 (§2).
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
   first: `FAILOVER_PARTNER`,
   `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
-  is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
-  no-op and on returning `HYC00`.
+  is routed (AB#49293), as are `AUTHENTICATION`, `APPLICATION_INTENT`, and
+  `SERVER_SPN` (AB#52140). `TNIR` is deliberately omitted, with off accepted
+  as a no-op and on returning `HYC00`.
 - **Read-only/diagnostic:** `SQL_COPT_SS_SPID` is implemented (see §2).
   `SQL_COPT_SS_USER_DATA` is implemented (AB#52142).
-  `AUTHENTICATION`, `APPLICATION_INTENT`, and `SERVER_SPN` are routed
-  (AB#52140).
   `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID
   string; see the [tracing guide](driver-guide.md#tracing).
 - **Standard leftovers:** `SQL_ATTR_METADATA_ID = SQL_TRUE` (currently `HYC00`

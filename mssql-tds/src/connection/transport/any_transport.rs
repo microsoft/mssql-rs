@@ -65,14 +65,6 @@ impl AnyTransport {
         Self::Dynamic(Box::new(transport))
     }
 
-    pub(crate) fn server_spid(&self) -> u16 {
-        match self {
-            Self::Network(transport) => transport.server_spid(),
-            #[cfg(any(test, feature = "test-util", fuzzing))]
-            Self::Dynamic(_) => 0,
-        }
-    }
-
     pub(crate) fn publish_session_spid(&mut self, spid: &TdsServerSpid) {
         match self {
             Self::Network(transport) => transport.publish_session_spid(spid),

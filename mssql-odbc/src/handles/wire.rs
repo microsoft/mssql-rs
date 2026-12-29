@@ -202,8 +202,8 @@ impl ConnectionWire {
         self.lease.is_some()
     }
 
-    pub(crate) fn put_client_for_test(&mut self, mut client: TdsClient) {
-        self.server_spid = Some(client.share_server_spid());
+    pub(crate) fn put_client_for_test(&mut self, client: TdsClient) {
+        self.server_spid = None;
         self.client = Some(Box::new(client));
         self.lease = None;
     }
