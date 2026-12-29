@@ -539,6 +539,7 @@ async fn request_drain_rejection_leaves_no_token_for_a_followup_send() {
         }
     }
 }
+
 /// Live SQL Server 2025 order for an `sp_prepexec` whose prepare succeeds but
 /// whose statement fails at run time (divide by zero): ERROR,
 /// DONEINPROC(MORE | ERROR), RETURNVALUE(@handle), DONEPROC, with COLMETADATA

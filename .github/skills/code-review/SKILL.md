@@ -343,6 +343,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   unread payloads from those that interpret diagnostics; compare an unread SQL error, not
   just the successful drain order. A completed drain doesn't guarantee reuse: test a nonfatal
   and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
+- **Scripted edits and merge resolutions can drop the blank line between items.** `rustfmt`
+  neither adds nor removes blank lines between items, so `cargo fmt --check` passes when a splice
+  glues a closing `}` to the next item's doc comment or attribute. In the diff's hunks around
+  conflict resolutions and generated replacements, does each item keep its separating blank line?
   Is the documented state guarantee limited to errors before dispatch? Contrast a prior
   statement's unread error with the server's rejection of a request sent in invalid state.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
