@@ -234,6 +234,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `is_connection_dead`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
+- On the connect path (polled on the ODBC application's stack), await large callee futures
+  through `tds_connection_provider::boxed`, not `Box::pin(f)`. A poll frame keeps a stack slot
+  the size of every future it builds, and LTO inlines a concretely typed child's poll into the
+  parent; `Box::pin` alone moves the state but keeps both costs. `boxed` builds the future in its
+  own non-inlined frame and returns it behind `dyn`, so neither reaches the awaiting frame.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
 - Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading

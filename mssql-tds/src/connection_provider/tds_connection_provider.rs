@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -64,6 +65,23 @@ const DEFAULT_DAC_PORT: u16 = 1434;
 /// The name SNI asks SQL Server Browser's DAC request for a default
 /// instance's dedicated administrator connection port with (open.cpp).
 const DEFAULT_INSTANCE_NAME: &str = "MSSQLServer";
+
+/// Builds `make`'s future in this frame and boxes it behind `dyn`, so the
+/// caller awaits only a pointer and polls it through a vtable.
+///
+/// An async fn that builds a callee future keeps a stack slot of the
+/// callee's full size in its poll frame, and that frame stays live while
+/// everything beneath it is polled. LTO also inlines a concretely typed
+/// callee's poll, merging its frame into the caller's; the opaque vtable
+/// returned from here stops that. ODBC connects on the application's thread
+/// (`small_stack_connect_test` holds it to 128 KiB), so the connect path
+/// builds its large futures here.
+#[inline(never)]
+fn boxed<'a, F: Future + Send + 'a>(
+    make: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
+    Box::pin(make())
+}
 
 async fn finish_failed_login(
     transport: &mut network_transport::NetworkTransport,
@@ -366,7 +384,7 @@ impl TdsConnectionProvider {
         // Box the body before the cancellation wrapper so an outlined wrapper
         // poll cannot copy the in-flight transport/TLS/login state through a
         // stack temporary; this must not depend on LTO inlining decisions.
-        CancelHandle::run_until_cancelled(cancel_handle, Box::pin(async move {
+        CancelHandle::run_until_cancelled(cancel_handle, boxed(move || async move {
             // Resolve SSRP (SQL Browser) if the action chain requires it.
             // Check the instance cache first to avoid a redundant UDP round-trip.
             let mut exec_context = ExecutionContext::new();
@@ -482,11 +500,11 @@ impl TdsConnectionProvider {
                         });
                     } else {
                         debug!(server, instance, "SSRP cache miss");
-                        Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                        boxed(|| Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some())).await?;
                         cache_key = Some((server.to_string(), instance.to_string()));
                     }
                 } else {
-                    Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                    boxed(|| Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some())).await?;
                 }
             }
 
@@ -600,9 +618,9 @@ impl TdsConnectionProvider {
                     }
 
                     let attempted = if default_instance_dac {
-                        Self::connect_default_instance_dac(&context, transport_ctx, ssrp::SSRP_PORT, deadline, &mut redirect_count, diagnosis).await?
+                        boxed(|| Self::connect_default_instance_dac(&context, transport_ctx, ssrp::SSRP_PORT, deadline, &mut redirect_count, diagnosis)).await?
                     } else {
-                        Self::connect_and_login(&context, transport_ctx, deadline, &mut redirect_count, diagnosis).await
+                        boxed(|| Self::connect_and_login(&context, transport_ctx, deadline, &mut redirect_count, diagnosis)).await
                     };
 
                     match attempted {
@@ -1014,10 +1032,10 @@ impl TdsConnectionProvider {
     ) -> TdsResult<TdsClient> {
         let login = Self::before(
             deadline,
-            Self::connect_with_transport_context(context, transport_ctx, None, diagnosis),
+            boxed(|| Self::connect_with_transport_context(context, transport_ctx, None, diagnosis)),
         )
         .await;
-        Self::logged_in(context, login, deadline, redirect_count, diagnosis).await
+        boxed(|| Self::logged_in(context, login, deadline, redirect_count, diagnosis)).await
     }
 
     /// The client of a `login`, once its routing redirects are followed.
