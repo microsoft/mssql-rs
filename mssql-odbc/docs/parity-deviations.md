@@ -2011,3 +2011,31 @@ msodbcsql build is measured.
     [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
     `SQLGetData` still reports every truncation as `01004` until
     [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).
+
+59. **A streamed `SQL_C_WCHAR` value with an odd number of bytes is sent
+    whole, and SQL Server rejects the statement.** msodbcsql sends only whole
+    UTF-16 code units of a data-at-execution `SQL_C_WCHAR` value and drops a
+    trailing half unit. Retail 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`)
+    stores the first five bytes of UTF-16 `abc` as `ab` and returns
+    `SQL_SUCCESS`. When the pieces split a unit, it corrupts the value instead
+    (msodbcsql bug 50590: 3+2 bytes store `a\u6300`). The
+    `feature/DriverBugFixes` branch also posts `01000` "SQL_C_WCHAR data has
+    an odd number of bytes; the incomplete last character was not sent"
+    (`NoteOddWideInput`/`PostOddWideInput` in `odbc/sqlccmd.cpp`, bug 50982).
+    This driver writes every byte the application supplies to the PLP stream
+    of an untranscoded `nvarchar` or `xml` parameter, so SQL Server fails the
+    statement. `nvarchar` reports `42000`, native 8028 ("The incoming tabular
+    data stream (TDS) remote procedure call (RPC) protocol stream is
+    incorrect"), and `xml` reports `42000`, native 9420 (an XML parse
+    error). The connection stays usable. The driver does not silently change
+    the value an application streams; the error surfaces the invalid UTF-16
+    input instead of storing a shortened value. The server's message counts
+    `sp_executesql`'s own parameters, so it can name a different parameter
+    number than the application's. Bound values with an odd length and
+    `SQL_C_WCHAR` input converted to `varchar` or `text` still drop the byte
+    without a diagnostic, as retail msodbcsql does. `json` fails the closing
+    `SQLParamData` with `22026`. Measured against retail 18.7.1.1 and a
+    `feature/DriverBugFixes` build, on SQL Server 2022 and 2025 LocalDB.
+    Decided by Nandana Rao Lingampelli on 2026-12-29, in place of matching
+    msodbcsql in [PR #1191](https://github.com/microsoft/mssql-rs/pull/1191);
+    see [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
