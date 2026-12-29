@@ -316,9 +316,8 @@ mod reset_ack_fault {
 /// internal token representation so the token type itself stays sealed.
 pub struct ScriptedToken(Tokens);
 
-/// A transport that replays a fixed queue of [`Tokens`] and discards anything
-/// written to the wire. Running out of queued tokens is reported as a closed
-/// connection.
+/// Replays a fixed queue of [`Tokens`] and discards writes unless capturing.
+/// Reading past the end of the queue reports a closed connection.
 #[derive(Debug)]
 pub(crate) struct TokenReplayTransport {
     pending_tokens: VecDeque<Tokens>,
@@ -329,9 +328,10 @@ pub(crate) struct TokenReplayTransport {
     reset_mode: ResetConnectionMode,
     reset_dispatched: bool,
     known_dead: bool,
-    /// Packets written to the wire, headers included, when capture is on.
+    /// Attempted writes, headers included, when capture is on.
     sent: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
     read_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    write_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     dropped: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Queued-token count at which the response stalls past the request's
     /// timeout: a read there times out, while a short wait for more of it finds
@@ -352,6 +352,7 @@ impl TokenReplayTransport {
             known_dead: false,
             sent: None,
             read_gate: None,
+            write_gate: None,
             dropped: None,
             pause_at: None,
         }
@@ -580,6 +581,12 @@ impl NetworkWriter for TokenReplayTransport {
                 .map_err(|_| crate::error::Error::UsageError("capture poisoned".to_string()))?
                 .extend_from_slice(data);
         }
+        if let Some(gate) = &self.write_gate {
+            gate.acquire()
+                .await
+                .expect("scripted write gate open")
+                .forget();
+        }
         Ok(())
     }
     fn packet_size(&self) -> u32 {
@@ -679,9 +686,26 @@ pub fn tds_client_from_tokens(tokens: Vec<ScriptedToken>) -> TdsClient {
 pub fn tds_client_from_tokens_capturing(
     tokens: Vec<ScriptedToken>,
 ) -> (TdsClient, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    capturing_client(tokens, None)
+}
+
+/// Captures each write attempt (including packet headers) before waiting for
+/// one permit to complete the write. Token reads are not gated.
+pub fn tds_client_from_tokens_write_gated(
+    tokens: Vec<ScriptedToken>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+) -> (TdsClient, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    capturing_client(tokens, Some(gate))
+}
+
+fn capturing_client(
+    tokens: Vec<ScriptedToken>,
+    write_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> (TdsClient, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
     let sent = std::sync::Arc::default();
     let mut transport = TokenReplayTransport::new(tokens.into_iter().map(|t| t.0).collect());
     transport.sent = Some(std::sync::Arc::clone(&sent));
+    transport.write_gate = write_gate;
     (client_over(transport), sent)
 }
 

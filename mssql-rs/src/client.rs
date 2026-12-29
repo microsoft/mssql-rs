@@ -950,8 +950,10 @@ mod tests {
         use mssql_tds::test_client_support::{
             ScriptedToken, col_metadata, done_no_more, done_select_no_more, int_columns, sql_error,
             tds_client_from_tokens, tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
+            tds_client_from_tokens_write_gated,
         };
         use std::sync::Mutex;
+        use std::task::Poll;
 
         // MS-TDS 2.2.6.9 RequestType.
         const TM_SAVE_XACT: u16 = 9;
@@ -1143,6 +1145,95 @@ mod tests {
                 client.save_transaction("sp").await,
                 Err(Error::Tds(TdsError::ConnectionClosed(_)))
             ));
+        }
+
+        async fn assert_drop_mid_write_retires(
+            request: impl AsyncFn(&mut Client) -> Result<()>,
+            expected: &[u8],
+        ) {
+            use futures_util::poll;
+
+            // Only the setup batch can finish writing. The drain and transaction
+            // responses are ready, so the next pending I/O must be the write.
+            let (inner, sent) = tds_client_from_tokens_write_gated(
+                vec![
+                    col_metadata(int_columns(1)),
+                    done_select_no_more(),
+                    done_no_more(),
+                ],
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            );
+            let mut client = client_for_test(inner);
+            {
+                let mut batch = Box::pin(client.inner.execute("SELECT 1".into(), ()));
+                let result = poll!(batch.as_mut());
+                assert!(
+                    matches!(result, Poll::Ready(Ok(StatementResult::Rows))),
+                    "{result:?}"
+                );
+            }
+            assert!(!client.is_connection_dead());
+
+            let mut writing = Box::pin(request(&mut client));
+            let result = poll!(writing.as_mut());
+            assert!(
+                result.is_pending(),
+                "transaction write did not pause: {result:?}"
+            );
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
+            drop(writing);
+
+            assert!(
+                client.is_connection_dead(),
+                "dropping the pending transaction write did not retire the connection"
+            );
+            let mut retry = Box::pin(request(&mut client));
+            let result = poll!(retry.as_mut());
+            assert!(
+                matches!(
+                    result,
+                    Poll::Ready(Err(Error::Tds(TdsError::ConnectionClosed(_))))
+                ),
+                "{result:?}"
+            );
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
+        }
+
+        // Request payloads after ALL_HEADERS (MS-TDS 2.2.6.9).
+        #[tokio::test]
+        async fn dropping_begin_transaction_mid_write_retires_the_connection() {
+            assert_drop_mid_write_retires(
+                async |client| client.begin_transaction().await,
+                &[5, 0, 0, 0],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn dropping_commit_transaction_mid_write_retires_the_connection() {
+            assert_drop_mid_write_retires(
+                async |client| client.commit_transaction().await,
+                &[7, 0, 0, 0],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn dropping_rollback_transaction_mid_write_retires_the_connection() {
+            assert_drop_mid_write_retires(
+                async |client| client.rollback_transaction().await,
+                &[8, 0, 0, 0],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn dropping_save_transaction_mid_write_retires_the_connection() {
+            assert_drop_mid_write_retires(
+                async |client| client.save_transaction("sp").await,
+                &[9, 0, 4, b's', 0, b'p', 0],
+            )
+            .await;
         }
     }
 
