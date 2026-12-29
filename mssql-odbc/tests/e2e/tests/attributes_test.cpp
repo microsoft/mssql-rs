@@ -103,7 +103,7 @@
 //   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
 //                                                          after connect
 //   75. AttachDbFileNameReachesTheServer                 - missing file fails login by
-//                                                          keyword or attribute; NULL
+//                                                          keyword or attribute; empty
 //                                                          attribute suppresses the keyword
 //   76. AttachDbFileNameAttributeOutranksTheKeyword      - real attach, readback and HY011;
 //                                                          needs ODBC_TEST_ATTACH_DB_FILE
@@ -118,7 +118,6 @@
 #include <cstring>
 #include <functional>
 #include <random>
-#include <tuple>
 #include <utility>
 #include <vector>
 #include <string>
@@ -2381,6 +2380,91 @@ void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expect
     EXPECT_EQ(0, out[expected.size()]);
 }
 
+// Decodes UTF-8 so a configured path reaches the driver as the same characters
+// rather than one UTF-16 unit per byte. Returns false for malformed input.
+bool Utf8ToUtf16(const std::string& utf8, std::u16string& out) {
+    static constexpr char32_t kMinForLength[] = {0, 0, 0x80, 0x800, 0x10000};
+    out.clear();
+    for (size_t i = 0; i < utf8.size();) {
+        const auto lead = static_cast<unsigned char>(utf8[i]);
+        const size_t len = lead < 0x80             ? 1
+                           : (lead & 0xE0) == 0xC0 ? 2
+                           : (lead & 0xF0) == 0xE0 ? 3
+                           : (lead & 0xF8) == 0xF0 ? 4
+                                                   : 0;
+        if (len == 0 || i + len > utf8.size()) return false;
+        char32_t cp = len == 1 ? lead : lead & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            const auto cont = static_cast<unsigned char>(utf8[i + k]);
+            if ((cont & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cont & 0x3F);
+        }
+        if (cp < kMinForLength[len] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return false;
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            out.push_back(static_cast<char16_t>(cp));
+        }
+        i += len;
+    }
+    return true;
+}
+
+SQLRETURN SetAttachFile(SQLHDBC dbc, const std::u16string& path) {
+    std::vector<SQLWCHAR> wide(path.begin(), path.end());
+    wide.push_back(0);
+    return SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, wide.data(), SQL_NTS);
+}
+
+// Connects through SQLDriverConnectW so a non-ASCII keyword path keeps its
+// characters. The shared builder always names a database (tempdb by default),
+// which the server would try to create from the attached file, so that
+// segment is dropped.
+SQLRETURN ConnectWithAttachFile(SQLHDBC dbc, const std::u16string* keyword_path) {
+    std::string base = ODBCTestUtils::ToNarrow(ODBCTestUtils::BuildConnectionString());
+    const std::string database = "Database=" + ODBCTestConfig::Instance().Database() + ";";
+    if (const auto pos = base.find(database); pos != std::string::npos) {
+        base.erase(pos, database.size());
+    }
+    std::vector<SQLWCHAR> conn(base.begin(), base.end());
+    if (keyword_path != nullptr) {
+        const std::u16string key = u"AttachDBFileName={";
+        conn.insert(conn.end(), key.begin(), key.end());
+        for (const char16_t unit : *keyword_path) {
+            conn.push_back(unit);
+            if (unit == u'}') conn.push_back(unit);
+        }
+        conn.push_back(u'}');
+        conn.push_back(u';');
+    }
+    std::vector<SQLWCHAR> out(1024);
+    SQLSMALLINT out_len = 0;
+    return SQLDriverConnectW(dbc, nullptr, conn.data(), static_cast<SQLSMALLINT>(conn.size()),
+                             out.data(), static_cast<SQLSMALLINT>(out.size()), &out_len,
+                             SQL_DRIVER_NOPROMPT);
+}
+
+// Sized from the expected value so a long path cannot overrun the buffer; a
+// longer driver value shows up as a length mismatch instead.
+void ExpectAttachFile(SQLHDBC dbc, const std::u16string& expected) {
+    std::vector<SQLWCHAR> out(expected.size() + 1, static_cast<SQLWCHAR>(0xFFFF));
+    SQLINTEGER bytes = -1;
+    EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, out.data(),
+                                     static_cast<SQLINTEGER>(out.size() * sizeof(SQLWCHAR)),
+                                     &bytes),
+                  SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(static_cast<SQLINTEGER>(expected.size() * sizeof(SQLWCHAR)), bytes);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out.begin(),
+                           [](char16_t lhs, SQLWCHAR rhs) {
+                               return static_cast<SQLWCHAR>(lhs) == rhs;
+                           }));
+    EXPECT_EQ(0, out[expected.size()]);
+}
+
 // Connected readback reports the resolved value. Disconnected readback is not
 // asserted: Driver Managers answer it with 08003 before calling the driver, so
 // retention is covered by vendor_get_uses_effective_values_only_while_connected.
@@ -2470,37 +2554,37 @@ TEST_F(AttributesTest, AuthenticationAttributeOutranksTheKeyword) {
 // -------------------------------------------------------------------
 // Variations 75-76 - AttachDBFileName and SQL_COPT_SS_ATTACHDBFILENAME reach
 // LOGIN7. A file the server cannot attach fails the login, which proves the
-// path is sent rather than ignored; an explicit NULL attribute suppresses the
-// keyword, as in msodbcsql.
+// path is sent rather than ignored; an explicit empty attribute suppresses the
+// keyword, as in msodbcsql. (Driver Managers reject a NULL value with HY024
+// before the driver sees it, so the empty string stands in for NULL here.)
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, AttachDbFileNameReachesTheServer) {
     const auto& cfg = ODBCTestConfig::Instance();
     if (cfg.HasConnStr() || cfg.HasDSN()) {
-        GTEST_SKIP() << "Requires a connection string without a preexisting AttachDBFileName";
+        GTEST_SKIP() << "Requires the generated connection string, whose Database segment is dropped";
     }
-    const std::string missing = "C:\\mssql_rs_ab52144_missing\\missing.mdf";
-    const std::string keyword = "AttachDBFileName={" + missing + "};";
-    std::vector<SQLWCHAR> wide(missing.begin(), missing.end());
-    wide.push_back(0);
-
-    // (set attribute, pass NULL instead of the path, keyword, expect success)
-    for (const auto& [set_attribute, null_attribute, extra, succeeds] :
-         {std::tuple{false, false, keyword, false}, std::tuple{true, false, std::string(), false},
-          std::tuple{true, true, keyword, true}}) {
-        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute
-                                       << " null=" << null_attribute << " keyword=" << extra);
+    const std::u16string missing = u"C:\\mssql_rs_ab52144_missing\\missing.mdf";
+    const std::u16string empty;
+    struct Case {
+        const char* name;
+        const std::u16string* attribute;
+        const std::u16string* keyword;
+        bool succeeds;
+    };
+    for (const Case& c : {Case{"keyword", nullptr, &missing, false},
+                          Case{"attribute", &missing, nullptr, false},
+                          Case{"empty attribute over keyword", &empty, &missing, true}}) {
+        SCOPED_TRACE(c.name);
         SQLHDBC dbc = SQL_NULL_HDBC;
         ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
-        if (set_attribute) {
-            EXPECT_SQL_OK(SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME,
-                                             null_attribute ? nullptr : wide.data(), SQL_NTS),
-                          SQL_HANDLE_DBC, dbc);
+        if (c.attribute != nullptr) {
+            EXPECT_SQL_OK(SetAttachFile(dbc, *c.attribute), SQL_HANDLE_DBC, dbc);
         }
-        const SQLRETURN connected = ConnectWith(dbc, extra);
-        if (succeeds) {
+        const SQLRETURN connected = ConnectWithAttachFile(dbc, c.keyword);
+        if (c.succeeds) {
             EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
             if (SQL_SUCCEEDED(connected)) {
-                ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, "");
+                ExpectAttachFile(dbc, empty);
                 SQLDisconnect(dbc);
             }
         } else {
@@ -2516,29 +2600,25 @@ TEST_F(AttributesTest, AttachDbFileNameAttributeOutranksTheKeyword) {
     if (file == nullptr || *file == '\0') {
         GTEST_SKIP() << "Set ODBC_TEST_ATTACH_DB_FILE to an .mdf path the server can attach";
     }
-    if (cfg.HasConnStr() || cfg.HasDSN() || !cfg.Database().empty()) {
-        GTEST_SKIP() << "Requires a connection string without Database or AttachDBFileName";
+    if (cfg.HasConnStr() || cfg.HasDSN()) {
+        GTEST_SKIP() << "Requires the generated connection string, whose Database segment is dropped";
     }
-    const std::string path = file;
+    std::u16string path;
+    ASSERT_TRUE(Utf8ToUtf16(file, path)) << "ODBC_TEST_ATTACH_DB_FILE must be UTF-8";
+    const std::u16string missing = u"C:\\mssql_rs_ab52144_missing\\missing.mdf";
     for (const bool set_attribute : {false, true}) {
         SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute);
         SQLHDBC dbc = SQL_NULL_HDBC;
         ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
-        std::vector<SQLWCHAR> wide(path.begin(), path.end());
-        wide.push_back(0);
         if (set_attribute) {
-            EXPECT_SQL_OK(SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, wide.data(), SQL_NTS),
-                          SQL_HANDLE_DBC, dbc);
+            EXPECT_SQL_OK(SetAttachFile(dbc, path), SQL_HANDLE_DBC, dbc);
         }
-        const std::string keyword = set_attribute
-            ? "AttachDBFileName={C:\\mssql_rs_ab52144_missing\\missing.mdf};"
-            : "AttachDBFileName={" + path + "};";
-        const SQLRETURN connected = ConnectWith(dbc, keyword);
+        const SQLRETURN connected =
+            ConnectWithAttachFile(dbc, set_attribute ? &missing : &path);
         EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
         if (SQL_SUCCEEDED(connected)) {
-            ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, path);
-            EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, wide.data(),
-                                                    SQL_NTS));
+            ExpectAttachFile(dbc, path);
+            EXPECT_EQ(SQL_ERROR, SetAttachFile(dbc, path));
             EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
             SQLDisconnect(dbc);
         }

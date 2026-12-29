@@ -240,6 +240,17 @@ fn decode_vendor_string_replay(bytes: &[u8], limit: usize) -> Vec<SqlWChar> {
     {
         return ansi.encode_utf16().take(limit + 1).collect();
     }
+    // UTF-16 holding Latin text zeroes most odd bytes. Without that pattern,
+    // UTF-8 text before a NUL is an ANSI value with an embedded NUL, which
+    // msodbcsql truncates there.
+    let odd_bytes = bytes.len() / 2;
+    let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    if !text.is_empty()
+        && odd_zeros * 2 <= odd_bytes
+        && let Ok(ansi) = std::str::from_utf8(text)
+    {
+        return ansi.encode_utf16().take(limit + 1).collect();
+    }
 
     // An odd trailing byte cannot complete a UTF-16 unit; msodbcsql has no
     // diagnostic for it either, since its wide setter reads to the terminator.
@@ -2565,6 +2576,16 @@ mod tests {
                 SQL_COPT_SS_ATTACHDBFILENAME,
                 wide_bytes("/data/caf\u{e9}.mdf"),
                 "/data/caf\u{e9}.mdf",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                b"a.mdf\0tail".to_vec(),
+                "a.mdf",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                wide_bytes("\u{4e2d}ab"),
+                "\u{4e2d}ab",
             ),
         ] {
             assert_eq!(
