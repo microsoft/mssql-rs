@@ -1541,21 +1541,28 @@ fn write_captured_column(
     if matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR)
         && !target_value_ptr.is_null()
         && let Some(number) = ExactNumeric::from_value(value)
-        // SAFETY: `target_value_ptr` is non-null and writable for
-        // `buf_elements` elements of `target_type`; `strlen_or_ind_ptr` is
-        // null or writable for one `SqlLen`.
-        && let Some(outcome) = unsafe {
-            write_captured_number(
-                number,
-                target_type,
-                target_value_ptr,
-                buf_elements,
-                strlen_or_ind_ptr,
-                stmt_state.text_output,
-            )
-        }
     {
-        return finish_number_text(stmt_state, col_index, outcome);
+        let wide = target_type == SQL_C_WCHAR;
+        let mut formatted = [0_u8; DECIMAL_STR_LEN];
+        let text = number.render(&mut formatted);
+        if wide || stmt_state.text_output.can_copy_utf8(text) {
+            // SAFETY: `target_value_ptr` is non-null and writable for
+            // `buf_elements` elements of `target_type`; `strlen_or_ind_ptr` is
+            // null or writable for one `SqlLen`, passed as both length pointers
+            // so it is written once.
+            let outcome = unsafe {
+                deliver_number_text(
+                    target_value_ptr.cast(),
+                    buf_elements,
+                    wide,
+                    strlen_or_ind_ptr,
+                    strlen_or_ind_ptr,
+                    text,
+                    number.is_money(),
+                )
+            };
+            return finish_number_text(stmt_state, col_index, outcome);
+        }
     }
 
     let offset = stmt_state
@@ -1718,46 +1725,6 @@ fn write_captured_column(
         stmt_state.partial_text_offset = None;
     }
     rc
-}
-
-/// Renders a captured number on the stack and delivers it as `SQL_C_CHAR` or
-/// `SQL_C_WCHAR` text, truncated as msodbcsql truncates it. `None`, writing
-/// nothing, for a narrow client that cannot take ASCII digits verbatim.
-///
-/// Kept out of line so the `SQLGetData` dispatch stays as small as before;
-/// [`deliver_number_text`] is inlined here and into bound fetch.
-///
-/// # Safety
-/// `target_value_ptr` is non-null and writable for `buf_elements` elements of
-/// `target_type`; `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
-#[inline(never)]
-unsafe fn write_captured_number(
-    number: ExactNumeric,
-    target_type: SqlSmallInt,
-    target_value_ptr: SqlPointer,
-    buf_elements: usize,
-    strlen_or_ind_ptr: *mut SqlLen,
-    text_output: TextOutput,
-) -> Option<RowOutcome> {
-    let wide = target_type == SQL_C_WCHAR;
-    let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let text = number.render(&mut formatted);
-    if !wide && !text_output.can_copy_utf8(text) {
-        return None;
-    }
-    // SAFETY: the caller's contract; the one length pointer is passed as both
-    // indicator and octet length, so it is written once.
-    Some(unsafe {
-        deliver_number_text(
-            target_value_ptr.cast(),
-            buf_elements,
-            wide,
-            strlen_or_ind_ptr,
-            strlen_or_ind_ptr,
-            text,
-            number.is_money(),
-        )
-    })
 }
 
 /// Settles a number delivered as text: success consumes the column, a `22003`
