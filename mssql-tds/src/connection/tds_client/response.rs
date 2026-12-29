@@ -810,7 +810,7 @@ impl TdsClient {
                 }
                 Tokens::ReturnStatus(return_status) => {
                     self.last_return_status = ReturnStatus::Received(return_status.value);
-                    info!("Received return_status token: {:?}", return_status);
+                    debug!("Received RETURNSTATUS");
                     continue;
                 }
                 Tokens::Error(error_token) => {

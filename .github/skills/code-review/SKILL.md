@@ -409,7 +409,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
   and a real-transport follow-up send that skips the liveness check.
 - **Can an error or log format a token, or the payload a match arm binds, with Debug?** `{token:?}`,
-  `?other` and `?return_status` all carry ROW, RETURNVALUE or RETURNSTATUS values, at any level.
+  `?other`, `?return_status` and `"{:?}", return_status` all carry ROW, RETURNVALUE or RETURNSTATUS
+  values, at any level. Check every arm that binds one of these tokens rather than grepping one
+  formatting form.
   Require the variant name, an exact-equality assertion on the returned error (a prefix match
   accepts an appended value) and a `debug`-level log capture that omits a distinctive value for
   each value-bearing kind the arm accepts.

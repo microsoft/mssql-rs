@@ -341,6 +341,12 @@ async fn unexpected_token_diagnostics_omit_the_token_payload() {
             Some("Unexpected token in advance_to_result_boundary token=\"Row\""),
         ),
         (
+            Site::ResultBoundary,
+            return_status(),
+            None,
+            Some("Received RETURNSTATUS"),
+        ),
+        (
             Site::Drain,
             row(),
             None,
