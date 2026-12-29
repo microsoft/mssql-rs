@@ -346,11 +346,17 @@ async fn unexpected_token_diagnostics_omit_the_token_payload() {
             None,
             Some("Skipping token while draining token=\"Row\""),
         ),
+        (
+            Site::Drain,
+            return_status(),
+            None,
+            Some("Draining RETURNSTATUS"),
+        ),
     ] {
         let mut client = create_test_client_with_tokens(vec![token, done_no_more()]);
         let logs = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
-            .with_env_filter("off,mssql_tds=info")
+            .with_env_filter("off,mssql_tds=debug")
             .without_time()
             .with_ansi(false)
             .with_writer(logs.reopen().unwrap())

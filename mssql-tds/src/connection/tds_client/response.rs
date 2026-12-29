@@ -429,7 +429,7 @@ impl TdsClient {
             }
             Tokens::ReturnStatus(return_status) => {
                 self.last_return_status = ReturnStatus::Received(return_status.value);
-                info!(?return_status);
+                debug!("Draining RETURNSTATUS");
             }
             // Belongs to a result set the drain discards. Only the token is
             // named: its labels and information types describe the data.

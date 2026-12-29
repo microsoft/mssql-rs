@@ -408,10 +408,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
   When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
   and a real-transport follow-up send that skips the liveness check.
-- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
-  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
-  returned error (a prefix match accepts an appended value) and a log capture that omits a
-  distinctive value.
+- **Can an error or log format a token, or the payload a match arm binds, with Debug?** `{token:?}`,
+  `?other` and `?return_status` all carry ROW, RETURNVALUE or RETURNSTATUS values, at any level.
+  Require the variant name, an exact-equality assertion on the returned error (a prefix match
+  accepts an appended value) and a `debug`-level log capture that omits a distinctive value for
+  each value-bearing kind the arm accepts.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
