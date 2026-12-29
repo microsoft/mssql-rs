@@ -56,6 +56,7 @@ fi
 # Verify fuzz targets compile (PR builds only)
 if [ "$IS_PR_BUILD" = "true" ]; then
   # Nightly rustc 543beefeb fails to compile asn1-rs 0.7.2 (microsoft/mssql-rs#1219).
+  # Keep in sync with build-template.yml and fuzz-template.yml.
   fuzz_toolchain=nightly-2026-12-27
   echo "==> Installing $fuzz_toolchain for fuzz build check..."
   rustup toolchain install "$fuzz_toolchain" --profile minimal

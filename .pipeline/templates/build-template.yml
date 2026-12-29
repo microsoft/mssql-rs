@@ -151,18 +151,20 @@ steps:
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Debug'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.osType, 'Linux') }}:
+  # Nightly rustc 543beefeb fails to compile asn1-rs 0.7.2 (microsoft/mssql-rs#1219).
+  # Keep in sync with containerized-build.sh and fuzz-template.yml.
   - bash: |
-      echo "Installing Rust nightly toolchain..."
-      rustup toolchain install nightly --profile minimal
+      echo "Installing Rust nightly-2026-12-27 toolchain..."
+      rustup toolchain install nightly-2026-12-27 --profile minimal
       echo "Installing cargo-fuzz..."
-      cargo +nightly install cargo-fuzz --locked
+      cargo +nightly-2026-12-27 install cargo-fuzz --locked
     displayName: Install Fuzz Dependencies
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - bash: |
       cd mssql-tds/fuzz
       echo "Building all fuzz targets to verify they compile..."
-      RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
+      RUSTFLAGS="--cfg fuzzing" cargo +nightly-2026-12-27 fuzz build
       echo "Fuzz targets built successfully"
     displayName: Build Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -170,7 +172,7 @@ steps:
   - bash: |
       cd mssql-odbc/fuzz
       echo "Building all mssql-odbc fuzz targets to verify they compile..."
-      RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
+      RUSTFLAGS="--cfg fuzzing" cargo +nightly-2026-12-27 fuzz build
       echo "mssql-odbc fuzz targets built successfully"
     displayName: Build ODBC Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
