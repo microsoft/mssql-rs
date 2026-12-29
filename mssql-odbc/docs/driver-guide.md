@@ -481,23 +481,31 @@ msodbcsql's before any truncation (AB#52369).
 bytes. One difference from msodbcsql is deliberate: a `decimal` or `numeric`
 whose integer digits do not fit a `SQL_C_WCHAR` buffer reports `22003` here,
 where msodbcsql returns `SQL_SUCCESS` with the digits cut off (see
-[parity deviation 58](parity-deviations.md)). A narrow client code page that
-does not encode digits as ASCII, such as UTF-32LE, keeps plain `01004`
-truncation of the whole text.
+[parity deviation 58](parity-deviations.md)).
 
-`SQLGetData` does not return these values in parts, as msodbcsql does not.
-After a `01004`, nothing of the value is left: the next call on the column
+`SQLGetData` applies these rules to the first call on the column, where a
+non-null buffer of `BufferLength` 0 is `22003` like any buffer too small for
+one character. It does not return these values in parts, as msodbcsql does
+not. After a `01004`, nothing of the value is left: the next call on the column
 returns `SQL_SUCCESS` with length 0 (an empty string for a character target,
-nothing for another type), and the call after that `SQL_NO_DATA`. Reading the
-value again in a larger buffer therefore needs the row again, so size the
+nothing for another type), and the call after that `SQL_NO_DATA`. Two
+follow-ups leave the column in that state instead: a character call with no
+room for the terminator (`BufferLength` 0), which returns `01004` with length
+0, and a C type the number cannot convert to, which returns `07006`. Reading
+the value again in a larger buffer therefore needs the row again, so size the
 buffer from the column's display size (at most 41 characters plus the
 terminator). After a `22003` the column is consumed and the next call returns
-`SQL_NO_DATA`. A non-null buffer of `BufferLength` 0 is `22003`, like any
-buffer too small for one character. A first call with `SQL_C_DEFAULT` that
-truncates is also followed by an empty success here, where msodbcsql returns
-`SQL_NO_DATA` at once ([parity deviation 59](parity-deviations.md)). A null
-`TargetValuePtr` (which the Windows Driver Manager rejects with `HY009`)
-reports the full length and consumes the column.
+`SQL_NO_DATA`. A first call with `SQL_C_DEFAULT` that truncates is also
+followed by an empty success here, where msodbcsql returns `SQL_NO_DATA` at
+once ([parity deviation 59](parity-deviations.md)). A null `TargetValuePtr`
+(which the Windows Driver Manager rejects with `HY009`) reports the full
+length and consumes the column.
+
+A narrow client code page that does not encode digits as ASCII, such as
+UTF-32LE, keeps the general character conversion for all of these APIs: plain
+`01004` truncation of the whole text, and through `SQLGetData` the next call
+returns the rest of the text. msodbcsql has no such client encoding to compare
+with.
 
 ## Temporal character literals
 

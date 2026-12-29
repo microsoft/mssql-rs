@@ -9022,7 +9022,8 @@ mod tests {
     }
 
     /// A narrow client whose text is not ASCII keeps the general path's plain
-    /// truncation: UTF-32LE text, its full length, `01004` and no `22003`.
+    /// truncation: UTF-32LE text, its full length, `01004` and no `22003`, and
+    /// the next call returns the rest of the text, as it always has.
     #[cfg(unix)]
     #[test]
     fn get_data_number_for_a_non_ascii_narrow_client_keeps_plain_truncation() {
@@ -9035,6 +9036,11 @@ mod tests {
             assert_eq!(read.rc, SQL_SUCCESS_WITH_INFO, "{width}");
             assert_eq!(read.length, 20, "{width}");
             assert_eq!(&read.bytes[..8], b"1\0\0\x002\0\0\0", "{width}");
+            let rest = read_number(&h, SQL_C_CHAR, 64);
+            assert_eq!(rest.rc, SQL_SUCCESS, "{width}");
+            assert_eq!(rest.length, 12, "{width}");
+            assert_eq!(&rest.bytes[..12], b"3\0\0\x004\0\0\x005\0\0\0", "{width}");
+            assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA, "{width}");
         }
     }
 
