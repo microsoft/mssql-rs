@@ -2034,5 +2034,4 @@ msodbcsql build is measured.
     drop the byte without a diagnostic; msodbcsql also drops it but warns.
     `json` fails the closing `SQLParamData` with `22026`. Measured against
     msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided by the change author
-    for [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277);
-    maintainer sign-off is pending review.
+    for [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
