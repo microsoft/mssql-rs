@@ -90,6 +90,7 @@ leg reads the same tables:
 - `dbo.mssql_odbc_bench_mixedlob_200k_c16`
 - `dbo.mssql_odbc_bench_variant_20k_c4`
 - `dbo.mssql_odbc_bench_boundlob_60k_c3`
+- `dbo.mssql_odbc_bench_numtext_200k_c5`
 - `dbo.mssql_odbc_bench_param_array`
 - `dbo.mssql_odbc_bench_pyshape_c3`
 - `dbo.mssql_odbc_bench_pyshape_c10`
@@ -110,8 +111,8 @@ After both legs:
 
 ## Workloads
 
-Thirty-three measurements, all of them C++ calls into the driver: seventeen over
-twelve tables, two `latency` ones that need no table, eight `params`/
+Thirty-four measurements, all of them C++ calls into the driver: eighteen over
+thirteen tables, two `latency` ones that need no table, eight `params`/
 `lobwrite`/`cursorfetch` ones, three of them on temporary tables of the
 measuring connection, three `escape` ones, two of them on temporary procedures,
 two `orm` ones (one on a temporary table), and one `connect` one.
@@ -119,10 +120,10 @@ Every id encodes the data shape, the row and column counts, and the access shape
 and is identical on all three driver legs. The shapes are drawn from what
 `mssql-python` asks a driver to do; nothing here runs Python.
 
-The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, `mixedlob_200k_c16`, and
-`boundlob_60k_c3` tables are sized so one sample takes roughly a second on
-mssql-odbc. Same-commit runs with 100-300 ms samples drifted 5-13% between runs,
-wider than the 5% regression gate.
+The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, `mixedlob_200k_c16`,
+`boundlob_60k_c3`, and `numtext_200k_c5` tables are sized so one sample takes
+roughly a second on mssql-odbc. Same-commit runs with 100-300 ms samples drifted
+5-13% between runs, wider than the 5% regression gate.
 
 ### `narrow` and `wide` — bound fetch at the fetchall cadence
 
@@ -196,7 +197,7 @@ value, not only the representative rows.
 
 A LOB or `sql_variant` column makes `mssql-python` abandon bound fetching for the
 **whole** result and read every column of every row with `SQLGetData`, so these
-four measure that path.
+five measure that path.
 
 - `getdata/rowwise_200k_c15_fixed/inline_values` — ordinary fixed inline values
   read one cell at a time. Same columns as `bound_rowset_1`, so the pair
@@ -213,6 +214,16 @@ four measure that path.
 - `getdata/rowwise_200k_c16_mixed_lob/whole_result_rowwise` — the 15-column fixed
   pattern plus one *small* `NVARCHAR(MAX)`. The payload is tiny on purpose: what
   this measures is one PLP column moving all sixteen onto the row-at-a-time path.
+- `getdata/rowwise_200k_c5_numeric_text/inline_values` — an `INT` identity,
+  `DECIMAL(18,4)` and `NUMERIC(38,10)` read as `SQL_C_CHAR`, `MONEY` read as
+  `SQL_C_WCHAR`, and the same small trailing `NVARCHAR(MAX)`, read in column
+  order. The row is narrower than the 15-column pattern because a driver may
+  serve a narrow buffered row differently from a wide one. Values vary in sign,
+  in integer-part length (none, which renders as `.5000`, up to 18 digits), and
+  in scale digits; one value in ten of each numeric column is NULL, on different
+  rows per column. Preflight checks the exact text and indicator of every
+  non-NULL value and `SQL_NULL_DATA` on every NULL one, so a driver that renders
+  `0.5000`, drops scale digits, or reports a wide length in characters fails.
 - `getdata/rowwise_20k_c4_variant/probe_colattribute` — `sql_variant` columns read
   through the exact sequence `mssql-python` uses: a zero-length `SQL_C_BINARY`
   probe, then `SQLColAttribute(SQL_CA_SS_VARIANT_TYPE)`, then the typed read. One

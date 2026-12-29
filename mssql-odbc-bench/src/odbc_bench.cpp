@@ -149,6 +149,29 @@ enum class ValueKind {
     variant_integer,
     variant_bigint,
     variant_text,
+    // Exact numerics delivered as SQL_C_CHAR or SQL_C_WCHAR text whose exact
+    // rendering is predicted from the row id.
+    numeric_text,
+    numeric_wide_text,
+};
+
+// One deterministic exact-numeric column. Sign, integer part, and scale digits
+// are each a function of the row id, so the text a driver must deliver can be
+// predicted without reading the value back from the server.
+struct ExactNumericRule {
+    const char* sql_type;
+    unsigned scale;
+    // The integer part is (row_id * integer_multiplier) % 10^(row_id %
+    // integer_digit_period): from 0, which renders as a value below 1, up to
+    // integer_digit_period - 1 digits.
+    std::uint64_t integer_multiplier;
+    std::uint64_t integer_digit_period;
+    // The scale digits are (row_id * fraction_multiplier) % 10^scale.
+    std::uint64_t fraction_multiplier;
+    // Rows where row_id % negative_period == 0 are negative.
+    std::uint64_t negative_period;
+    // Server storage size, credited as the column's logical payload.
+    std::uint64_t storage_bytes;
 };
 
 // True for the MAX shapes read by chunked SQLGetData.
@@ -164,6 +187,16 @@ bool is_bound_lob_kind(ValueKind kind) {
 bool is_variant_kind(ValueKind kind) {
     return kind == ValueKind::variant_integer || kind == ValueKind::variant_bigint ||
            kind == ValueKind::variant_text;
+}
+
+bool is_numeric_text_kind(ValueKind kind) {
+    return kind == ValueKind::numeric_text || kind == ValueKind::numeric_wide_text;
+}
+
+// Kinds whose value preflight checks on every row rather than only on the
+// representative rows.
+bool validated_every_row(ValueKind kind) {
+    return is_bound_lob_kind(kind) || is_numeric_text_kind(kind);
 }
 
 // Couples one generated SQL column to everything that must agree about it:
@@ -194,8 +227,12 @@ struct ColumnSpec {
     std::uint64_t long_period = 0;
     std::uint64_t long_phase = 0;
     std::size_t long_length = 0;
-    // 0 for NOT NULL; otherwise the row is NULL when (row_id + phase) % 7 == 0.
+    // 0 for NOT NULL; otherwise the row is NULL when
+    // (row_id + null_phase) % null_period == 0.
     std::uint64_t null_phase = 0;
+    std::uint64_t null_period = kNullPeriod;
+    // Set only for the numeric_text kinds.
+    const ExactNumericRule* numeric = nullptr;
 };
 
 // Read environment values without platform-specific ownership leaking to callers.
@@ -420,7 +457,8 @@ std::size_t generated_length(const ColumnSpec& column, std::uint64_t row_id) {
 
 // Whether the deterministic generator wrote NULL into this cell.
 bool generated_null(const ColumnSpec& column, std::uint64_t row_id) {
-    return column.null_phase != 0 && (row_id + column.null_phase) % kNullPeriod == 0;
+    return column.null_phase != 0 &&
+           (row_id + column.null_phase) % column.null_period == 0;
 }
 
 // Wrap a value expression in the column's NULL rule so the schema, the data, and
@@ -430,7 +468,7 @@ std::string apply_null_rule(const ColumnSpec& column, const std::string& express
         return expression;
     }
     std::ostringstream sql;
-    sql << "CASE WHEN (g.[value] + " << column.null_phase << ") % " << kNullPeriod
+    sql << "CASE WHEN (g.[value] + " << column.null_phase << ") % " << column.null_period
         << " = 0 THEN NULL ELSE " << expression << " END";
     return sql.str();
 }
@@ -676,6 +714,96 @@ ColumnSpec make_variant(std::vector<ColumnSpec>& columns, ValueKind kind,
     return column;
 }
 
+// One NULL in every ten rows of each exact-numeric text column, offset per
+// column. Paired with the three rules below.
+constexpr std::uint64_t kNumericTextNullPeriod = 10;
+// Text slot for every exact-numeric column, in characters including the
+// terminator. The longest generated rendering is 30 characters.
+constexpr std::size_t kNumericTextSlotChars = 64;
+
+// Integer multipliers are digit strings of pi, e, and sqrt(2): their low digits
+// vary, so the integer part spans every length its period allows.
+constexpr ExactNumericRule kDecimalTextRule{
+    "DECIMAL(18,4)", 4, 31'415'926'535'897, 15, 7'919, 3, 9};
+constexpr ExactNumericRule kNumericTextRule{
+    "NUMERIC(38,10)", 10, 27'182'818'284'590, 19, 1'618'033'988'749, 4, 17};
+constexpr ExactNumericRule kMoneyTextRule{
+    "MONEY", 4, 14'142'135'623'730, 15, 2'236'067, 5, 8};
+
+std::uint64_t power_of_ten(std::uint64_t exponent) {
+    std::uint64_t value = 1;
+    for (std::uint64_t step = 0; step < exponent; ++step) {
+        value *= 10;
+    }
+    return value;
+}
+
+// The text both drivers render for the generated value: no leading zero before
+// the point, exactly `scale` digits after it, and no sign on zero.
+std::string expected_numeric_text(const ExactNumericRule& rule, std::uint64_t row_id) {
+    const std::uint64_t integer = (row_id * rule.integer_multiplier) %
+                                  power_of_ten(row_id % rule.integer_digit_period);
+    const std::uint64_t fraction =
+        (row_id * rule.fraction_multiplier) % power_of_ten(rule.scale);
+    std::string text;
+    if (row_id % rule.negative_period == 0 && (integer != 0 || fraction != 0)) {
+        text.push_back('-');
+    }
+    if (integer != 0) {
+        text += std::to_string(integer);
+    }
+    text.push_back('.');
+    const std::string digits = std::to_string(fraction);
+    text.append(rule.scale - digits.size(), '0');
+    text += digits;
+    return text;
+}
+
+// Build the value server-side from the same integer and scale-digit rules, as
+// text cast to the target type, so no DECIMAL arithmetic can round or overflow.
+std::string exact_numeric_generator(const ExactNumericRule& rule) {
+    std::ostringstream sql;
+    sql << "CAST(CONCAT(CASE WHEN g.[value] % " << rule.negative_period
+        << " = 0 THEN '-' ELSE '' END, (g.[value] * CAST(" << rule.integer_multiplier
+        << " AS BIGINT)) % POWER(CAST(10 AS BIGINT), g.[value] % "
+        << rule.integer_digit_period << "), '.', RIGHT(CONCAT(REPLICATE('0', "
+        << rule.scale << "), (g.[value] * CAST(" << rule.fraction_multiplier
+        << " AS BIGINT)) % POWER(CAST(10 AS BIGINT), " << rule.scale << ")), "
+        << rule.scale << ")) AS " << rule.sql_type << ')';
+    return sql.str();
+}
+
+// Build one nullable exact-numeric column read as narrow or wide text. The slot
+// holds the longest rendering, so the timed path never truncates.
+ColumnSpec make_exact_numeric(std::vector<ColumnSpec>& columns, const ExactNumericRule& rule,
+                              bool wide, std::uint64_t null_phase,
+                              std::uint64_t row_count) {
+    constexpr auto kBigintMax =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    if (row_count == 0 || rule.integer_multiplier > kBigintMax / row_count ||
+        rule.fraction_multiplier > kBigintMax / row_count) {
+        throw std::logic_error("exact-numeric generator would overflow BIGINT");
+    }
+    const std::size_t longest_chars =
+        1 + static_cast<std::size_t>(rule.integer_digit_period - 1) + 1 + rule.scale;
+    if (longest_chars >= kNumericTextSlotChars) {
+        throw std::logic_error("exact-numeric text does not fit its slot");
+    }
+    ColumnSpec column;
+    column.name = column_name(columns.size() + 1);
+    column.kind = wide ? ValueKind::numeric_wide_text : ValueKind::numeric_text;
+    column.numeric = &rule;
+    column.sql_type = rule.sql_type;
+    column.c_type = wide ? SQL_C_WCHAR : SQL_C_CHAR;
+    column.unit_bytes = wide ? sizeof(SQLWCHAR) : 1;
+    column.slot_size = kNumericTextSlotChars * column.unit_bytes;
+    column.logical_bytes = rule.storage_bytes;
+    column.null_phase = null_phase;
+    column.null_period = kNumericTextNullPeriod;
+    column.sql_expression = apply_null_rule(column, exact_numeric_generator(rule));
+    return column;
+}
+
 // The single source of truth for a table's columns: DDL, generator, binding, and
 // validation are all derived from this one list.
 //
@@ -735,6 +863,19 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             // 1,024-4,095 bytes, or 20,000 on rows 1, 26, ...
             columns.push_back(
                 make_bound_lob(columns, ValueKind::bound_lob_binary, 1024, 3072, 20'000, 24));
+            break;
+        }
+        case TableShape::exact_numeric_text: {
+            columns.push_back(make_identity_column());
+
+            columns.push_back(make_exact_numeric(columns, kDecimalTextRule, false, 1,
+                                                 table.row_count));
+            columns.push_back(make_exact_numeric(columns, kNumericTextRule, false, 2,
+                                                 table.row_count));
+            columns.push_back(
+                make_exact_numeric(columns, kMoneyTextRule, true, 3, table.row_count));
+            // Last, as in mixed_lob: it only forces the row-at-a-time path.
+            columns.push_back(make_lob_text(columns, true, 24, 0, 0));
             break;
         }
     }
@@ -874,6 +1015,7 @@ const std::array<TableSpec, kTableCount>& tables() {
         {"mssql_odbc_bench_mixedlob_200k_c16", TableShape::mixed_lob, 200'000, 1},
         {"mssql_odbc_bench_variant_20k_c4", TableShape::sql_variant, 20'000, 0},
         {"mssql_odbc_bench_boundlob_60k_c3", TableShape::bound_lob, 60'000, 0},
+        {"mssql_odbc_bench_numtext_200k_c5", TableShape::exact_numeric_text, 200'000, 0},
     }};
     return catalog;
 }
@@ -945,6 +1087,11 @@ const std::array<WorkloadSpec, kWorkloadCount>& workloads() {
         // One small MAX column forcing all 16 columns onto the row-at-a-time path.
         {"getdata/rowwise_200k_c16_mixed_lob/whole_result_rowwise", "getdata",
          &table_by_name("mssql_odbc_bench_mixedlob_200k_c16"), AccessMode::row_wise_get_data,
+         kFetchManyDefaultRowset},
+        // Exact numerics as narrow and wide text on a five-column row, one value
+        // in ten NULL, with a trailing MAX column forcing the row-wise path.
+        {"getdata/rowwise_200k_c5_numeric_text/inline_values", "getdata",
+         &table_by_name("mssql_odbc_bench_numtext_200k_c5"), AccessMode::row_wise_get_data,
          kFetchManyDefaultRowset},
         // The sql_variant sequence: zero-length SQL_C_BINARY probe, then
         // SQLColAttribute(SQL_CA_SS_VARIANT_TYPE), then the typed read.
@@ -1581,6 +1728,49 @@ void validate_decimal(const ColumnBuffer& buffer, std::size_t row,
                   "DECIMAL(18,4)", row_id);
 }
 
+// Require the exact rendering and its indicator, so a driver that changed the
+// format, dropped scale digits, or reported characters for a wide value fails
+// before timing. The message carries both texts because a mismatch here may be a
+// driver difference to report rather than a harness bug.
+void validate_numeric_text(const ColumnBuffer& buffer, std::size_t row,
+                           std::uint64_t row_id) {
+    const auto& column = buffer.column();
+    const std::string expected = expected_numeric_text(*column.numeric, row_id);
+    const bool wide = column.kind == ValueKind::numeric_wide_text;
+    const SQLLEN indicator = buffer.indicator(row);
+    std::string delivered;
+    if (indicator >= 0 &&
+        static_cast<std::size_t>(indicator) < column.slot_size) {
+        const auto characters = static_cast<std::size_t>(indicator) / column.unit_bytes;
+        std::array<SQLWCHAR, kNumericTextSlotChars> wide_text{};
+        if (wide) {
+            std::memcpy(wide_text.data(), buffer.row_bytes(row), column.slot_size);
+        }
+        for (std::size_t index = 0; index <= characters; ++index) {
+            const std::uint32_t unit =
+                wide ? static_cast<std::uint32_t>(wide_text[index])
+                     : static_cast<std::uint32_t>(buffer.row_bytes(row)[index]);
+            if (index == characters) {
+                if (unit != 0) {
+                    delivered += "<unterminated>";
+                }
+                break;
+            }
+            delivered.push_back(unit > 0 && unit <= 0x7F ? static_cast<char>(unit) : '?');
+        }
+    }
+    const auto expected_indicator =
+        static_cast<SQLLEN>(expected.size() * column.unit_bytes);
+    if (indicator != expected_indicator || delivered != expected) {
+        std::ostringstream message;
+        message << "preflight " << column.sql_type << " text mismatch at row id "
+                << row_id << ": expected '" << expected << "' (indicator "
+                << expected_indicator << "), got '" << delivered << "' (indicator "
+                << indicator << ')';
+        throw std::runtime_error(message.str());
+    }
+}
+
 // Every generated string is a prefix of the repeating cycle, so the expected byte
 // at any position is a pure function of that position.
 bool matches_text_cycle_bytes(const unsigned char* bytes, std::size_t count) {
@@ -1736,6 +1926,10 @@ void validate_value(const ColumnBuffer& buffer, std::size_t row,
                                                    generated_length(column, row_id)),
                           "bound VARBINARY(MAX)", row_id);
             break;
+        case ValueKind::numeric_text:
+        case ValueKind::numeric_wide_text:
+            validate_numeric_text(buffer, row, row_id);
+            break;
         case ValueKind::lob_character:
         case ValueKind::lob_wide_character:
         case ValueKind::variant_integer:
@@ -1801,14 +1995,16 @@ public:
             validate_indicator(buffer, row_index, row_id);
             // A bound MAX value's position relative to packet boundaries moves
             // with the data, so every row is checked, not just the representatives.
-            if (is_bound_lob_kind(buffer.column().kind)) {
+            // Exact-numeric text is checked on every row too: sign, integer
+            // length, and NULL vary per row, and no handful of rows covers them.
+            if (validated_every_row(buffer.column().kind)) {
                 validate_value(buffer, row_index, row_id);
             }
         }
 
         if (is_representative(row_id)) {
             for (const auto& buffer : buffers) {
-                if (!is_bound_lob_kind(buffer.column().kind)) {
+                if (!validated_every_row(buffer.column().kind)) {
                     validate_value(buffer, row_index, row_id);
                 }
             }
