@@ -1787,9 +1787,9 @@ impl NetworkTransport {
 
     /// An interrupted read whose ATTENTION did not reach DONE_ATTN leaves the
     /// rest of the response, and possibly the acknowledgement, unread. Drop the
-    /// stream rather than only flag it: `save_transaction` and
-    /// `get_dtc_address` send without consulting the dead flag and would read
-    /// those tokens as their own reply. No I/O, so it cannot fail or stall.
+    /// stream rather than only flag it: `get_dtc_address` sends without
+    /// consulting the dead flag and would read those tokens as its own reply.
+    /// No I/O, so it cannot fail or stall.
     fn abandon_unsettled_response(&mut self) {
         self.abort_transport();
     }
@@ -8914,15 +8914,12 @@ pub(crate) mod tests {
     /// stream when DONE_ATTN never arrives: the response is still unread, and a
     /// request that sends without checking the dead flag would read it as its
     /// own reply. The peer therefore sees EOF once the bound has elapsed. Each
-    /// read runs twice, once with the in-flight read never finishing and once
-    /// with the peer finishing it after ATTENTION but withholding DONE_ATTN;
-    /// the explicit send also runs with its ATTENTION write stalled part-way.
-    /// A peer that answers ATTENTION with an undecodable token fails the
-    /// drain instead of timing it out, and a peer that has gone fails the
-    /// ATTENTION write; both must drop the stream as well.
-    /// A read that starts on a transport already known dead (its reader meant
-    /// to go on to the response end) sends no ATTENTION, so the unread
-    /// response is dropped there too.
+    /// read runs with four peers: one that never finishes the in-flight read,
+    /// one that finishes it after ATTENTION but withholds DONE_ATTN, one that
+    /// answers ATTENTION with an undecodable token, and a transport already
+    /// known dead, which sends no ATTENTION. The explicit send runs with a
+    /// silent peer, a stalled ATTENTION write, an undecodable reply, and a peer
+    /// that has gone. Every leg must drop the stream.
     #[tokio::test(start_paused = true)]
     async fn an_unacknowledged_attention_drops_the_stream_on_every_read() {
         #[derive(Debug, Clone, Copy)]

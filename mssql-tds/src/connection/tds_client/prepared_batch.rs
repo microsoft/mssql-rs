@@ -66,7 +66,7 @@ impl TdsClient {
             crate::error::Error::ProtocolError("Unexpected prepared batch completion".to_string())
         })?;
         if done.has_error() && row.errors.is_empty() {
-            return Err(self.abandon_batch_with_unread_tokens());
+            return Err(self.abandon_unexplained_batch_error(!in_proc && done.ends_response()));
         }
         if done.status.contains(DoneStatus::COUNT) && done.cur_cmd != CurrentCommand::Select {
             row.rows_affected = Some(
@@ -199,25 +199,32 @@ impl TdsClient {
 
     /// Fails a parameter set whose DONE-family token carries an error flag
     /// (`has_error()`: DONE_ERROR or DONE_SRVERROR, MS-TDS 2.2.7.6) with no ERROR
-    /// token filed under it.
+    /// token filed under it. `terminal` is whether that token ended the
+    /// response.
     fn reject_unexplained_batch_error(
         &mut self,
         done: &DoneToken,
+        terminal: bool,
         errors: &[SqlErrorInfo],
     ) -> TdsResult<()> {
         if done.has_error() && errors.is_empty() {
-            return Err(self.abandon_batch_with_unread_tokens());
+            return Err(self.abandon_unexplained_batch_error(terminal));
         }
         Ok(())
     }
 
-    /// Tokens for the rest of the batch are still unread. Drop the stream, not
-    /// just mark it dead: `get_dtc_address` sends without consulting the dead
-    /// flag and would read those tokens as its own.
-    fn abandon_batch_with_unread_tokens(&mut self) -> crate::error::Error {
-        self.reject_prepared_batch(
-            "Server reported an error for a batched RPC without an ERROR token",
-        )
+    /// Drops the stream, not just the dead flag: `get_dtc_address` sends
+    /// without consulting it. A DONE that ended the response leaves the wire in
+    /// sync, so session recovery stays as it was; any other leaves tokens
+    /// unread, a desync, so recovery is disarmed with the rest of
+    /// `reject_prepared_batch`.
+    fn abandon_unexplained_batch_error(&mut self, terminal: bool) -> crate::error::Error {
+        const MESSAGE: &str = "Server reported an error for a batched RPC without an ERROR token";
+        if terminal {
+            self.transport.abort_transport();
+            return crate::error::Error::ProtocolError(MESSAGE.to_string());
+        }
+        self.reject_prepared_batch(MESSAGE)
     }
 
     /// Fails a batch whose response disagrees with what was sent. The rest of
@@ -255,7 +262,7 @@ impl TdsClient {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
                     let (done, ended) = self.drain_result_set_rows(metadata, &mut errors).await?;
-                    self.reject_unexplained_batch_error(&done, &errors)?;
+                    self.reject_unexplained_batch_error(&done, ended, &errors)?;
                     if !done.has_more() {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);
                         results.push(PreparedBatchRowResult {
@@ -285,7 +292,7 @@ impl TdsClient {
                     }
                 }
                 Tokens::DoneInProc(done) => {
-                    self.reject_unexplained_batch_error(&done, &errors)?;
+                    self.reject_unexplained_batch_error(&done, false, &errors)?;
                     if done.status.contains(DoneStatus::COUNT)
                         && done.cur_cmd != CurrentCommand::Select
                     {
@@ -300,7 +307,7 @@ impl TdsClient {
                         rows_affected =
                             Some(rows_affected.unwrap_or(0u64).saturating_add(done.row_count));
                     }
-                    self.reject_unexplained_batch_error(&done, &errors)?;
+                    self.reject_unexplained_batch_error(&done, done.ends_response(), &errors)?;
 
                     // msodbcsql treats any non-DONEINPROC DONE as the parameter
                     // set boundary (sqlctokn.cpp:2329) and uses DONE_RPCINBATCH

@@ -1346,7 +1346,7 @@ impl TdsClient {
         );
         // Clearing first keeps the failure to a single report. The rest of the
         // response is unread, so drop the stream rather than only flag it:
-        // `save_transaction` and `get_dtc_address` send without checking.
+        // `get_dtc_address` sends without checking.
         self.reset_state = ResetAckState::Idle;
         self.transport.abort_transport();
         Err(crate::error::Error::ConnectionResetNotAcknowledged)
