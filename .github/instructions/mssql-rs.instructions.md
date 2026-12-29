@@ -55,6 +55,7 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
   operation on a named server object such as a savepoint, state whether it consumes the object and
   what a repeated operation reaches once it is gone, including other objects sharing the name.
   Pin each claim live: once under each relevant option value, and by repeating the operation.
+  When a claim changes, grep the rustdoc, `docs/` and the README for it and update every copy.
 
 ## Validation
 

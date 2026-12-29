@@ -95,8 +95,9 @@ last such savepoint undoes the whole transaction instead, which is reported as
 described below.
 
 SQL Server also accepts the enclosing transaction's name (from
-`BEGIN TRANSACTION name`) in a rollback request and then rolls back the whole
-transaction. MS-TDS 2.2.6.9 has no savepoint-only flag that would prevent this.
+`BEGIN TRANSACTION name`) in a rollback request and, when no savepoint with
+that name remains, rolls back the whole transaction. MS-TDS 2.2.6.9 has no
+savepoint-only flag that would prevent this.
 `rollback_to_savepoint` reports it as an
 `Error::Tds(UsageError)` when a transaction was active before the call and
 none is active after it. The rollback has already happened at that point, and

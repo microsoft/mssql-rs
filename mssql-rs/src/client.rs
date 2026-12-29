@@ -497,12 +497,13 @@ impl Client {
     /// [transaction deadlines](Self#transaction-deadlines).
     ///
     /// **SQL Server also accepts the name of the enclosing transaction** (for
-    /// example, from `BEGIN TRANSACTION name`) and then rolls back the
-    /// *entire* transaction. The protocol has no way to prevent this. When a
-    /// transaction was active before the call and none is active after it,
-    /// this method returns an error rather than `Ok`. That error means the
-    /// rollback already happened: all of the transaction's work was undone and
-    /// no transaction remains. Do not retry it as a savepoint rollback.
+    /// example, from `BEGIN TRANSACTION name`) and, when no savepoint with that
+    /// name remains, rolls back the *entire* transaction. The protocol has no
+    /// way to prevent this. When a transaction was active before the call and
+    /// none is active after it, this method returns an error rather than `Ok`.
+    /// That error means the rollback already happened: all of the transaction's
+    /// work was undone and no transaction remains. Do not retry it as a
+    /// savepoint rollback.
     ///
     /// When `client` has no active transaction, this example commits only id 1.
     /// Inside an outer transaction, the commit only decrements `@@TRANCOUNT`,
