@@ -573,7 +573,11 @@ async fn drain_keeps_a_handle_returned_after_a_failed_statement() {
 
         assert_eq!(errors.len(), 1, "{arm}");
         assert_eq!(errors[0].number, 8134, "{arm}");
-        assert_eq!(client.prepared_handles.get(&sid(1)).copied(), Some(9), "{arm}");
+        assert_eq!(
+            client.prepared_handles.get(&sid(1)).copied(),
+            Some(9),
+            "{arm}"
+        );
     }
 }
 

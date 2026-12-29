@@ -323,31 +323,32 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
     for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
         for (kind, status) in unfinished {
             for next_request in [Next::Save, Next::DtcAddress] {
-            let case = format!("{:?} {status:?} {flag:?} {next_request:?}", kind());
-            let tokens = [
-                tail_done_bytes(kind(), status | flag),
-                tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
-            ]
-            .concat();
-            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                let case = format!("{:?} {status:?} {flag:?} {next_request:?}", kind());
+                let tokens = [
+                    tail_done_bytes(kind(), status | flag),
+                    tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
+                ]
+                .concat();
+                let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
 
-            assert!(
-                matches!(client.consume_done_token().await, Err(crate::error::Error::ProtocolError(_))),
-                "{case}"
-            );
+                let result = client.consume_done_token().await;
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{case}"
+                );
 
-            let next = tokio::time::timeout(Duration::from_secs(5), async {
-                match next_request {
-                    Next::Save => client.save_transaction("point".into()).await,
-                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
-            assert!(
-                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
-                "{case}: the follow-up read the rejected bulk load's final DONE: {next:?}"
-            );
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the rejected bulk load's final DONE: {next:?}"
+                );
             }
         }
     }
@@ -389,7 +390,11 @@ async fn a_server_error_done_retires_the_connection_on_every_read_path() {
             client.advance_to_result_boundary().await,
             Err(crate::error::Error::SqlServerError { .. })
         ));
-        assert_eq!(client.is_connection_dead(), fatal, "row-set drain, {flag:?}");
+        assert_eq!(
+            client.is_connection_dead(),
+            fatal,
+            "row-set drain, {flag:?}"
+        );
 
         let mut client = create_test_client();
         assert!(client.apply_attention_settlement(AttentionSettlement {

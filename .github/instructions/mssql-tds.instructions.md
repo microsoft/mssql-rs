@@ -240,6 +240,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- `cargo fmt` (and `cargo bfmt`) skips files pulled in with `include!`, such as
+  `src/connection/tds_client/tests/*.rs`, and rustfmt leaves any statement it cannot fit in
+  `max_width` as written. After editing those files, run `rustfmt --edition 2024 --check` on them
+  and apply its changes to the lines you touched. Bind long `matches!` subjects to a local first.
 - If a zero-length field means an omitted argument, can explicit empty input silently select a
   different operation? Test both inputs: assert the omitted form's wire bytes and reject the
   explicit empty form before changing command state or writing bytes. When an active resource
