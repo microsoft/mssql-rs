@@ -439,6 +439,7 @@ fn sql_get_data_operation(
             return finish_get_data(stmt, statement_handle, stmt_state, col_index, SQL_SUCCESS);
         }
         let direct_number = direct_buffered
+            && matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR)
             && row
                 .values
                 .get(col_index - 1)
