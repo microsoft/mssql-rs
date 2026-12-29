@@ -298,6 +298,7 @@ foreach(entry col_attribute_test col_attribute_test_mt)
     endif()
 endforeach()
 add_odbc_test(fetch_scroll_test tests/fetch_scroll_test.cpp)
+add_odbc_test(numeric_text_truncation_test tests/numeric_text_truncation_test.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(get_data_iso88591_test
         tests/get_data_iso88591_test.cpp

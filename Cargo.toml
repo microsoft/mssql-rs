@@ -61,3 +61,10 @@ large_futures = "warn"
 [profile.release]
 lto = true
 strip = "symbols"
+
+[profile.release.package.mssqlodbc]
+# Fallback for plain `cargo build --release`: Cargo ignores `lto = true` while
+# mssqlodbc declares both `cdylib` and `rlib` (rust-lang/cargo#4611, #14612), so
+# pinning one CGU avoids 16-CGU layout jitter when `--crate-type cdylib` is not
+# passed via `cargo rustc`.
+codegen-units = 1

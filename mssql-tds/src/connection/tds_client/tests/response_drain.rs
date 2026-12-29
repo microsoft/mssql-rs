@@ -256,7 +256,7 @@ async fn begin_without_data_at_exec_delegates_and_returns_complete() {
         .begin_sp_executesql(
             "INSERT INTO t(id) VALUES (@id)".to_string(),
             vec![RpcParameter::new(
-                Some("@id".to_string()),
+                Some("@id".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(7)),
             )],
@@ -464,7 +464,7 @@ async fn begin_rejects_unnamed_data_at_exec_param() {
 async fn begin_rejects_encoded_byte_limit_on_data_at_exec_param() {
     let mut client = create_test_client_with_tokens(vec![]);
     let bad = RpcParameter::data_at_exec(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::NONE,
         StreamedSqlType::VarcharMax,
     )
@@ -1551,6 +1551,22 @@ async fn rejected_transaction_names_leave_connection_usable() {
     let result = client.execute("SELECT 1".to_string(), ()).await.unwrap();
     assert_eq!(result, StatementResult::End);
     assert_eq!(sent.lock().unwrap()[0], 0x01);
+}
+
+#[tokio::test]
+async fn oversized_propagation_cookie_is_rejected_before_command_starts() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    client.last_rows_affected = 7;
+    let error = client
+        .execute_transaction_request(
+            TransactionManagementType::Propagate(vec![0; u16::MAX as usize + 1]),
+            ().into(),
+            None,
+        )
+        .await;
+    assert!(matches!(error, Err(UsageError(message)) if message.contains("65535 bytes")));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(client.last_rows_affected, 7);
 }
 
 #[tokio::test]

@@ -1334,7 +1334,7 @@ async fn float16_rpc_requires_acknowledged_version_two_before_writes() {
                         Some(SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap())
                     };
                     let param = RpcParameter::new(
-                        Some("@v".to_string()),
+                        Some("@v".into()),
                         flags,
                         SqlType::Vector(value, 2, VectorBaseType::Float16),
                     );
@@ -1391,7 +1391,7 @@ async fn float32_rpc_preserves_legacy_versions_and_off_behavior() {
                     Some(SqlVector::try_from_f32(vec![1.0, -2.0]).unwrap())
                 };
                 let param = RpcParameter::new(
-                    Some("@v".to_string()),
+                    Some("@v".into()),
                     StatusFlags::NONE,
                     SqlType::Vector(value, 2, VectorBaseType::Float32),
                 );
@@ -1443,7 +1443,7 @@ async fn vector_tvp_checks_templates_and_cells_before_writes() {
 
     for (case, template, rows) in cases {
         let param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             SqlType::Table(
                 TvpTypeName::new(Some("dbo".to_string()), "VectorTable".to_string()),
@@ -1512,7 +1512,7 @@ async fn vector_tvp_preserves_supported_and_null_tables() {
                 }
                 .unwrap();
                 let param = RpcParameter::new(
-                    Some("@v".to_string()),
+                    Some("@v".into()),
                     StatusFlags::NONE,
                     SqlType::Table(
                         TvpTypeName::new(Some("dbo".to_string()), "VectorTable".to_string()),
@@ -1638,7 +1638,7 @@ async fn vector_validation_runs_after_recovery_check() {
         set_vector_ack(&mut client, Some((1, true)));
         client.reconnect_elapsed_for_test = Some(Duration::ZERO);
         let param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 2, VectorBaseType::Float16),
         );
@@ -1657,7 +1657,7 @@ fn parameter_feature_validation_uses_current_session_settings() {
 
     let mut client = create_test_client();
     let param = RpcParameter::new(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::BY_REF_VALUE,
         SqlType::Vector(None, 2, VectorBaseType::Float16),
     );
