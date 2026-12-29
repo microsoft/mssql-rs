@@ -944,7 +944,7 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                 received.extend_from_slice(&buffer[..read]);
             }
             peer.write_all(&reply).await.unwrap();
-            std::future::pending::<()>().await;
+            peer
         });
         let next = tokio::time::timeout(
             Duration::from_secs(5),
@@ -957,7 +957,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             client.info_messages().iter().any(|m| m.number == 50_001),
             "{case}: the follow-up did not read its own reply"
         );
-        server.abort();
+        let _peer = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+            .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
     }
 }
 

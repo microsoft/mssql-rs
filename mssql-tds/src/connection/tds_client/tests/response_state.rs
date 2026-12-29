@@ -583,13 +583,13 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                         let read = peer.read(&mut buffer).await.unwrap();
                         assert_ne!(read, 0, "the follow-up request never arrived");
                         peer.write_all(&reply).await.unwrap();
+                        (peer, None)
                     } else {
                         tokio::time::sleep(Duration::from_secs(ATTENTION_TIMEOUT_SECONDS + 1))
                             .await;
-                        // The client may already have dropped its end.
-                        let _ = peer.write_all(&late).await;
+                        let late_reply = peer.write_all(&late).await;
+                        (peer, Some(late_reply))
                     }
-                    std::future::pending::<()>().await;
                 });
 
                 let options = ExecuteOptions::new()
@@ -646,7 +646,18 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                         "{case}: the follow-up read the cancelled request's late reply: {next:?}"
                     );
                 }
-                server.abort();
+                // Joined, not aborted, so a peer assertion fails the case: the
+                // peer saw ATTENTION, and the late reply met a dropped stream.
+                let (_peer, late_reply) = tokio::time::timeout(Duration::from_secs(60), server)
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+                    .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
+                if !acknowledged {
+                    assert!(
+                        matches!(&late_reply, Some(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
+                        "{case}: the late reply reached a live stream: {late_reply:?}"
+                    );
+                }
             }
         }
     }

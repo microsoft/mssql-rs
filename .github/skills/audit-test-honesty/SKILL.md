@@ -101,11 +101,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
      the error into the "no value" the test then expects;
    - `.ok()` followed by an `is_none()` / `is_some()` assertion, which passes on an error as
      readily as on the expected outcome;
-   - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts.
+   - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts;
+   - a spawned peer or server task that asserts what it received, but is `abort()`ed, dropped or
+     left pending instead of joined, so its panic never reaches the test; the client-side outcome
+     alone often passes when that peer-side precondition (a request or signal that was never sent)
+     fails.
 
    *Fix:* propagate with `?` / `unwrap()`, or match the exact error variant a test that expects an
-   error is about, and assert the outcome. `let _ =` on cleanup after the asserted result was
-   captured is acceptable when a comment says why the cleanup's outcome does not matter.
+   error is about, and assert the outcome. Join a peer task with a bound and unwrap its result,
+   returning whatever it must keep alive or report (its stream, a late write's outcome). `let _ =` on
+   cleanup after the asserted result was captured is acceptable when a comment says why the
+   cleanup's outcome does not matter.
 7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
    or dead branches asserted as tautologies. *Fix:* replace with a falsifiable assertion.
 8. **Fossilized disabled test.** Forgotten `#[ignore]` or commented-out assertions not tied to a
