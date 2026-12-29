@@ -346,7 +346,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
   any rejection after it needs the same check. *Required test shape:* over a real duplex
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
-  the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
+  the liveness check fails with `ConnectionClosed` (or, where the consumer reads to the response
+  end before rejecting, reads its own reply); cover a leading DONE with MORE, a DONEINPROC
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,
