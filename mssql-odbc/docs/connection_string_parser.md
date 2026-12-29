@@ -159,6 +159,7 @@ pass both keys directly; mssql-python collapses the group to a single canonical
 | `HostnameInCertificate` | `EncryptionOptions::host_name_in_cert` | verbatim |
 | `ServerCertificate` | `EncryptionOptions::server_certificate` (path) | verbatim path |
 | `ServerSPN` | `ClientContext::server_spn` | verbatim |
+| `AttachDBFileName` | `ClientContext::attach_db_file` | verbatim path up to `_MAX_PATH` UTF-16 code units; an explicit `SQL_COPT_SS_ATTACHDBFILENAME` takes precedence |
 | `APP` | `ClientContext::application_name` | verbatim |
 | `ApplicationIntent` | `ClientContext::application_intent` | `ReadOnly` / `ReadWrite` |
 | `MultiSubnetFailover` | `ClientContext::multi_subnet_failover` | `Yes` / `No`; omission inherits startup policy |
@@ -206,12 +207,15 @@ Whole-value, case-insensitive, exact match (not prefix, not `y`/`1`):
 - **`Authentication`**: delegated to `is_recognized_keyword`
   (`odbc_supported_auth_keywords.rs`) so the accept/reject set never drifts from
   mssql-tds. An empty value is a recognized reset.
+- **`AttachDBFileName`**: rejects values longer than `_MAX_PATH` UTF-16 code
+  units (260 on Windows, `FILENAME_MAX` on Unix), matching msodbcsql's
+  `IsAttrStrValid` check of `KEY_ATTACHDB`'s `cLimitSize`. This keeps the
+  connection-string path subject to the same maximum as the attach attribute.
 
 Pass-through string keys (`Server`/`Addr`/`Address`, `Database`, `UID`, `PWD`,
 `APP`, `ServerSPN`, `HostnameInCertificate`, `ServerCertificate`) are stored verbatim
-with no value validation, exactly as msodbcsql does. (msodbcsql additionally rejects
-an `APP` longer than 128 characters; per-key length caps are an intentional non-goal
-here — see below.)
+with no value validation. msodbcsql additionally rejects an `APP` longer than 128
+characters; that cap is not reproduced here.
 
 ## Keys we recognize but do not act on
 
@@ -226,8 +230,9 @@ unknown keys here, matching the driver.
 The C++ parser has a few behaviors that are artifacts of its fixed-size buffers
 rather than deliberate contract, and are **not** reproduced:
 
-- The `MAXPATHLEN` (261) value-length cap and per-key length limits — these would
-  reject otherwise-legitimate long values with no benefit.
+- The general `MAXPATHLEN` (261) value-length cap and per-key length limits for
+  pass-through strings are not reproduced. `AttachDBFileName` is the explicit
+  exception described under [Value validation](#value-validation).
 - The `MAXKEYLEN` (31) key-length cap has no observable effect (no mapped key is
   that long), so it is omitted.
 

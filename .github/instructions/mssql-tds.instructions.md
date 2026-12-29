@@ -240,6 +240,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- `cargo fmt` (and `cargo bfmt`) skips files pulled in with `include!`, such as
+  `src/connection/tds_client/tests/*.rs`, and rustfmt leaves any statement it cannot fit in
+  `max_width` as written. After editing those files, run `rustfmt --edition 2024 --check` on them
+  and apply its changes to the lines you touched. Bind long `matches!` subjects to a local first.
 - If a zero-length field means an omitted argument, can explicit empty input silently select a
   different operation? Test both inputs: assert the omitted form's wire bytes and reject the
   explicit empty form before changing command state or writing bytes. When an active resource
@@ -306,10 +310,42 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
   assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
 - A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
-  `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error), not
-  `has_error()` alone. *Audit question:* can a severe-error DONE with no ERROR token complete the
-  request as success? *Required test shape:* drive each error flag, alone and after a `DONE_MORE`,
-  with no ERROR token, assert the exact failure, and falsify with an ERROR-only mutant.
+  `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error).
+  `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. A helper that
+  consumes a DONE returns the token (or its error flags) to its caller, never a reduced value
+  such as "batch ended", or the caller cannot apply the failure check. *Audit question:*
+  can a severe-error DONE with no ERROR token complete the request as success? Audit every site
+  that consumes a DONE-family token, not only `has_error()` callers, and in every read mode: a
+  checker that runs only in one mode (for example only while per-row state is retained) leaves
+  the other modes' DONE arms unchecked. A caller of a shared drain helper that decides success
+  from collected ERROR tokens alone is such a site: the helper must report the error flags and
+  that caller must reject a flagged DONE with no ERROR token. *Required test
+  shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
+  exact failure, and falsify with an ERROR-only mutant; repeat with the DONE ending a row-returning
+  result set when the path drains one, and repeat per read mode for each DONE kind the mode
+  consumes standalone (DONEINPROC as well as DONEPROC/DONE).
+- A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
+  even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
+  `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
+  row-set drain, attention settlement) consume a severe-error DONE and leave the connection
+  pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
+  `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
+- A request that fails with response tokens still unread drops the stream
+  (`abort_transport`), not just the dead flag: some requests send without checking liveness and
+  would read the leftover tokens as their own reply. *Audit question:* does every new early
+  return that stops mid-response abort the transport, including rejections made newly reachable
+  by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
+  widened predicate, shared validation helpers included, not only the reject sites the change
+  adds. Does it judge "response ended" from the
+  token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
+  not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
+  any rejection after it needs the same check. *Required test shape:* over a real duplex
+  transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
+  the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
+  with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
+  Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
+  site, and a control where the rejected DONE ends the response and the connection stays usable,
+  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

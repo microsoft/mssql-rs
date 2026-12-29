@@ -187,7 +187,7 @@ unsafe fn sql_set_connect_attr_impl(
             attribute,
             SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME
         ) {
-        decode_vendor_string_replay(bytes, limit)
+        decode_vendor_string_replay(bytes, limit, attribute == SQL_COPT_SS_ATTACHDBFILENAME)
     } else {
         String::from_utf8_lossy(bytes)
             .encode_utf16()
@@ -231,23 +231,21 @@ unsafe fn bounded_strlen(ptr: *const u8, limit: usize) -> usize {
 }
 
 #[cfg(not(windows))]
-fn decode_vendor_string_replay(bytes: &[u8], limit: usize) -> Vec<SqlWChar> {
+fn decode_vendor_string_replay(bytes: &[u8], limit: usize, is_attach_file: bool) -> Vec<SqlWChar> {
     let (text, padding) = bytes.split_at(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
     // Both ANSI and wide calls replay through the same symbol with no encoding tag.
     // Prefer valid UTF-8 with optional NUL padding when the bytes are ambiguous.
+    // For attach files, also accept an isolated NUL between UTF-8 text runs.
+    // A one-byte prefix can be the first wide ASCII unit (e.g. "/" before a
+    // non-Latin path), so only use this exception for longer ANSI prefixes.
+    let ansi_attach_tail = is_attach_file
+        && text.len() > 1
+        && padding
+            .get(1..)
+            .and_then(|tail| std::str::from_utf8(tail).ok())
+            .is_some_and(|tail| !tail.is_empty() && !tail.chars().any(char::is_control));
     if let Ok(ansi) = std::str::from_utf8(text)
-        && padding.iter().all(|&b| b == 0)
-    {
-        return ansi.encode_utf16().take(limit + 1).collect();
-    }
-    // UTF-16 holding Latin text zeroes most odd bytes. Without that pattern,
-    // UTF-8 text before a NUL is an ANSI value with an embedded NUL, which
-    // msodbcsql truncates there.
-    let odd_bytes = bytes.len() / 2;
-    let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-    if !text.is_empty()
-        && odd_zeros * 2 <= odd_bytes
-        && let Ok(ansi) = std::str::from_utf8(text)
+        && (padding.iter().all(|&b| b == 0) || ansi_attach_tail)
     {
         return ansi.encode_utf16().take(limit + 1).collect();
     }
@@ -2586,6 +2584,21 @@ mod tests {
                 SQL_COPT_SS_ATTACHDBFILENAME,
                 wide_bytes("\u{4e2d}ab"),
                 "\u{4e2d}ab",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                wide_bytes("/\u{4e2d}\u{6587}\u{6570}\u{636e}\u{5e93}.mdf"),
+                "/\u{4e2d}\u{6587}\u{6570}\u{636e}\u{5e93}.mdf",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                wide_bytes("/\u{4f60}\u{597d}"),
+                "/\u{4f60}\u{597d}",
+            ),
+            (
+                SQL_COPT_SS_SERVER_SPN,
+                wide_bytes("s\u{4e2d}\u{6587}\u{6570}\u{636e}\u{5e93}"),
+                "s\u{4e2d}\u{6587}\u{6570}\u{636e}\u{5e93}",
             ),
         ] {
             assert_eq!(

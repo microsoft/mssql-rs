@@ -11,6 +11,9 @@
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
 //
+// SpidGetterIsConnectionLocal: each live connection reports its own @@SPID.
+// StaleHandleAfterReconnectIsInvalidatedAndReprepared: a fresh login updates
+// the cached SPID and the stale prepared handle is replaced.
 // ForcedProbeSeesKilledSessionAndRecoveryClearsIt: the forced attribute sees a
 // killed connection before the cached attribute does; recovery clears the verdict.
 // ForcedProbeWithoutRecoveryLeavesTheFailureToTheNextRequest: the next request
@@ -32,6 +35,9 @@
 #endif
 #ifndef SQL_COPT_SS_CONNECTION_DEAD
 #define SQL_COPT_SS_CONNECTION_DEAD 1244
+#endif
+#ifndef SQL_COPT_SS_SPID
+#define SQL_COPT_SS_SPID 1401
 #endif
 
 // A connection of its own whose session a test kills from stmt_.
@@ -136,6 +142,13 @@ protected:
         ASSERT_EQ("0", remaining) << "the killed session's connection is still open";
     }
 
+    static SQLUINTEGER GetSpid(SQLHDBC dbc) {
+        SQLUINTEGER value = 0;
+        EXPECT_SQL_OK(SQLGetConnectAttr(dbc, SQL_COPT_SS_SPID, &value, sizeof(value), nullptr),
+                      SQL_HANDLE_DBC, dbc);
+        return value;
+    }
+
     static SQLUINTEGER DeadAttr(SQLHDBC dbc, SQLINTEGER attribute) {
         SQLUINTEGER value = 0xFFFFFFFF;
         SQLINTEGER len = -1;
@@ -192,6 +205,17 @@ protected:
     }
 };
 
+TEST_F(SessionRecoveryLiveTest, SpidGetterIsConnectionLocal) {
+    Victim second;
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(second, ""));
+
+    const std::string first_spid = GetStringScalar(stmt_, "SELECT @@SPID");
+    const std::string second_spid = GetStringScalar(second.stmt, "SELECT @@SPID");
+    ASSERT_NE(first_spid, second_spid);
+    EXPECT_EQ(first_spid, std::to_string(GetSpid(dbc_)));
+    EXPECT_EQ(second_spid, std::to_string(GetSpid(second.dbc)));
+}
+
 // Prepare + execute (caches a handle), kill the owning session, then execute
 // again: the driver must transparently reconnect, invalidate the stale handle,
 // re-prepare, and return the fresh result.
@@ -243,6 +267,11 @@ TEST_F(SessionRecoveryLiveTest, StaleHandleAfterReconnectIsInvalidatedAndReprepa
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("7", ReadCurrentCol1());
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    // Read the cache before issuing another query on the recovered connection.
+    // SQL Server can reuse a freed SPID, so compare it to the new session's ID.
+    const auto recovered_spid = GetSpid(dbc_);
+    EXPECT_EQ(GetStringScalar(stmt_, "SELECT @@SPID"), std::to_string(recovered_spid));
 
     // 6. Confirm a real transparent reconnect happened: the recovered session is
     //    a fresh physical login, so its connect_time is later than the original.
