@@ -37,7 +37,10 @@ use crate::python_logger_adapter::python_logger_dispatch;
 /// One-shot `FutureWarning` per process; silenceable via `warnings.filterwarnings`.
 static PREVIEW_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn optional_context_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+pub(crate) fn optional_context_string(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+) -> PyResult<Option<String>> {
     dict.get_item(key)?
         .filter(|value| !value.is_none())
         .map(|value| {
