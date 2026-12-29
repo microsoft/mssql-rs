@@ -346,11 +346,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,
   so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
-- Protocol errors and logs name a token by `TdsClient::token_variant_name`, never by Debug: not
-  `{token:?}`, and not the inner token a match arm binds (`?return_status`, `?other`) at any log
-  level. ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
+- Protocol errors and logs name a ROW, RETURNVALUE or RETURNSTATUS token by
+  `TdsClient::token_variant_name`, never by Debug: not `{token:?}`, and not the payload a match
+  arm binds (`?return_status`, or `?other` when the catch-all can receive one) at any log level.
+  Their Debug output carries application values. Server diagnostics (`?error_token`,
+  `?info_token`, `?env_change`, `?done`) are outside this rule.
   *Audit question:* can a `ProtocolError`, `UsageError` or any tracing macro (`info!`/`debug!`
-  included, and in drains that skip tokens) built from a token or its bound payload format a value?
+  included, and in drains that skip tokens) format a ROW, RETURNVALUE or RETURNSTATUS value?
   *Required test shape:* drive the path with a distinctive token value of each value-bearing kind
   the arm accepts, capture logs at `debug`, assert the returned error's full message (exact
   equality, not a prefix match) and that the log names the variant without the value.
