@@ -377,12 +377,7 @@ impl TdsClient {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
                     info!("done while consume_transaction_response: {:?}", done);
 
-                    // MS-TDS 2.2.7.6: DONE_SRVERROR is sent in place of DONE_ERROR
-                    // for a severe error, so either flag means the request failed.
-                    let failed = done
-                        .status
-                        .intersects(DoneStatus::ERROR | DoneStatus::SERVER_ERROR);
-                    if failed && collected_errors.is_empty() {
+                    if done.has_error() && collected_errors.is_empty() {
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
