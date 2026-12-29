@@ -534,6 +534,13 @@ pub(crate) fn close_trace_file() {
 }
 
 pub(crate) fn init_tracing() {
+    // Every FFI call runs this. The loader probe (an ntdll call on Windows)
+    // only guards `call_once` during DLL_PROCESS_DETACH, where a `Once` left
+    // RUNNING by a terminated thread would block forever. A completed `Once`
+    // cannot block, so skip the probe once initialization has finished.
+    if INIT_TRACING.is_completed() {
+        return;
+    }
     if crate::handles::process_is_shutting_down() {
         return;
     }

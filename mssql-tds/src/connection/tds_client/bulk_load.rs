@@ -312,9 +312,9 @@ impl TdsClient {
                     if done.has_error() && collected_errors.is_empty() {
                         if !ends_response {
                             // The rest of the response is unread. Drop the stream,
-                            // not just the dead flag: `save_transaction` and
-                            // `get_dtc_address` send without checking it and would
-                            // read those tokens as their own reply.
+                            // not just the dead flag: `get_dtc_address` sends
+                            // without checking it and would read those tokens as
+                            // its own reply.
                             self.transport.abort_transport();
                         }
                         return Err(crate::error::Error::ProtocolError(

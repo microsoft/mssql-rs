@@ -533,7 +533,15 @@ async fn request_drain_rejection_leaves_no_token_for_a_followup_send() {
                     let error = next.expect_err(&format!(
                         "{case}: the follow-up read the rejected drain's final DONEPROC"
                     ));
-                    assert_eq!(expect_sql_error(error).errors[0].number, 50001, "{case}");
+                    if flag == DoneStatus::SERVER_ERROR && matches!(next_request, Next::Save) {
+                        // The retired connection refuses a transaction request.
+                        assert!(
+                            matches!(error, crate::error::Error::ConnectionClosed(_)),
+                            "{case}: {error:?}"
+                        );
+                    } else {
+                        assert_eq!(expect_sql_error(error).errors[0].number, 50001, "{case}");
+                    }
                 }
             }
         }

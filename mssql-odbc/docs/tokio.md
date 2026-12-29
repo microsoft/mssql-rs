@@ -26,6 +26,7 @@ runtime it uses, why, and the rules that keep it correct.
 // SQLAllocHandle(SQL_HANDLE_DBC)
 let runtime = tokio::runtime::Builder::new_current_thread()
     .enable_all()
+    .max_io_events_per_tick(16)
     .build()?;                 // wrapped in ConnectionRuntime
 
 // SQLExecDirect, on the application's thread
@@ -168,6 +169,10 @@ flowchart TD
 - **Allocation failure:** building the runtime can fail on descriptor or thread
   exhaustion, so `SQLAllocHandle(DBC)` can return `HY000`. msodbcsql fails there
   only on memory (`HY001`).
+- **I/O events per tick:** capped at 16 (Tokio's default is 1024). Above 16
+  entries, Windows `GetQueuedCompletionStatusEx` allocates kernel pool memory on
+  every wait. A MultiSubnetFailover login racing more than 16 sockets gets the
+  extra readiness on the next tick.
 
 ## Async ODBC (not implemented)
 
