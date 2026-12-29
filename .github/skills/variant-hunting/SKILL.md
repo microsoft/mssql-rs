@@ -35,7 +35,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Snapshot/restore state:* cross initially absent vs pre-existing state (including
        pre-existing but empty, so existence is recorded separately from content), missing vs
        present values, each stored value type (including forms a convenience reader rewrites,
-       such as expandable strings), and sibling entries that cleanup must preserve.
+       such as expandable strings), sibling entries that cleanup must preserve, and mid-lifecycle
+       store `clear()` / reset while an incremental delta publisher remains active (verifying every
+       joined view observes a coherent snapshot before teardown and returns to `O(1)` deltas).
      - *Fixed-width and length-prefixed blocks:* for fixed-width options, headers, or TLV fields
        of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
        buffer and overrunning its end) rather than holding the declared length at `N`; for
@@ -45,11 +47,62 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Omission sentinels:* cross omitted, explicitly empty, and nonempty input on every request
        where zero length can change the operation's meaning, including public bindings that
        can pass those forms through.
-     - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
-       supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
-       code-unit count exceeds `max`. Take `max` from what SQL Server accepts, not from the
-       width of the length prefix, and also cross any count that equals an in-band flag the
-       receiver reads at the same position.
+     - *UTF-16 wire strings, column-count sentinels, and token bodies (including FFI wrappers):*
+       cross `max` BMP units, `max + 1` BMP units, supplementary surrogate-pair strings whose
+       scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
+       count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged. Take `max`
+       from what SQL Server accepts, not from the width of the length prefix, and also cross any
+       count that equals an in-band flag the receiver reads at the same position.
+     - *Mock wire-protocol validators:* whenever a parser rejects an unimplemented spec-valid
+       feature (such as extended TDS types or multi-command batching), verify every spec token ID,
+       flag bit, inner header format, optional-name rule, container column-type allowlist (auditing
+       every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
+       permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
+       `BulkLoad`), and per-base-type payload width and value domain (including `DECIMAL`/`NUMERIC`
+       compact and padded values, `DATETIMEOFFSET` offsets at and beyond
+       ±840 minutes, and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
+       `sql_variant`), validate full metadata, value framing, and remaining message bytes before
+       returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
+       CLR-UDT and legacy-LOB TVP columns, column reordering, omitted defaulted cells, empty
+       optional names → `UnsupportedByMock`, zero client violations) against truncated/bad-header
+       metadata/values, width mismatches, and malformed tails (`Protocol`, client violation
+       recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
+       Does a width check stand in for a digit limit? Vary declared capacity, encoded width and
+       unscaled magnitude independently, including a declared capacity below the type's usual
+       width for its precision. When one axis maps onto bands of another (precision onto
+       storage width), test each setting at both edges of every band, not a sample of bands.
+       Cross both signs at and one above the largest magnitude
+       in each container, including nonzero high bytes where padding would otherwise be valid.
+     - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
+       directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
+       0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
+       mid-handshake packet-type switch, rejected `IGNORE`/`RESETCONNECTION` vs ignored undefined
+       status bits, valid
+       multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
+       client enum/terminator values across every spec-defined option (distinguishing client-only
+       vs server-only widths/values and pre-TLS vs post-TLS transport-mode rules — such as
+       4-byte client `THREADID` vs empty server reply, and TDS 8.0 strict mode ignoring the
+       1-byte `ENCRYPTION` value — not only the extracted option), unknown option tokens, missing
+       terminators, truncated entries, duplicate tokens of
+       any kind, zero-length or non-empty option offsets pointing into the directory, pairwise
+       overlapping non-empty option payloads (including containment and partial tail overlap),
+       unreferenced interior gaps or trailing bytes alongside valid adjacent out-of-order ranges,
+       and ranges running past the body across every transport listener
+       (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
+       `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
+       into the same read as the preceding phase — including when the preceding phase is delayed
+       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers, and
+       when the preceding message (`LOGIN7`, `FedAuthToken`) spans several packets, which must not
+       be answered before `EOM`; for
+       version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
+       7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
+       multiplexed and non-multiplexed paths with both older and newer negotiated versions; for
+       cancellation detection, cross a real cancellation with a malformed next-phase prefix
+       matching only its type or only its length. For multi-packet request reassemblers, cross
+       every unfinished request type interrupted by every other packet type (including `ATTENTION`
+       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths. For a reassembled
+       message with a spec maximum, cross exactly the maximum (accepted), one byte over at `EOM`,
+       and one byte over with no `EOM` ever sent, which must close without waiting.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against
@@ -59,7 +112,16 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
        leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
        malformed inputs return a distinct parse error without mutating state rather than a
-       lookup-miss response.
+       lookup-miss response. Cross ignored padding bits with each meaningful flag and its
+       dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
+       When modelling a measured server outcome, cross it with every sibling request type and
+       argument form that could share it (e.g. `ROLLBACK` by empty, transaction, savepoint,
+       reused, case-differing and unknown name) and measure each; one left unmeasured is listed
+       as not modelled, never answered like its sibling.
+       Is omission equivalent to an explicit default? Cross omission, `DEFAULT`, `NULL`, zero,
+       documented values and alternate wire types with single and multiple result sets and
+       siblings using the same slot for user data. Vary default flags independently of payloads,
+       and named versus unnamed output parameters by direction. Verify against the server.
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).
@@ -87,6 +149,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      just new unit or token-level tests. Include isolated runner fixtures that stage sibling
      scripts, and diagnostic/cache selectors that reconstruct the same authentication target.
      Cross explicit and derived inputs through the consuming entry point, not just its converter.
+     Procedures sharing a parameter contract are siblings too (such as an output handle shared by
+     prepare and prepare-execute calls): after fixing direction, echoed name or flags for one,
+     probe and pin each other procedure, because error states and messages differ per procedure.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
