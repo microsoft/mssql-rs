@@ -55,10 +55,12 @@ fi
 
 # Verify fuzz targets compile (PR builds only)
 if [ "$IS_PR_BUILD" = "true" ]; then
-  echo '==> Installing nightly toolchain for fuzz build check...'
-  rustup toolchain install nightly --profile minimal
+  # Nightly rustc 543beefeb fails to compile asn1-rs 0.7.2 (microsoft/mssql-rs#1219).
+  fuzz_toolchain=nightly-2026-12-27
+  echo "==> Installing $fuzz_toolchain for fuzz build check..."
+  rustup toolchain install "$fuzz_toolchain" --profile minimal
   echo '==> Checking fuzz targets compile...'
-  RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-tds/fuzz/Cargo.toml
-  RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-odbc/fuzz/Cargo.toml
+  RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" check --manifest-path mssql-tds/fuzz/Cargo.toml
+  RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" check --manifest-path mssql-odbc/fuzz/Cargo.toml
   echo '==> Fuzz build check passed.'
 fi
