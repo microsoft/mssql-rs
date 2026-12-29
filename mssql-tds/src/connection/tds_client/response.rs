@@ -208,8 +208,8 @@ impl TdsClient {
                 if !drained.ended_response {
                     // The drain stops when MORE is clear, which a DONEINPROC or
                     // RPC_IN_BATCH token can be without ending the response. Drop
-                    // the stream: `save_transaction` and `get_dtc_address` send
-                    // without checking liveness and would read the rest as theirs.
+                    // the stream: `get_dtc_address` sends without checking
+                    // liveness and would read the rest as its own.
                     self.transport.abort_transport();
                 }
                 Err(crate::error::Error::ProtocolError(
