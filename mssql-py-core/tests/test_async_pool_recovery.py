@@ -390,23 +390,17 @@ def test_retry_settings_partition_physical_reuse(server, context):
     asyncio.run(run())
 
 
-def test_pooled_physical_connect_makes_one_attempt(server, context):
+def test_pooled_physical_connect_retries_like_a_direct_connect(server, context):
     async def run():
         async with Proxy(server.port) as proxy, pool() as manager:
             options = dict(
-                context, server=proxy.address, connect_retry_count=1, connect_retry_interval=10
+                context, server=proxy.address, connect_retry_count=1, connect_retry_interval=1
             )
             proxy.refusals = 1
-            started = time.monotonic()
-            with pytest.raises(core.Error):
-                await connect(options, manager)
-            # A connect retry would wait 10 s and then succeed.
-            assert time.monotonic() - started < 5
-            assert proxy.accepted == 1
-
-            # The next checkout opens again, and its client keeps the count for recovery.
             connection = await connect(options, manager)
             assert proxy.accepted == 2
+
+            # The opened client keeps the count for recovery.
             cursor = connection.cursor()
             proxy.sever()
             await asyncio.sleep(0.05)
@@ -415,6 +409,17 @@ def test_pooled_physical_connect_makes_one_attempt(server, context):
             await cursor.close()
             await connection.close()
             assert recovery_logins(server) == 1
+
+    asyncio.run(run())
+
+
+def test_pooled_physical_connect_without_retry_makes_one_attempt(server, context):
+    async def run():
+        async with Proxy(server.port) as proxy, pool() as manager:
+            proxy.refusals = 1
+            with pytest.raises(core.Error):
+                await connect(dict(context, server=proxy.address, connect_retry_count=0), manager)
+            assert proxy.accepted == 1
 
     asyncio.run(run())
 

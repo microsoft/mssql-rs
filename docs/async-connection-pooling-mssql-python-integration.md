@@ -863,10 +863,10 @@ Pooled SQL password connections accept the effective recovery settings
 (AB#50757): count 0-255 and interval 1-60 seconds, defaulting to the
 connection-string values (1 and 10) when omitted; zero disables recovery. Pooled
 Entra and `token_provider` connections are not recovered: their omitted count is
-0 and a nonzero count is rejected before any I/O. Both values partition the key.
-A pooled physical open makes one connect attempt. The private
-`_ASYNC_POOL_RECOVERY_VERSION` module attribute (1) identifies native runtimes
-with this support. The adapter resolves omitted
+0 and a nonzero count is rejected before any I/O. As on a direct connection, the
+same values also govern connect retry when a pooled physical connection opens.
+Both values partition the key. The private `_ASYNC_POOL_RECOVERY_VERSION` module
+attribute (1) identifies native runtimes with this support. The adapter resolves omitted
 or zero packet size to the existing async default, 4096, before key preparation.
 Other packet sizes must be in 512–32768; unlike direct legacy adaptation,
 out-of-range values are rejected rather than silently defaulted.

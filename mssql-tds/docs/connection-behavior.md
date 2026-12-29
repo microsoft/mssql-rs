@@ -285,11 +285,6 @@ recovery uses the connection timeout. If that budget expires before or during
 an attempt, or the next retry interval cannot fit, recovery returns
 `Error::TimeoutError` rather than `Error::SessionRecoveryFailed`.
 
-`TdsConnectionProvider::create_client` also retries a transient failure of the
-initial connect under the same count and interval.
-`create_client_single_attempt` makes one connect attempt, and the returned
-client still recovers under those settings; a connection pool uses it.
-
 By default the pre-send check polls the socket before every request. A nonzero
 `ClientContext::liveness_check_interval` skips the poll while the last complete
 server response (or login, or recovery) is newer than the interval, as SqlClient

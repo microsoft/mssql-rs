@@ -870,8 +870,9 @@ identity/expiry validation and successful-login metadata. SQL-only implementatio
 authentication parity, and neither native slice proves user-visible AQE parity.
 
 AB#50757 enables recovery for pooled AQE connections with SQL password authentication only, using
-the TDS recovery engine on the borrowed connection. A pooled physical open makes one connect
-attempt, and checkout discards closed sessions without reconnecting. A borrowed client left known
+the TDS recovery engine on the borrowed connection. A pooled physical open goes through
+`TdsConnectionProvider::create_client`, so it retries with the same settings as a direct connect.
+Checkout discards closed sessions without reconnecting. A borrowed client left known
 dead, including after failed or refused recovery, retires the logical connection, which close then
 discards. Pooled Entra and `token_provider` connections require a count of zero, their default,
 because recovering them needs a fresh credential.

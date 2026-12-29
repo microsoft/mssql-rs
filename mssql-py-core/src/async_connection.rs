@@ -226,10 +226,10 @@ impl PyAsyncConnection {
     /// the pool key; FEDAUTHINFO authorities must match the configured tenant.
     /// With `pool` and SQL password authentication, the context's
     /// `connect_retry_count` and `connect_retry_interval` (default 1 and 10
-    /// seconds) govern transparent session recovery of the borrowed connection;
-    /// zero disables it. A pooled physical connect makes one attempt. Pooled
-    /// Entra connections are never recovered: an omitted count means 0 and a
-    /// nonzero count fails before any I/O.
+    /// seconds) govern connect retry on a physical open and transparent session
+    /// recovery of the borrowed connection, as on a direct connection; zero
+    /// disables both. Pooled Entra connections are never recovered: an
+    /// omitted count means 0 and a nonzero count fails before any I/O.
     /// With `pool`, `token_provider` is awaited exactly once per logical connect,
     /// on the caller's loop and contextvars, for the Azure Public SQL scope
     /// before pool lookup, including on hits. The resulting token keys the
