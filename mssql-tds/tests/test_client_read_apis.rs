@@ -206,12 +206,12 @@ mod client_based_iterators {
         let proc_name = "#test_proc".to_string();
         let named_parameters = vec![
             RpcParameter::new(
-                Some("@paramIn".to_string()),
+                Some("@paramIn".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             ),
             RpcParameter::new(
-                Some("@paramOut".to_string()),
+                Some("@paramOut".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(None),
             ),

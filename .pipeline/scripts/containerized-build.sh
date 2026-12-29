@@ -31,6 +31,10 @@ fi
 
 if [ "$BUILD_TYPE" = "Release" ] || [ "$BUILD_TYPE" = "Both" ]; then
   echo '==> Building release...'
+  # Unpublished workspace compile smoke check (falls back to codegen-units = 1
+  # without LTO). Shipped Linux mssqlodbc drops build via `cargo rustc --release
+  # --lib --crate-type cdylib` in build_e2e.sh, build-odbc-driver-only.sh, and
+  # containerized-odbc-swap-build.sh.
   cargo build --frozen --release
   bash mssql-odbc/scripts/finalize-artifact.sh release
 fi
@@ -44,7 +48,7 @@ fi
 if [ "$IS_PR_BUILD" != "true" ]; then
   echo '==> Creating nextest archive...'
   cd mssql-tds
-  cargo nextest archive --archive-file tdslib-nextest.tar.zst --package mssql-tds --package mssql-rs --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time
+  cargo nextest archive --archive-file tdslib-nextest.tar.zst --package mssql-tds --package mssql-mock-tds --package mssql-rs --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time
   mv tdslib-nextest.tar.zst /workspace/
   cd ..
 fi

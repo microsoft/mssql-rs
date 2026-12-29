@@ -256,7 +256,7 @@ fn type_info_rpc_params(data_type: SqlSmallInt) -> (Vec<RpcParameter>, Option<Ve
         SqlType::SmallInt(Some(data_type)),
     )];
     let named = Some(vec![RpcParameter::new(
-        Some("@ODBCVer".to_string()),
+        Some("@ODBCVer".into()),
         StatusFlags::NONE,
         SqlType::TinyInt(Some(ODBC_VER_YUKON)),
     )]);

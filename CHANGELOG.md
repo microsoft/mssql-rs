@@ -36,6 +36,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   would reuse a statement's live handle through `sp_execute` rather than
   re-declare it after a reconnect or connection reset (AB#50911).
 
+- `mssql-mock-tds`: server-side `[MC-SMP]` (MARS) multiplexing engine,
+  `SmpMockConfig` fault injection, `SmpConnectionDetails` telemetry,
+  `LoginDetails::recovery_database` (`LoginDetails` is `#[non_exhaustive]`),
+  prepared-statement handle dispatch (`sp_prepexec`, `sp_execute`,
+  `sp_unprepare`), Python mock binding MARS telemetry/helpers
+  (`mssql-mock-tds-py`), and a raw-peer SMP receive-rule matrix, now run in PR
+  CI.
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name
@@ -326,6 +334,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
+  unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
+  `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
+  `sp_prepare` and `sp_prepexec` answers echo the request's name.
+- `mssql-mock-tds`: `protocol::build_commit_without_transaction_tokens` now
+  emits `ERROR 3902` with state `3` (was `1`) and `DONE` `CurCmd` `0xFD` (was
+  `0xC1`), matching SQL Server 2025 LocalDB.
+- `mssql-mock-tds`: `protocol::parse_prelogin_mars_requested` now validates
+  the client `PRELOGIN` option directory against `[MS-TDS] 2.2.6.5` and returns
+  `Result<bool, ProtocolError>` instead of `bool`, so malformed `PRELOGIN`
+  bodies fail explicitly rather than silently returning `false`. Callers should
+  propagate the error (`?`) or map it explicitly (e.g. `.unwrap_or(false)`);
+  this is a breaking public API change for `mssql-mock-tds`.
 - `mssql-tds`: `TransactionManagementType::Propagate` now holds the DTC
   propagation cookie as `Vec<u8>` and sends it unchanged with its 16-bit byte
   count, as MS-TDS 2.2.6.9 defines (`US_VARBYTE`). Before, it took a `String`,
@@ -334,6 +355,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   bytes are written. An empty cookie still sends a zero length, which reference
   drivers use to unenlist. Code that constructs or matches `Propagate` must change;
   this is a breaking public API change (#1174).
+
+- `mssql-tds`: RPC parameter names are a public, `#[non_exhaustive]` `ParameterName`.
+  `RpcParameter::new`, `RpcParameter::data_at_exec` and
+  `RpcParameter::data_at_exec_table` take `Option<ParameterName>` instead of
+  `Option<String>`, and `StreamedParamStatus::NeedData { param_name }` is a
+  `ParameterName` instead of a `String`. `ParameterName::numbered(n)` names
+  `@Pn` without allocating and returns a usage error for `n` outside
+  `1..=65535`; `From<String>` and `From<&str>` convert other
+  names, so `Some("@id".to_string())` becomes `Some("@id".into())`. Names
+  compare with `str` as text. `mssql-rs` names its generated `@Pn` parameters
+  with `ParameterName::numbered`. This is a breaking public API change
+  (AB#52170).
 
 - `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
   vector v1, as a parameter or by bulk copy, returns the new
