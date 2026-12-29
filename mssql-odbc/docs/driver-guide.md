@@ -465,8 +465,10 @@ msodbcsql shortens it when the buffer is too small:
   6-byte buffer is `12.34`, length 5).
 - Otherwise the value is truncated with `01004` and the full length reported.
   A `decimal` prefix never ends in a decimal point; `money` may (`12.`).
-- If the integer digits cannot fit, the conversion fails with `22003` and the
-  buffer is not written. For a `decimal`, that is when no fractional digit
+- If the integer digits cannot fit, the conversion fails with `22003` and
+  neither the buffer nor the length is written (msodbcsql writes the digits
+  that fit and a length of 0; see [parity deviation 58](parity-deviations.md)).
+  For a `decimal`, that is when no fractional digit
   remains to cut; for `money`, when the digits before the point do not fit.
   A buffer of one character or less is always `22003`.
 - A value below one in a 2-character buffer (3 when negative) is delivered as
@@ -493,9 +495,12 @@ follow-ups leave the column in that state instead: a character call with no
 room for the terminator (`BufferLength` 0), which returns `01004` with length
 0, and a C type the number cannot convert to, which returns `07006`. Reading
 the value again in a larger buffer therefore needs the row again, so size the
-buffer from the column's display size (at most 41 characters plus the
+buffer from the column's display size (at most 40 characters plus the
 terminator). After a `22003` the column is consumed and the next call returns
-`SQL_NO_DATA`. A first call with `SQL_C_DEFAULT` that truncates is also
+`SQL_NO_DATA`. On a column already read, msodbcsql first rejects a C type the
+value cannot convert to with `07006`, where this driver returns `SQL_NO_DATA`
+([AB#52427](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52427)).
+A first call with `SQL_C_DEFAULT` that truncates is also
 followed by an empty success here, where msodbcsql returns `SQL_NO_DATA` at
 once ([parity deviation 59](parity-deviations.md)). A null `TargetValuePtr`
 (which the Windows Driver Manager rejects with `HY009`) on the first call

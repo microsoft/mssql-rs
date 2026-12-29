@@ -3255,9 +3255,8 @@ unsafe fn deliver_number(
 /// [`fit_text`] describes. `SQLGetData` passes its one length pointer as both
 /// `indicator` and `octet_length`, which writes the length once.
 ///
-/// A `22003` writes nothing, as the other fetch conversions' range errors do;
-/// msodbcsql writes a prefix and a zero length, which ODBC leaves undefined
-/// after `SQL_ERROR`.
+/// A `22003` writes nothing, as the other fetch conversions' range errors do
+/// (parity deviation 58).
 ///
 /// # Safety
 /// `slot` is null or writable for `capacity` target elements; `indicator` and
@@ -3287,13 +3286,36 @@ pub(crate) unsafe fn deliver_number_text(
         }
     };
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    // SAFETY: `fit_text` leaves room for the terminator within `capacity`.
+    unsafe { write_number_text(slot, capacity, wide, octet_length, shown, length) };
+    if truncated {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
+}
+
+/// Writes `shown`, which leaves room for its terminator within `capacity`
+/// elements, and reports `length` characters through `octet_length`.
+///
+/// # Safety
+/// `slot` is null or writable for `capacity` target elements, and
+/// `octet_length` is null or writable for one `SqlLen`.
+#[inline(always)]
+pub(crate) unsafe fn write_number_text(
+    slot: *mut u8,
+    capacity: usize,
+    wide: bool,
+    octet_length: *mut SqlLen,
+    shown: &[u8],
+    length: usize,
+) {
     let unit = if wide {
         std::mem::size_of::<SqlWChar>()
     } else {
         1
     };
     unsafe { write_if_some(octet_length, (length * unit) as SqlLen) };
-    // SAFETY: `fit_text` leaves room for the terminator within `capacity`.
     // CP1252 maps ASCII to the same code points.
     unsafe {
         if wide {
@@ -3301,11 +3323,6 @@ pub(crate) unsafe fn deliver_number_text(
         } else {
             copy_with_nul(slot, capacity, shown);
         }
-    }
-    if truncated {
-        RowOutcome::Info(RowIssue::StringTruncated)
-    } else {
-        RowOutcome::Success
     }
 }
 

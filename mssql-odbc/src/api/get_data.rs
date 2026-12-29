@@ -21,7 +21,7 @@ use crate::api::describe_col::odbc_sql_type;
 use crate::api::exec_common::post_claim_error;
 use crate::api::exec_common::{finish_cancelled_cursor, release_busy_if_row_exhausted};
 use crate::api::fetch_scroll::{
-    RowOutcome, deliver_number_text, element_stride, typed_plp_chunk_fits,
+    RowOutcome, deliver_number_text, element_stride, typed_plp_chunk_fits, write_number_text,
 };
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
@@ -321,6 +321,7 @@ fn sql_get_data_operation(
             return SQL_ERROR;
         }
         if col_index == last_col {
+            // msodbcsql answers an unconvertible C type with 07006 first (AB#52427).
             return SQL_NO_DATA;
         }
     }
@@ -766,12 +767,10 @@ unsafe fn try_write_complete_buffered_string(
 /// buffer through a stack scratch array, avoiding the `String` (and, for the
 /// wide target, `Vec<u16>`) the general path would allocate.
 ///
-/// Delivers only a value that fits, after dropping the trailing fractional
-/// zeros msodbcsql drops to make it fit ([`fit_text`]). Anything else returns
-/// `false` with both outputs untouched: a value that truncates or overflows
-/// (the captured path posts those diagnostics and keeps the column state), a
-/// null target pointer, another value or target type, and a narrow client
-/// that cannot take ASCII digits verbatim.
+/// Delivers only a value that [`fit_text`] fits, which may drop trailing
+/// fractional zeros. Anything else returns `false` with both outputs
+/// untouched, so the captured path posts any `01004` or `22003` and keeps the
+/// column state.
 ///
 /// # Safety
 /// - `target_value_ptr`, if non-null, must be writable for `buffer_length` bytes.
@@ -786,54 +785,33 @@ unsafe fn try_write_complete_buffered_number(
     strlen_or_ind_ptr: *mut SqlLen,
     text_output: TextOutput,
 ) -> bool {
-    let wide = match target_type {
-        SQL_C_WCHAR => true,
-        SQL_C_CHAR => false,
-        _ => return false,
-    };
-    if target_value_ptr.is_null() {
-        return false;
-    }
-    let Some(number) = ExactNumeric::from_value(value) else {
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let Some(number) = number_text(value, target_type, target_value_ptr, text_output, &mut buf)
+    else {
         return false;
     };
-    let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let text = number.render(&mut formatted);
-    debug_assert!(text.is_ascii());
-    // The rendered digits are ASCII, which any ASCII-compatible client encoding
-    // takes verbatim; this is `TextOutput::can_copy_utf8` without the scan.
-    if !wide && !text_output.encoding.is_ascii_compatible() {
-        return false;
-    }
-    let unit = if wide {
+    let unit = if number.wide {
         std::mem::size_of::<SqlWChar>()
     } else {
         1
     };
     let capacity = (buffer_length as usize) / unit;
-    let shown = if text.len() < capacity {
-        text
-    } else {
-        match fit_text(text, number.is_money(), capacity) {
-            TextFit::Fits(shown) => shown,
-            TextFit::Truncated(_) | TextFit::OutOfRange => return false,
-        }
+    let TextFit::Fits(shown) = fit_text(number.text, number.money, capacity) else {
+        return false;
     };
-    // SAFETY: the caller guarantees `target_value_ptr` is writable for
-    // `buffer_length` bytes, which is `capacity` elements of the target, and
-    // `strlen_or_ind_ptr` null or writable for one `SqlLen`. `shown` fits
-    // `capacity` with its terminator, so neither copy truncates. CP1252 maps
-    // ASCII to the same code points.
+    // SAFETY: `target_value_ptr` is non-null and writable for `buffer_length`
+    // bytes, which is `capacity` elements of the target, and `shown` fits them
+    // with its terminator; `strlen_or_ind_ptr` is null or writable for one
+    // `SqlLen`.
     unsafe {
-        write_if_some(
+        write_number_text(
+            target_value_ptr.cast(),
+            capacity,
+            number.wide,
             strlen_or_ind_ptr,
-            SqlLen::try_from(shown.len() * unit).unwrap_or(SqlLen::MAX),
+            shown,
+            shown.len(),
         );
-        if wide {
-            copy_cp1252_with_nul(target_value_ptr.cast(), capacity, shown);
-        } else {
-            copy_with_nul(target_value_ptr.cast(), capacity, shown);
-        }
     }
     true
 }
@@ -1414,6 +1392,20 @@ fn write_captured_column(
         return rc;
     }
 
+    // SAFETY: forwards the SQLGetData buffer contract, as above.
+    if let Some(rc) = unsafe {
+        try_deliver_captured_number(
+            stmt_state,
+            col_index,
+            target_type,
+            target_value_ptr,
+            buf_elements,
+            strlen_or_ind_ptr,
+        )
+    } {
+        return rc;
+    }
+
     // A zero-length SQL_C_BINARY read is a length probe rather than a data read;
     // mssql-python issues one per sql_variant column to expose the underlying
     // type to SQLColAttribute, and one per binary column on its Arrow fetch
@@ -1535,34 +1527,6 @@ fn write_captured_column(
             stmt_state.partial_text_offset = None;
         }
         return rc;
-    }
-
-    // A NULL target pointer keeps the general path below, as before.
-    if matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR)
-        && !target_value_ptr.is_null()
-        && let Some(number) = ExactNumeric::from_value(value)
-    {
-        let wide = target_type == SQL_C_WCHAR;
-        let mut formatted = [0_u8; DECIMAL_STR_LEN];
-        let text = number.render(&mut formatted);
-        if wide || stmt_state.text_output.can_copy_utf8(text) {
-            // SAFETY: `target_value_ptr` is non-null and writable for
-            // `buf_elements` elements of `target_type`; `strlen_or_ind_ptr` is
-            // null or writable for one `SqlLen`, passed as both length pointers
-            // so it is written once.
-            let outcome = unsafe {
-                deliver_number_text(
-                    target_value_ptr.cast(),
-                    buf_elements,
-                    wide,
-                    strlen_or_ind_ptr,
-                    strlen_or_ind_ptr,
-                    text,
-                    number.is_money(),
-                )
-            };
-            return finish_number_text(stmt_state, col_index, outcome);
-        }
     }
 
     let offset = stmt_state
@@ -1725,6 +1689,82 @@ fn write_captured_column(
         stmt_state.partial_text_offset = None;
     }
     rc
+}
+
+/// An exact numeric's ASCII text, rendered for a `SQL_C_CHAR` or `SQL_C_WCHAR`
+/// target.
+struct NumberText<'a> {
+    text: &'a [u8],
+    money: bool,
+    wide: bool,
+}
+
+/// Renders `value` into `buf` when both `SQLGetData` number paths can deliver
+/// it, or `None` to leave it to the general text conversion: another value or
+/// target type, a null target pointer, or a narrow client encoding that does
+/// not take ASCII digits verbatim.
+fn number_text<'a>(
+    value: &ColumnValues,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    text_output: TextOutput,
+    buf: &'a mut [u8; DECIMAL_STR_LEN],
+) -> Option<NumberText<'a>> {
+    let wide = match target_type {
+        SQL_C_WCHAR => true,
+        SQL_C_CHAR => false,
+        _ => return None,
+    };
+    // The rendered digits are ASCII, so an ASCII-compatible encoding needs no
+    // scan of them (`TextOutput::can_copy_utf8`).
+    if target_value_ptr.is_null() || (!wide && !text_output.encoding.is_ascii_compatible()) {
+        return None;
+    }
+    let number = ExactNumeric::from_value(value)?;
+    Some(NumberText {
+        text: number.render(buf),
+        money: number.is_money(),
+        wide,
+    })
+}
+
+/// Delivers the captured value as number text without allocating, or `None`
+/// for the general path.
+///
+/// # Safety
+/// `target_value_ptr` is null or writable for `buf_elements` elements of
+/// `target_type`; `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+unsafe fn try_deliver_captured_number(
+    stmt_state: &mut StmtState,
+    col_index: usize,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    buf_elements: usize,
+    strlen_or_ind_ptr: *mut SqlLen,
+) -> Option<SqlReturn> {
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let (_, value) = stmt_state.last_captured.as_ref()?;
+    let number = number_text(
+        value,
+        target_type,
+        target_value_ptr,
+        stmt_state.text_output,
+        &mut buf,
+    )?;
+    // SAFETY: the caller's contract, with the one length pointer passed as
+    // both `indicator` and `octet_length` so it is written once.
+    let outcome = unsafe {
+        deliver_number_text(
+            target_value_ptr.cast(),
+            buf_elements,
+            number.wide,
+            strlen_or_ind_ptr,
+            strlen_or_ind_ptr,
+            number.text,
+            number.money,
+        )
+    };
+    Some(finish_number_text(stmt_state, col_index, outcome))
 }
 
 /// Settles a number delivered as text: success consumes the column, a `22003`
@@ -8985,6 +9025,58 @@ mod tests {
                 SQL_SUCCESS
             );
             assert_eq!(&output, b"\x002\0");
+        }
+    }
+
+    /// msodbcsql 18.7.1.1's typed follow-ups after a `01004`, on values out of
+    /// range for most of those types: an empty success for every type the
+    /// number converts to, without the `22003` or `01S07` a first call would
+    /// report, and `07006`, still drained, for the time types.
+    #[test]
+    fn get_data_after_a_truncated_number_converts_nothing() {
+        use crate::api::odbc_types::{
+            SQL_C_BIT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_SBIGINT, SQL_C_SSHORT, SQL_C_STINYINT,
+            SQL_C_TYPE_TIME, SQL_C_UTINYINT,
+        };
+
+        let values = [
+            (number_value_dec("12345678901.5", 18, 1), 12),
+            (number_value_money(3_002_500), 6),
+            (number_value_num("-40000.75", 10, 2), 7),
+        ];
+        for width in [1, 9] {
+            let h = TestHandles::with_env_dbc_stmt();
+            for (value, short) in &values {
+                let case = |target_type| format!("{value:?} {target_type} {width}");
+                for target_type in [
+                    SQL_C_STINYINT,
+                    SQL_C_UTINYINT,
+                    SQL_C_SSHORT,
+                    SQL_C_SLONG,
+                    SQL_C_SBIGINT,
+                    SQL_C_BIT,
+                    SQL_C_FLOAT,
+                    SQL_C_DOUBLE,
+                ] {
+                    number_row(&h, value, width);
+                    let first = read_number(&h, SQL_C_CHAR, *short);
+                    assert_eq!(first.rc, SQL_SUCCESS_WITH_INFO, "{}", case(target_type));
+                    let read = read_number(&h, target_type, 32);
+                    assert_eq!(read.rc, SQL_SUCCESS, "{}", case(target_type));
+                    assert_eq!(read.length, 0, "{}", case(target_type));
+                    assert_eq!(read.bytes, [0xAA; 32], "{}", case(target_type));
+                    assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA);
+                }
+                for target_type in [SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP] {
+                    number_row(&h, value, width);
+                    read_number(&h, SQL_C_CHAR, *short);
+                    let read = read_number(&h, target_type, 32);
+                    assert_eq!(read.rc, SQL_ERROR, "{}", case(target_type));
+                    assert_eq!(read.state, Some(*b"07006"), "{}", case(target_type));
+                    assert_eq!(read.bytes, [0xAA; 32], "{}", case(target_type));
+                    assert_eq!(read_number(&h, SQL_C_CHAR, 64).length, 0);
+                }
+            }
         }
     }
 

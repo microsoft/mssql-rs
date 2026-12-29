@@ -2009,6 +2009,12 @@ msodbcsql build is measured.
     and `NumericTextTruncationLiveTest.GetDataWcharDecimalIntegerOverflow`,
     which assert each driver's result. The diagnostic is the record msodbcsql
     posts for `SQL_C_CHAR`: `[22003]`, native 0, `Numeric value out of range`.
+    With any `22003` on either target, this driver writes neither the buffer
+    nor the length, as its other fetch range errors do, where msodbcsql writes
+    the digits that fit, terminated, and a length of 0 (`1234567.0000` into 7
+    bytes arrives as `123456`); ODBC leaves both undefined after `SQL_ERROR`.
+    Measured through `SQLGetData`, and pinned by the untouched buffer and
+    length in `get_data_number_text_matches_msodbcsql`.
     Signed off by Theekshna Kotian (product owner) on 2026-12-28 (option A in
     the PR #1197 discussion), and extended to `SQLGetData` on 2026-12-29.
     Bound fetch follows these rules since

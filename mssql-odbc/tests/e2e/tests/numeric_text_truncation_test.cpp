@@ -42,7 +42,7 @@
 // SQLGetData follows the same rules (AB#52304), and msodbcsql does not return
 // these values in parts: after a 01004 the next call on the column is an empty
 // SQL_SUCCESS (length 0, for any target type), then SQL_NO_DATA; after a 22003
-// the next call is SQL_NO_DATA.
+// the next call is SQL_NO_DATA for any type the number converts to.
 //  12. GetDataTruncatesLikeMsodbcsql              - fit, zero-strip fit, prefix
 //      with 01004, "0" substitution, 22003 and BufferLength 0, then the
 //      follow-up calls, for every type on both targets, in five row shapes: one
@@ -50,8 +50,10 @@
 //      sql_variant; both legs.
 //  13. GetDataAfterTruncationFindsNothingLeft     - follow-ups after a 01004
 //      into a 0-byte buffer (01004, still drained), SQL_C_SLONG and
-//      SQL_C_BINARY (empty success), SQL_C_TYPE_DATE (07006, still drained);
-//      after a 22003 any type is SQL_NO_DATA; both legs.
+//      SQL_C_BINARY (empty success), integer, bit and double targets the value
+//      is out of range for (empty success), SQL_C_TYPE_DATE (07006, still
+//      drained); after a 22003 a type the number converts to is SQL_NO_DATA;
+//      both legs.
 //  14. GetDataTruncationDoesNotLeakIntoTheNextValue - after a 01004 with no
 //      follow-up, the next row, SQLCloseCursor or SQL_CLOSE plus re-execute
 //      read the same ordinal whole; both legs.
@@ -577,6 +579,16 @@ ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataAfterTruncationFindsNoth
         for (SQLSMALLINT then : {SQL_C_SLONG, SQL_C_BINARY, SQL_C_WCHAR}) {
             column = OpenNumberRow(shape, decimal);
             ExpectGetData(column, {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+            ExpectGetData(column, {then, 16, SQL_SUCCESS, "", "", 0});
+            ExpectGetData(column, {SQL_C_CHAR, 64, SQL_NO_DATA, "", "", 0});
+            SQLCloseCursor(stmt_);
+        }
+
+        // Out of range for each of these targets, and still nothing to convert.
+        for (SQLSMALLINT then : {SQL_C_STINYINT, SQL_C_SSHORT, SQL_C_BIT, SQL_C_DOUBLE}) {
+            column = OpenNumberRow(shape, "CAST(12345678901.5 AS DECIMAL(18,1))");
+            ExpectGetData(column,
+                          {SQL_C_CHAR, 12, SQL_SUCCESS_WITH_INFO, "01004", "12345678901", 13});
             ExpectGetData(column, {then, 16, SQL_SUCCESS, "", "", 0});
             ExpectGetData(column, {SQL_C_CHAR, 64, SQL_NO_DATA, "", "", 0});
             SQLCloseCursor(stmt_);
