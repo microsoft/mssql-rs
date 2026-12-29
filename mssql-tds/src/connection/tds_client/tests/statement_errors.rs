@@ -1574,22 +1574,220 @@ async fn drain_after_statement_error_reads_to_the_done_that_ends_the_response() 
             };
             assert_eq!(expect_sql_error(error).errors[0].number, 1222, "{shape}");
             assert!(!client.is_connection_dead(), "{shape}");
+            assert_next_request_reads_its_own_reply(&mut client, &mut peer, &shape).await;
+        }
+    }
+}
 
-            let mut followup = error_token_bytes(50001, 16, "follow-up reply");
-            followup.extend(done_bytes(DONE_ERROR_FINAL));
-            let packet = TestPacketBuilder::new(PacketType::TabularResult)
-                .append_bytes(&followup)
-                .build();
-            tokio::io::AsyncWriteExt::write_all(&mut peer, &packet)
+/// Sends a request whose reply is ERROR 50001 and checks it reads that, not a
+/// token the previous response left unread.
+async fn assert_next_request_reads_its_own_reply(
+    client: &mut TdsClient,
+    peer: &mut tokio::io::DuplexStream,
+    shape: &str,
+) {
+    let mut followup = error_token_bytes(50001, 16, "follow-up reply");
+    followup.extend(done_bytes(DONE_ERROR_FINAL));
+    let packet = TestPacketBuilder::new(PacketType::TabularResult)
+        .append_bytes(&followup)
+        .build();
+    tokio::io::AsyncWriteExt::write_all(peer, &packet)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), client.save_transaction("p".into()))
+        .await
+        .unwrap_or_else(|_| panic!("{shape}: follow-up hung"));
+    let reply = reply.expect_err(&format!("{shape}: read a leftover token as its reply"));
+    assert_eq!(expect_sql_error(reply).errors[0].number, 50001, "{shape}");
+    assert!(!client.is_connection_dead(), "{shape}");
+}
+
+fn insert_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
+    let mut bytes = tail_done_bytes(kind, status);
+    bytes[3..5].copy_from_slice(&(CurrentCommand::Insert as u16).to_le_bytes());
+    bytes[5..13].copy_from_slice(&3_u64.to_le_bytes());
+    bytes
+}
+
+/// MS-TDS 2.2.7.6-2.2.7.8: navigation ends the batch only at a DONE or
+/// DONEPROC that ends the response. A DONEINPROC, or a DONE_RPCINBATCH token,
+/// with MORE clear leaves the next request to read the leftover DONEPROC as
+/// its own reply (#1220).
+#[tokio::test]
+async fn navigation_reads_to_the_done_that_ends_the_response() {
+    let counted = StatementResult::NoRows {
+        rows_affected: Some(3),
+    };
+    let row_set = |done: Vec<u8>| {
+        let mut bytes = colmetadata_single_int_bytes("n");
+        bytes.extend(row_int_bytes(7));
+        bytes.extend(done);
+        bytes
+    };
+    let final_proc = || tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL);
+    let shapes = [
+        (
+            "counted DONEINPROC",
+            [
+                insert_done_bytes(TokenType::DoneInProc, DoneStatus::COUNT),
+                final_proc(),
+            ]
+            .concat(),
+            vec![counted.clone()],
+        ),
+        (
+            "collapsed DONEINPROC",
+            [
+                tail_done_bytes(TokenType::DoneInProc, DoneStatus::empty()),
+                final_proc(),
+            ]
+            .concat(),
+            vec![],
+        ),
+        (
+            "counted RPC_IN_BATCH DONEPROC",
+            [
+                insert_done_bytes(
+                    TokenType::DoneProc,
+                    DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH,
+                ),
+                final_proc(),
+            ]
+            .concat(),
+            vec![counted.clone()],
+        ),
+        (
+            "RPC_IN_BATCH DONEPROC after the RPC-terminator look-ahead",
+            [
+                insert_done_bytes(TokenType::DoneInProc, DoneStatus::COUNT | DoneStatus::MORE),
+                tail_done_bytes(TokenType::DoneProc, DoneStatus::RPC_IN_BATCH),
+                final_proc(),
+            ]
+            .concat(),
+            vec![counted.clone()],
+        ),
+        (
+            "row set ending in DONEINPROC",
+            [
+                row_set(tail_done_bytes(TokenType::DoneInProc, DoneStatus::COUNT)),
+                final_proc(),
+            ]
+            .concat(),
+            vec![StatementResult::Rows],
+        ),
+        (
+            "row set ending in RPC_IN_BATCH DONEPROC",
+            [
+                row_set(tail_done_bytes(
+                    TokenType::DoneProc,
+                    DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH,
+                )),
+                final_proc(),
+            ]
+            .concat(),
+            vec![StatementResult::Rows],
+        ),
+        (
+            "control: counted terminal DONE",
+            insert_done_bytes(TokenType::Done, DoneStatus::COUNT),
+            vec![counted.clone()],
+        ),
+        (
+            "control: row set ending in terminal DONE",
+            row_set(tail_done_bytes(TokenType::Done, DoneStatus::COUNT)),
+            vec![StatementResult::Rows],
+        ),
+    ];
+    for (shape, response, expected) in shapes {
+        let (mut client, mut peer) = transaction_client_over_live_peer(&response).await;
+
+        let mut results = Vec::new();
+        let mut result = client.execute("q".to_string(), ()).await.unwrap();
+        while result != StatementResult::End {
+            if result == StatementResult::Rows {
+                while ResultSet::next_row(&mut client).await.unwrap().is_some() {}
+            }
+            results.push(result);
+            result = tokio::time::timeout(Duration::from_secs(5), client.advance())
                 .await
+                .unwrap_or_else(|_| panic!("{shape}: advance hung"))
                 .unwrap();
-            let reply =
-                tokio::time::timeout(Duration::from_secs(5), client.save_transaction("p".into()))
+        }
+
+        assert_eq!(results, expected, "{shape}");
+        assert!(!client.has_open_batch(), "{shape}");
+        assert_next_request_reads_its_own_reply(&mut client, &mut peer, shape).await;
+    }
+}
+
+/// Under `Continue`, completing a failed statement stops only at a DONE or
+/// DONEPROC that ends the response: a DONEINPROC with MORE clear still has
+/// its procedure's DONEPROC to come, and DONE_RPCINBATCH another RPC (#1220).
+#[tokio::test]
+async fn completing_a_failed_statement_reads_to_the_done_that_ends_the_response() {
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Execute,
+        NextRow,
+    }
+    let unfinished = [
+        Some((TokenType::DoneInProc as u8, DoneStatus::empty())),
+        Some((TokenType::DoneProc as u8, DoneStatus::RPC_IN_BATCH)),
+        None,
+    ];
+    for entry in [Entry::Execute, Entry::NextRow] {
+        for done in unfinished {
+            let shape = format!("{entry:?} {done:?}");
+            let mut response = Vec::new();
+            if matches!(entry, Entry::NextRow) {
+                response.extend(colmetadata_single_int_bytes("n"));
+                response.extend(row_int_bytes(7));
+            }
+            response.extend(error_token_bytes(1222, 16, "lock timeout"));
+            match done {
+                Some((kind, flags)) => {
+                    let kind = if kind == TokenType::DoneInProc as u8 {
+                        TokenType::DoneInProc
+                    } else {
+                        TokenType::DoneProc
+                    };
+                    response.extend(tail_done_bytes(kind, flags | DoneStatus::ERROR));
+                    response.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+                }
+                None => response.extend(tail_done_bytes(TokenType::Done, DoneStatus::ERROR)),
+            }
+            let (mut client, mut peer) = transaction_client_over_live_peer(&response).await;
+            let options = || ExecuteOptions::new().on_error(BatchErrorMode::Continue);
+
+            let error = match entry {
+                Entry::Execute => client.execute("q".to_string(), options()).await.unwrap_err(),
+                Entry::NextRow => {
+                    client.execute("q".to_string(), options()).await.unwrap();
+                    assert!(
+                        ResultSet::next_row(&mut client).await.unwrap().is_some(),
+                        "{shape}"
+                    );
+                    ResultSet::next_row(&mut client).await.unwrap_err()
+                }
+            };
+            assert_eq!(expect_sql_error(error).errors[0].number, 1222, "{shape}");
+
+            let more = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.complete_failed_statement(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{shape}: completion hung"))
+            .unwrap();
+            if more {
+                let result = tokio::time::timeout(Duration::from_secs(5), client.advance())
                     .await
-                    .unwrap_or_else(|_| panic!("{shape}: follow-up hung"));
-            let reply = reply.expect_err(&format!("{shape}: read a leftover token as its reply"));
-            assert_eq!(expect_sql_error(reply).errors[0].number, 50001, "{shape}");
-            assert!(!client.is_connection_dead(), "{shape}");
+                    .unwrap_or_else(|_| panic!("{shape}: advance hung"))
+                    .unwrap();
+                assert_eq!(result, StatementResult::End, "{shape}");
+            }
+            assert!(!client.has_open_batch(), "{shape}");
+            assert_next_request_reads_its_own_reply(&mut client, &mut peer, &shape).await;
         }
     }
 }

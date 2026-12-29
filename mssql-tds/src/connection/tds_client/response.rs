@@ -576,8 +576,8 @@ impl TdsClient {
 
             let token = self.next_response_token(&parser_context).await?;
             // `Tokens` moves into the match below; capture the one distinction
-            // the shared DONE arm erases — only an RPC emits DONEINPROC, and
-            // only there is the MORE flag ambiguous.
+            // the shared DONE arm erases — only an RPC emits DONEINPROC, which
+            // never ends the response, whatever its MORE flag says.
             let is_done_in_proc = matches!(token, Tokens::DoneInProc(_));
             match token {
                 Tokens::ColMetadata(md) => {
@@ -636,7 +636,10 @@ impl TdsClient {
                     self.current_result_set_has_been_read_till_end = true;
                     self.current_result_ended_with_done_in_proc = is_done_in_proc;
 
-                    let is_last = !done.has_more();
+                    // MS-TDS 2.2.7.6-2.2.7.8: MORE clear alone does not end the
+                    // response; a DONEINPROC never does, and DONE_RPCINBATCH
+                    // means another RPC's tokens follow.
+                    let is_last = !is_done_in_proc && done.ends_response();
 
                     // Capture update counts for `SQLRowCount`. DONE_COUNT on a
                     // SQLSELECT command is not an update-count result.
@@ -690,10 +693,10 @@ impl TdsClient {
                             self.last_rows_affected = -1;
                         }
                         self.execution_context.set_has_open_batch(!is_last);
-                        if !is_last && is_done_in_proc {
-                            // The MORE flag may only be reporting the RPC's own
-                            // trailing DONEPROC; find out before the caller
-                            // treats it as another result.
+                        if is_done_in_proc {
+                            // What follows may only be the RPC's own trailing
+                            // DONEPROC; find out before the caller treats it
+                            // as another result.
                             self.settle_rpc_terminator(&parser_context).await?;
                             self.current_result_ended_with_done_in_proc = false;
                         }
@@ -707,14 +710,12 @@ impl TdsClient {
                     }
 
                     if is_last {
-                        // No more result sets - end of batch.
-                        info!("No more result sets (has_more=false), ending batch");
+                        info!("DONE ends the response, ending batch");
                         self.execution_context.set_has_open_batch(false);
                         return Ok(ResultBoundaryKind::End);
                     }
 
-                    // has_more() is true - there are more result sets coming.
-                    // For no-row statements (PRINT / RAISERROR / DDL / DML) there
+                    // More of the response follows. For no-row statements (PRINT / RAISERROR / DDL / DML) there
                     // is no ColMetadata; in result-set navigation (and for
                     // collapsed no-op statements above) we skip over their DONE
                     // token to find the next result set with ColMetadata (SELECT).
@@ -916,7 +917,8 @@ impl TdsClient {
             }
             ResultBoundaryKind::NoRows { rows_affected } => {
                 // A no-row statement has zero columns; `has_open_batch` was set
-                // by `advance_to_result_boundary` based on the DONE MORE flag.
+                // by `advance_to_result_boundary` from whether its DONE ended
+                // the response.
                 self.current_metadata = None;
                 StatementResult::NoRows { rows_affected }
             }
@@ -1228,7 +1230,7 @@ impl TdsClient {
                         processing_error.get_or_insert(error);
                     }
                 }
-                Tokens::DoneProc(done) if !done.has_more() && !done.has_error() => {
+                Tokens::DoneProc(done) if done.ends_response() && !done.has_error() => {
                     self.remaining_request_timeout = None;
                     self.cancel_handle = None;
                     self.execution_context.set_has_open_batch(false);
@@ -1491,17 +1493,16 @@ impl TdsClient {
             };
             match token {
                 Tokens::DoneInProc(done) if !in_procedure_tail => {
+                    // A DONEINPROC never ends the response, even with MORE
+                    // clear: the procedure's DONEPROC is still to come.
                     self.settle_failed_statement_done(&done, true)?;
-                    if !done.has_more() {
-                        return Ok(false);
-                    }
                     in_procedure_tail = true;
                 }
                 Tokens::DoneProc(done) | Tokens::Done(done)
                     if !in_procedure_tail || self.closes_procedure_tail(&done) =>
                 {
                     self.settle_failed_statement_done(&done, false)?;
-                    return Ok(done.has_more());
+                    return Ok(self.has_open_batch());
                 }
                 Tokens::ReturnStatus(return_status) if in_procedure_tail => {
                     self.last_return_status = ReturnStatus::Received(return_status.value);
@@ -1558,7 +1559,7 @@ impl TdsClient {
         self.last_result_row_count = None;
         self.current_result_set_has_been_read_till_end = true;
         self.current_result_ended_with_done_in_proc = is_done_in_proc;
-        if !done.has_more() {
+        if !is_done_in_proc && done.ends_response() {
             self.execution_context.set_has_open_batch(false);
         }
         Ok(())
@@ -1704,7 +1705,7 @@ impl TdsClient {
         match token {
             Tokens::ReturnStatus(_) => true,
             Tokens::ReturnValue(value) => value.column_metadata.crypto_metadata.is_none(),
-            Tokens::DoneProc(done) => !done.has_more() && !done.has_error(),
+            Tokens::DoneProc(done) => done.ends_response() && !done.has_error(),
             _ => false,
         }
     }

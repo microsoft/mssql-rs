@@ -1588,14 +1588,17 @@ impl TdsClient {
         *count = count.saturating_add(done.row_count);
         self.current_result_set_has_been_read_till_end = true;
         self.current_result_ended_with_done_in_proc = ended_with_done_in_proc;
-        let has_more = done.has_more() || self.prepared_batch.is_some();
-        if !has_more {
+        // MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or DONE_RPCINBATCH, leaves
+        // tokens unread even with MORE clear.
+        let ends_response = !ended_with_done_in_proc && done.ends_response();
+        if ends_response && self.prepared_batch.is_none() {
             info!("No more rows for current command: {:?}", done.cur_cmd);
             self.execution_context.set_has_open_batch(false);
         }
         // Errors collected from the row set under `Continue` are returned now,
         // together, once the DONE that ends it has been processed: the row set is
-        // closed and the batch state reflects the DONE's MORE flag. The failed
+        // closed and the batch state reflects whether its DONE ended the
+        // response. The failed
         // row set's count is not reported; its outcome is the `Err`.
         if !self.row_set_errors.is_empty() {
             self.last_result_row_count = None;
