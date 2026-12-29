@@ -30,6 +30,7 @@
 
 use std::fmt;
 
+use crate::api::odbc_types::MAX_ATTACH_DB_FILE_PATH;
 use crate::connection::odbc_supported_auth_keywords::is_recognized_keyword;
 use tracing::warn;
 
@@ -62,7 +63,6 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
     "regional",
     "quotedid",
     "ansinpw",
-    "attachdbfilename",
     "clientcertificate",
     "columnencryption",
     "keystoreauthentication",
@@ -107,6 +107,15 @@ const CONNECT_RETRY_INTERVAL_MAX: u32 = 60;
 const CONNECT_RETRY_COUNT_EXPECTED: &[&str] = &["an integer in the range 0 to 255"];
 const CONNECT_RETRY_INTERVAL_EXPECTED: &[&str] = &["an integer in the range 1 to 60"];
 
+// msodbcsql rejects an `AttachDBFileName` longer than `_MAX_PATH` characters
+// (`IsAttrStrValid`'s `cLimitSize` check, `sqlcconn.cpp`).
+#[cfg(windows)]
+const ATTACH_DB_FILE_EXPECTED: &[&str] = &["a file path of at most 260 characters"];
+#[cfg(target_os = "macos")]
+const ATTACH_DB_FILE_EXPECTED: &[&str] = &["a file path of at most 1024 characters"];
+#[cfg(not(any(windows, target_os = "macos")))]
+const ATTACH_DB_FILE_EXPECTED: &[&str] = &["a file path of at most 4096 characters"];
+
 // Recognized `Authentication=` keywords (mirrors `auth_method_from_keyword`).
 // Used only for the diagnostic hint; the accept/reject decision is delegated to
 // `is_recognized_keyword` so the two never drift.
@@ -128,6 +137,7 @@ enum ConnAttrKey {
     Dsn,
     Server,
     Database,
+    AttachDbFileName,
     Uid,
     Pwd,
     TrustServerCert,
@@ -202,6 +212,7 @@ pub(crate) struct ConnectionParams {
     pub(crate) dsn: String,
     pub(crate) server: String,
     pub(crate) database: String,
+    pub(crate) attach_db_file: Option<String>,
     pub(crate) uid: String,
     pub(crate) pwd: String,
     pub(crate) trust_server_certificate: bool,
@@ -238,6 +249,12 @@ impl ConnectionParams {
         }
         if !self.database.is_empty() {
             parts.push(format!("Database={}", quote_odbc_value(&self.database)));
+        }
+        if let Some(attach_db_file) = &self.attach_db_file {
+            parts.push(format!(
+                "AttachDBFileName={}",
+                quote_odbc_value(attach_db_file)
+            ));
         }
         if !self.uid.is_empty() {
             parts.push(format!("UID={}", quote_odbc_value(&self.uid)));
@@ -355,6 +372,7 @@ impl fmt::Debug for ConnectionParams {
             .field("dsn", &self.dsn)
             .field("server", &self.server)
             .field("database", &self.database)
+            .field("attach_db_file", &self.attach_db_file)
             .field("uid", &self.uid)
             .field("pwd", &"<REDACTED>")
             .field("trust_server_certificate", &self.trust_server_certificate)
@@ -419,6 +437,7 @@ const MAPPED_KEYS: &[(&str, ConnAttrKey)] = &[
     ("addr", ConnAttrKey::Server),
     ("address", ConnAttrKey::Server),
     ("database", ConnAttrKey::Database),
+    ("attachdbfilename", ConnAttrKey::AttachDbFileName),
     ("uid", ConnAttrKey::Uid),
     ("pwd", ConnAttrKey::Pwd),
     ("trustservercertificate", ConnAttrKey::TrustServerCert),
@@ -476,6 +495,16 @@ fn assign_value(
         // only keeps the match exhaustive.
         ConnAttrKey::Server => params.server = value.to_string(),
         ConnAttrKey::Database => params.database = value.to_string(),
+        ConnAttrKey::AttachDbFileName => {
+            if value.encode_utf16().count() > MAX_ATTACH_DB_FILE_PATH {
+                return Err(InvalidAttrValue {
+                    key: lower.to_string(),
+                    value: value.to_string(),
+                    expected: ATTACH_DB_FILE_EXPECTED,
+                });
+            }
+            params.attach_db_file = Some(value.to_string());
+        }
         ConnAttrKey::Uid => params.uid = value.to_string(),
         ConnAttrKey::Pwd => params.pwd = value.to_string(),
         ConnAttrKey::TrustServerCert => {
@@ -1532,6 +1561,29 @@ mod tests {
             Some("cn.example.com")
         );
         assert_eq!(p.server_certificate.as_deref(), Some("C:\\certs\\srv.pem"));
+    }
+
+    #[test]
+    fn attach_db_file_name_is_mapped_and_length_limited() {
+        let (p, warn) =
+            parse_connection_string("Server=h;AttachDBFileName={C:\\data\\a;b.mdf};UID=u").unwrap();
+        assert!(!warn);
+        assert_eq!(p.attach_db_file.as_deref(), Some("C:\\data\\a;b.mdf"));
+        assert!(
+            p.fmt_as_odbc_conn_str()
+                .contains("AttachDBFileName={C:\\data\\a;b.mdf}")
+        );
+
+        let (p, _) =
+            parse_connection_string("ATTACHDBFILENAME=first;AttachDbFileName=second").unwrap();
+        assert_eq!(p.attach_db_file.as_deref(), Some("first"));
+
+        let at_limit = "x".repeat(MAX_ATTACH_DB_FILE_PATH);
+        let (p, _) = parse_connection_string(&format!("AttachDBFileName={at_limit}")).unwrap();
+        assert_eq!(p.attach_db_file.as_deref(), Some(at_limit.as_str()));
+
+        let err = parse_connection_string(&format!("AttachDBFileName={at_limit}x")).unwrap_err();
+        assert_eq!(err.key, "attachdbfilename");
     }
 
     #[test]

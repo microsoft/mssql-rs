@@ -260,7 +260,7 @@ pub struct Login7AuthInfo {
 }
 
 /// Decodes the UTF-16LE string that the Login7 offset/length pair at `entry` points to.
-fn read_login7_string(data: &[u8], entry: usize) -> Option<String> {
+pub(crate) fn read_login7_string(data: &[u8], entry: usize) -> Option<String> {
     let offset = u16::from_le_bytes([*data.get(entry)?, *data.get(entry + 1)?]) as usize;
     let chars = u16::from_le_bytes([*data.get(entry + 2)?, *data.get(entry + 3)?]) as usize;
     if chars == 0 {

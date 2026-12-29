@@ -35,8 +35,8 @@ use crate::api::odbc_types::{
     SqlWChar,
 };
 use crate::api::odbc_types::{
-    MAX_SPN, SQL_AU_AD_SPA, SQL_AU_RESET, SQL_COPT_SS_APPLICATION_INTENT,
-    SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN,
+    MAX_ATTACH_DB_FILE_PATH, MAX_SPN, SQL_AU_AD_SPA, SQL_AU_RESET, SQL_COPT_SS_APPLICATION_INTENT,
+    SQL_COPT_SS_ATTACHDBFILENAME, SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN,
 };
 use crate::connection::connection_string_parser::{
     APPLICATION_INTENT_VALUES, DEFAULT_APPLICATION_INTENT_ATTR,
@@ -131,6 +131,7 @@ fn requires_ansi_transcoding(attribute: SqlInteger) -> bool {
             | SQL_COPT_SS_VECTOR_TYPE_SUPPORT
             | SQL_COPT_SS_SERVER_SPN
             | SQL_COPT_SS_APPLICATION_INTENT
+            | SQL_COPT_SS_ATTACHDBFILENAME
     )
 }
 
@@ -178,12 +179,13 @@ unsafe fn sql_set_connect_attr_impl(
     let limit = match attribute {
         SQL_COPT_SS_SERVER_SPN => MAX_SPN,
         SQL_COPT_SS_APPLICATION_INTENT => DEFAULT_APPLICATION_INTENT_ATTR.len(),
+        SQL_COPT_SS_ATTACHDBFILENAME => MAX_ATTACH_DB_FILE_PATH,
         _ => SYSNAMELEN,
     };
     let mut wide: Vec<SqlWChar> = if string_length >= 0
         && matches!(
             attribute,
-            SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT
+            SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME
         ) {
         decode_vendor_string_replay(bytes, limit)
     } else {
@@ -402,6 +404,10 @@ unsafe fn sql_set_connect_attr_w_impl(
         SQL_COPT_SS_APPLICATION_INTENT => {
             // SAFETY: the caller supplies the wide buffer described by string_length.
             unsafe { set_application_intent(&mut state, value_ptr, string_length) }
+        }
+        SQL_COPT_SS_ATTACHDBFILENAME => {
+            // SAFETY: the caller supplies the wide buffer described by string_length.
+            unsafe { set_attach_db_file(&mut state, value_ptr, string_length) }
         }
         // The attribute forms of Encrypt / TrustServerCertificate /
         // Trusted_Connection. All three are pre-connect only (measured: HY011
@@ -701,6 +707,56 @@ unsafe fn set_server_spn(state: &mut DbcState, value_ptr: SqlPointer) -> SqlRetu
         *spn = Some(value);
     } else {
         if let Some(previous) = spn {
+            previous.clear();
+        }
+        post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+        return SQL_ERROR;
+    }
+    SQL_SUCCESS
+}
+
+/// Stores `SQL_COPT_SS_ATTACHDBFILENAME`, matching msodbcsql
+/// (`sqlcmisc.cpp:1652-1695`, then `:2626-2710`).
+///
+/// # Safety
+/// For non-null input and a valid length, the pointer must be readable through
+/// the supplied byte length or the NUL terminator for a length sentinel.
+unsafe fn set_attach_db_file(
+    state: &mut DbcState,
+    value_ptr: SqlPointer,
+    string_length: SqlInteger,
+) -> SqlReturn {
+    if !value_ptr.is_null()
+        && string_length < 0
+        && string_length != SqlInteger::from(SQL_NTS)
+        && !(cfg!(not(windows)) && string_length == SqlInteger::from(SQL_NTS) * 2)
+    {
+        post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+        return SQL_ERROR;
+    }
+    if state.connection_state != ConnectionState::Disconnected {
+        post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+        return SQL_ERROR;
+    }
+
+    // msodbcsql copies an explicit-length value into a `FILENAME_MAX + 1`
+    // buffer first, silently truncating it; only an over-long NUL-terminated
+    // value earns HY090.
+    let max_bytes = (MAX_ATTACH_DB_FILE_PATH * size_of::<SqlWChar>()) as SqlInteger;
+    let string_length = if string_length >= 0 {
+        string_length.min(max_bytes)
+    } else {
+        string_length
+    };
+    let attach = &mut state.vendor_overrides.attach_db_file;
+    if value_ptr.is_null() {
+        *attach = Some(String::new());
+    } else if let Some(value) =
+        unsafe { read_bounded_conn_attr(value_ptr, string_length, MAX_ATTACH_DB_FILE_PATH) }
+    {
+        *attach = Some(value);
+    } else {
+        if let Some(previous) = attach {
             previous.clear();
         }
         post_diag(state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
@@ -2215,6 +2271,7 @@ mod tests {
             SQL_COPT_SS_SERVER_SPN,
             SQL_COPT_SS_APPLICATION_INTENT,
             SQL_COPT_SS_AUTHENTICATION,
+            SQL_COPT_SS_ATTACHDBFILENAME,
         ] {
             let h = TestHandles::with_env_dbc();
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -2301,6 +2358,66 @@ mod tests {
                 Some("MSSQLSvc/hostXYZ")
             );
         }
+    }
+
+    #[test]
+    fn attach_db_file_length_rules_match_native() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let attr = SQL_COPT_SS_ATTACHDBFILENAME;
+        let stored = || {
+            dbc.inner
+                .lock()
+                .unwrap()
+                .vendor_overrides
+                .attach_db_file
+                .clone()
+        };
+        let set = |units: &mut [u16], length: SqlInteger| unsafe {
+            sql_set_connect_attr_w(h.dbc, attr, units.as_mut_ptr().cast(), length)
+        };
+        let max = MAX_ATTACH_DB_FILE_PATH;
+
+        let mut at_max: Vec<u16> = "x".repeat(max).encode_utf16().chain([0]).collect();
+        assert_eq!(set(&mut at_max, i32::from(SQL_NTS)), SQL_SUCCESS);
+        assert_eq!(stored().map(|s| s.len()), Some(max));
+
+        // An over-long NUL-terminated value fails and clears the previous value.
+        let mut over: Vec<u16> = "x".repeat(max + 1).encode_utf16().chain([0]).collect();
+        assert_eq!(set(&mut over, i32::from(SQL_NTS)), SQL_ERROR);
+        assert_eq!(
+            dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+            SQLSTATE_HY090
+        );
+        assert_eq!(stored().as_deref(), Some(""));
+
+        // The same value with an explicit length is truncated, not rejected.
+        let bytes = ((max + 1) * size_of::<SqlWChar>()) as SqlInteger;
+        assert_eq!(set(&mut over, bytes), SQL_SUCCESS);
+        assert_eq!(stored().map(|s| s.len()), Some(max));
+
+        // An explicit length stops at an embedded NUL and drops an odd byte.
+        let mut text: Vec<u16> = "a.mdf\0b".encode_utf16().collect();
+        assert_eq!(set(&mut text, 14), SQL_SUCCESS);
+        assert_eq!(stored().as_deref(), Some("a.mdf"));
+        assert_eq!(set(&mut text, 7), SQL_SUCCESS);
+        assert_eq!(stored().as_deref(), Some("a.m"));
+
+        // A negative non-NTS length is HY090 even when connected, and keeps the value.
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Connected;
+        assert_eq!(set(&mut text, -5), SQL_ERROR);
+        assert_eq!(
+            dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+            SQLSTATE_HY090
+        );
+        assert_eq!(stored().as_deref(), Some("a.m"));
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
+
+        assert_eq!(
+            unsafe { sql_set_connect_attr_w(h.dbc, attr, std::ptr::null_mut(), -5) },
+            SQL_SUCCESS
+        );
+        assert_eq!(stored().as_deref(), Some(""));
     }
 
     #[test]
@@ -2439,6 +2556,16 @@ mod tests {
                 [wide_bytes("ReadOnly"), vec![b'x']].concat(),
                 "ReadOnly",
             ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                b"/data/caf\xc3\xa9.mdf\0\0".to_vec(),
+                "/data/caf\u{e9}.mdf",
+            ),
+            (
+                SQL_COPT_SS_ATTACHDBFILENAME,
+                wide_bytes("/data/caf\u{e9}.mdf"),
+                "/data/caf\u{e9}.mdf",
+            ),
         ] {
             assert_eq!(
                 unsafe {
@@ -2452,10 +2579,10 @@ mod tests {
                 SQL_SUCCESS
             );
             let state = dbc.inner.lock().unwrap();
-            let actual = if attribute == SQL_COPT_SS_SERVER_SPN {
-                &state.vendor_overrides.server_spn
-            } else {
-                &state.vendor_overrides.application_intent
+            let actual = match attribute {
+                SQL_COPT_SS_SERVER_SPN => &state.vendor_overrides.server_spn,
+                SQL_COPT_SS_ATTACHDBFILENAME => &state.vendor_overrides.attach_db_file,
+                _ => &state.vendor_overrides.application_intent,
             };
             assert_eq!(actual.as_deref(), Some(expected));
         }

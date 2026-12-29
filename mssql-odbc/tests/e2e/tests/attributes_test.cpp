@@ -102,6 +102,11 @@
 //                                                          spelling; connected set is HY011
 //   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
 //                                                          after connect
+//   75. AttachDbFileNameReachesTheServer                 - missing file fails login by
+//                                                          keyword or attribute; NULL
+//                                                          attribute suppresses the keyword
+//   76. AttachDbFileNameAttributeOutranksTheKeyword      - real attach, readback and HY011;
+//                                                          needs ODBC_TEST_ATTACH_DB_FILE
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
@@ -113,6 +118,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <string>
@@ -2202,6 +2208,7 @@ TEST_F(AttributesTest, MaxRowsTruncatesARowsetRatherThanRoundingIt) {
 // ===========================================================================
 
 #define SQL_COPT_SS_INTEGRATED_SECURITY 1203
+#define SQL_COPT_SS_ATTACHDBFILENAME 1221
 #define SQL_COPT_SS_ENCRYPT 1223
 #define SQL_COPT_SS_TXN_ISOLATION 1227
 #define SQL_COPT_SS_TRUST_SERVER_CERTIFICATE 1228
@@ -2453,6 +2460,85 @@ TEST_F(AttributesTest, AuthenticationAttributeOutranksTheKeyword) {
             EXPECT_EQ(sql_password, GetVendorAttr(dbc, SQL_COPT_SS_AUTHENTICATION, &rc));
             EXPECT_SQL_OK(rc, SQL_HANDLE_DBC, dbc);
             EXPECT_EQ(SQL_ERROR, SetVendorAttr(dbc, SQL_COPT_SS_AUTHENTICATION, 0));
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
+            SQLDisconnect(dbc);
+        }
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+// -------------------------------------------------------------------
+// Variations 75-76 - AttachDBFileName and SQL_COPT_SS_ATTACHDBFILENAME reach
+// LOGIN7. A file the server cannot attach fails the login, which proves the
+// path is sent rather than ignored; an explicit NULL attribute suppresses the
+// keyword, as in msodbcsql.
+// -------------------------------------------------------------------
+TEST_F(AttributesTest, AttachDbFileNameReachesTheServer) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN()) {
+        GTEST_SKIP() << "Requires a connection string without a preexisting AttachDBFileName";
+    }
+    const std::string missing = "C:\\mssql_rs_ab52144_missing\\missing.mdf";
+    const std::string keyword = "AttachDBFileName={" + missing + "};";
+    std::vector<SQLWCHAR> wide(missing.begin(), missing.end());
+    wide.push_back(0);
+
+    // (set attribute, pass NULL instead of the path, keyword, expect success)
+    for (const auto& [set_attribute, null_attribute, extra, succeeds] :
+         {std::tuple{false, false, keyword, false}, std::tuple{true, false, std::string(), false},
+          std::tuple{true, true, keyword, true}}) {
+        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute
+                                       << " null=" << null_attribute << " keyword=" << extra);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        if (set_attribute) {
+            EXPECT_SQL_OK(SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME,
+                                             null_attribute ? nullptr : wide.data(), SQL_NTS),
+                          SQL_HANDLE_DBC, dbc);
+        }
+        const SQLRETURN connected = ConnectWith(dbc, extra);
+        if (succeeds) {
+            EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+            if (SQL_SUCCEEDED(connected)) {
+                ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, "");
+                SQLDisconnect(dbc);
+            }
+        } else {
+            EXPECT_EQ(SQL_ERROR, connected);
+        }
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+TEST_F(AttributesTest, AttachDbFileNameAttributeOutranksTheKeyword) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    const char* file = std::getenv("ODBC_TEST_ATTACH_DB_FILE");
+    if (file == nullptr || *file == '\0') {
+        GTEST_SKIP() << "Set ODBC_TEST_ATTACH_DB_FILE to an .mdf path the server can attach";
+    }
+    if (cfg.HasConnStr() || cfg.HasDSN() || !cfg.Database().empty()) {
+        GTEST_SKIP() << "Requires a connection string without Database or AttachDBFileName";
+    }
+    const std::string path = file;
+    for (const bool set_attribute : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        std::vector<SQLWCHAR> wide(path.begin(), path.end());
+        wide.push_back(0);
+        if (set_attribute) {
+            EXPECT_SQL_OK(SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, wide.data(), SQL_NTS),
+                          SQL_HANDLE_DBC, dbc);
+        }
+        const std::string keyword = set_attribute
+            ? "AttachDBFileName={C:\\mssql_rs_ab52144_missing\\missing.mdf};"
+            : "AttachDBFileName={" + path + "};";
+        const SQLRETURN connected = ConnectWith(dbc, keyword);
+        EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+        if (SQL_SUCCEEDED(connected)) {
+            ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, path);
+            EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME, wide.data(),
+                                                    SQL_NTS));
             EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
             SQLDisconnect(dbc);
         }

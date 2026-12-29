@@ -259,6 +259,9 @@ fn apply_vendor_overrides(params: &mut ConnectionParams, overrides: &VendorConnO
     if let Some(spn) = &overrides.server_spn {
         params.server_spn = Some(spn.clone());
     }
+    if let Some(attach_db_file) = &overrides.attach_db_file {
+        params.attach_db_file = Some(attach_db_file.clone());
+    }
     if let Some(intent) = &overrides.application_intent {
         params.application_intent = Some(intent.clone());
     }
@@ -310,6 +313,7 @@ fn effective_vendor_settings(
         long_as_max: Some(params.long_as_max.unwrap_or(0)),
         vector_type_support: Some(params.vector_type_support.unwrap_or(VectorVersion::Off)),
         server_spn: params.server_spn.clone(),
+        attach_db_file: params.attach_db_file.clone(),
         application_intent: params.application_intent.clone(),
         ..VendorConnOverrides::default()
     }
@@ -670,6 +674,9 @@ fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParam
     if let Some(server_spn) = params.server_spn.as_ref().filter(|spn| !spn.is_empty()) {
         context.server_spn = Some(server_spn.clone());
     }
+    if let Some(attach_db_file) = &params.attach_db_file {
+        context.attach_db_file.clone_from(attach_db_file);
+    }
     if let Some(application_name) = &params.application_name {
         context.application_name = application_name.clone();
     }
@@ -988,6 +995,31 @@ mod tests {
     }
 
     #[test]
+    fn attach_db_file_attribute_overrides_keyword_and_empty_sends_none() {
+        let (params, _) =
+            parse_connection_string(&cs("Server=h;AttachDBFileName=C:\\kw.mdf")).unwrap();
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &params);
+        assert_eq!(context.attach_db_file, "C:\\kw.mdf");
+
+        let mut overridden = params.clone();
+        let mut overrides = VendorConnOverrides {
+            attach_db_file: Some("C:\\attr.mdf".to_owned()),
+            ..VendorConnOverrides::default()
+        };
+        apply_vendor_overrides(&mut overridden, &overrides);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &overridden);
+        assert_eq!(context.attach_db_file, "C:\\attr.mdf");
+
+        overrides.attach_db_file = Some(String::new());
+        apply_vendor_overrides(&mut overridden, &overrides);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &overridden);
+        assert_eq!(context.attach_db_file, "");
+    }
+
+    #[test]
     fn authentication_readback_preserves_override_until_reset() {
         use crate::api::exports::{
             SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
@@ -1141,6 +1173,104 @@ mod tests {
                 sent, read_only,
                 "attributes={attributes:?} keyword={keyword}"
             );
+            assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
+    }
+
+    #[test]
+    fn attach_db_file_reaches_login7_and_reads_back_while_connected() {
+        use crate::api::exports::{
+            SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
+        };
+        use crate::api::odbc_types::{SQL_COPT_SS_ATTACHDBFILENAME, SqlInteger};
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, connections, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let connections = server.connection_store();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, connections, shutdown, task)
+        });
+        // (attribute: None = unset, Some(None) = explicit NULL), keyword, sent.
+        for (attribute, keyword, sent) in [
+            (None, "", None),
+            (None, "AttachDBFileName=C:\\kw.mdf;", Some("C:\\kw.mdf")),
+            (
+                Some(Some("C:\\attr.mdf")),
+                "AttachDBFileName=C:\\kw.mdf;",
+                Some("C:\\attr.mdf"),
+            ),
+            (Some(None), "AttachDBFileName=C:\\kw.mdf;", None),
+        ] {
+            let handles = TestHandles::with_env_dbc();
+            if let Some(value) = attribute {
+                let mut wide: Vec<u16> = value
+                    .unwrap_or_default()
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                let ptr = if value.is_some() {
+                    wide.as_mut_ptr().cast()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let set = unsafe {
+                    SQLSetConnectAttrW(
+                        handles.dbc,
+                        SQL_COPT_SS_ATTACHDBFILENAME,
+                        ptr,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                };
+                assert_eq!(set, SQL_SUCCESS);
+            }
+            let input: Vec<u16> = cs(&format!(
+                "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;{keyword}",
+                address.ip(),
+                address.port()
+            ))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+            let result = unsafe {
+                SQLDriverConnectW(
+                    handles.dbc,
+                    std::ptr::null_mut(),
+                    input.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
+            let login = runtime.block_on(async {
+                let store = connections.lock().await;
+                let id = *store.all().last_key_value().unwrap().0;
+                store.login_details(id).unwrap().attach_db_file.clone()
+            });
+            assert_eq!(login.as_deref(), sent, "attribute={attribute:?} {keyword}");
+
+            let mut buf = [0u16; 64];
+            let mut len: SqlInteger = 0;
+            let get = unsafe {
+                SQLGetConnectAttrW(
+                    handles.dbc,
+                    SQL_COPT_SS_ATTACHDBFILENAME,
+                    buf.as_mut_ptr().cast(),
+                    size_of_val(&buf) as SqlInteger,
+                    &mut len,
+                )
+            };
+            assert_eq!(get, SQL_SUCCESS);
+            let read = String::from_utf16(&buf[..len as usize / 2]).unwrap();
+            assert_eq!(read, sent.unwrap_or_default());
             assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
         }
         shutdown.send(()).unwrap();

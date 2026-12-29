@@ -15,6 +15,7 @@ use crate::protocol::{
     frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
     parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    read_login7_string,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
@@ -519,6 +520,8 @@ impl ConnectionProcessor {
                     data_classification_requested: auth_info.data_classification_version,
                     recovery_login: recovery.carries_session_state,
                     read_only_intent: packet_body.get(26).is_some_and(|flags| flags & 0x20 != 0),
+                    // ibAtchDBFile/cchAtchDBFile is at byte 82 of the Login7 body.
+                    attach_db_file: read_login7_string(packet_body, 82),
                 };
 
                 // Check if redirection is configured
@@ -962,6 +965,8 @@ pub struct LoginDetails {
     pub recovery_login: bool,
     /// Whether Login7 set `fReadOnlyIntent` (TypeFlags `0x20`, MS-TDS 2.2.6.4).
     pub read_only_intent: bool,
+    /// Login7 `AttachDBFile`, absent when the client sent none.
+    pub attach_db_file: Option<String>,
 }
 
 /// Snapshot of received authentication and request state.

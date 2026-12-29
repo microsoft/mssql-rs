@@ -30,8 +30,8 @@ use crate::api::odbc_types::{
     SqlReturn, SqlSmallInt,
 };
 use crate::api::odbc_types::{
-    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN,
-    SQL_NO_TOTAL, SqlWChar,
+    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_ATTACHDBFILENAME, SQL_COPT_SS_AUTHENTICATION,
+    SQL_COPT_SS_SERVER_SPN, SQL_NO_TOTAL, SqlWChar,
 };
 use crate::api::util::{write_if_some, write_wide_attr};
 use crate::connection::connection_string_parser::DEFAULT_APPLICATION_INTENT_ATTR;
@@ -147,20 +147,22 @@ fn sql_get_connect_attr_w_safe(
     free_errors(&mut state);
 
     match attribute {
-        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT => {
+        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT | SQL_COPT_SS_ATTACHDBFILENAME => {
             let settings = if state.connection_state == ConnectionState::Connected {
                 state.effective_vendor_settings.as_ref()
             } else {
                 None
             }
             .unwrap_or(&state.vendor_overrides);
-            let value = if attribute == SQL_COPT_SS_SERVER_SPN {
-                settings.server_spn.as_deref().unwrap_or_default()
-            } else {
-                settings
+            let value = match attribute {
+                SQL_COPT_SS_SERVER_SPN => settings.server_spn.as_deref().unwrap_or_default(),
+                SQL_COPT_SS_ATTACHDBFILENAME => {
+                    settings.attach_db_file.as_deref().unwrap_or_default()
+                }
+                _ => settings
                     .application_intent
                     .as_deref()
-                    .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR)
+                    .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR),
             }
             .to_owned();
             let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
@@ -1202,15 +1204,18 @@ mod tests {
         {
             let mut state = dbc.inner.lock().unwrap();
             state.vendor_overrides.application_intent = Some("rEaDoNlY".into());
+            state.vendor_overrides.attach_db_file = Some("C:\\attr.mdf".into());
             state.effective_vendor_settings = Some(VendorConnOverrides {
                 server_spn: Some("MSSQLSvc/keyword.example".into()),
                 application_intent: Some("rEaDoNlY".into()),
+                attach_db_file: Some("C:\\attr.mdf".into()),
                 ..VendorConnOverrides::default()
             });
             state.connection_state = ConnectionState::Connected;
         }
         assert_eq!(get_text(SQL_COPT_SS_SERVER_SPN), "MSSQLSvc/keyword.example");
         assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "C:\\attr.mdf");
         dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
         assert_eq!(
             get_text(SQL_COPT_SS_SERVER_SPN),
@@ -1218,6 +1223,9 @@ mod tests {
             "a keyword-only SPN is not retained after disconnect"
         );
         assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "C:\\attr.mdf");
+        dbc.inner.lock().unwrap().vendor_overrides.attach_db_file = None;
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "");
     }
 
     #[test]

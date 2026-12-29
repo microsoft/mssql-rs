@@ -72,6 +72,7 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
 | `SQL_COPT_SS_SERVER_SPN` | ✅ | ✅ | pre-connect; overrides `ServerSPN`; read to the NUL terminator regardless of `StringLength` (as native); max 260 UTF-16 code units, `HY090` if exceeded |
+| `SQL_COPT_SS_ATTACHDBFILENAME` | ✅ | ✅ | AB#52144; pre-connect; overrides `AttachDBFileName` and is sent in LOGIN7; max `_MAX_PATH` UTF-16 code units (260 on Windows, `FILENAME_MAX` elsewhere): an over-long `SQL_NTS` value is `HY090` and clears the old value, while an explicit `StringLength` is truncated; a null value suppresses the keyword |
 | `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; a null value selects `READWRITE`; for non-null input, a negative `StringLength` other than `SQL_NTS` (and, in the non-Windows wide setter, `SQL_NTS * 2`) is `HY090` and keeps the old value; the Unix ANSI `SQLSetConnectAttr` entry rejects `SQL_NTS * 2` too; invalid value clears the override and returns `HY024` |
 | `SQL_COPT_SS_AUTHENTICATION` | ✅ | ✅ | pre-connect; overrides `Authentication`; `SQL_AU_NONE` suppresses the keyword and `SQL_AU_RESET` restores keyword precedence without immediately changing readback |
 | `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
@@ -83,12 +84,13 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
 
-The Server SPN and application-intent getters return the stored spelling,
-including the resolved keyword while connected. With neither set, they return
-an empty string and `READWRITE`, respectively. Disconnect clears keyword-derived
+The Server SPN, attach-file, and application-intent getters return the stored
+spelling, including the resolved keyword while connected. With neither set,
+they return an empty string, an empty string, and `READWRITE`, respectively.
+Disconnect clears keyword-derived
 strings but preserves attributes set explicitly. Connected sets return
 `HY011` once any entry-point length checks have passed. The wide intent
-setter checks a non-null input's length before the state check
+and attach-file setters check a non-null input's length before the state check
 (`sqlcmisc.cpp:1657-1688`, `:2637-2641`). A direct Windows msodbcsql
 18.07.0001 probe returned `HY090` for `-5` and `SQL_IS_POINTER` in both
 states, and `HY011` for a valid-length connected set.
@@ -641,7 +643,8 @@ the value reported back through `SQLGetConnectAttr`, pinned by a unit test, so
 the two cannot drift.
 
 **Follow-up routing:** `MULTISUBNET_FAILOVER` was routed in AB#49293, and
-`APPLICATION_INTENT`, `SERVER_SPN`, and `AUTHENTICATION` in AB#52140. See S5b
+`APPLICATION_INTENT`, `SERVER_SPN`, and `AUTHENTICATION` in AB#52140, and
+`ATTACHDBFILENAME` in AB#52144. See S5b
 for the remaining attributes. `TNIR` accepts off only.
 `CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
 treats both as get-only (`HY092` on set) and reports the live connection's
@@ -658,9 +661,9 @@ values, so they shipped as getters under AB#52141 (§2).
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
   first: `FAILOVER_PARTNER`,
-  `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
+  `FAILOVER_PARTNER_SPN`, `OLDPWD`. `MULTISUBNET_FAILOVER`
   is routed (AB#49293), as are `AUTHENTICATION`, `APPLICATION_INTENT`, and
-  `SERVER_SPN` (AB#52140). `TNIR` is deliberately omitted, with off accepted
+  `SERVER_SPN` (AB#52140), and `ATTACHDBFILENAME` (AB#52144). `TNIR` is deliberately omitted, with off accepted
   as a no-op and on returning `HYC00`.
 - **Read-only/diagnostic:** `SQL_COPT_SS_SPID`. `SQL_COPT_SS_USER_DATA` is
   implemented (AB#52142).

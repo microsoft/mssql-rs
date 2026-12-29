@@ -326,6 +326,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-odbc`: the `AttachDBFileName` keyword now takes effect. Before, the
+  driver accepted and ignored it; now it sends the path in LOGIN7, so the
+  server tries to attach that database file and the connection fails if it
+  cannot. A value longer than `_MAX_PATH` characters (260 on Windows,
+  `FILENAME_MAX` elsewhere) is rejected, as in msodbcsql.
+  `SQL_COPT_SS_ATTACHDBFILENAME` (1221) is now supported before connecting and
+  overrides the keyword; it returns `HY011` once connected, and the getter
+  reports the effective path. `mssql-mock-tds`: `LoginDetails::attach_db_file`
+  exposes the received value (AB#52144).
+
 - `mssql-tds`: `TransactionManagementType::Propagate` now holds the DTC
   propagation cookie as `Vec<u8>` and sends it unchanged with its 16-bit byte
   count, as MS-TDS 2.2.6.9 defines (`US_VARBYTE`). Before, it took a `String`,
