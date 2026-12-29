@@ -102,6 +102,8 @@
 //                                                          spelling; connected set is HY011
 //   73. AuthenticationAttributeOutranksTheKeyword        - mode code wins; HY011
 //                                                          after connect
+//   74. SpidGetterMatchesServerSession                   - @@SPID, 4-byte value and length-only
+//                                                          read, HY092 on set, preserves active fetch
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
@@ -3015,4 +3017,38 @@ TEST_F(AttributesTest, ConnectRetryAttributesAreNotSettable) {
 
     SQLDisconnect(dbc);
     SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
+ODBC_TEST_F(AttributesTest, SpidGetterMatchesServerSession) {
+    constexpr SQLINTEGER kSpidAttr = 1401;
+
+    SQLUINTEGER spid[2] = {0, 0xDEADBEEF};
+    SQLINTEGER length = -1;
+    ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, kSpidAttr, spid, 0, &length),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(4, length);
+    EXPECT_EQ(0xDEADBEEFu, spid[1]);
+
+    length = -1;
+    ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, kSpidAttr, nullptr, 0, &length),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(4, length);
+    EXPECT_EQ(SQL_ERROR, SetVendorAttr(dbc_, kSpidAttr, 42));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY092");
+
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(
+        "SELECT @@SPID FROM (VALUES (1), (2)) AS rows(n)");
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    SQLUINTEGER expected = 0;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_ULONG, &expected, sizeof(expected), nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(expected, spid[0]);
+
+    SQLUINTEGER while_fetching = 0;
+    ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, kSpidAttr, &while_fetching, sizeof(while_fetching),
+                                   nullptr), SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(expected, while_fetching);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
 }

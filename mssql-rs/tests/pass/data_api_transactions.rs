@@ -9,6 +9,8 @@ async fn explicit_transactions(client: &mut Client) -> Result<()> {
     client
         .begin_transaction_with_isolation(IsolationLevel::Serializable)
         .await?;
+    client.save_transaction("before_update").await?;
+    client.save_transaction(String::from("owned")).await?;
     client.rollback_transaction().await
 }
 

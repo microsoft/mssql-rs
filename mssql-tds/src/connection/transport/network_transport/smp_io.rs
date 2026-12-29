@@ -1153,6 +1153,7 @@ impl NetworkTransport {
         let mut message_len = 0usize;
         let mut answer = Vec::new();
         let mut packets = 0u32;
+        let mut saw_server_error = false;
         loop {
             // A server that keeps packets ready never parks the read, so neither
             // the timeout nor other tasks would get a turn otherwise.
@@ -1200,6 +1201,11 @@ impl NetworkTransport {
                 ]
                 .contains(&last[0]))
             .then(|| DoneStatus::from(u16::from_le_bytes([last[1], last[2]])));
+            if end == UnparsedEnd::AttentionAck
+                && done.is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
+            {
+                saw_server_error = true;
+            }
             let settled = match end {
                 // Nothing may follow the final DONE.
                 UnparsedEnd::FramingTail | UnparsedEnd::AckTail => {
@@ -1226,6 +1232,12 @@ impl NetworkTransport {
             if settled {
                 if end == UnparsedEnd::AttentionAck {
                     guard.transport.note_attention_acknowledged();
+                    if saw_server_error {
+                        // MS-TDS 2.2.7.6: DONE_SRVERROR signals a fatal session
+                        // error even on an ATTENTION acknowledgement (see
+                        // docs/protocols/spec-ambiguities.md).
+                        guard.transport.set_known_dead();
+                    }
                 }
                 guard.transport.tds_read_buffer.reset_to_length(0);
                 guard.completed = true;

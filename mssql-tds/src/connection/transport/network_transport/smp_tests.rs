@@ -7744,3 +7744,147 @@ async fn smp_bulk_load_preamble_arms_once_and_bulk_load_clears_it() {
     assert!(!transport.awaiting_bulk_load());
     assert!(!transport.smp_request.pending_bulk_load_preamble);
 }
+
+/// Complete TDS packets received over `[MC-SMP]` publish the big-endian SPID
+/// from the TDS header (`MS-TDS 2.2.3.1.4`), while partial packets parked
+/// across SMP frames leave the previous SPID intact until completed.
+#[tokio::test(start_paused = true)]
+async fn smp_transport_updates_server_spid_only_on_complete_packets() {
+    let (mut transport, mut server) = create_smp_network_transport(512).await;
+    let shared_spid = crate::connection::tds_client::TdsServerSpid::default();
+    transport.publish_session_spid(&shared_spid);
+    assert_eq!(shared_spid.get(), 0);
+
+    let mut first = tabular_packet(b"first", false);
+    first[4..6].copy_from_slice(&0xABCD_u16.to_be_bytes());
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, first.len(), 1, 8).unwrap(),
+        &first,
+    )
+    .await;
+    timeout(Duration::from_secs(5), transport.read_tds_packet())
+        .await
+        .expect("first SMP packet")
+        .unwrap();
+    assert_eq!(shared_spid.get(), 0xABCD);
+
+    let mut second = tabular_packet(b"second", true);
+    second[4..6].copy_from_slice(&0x1234_u16.to_be_bytes());
+    let (header, payload) = second.split_at(PacketWriter::PACKET_HEADER_SIZE);
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, header.len(), 2, 8).unwrap(),
+        header,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while transport.smp_session_for_test().recv_queue_len() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("partial header queued");
+    assert!(!transport.try_read_tds_packet().unwrap());
+    assert_eq!(shared_spid.get(), 0xABCD);
+
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(0, payload.len(), 3, 8).unwrap(),
+        payload,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while transport.smp_session_for_test().recv_queue_len() < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("payload queued");
+    assert!(transport.try_read_tds_packet().unwrap());
+    assert_eq!(shared_spid.get(), 0x1234);
+}
+
+/// Unparsed `ATTENTION` settlement (`settle_smp_session`) marks the session
+/// dead and fails settlement when a drained message ends in `DONE_SRVERROR`
+/// (`MS-TDS 2.2.7.6`), even after a non-fatal ERROR token or on the final
+/// `DONE(ATTN | SRVERROR)`, while `DONE(ATTN | ERROR)` settles cleanly.
+#[tokio::test(start_paused = true)]
+async fn settle_smp_session_retires_on_attention_ack_with_server_error() {
+    // Minimal severity-16 ERROR token (MS-TDS 2.2.7.9): Msg 50000, State 1, Class 16.
+    let sev16_error: [u8; 17] = [
+        0xAA, 0x0E, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    let cases: [(&str, Vec<Vec<u8>>, bool); 3] = [
+        (
+            "sev16 ERROR + DONE(ATTN | SRVERROR)",
+            vec![tabular_packet(
+                &[&sev16_error[..], &done_token(0x0120)].concat(),
+                true,
+            )],
+            true,
+        ),
+        (
+            "earlier EOM DONE(SRVERROR) then DONE(ATTN)",
+            vec![
+                tabular_packet(&done_token(0x0100), true),
+                tabular_packet(&done_token(0x0020), true),
+            ],
+            true,
+        ),
+        (
+            "control: sev16 ERROR + DONE(ATTN | ERROR)",
+            vec![tabular_packet(
+                &[&sev16_error[..], &done_token(0x0022)].concat(),
+                true,
+            )],
+            false,
+        ),
+    ];
+
+    for (label, packets, expect_dead) in cases {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        transport
+            .send(&tabular_packet(b"query", true))
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Attention,
+            "{label}"
+        );
+
+        let settle = settle_in_background(transport).await;
+        let (attn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(attn.flags, SmpFlags::Data, "{label}");
+        for (i, packet) in packets.iter().enumerate() {
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(0, packet.len(), (i + 1) as u32, 8).unwrap(),
+                packet,
+            )
+            .await;
+        }
+        let (transport, result) = settle.await.unwrap();
+        if expect_dead {
+            assert!(
+                matches!(result, Err(crate::error::Error::ConnectionClosed(_))),
+                "{label}: expected ConnectionClosed, got {result:?}"
+            );
+            assert!(
+                TdsTransport::connection_known_dead(&transport),
+                "{label}: DONE_SRVERROR must mark transport known-dead"
+            );
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{label}");
+        } else {
+            result.unwrap_or_else(|e| panic!("{label}: control must settle cleanly: {e:?}"));
+            assert!(
+                !TdsTransport::connection_known_dead(&transport),
+                "{label}: control must stay alive"
+            );
+            assert_eq!(transport.smp_settlement(), SmpSettlement::Clean, "{label}");
+        }
+    }
+}

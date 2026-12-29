@@ -395,9 +395,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
   DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
   fixture for each DONE kind.
-- **Does a DONE-family failure check see `DONE_SRVERROR`?** `has_error()` reads only
-  `DONE_ERROR`, so a severe-error DONE with no ERROR token completes as success. Require both
-  flags, a no-ERROR-token fixture for each (also after `DONE_MORE`), and an ERROR-only mutant.
+- **Does a DONE-family failure check see `DONE_SRVERROR`?** A check on `DoneStatus::ERROR`
+  alone completes a severe-error DONE with no ERROR token as success; use `has_error()`, which
+  covers both. A helper that swallows the DONE and returns only "ended" hides both flags, so
+  enumerate every DONE-consuming site, not just `has_error()` callers, in every read mode (a checker
+  that runs only in one mode leaves the other modes' DONE arms unchecked). Require a no-ERROR-token
+  fixture for each flag (also after `DONE_MORE`, on the DONE ending a drained row set, and on each
+  standalone DONE kind per mode), and an
+  ERROR-only mutant. Then ask whether the connection outlives it: `DONE_SRVERROR` breaks the session
+  (SqlClient `TryProcessDone`; it skips its attention and reader-close drains, which we retire on
+  too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
+  caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
+  When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
+  and a real-transport follow-up send that skips the liveness check.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

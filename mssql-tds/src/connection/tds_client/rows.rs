@@ -1452,6 +1452,7 @@ impl TdsClient {
     }
 
     pub(super) async fn handle_row_read_token(&mut self, token: Tokens) -> TdsResult<Option<bool>> {
+        self.retire_on_server_error_done(&token);
         self.observe_prepared_batch_done(&token)?;
         // Once a statement error has been collected under `Continue`, the server
         // feeds this loop until the row set's DONE; bound it like the look-ahead
