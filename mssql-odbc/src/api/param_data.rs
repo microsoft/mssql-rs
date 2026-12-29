@@ -2447,8 +2447,8 @@ mod tests {
         assert!(!state.needs_data());
     }
 
-    /// The bytes of the last streamed PLP value in `sent`, the parameter's
-    /// (`sp_executesql` streams its statement text first).
+    /// The bytes of the last streamed PLP value in `sent`, which is the
+    /// parameter's value: `sp_executesql` streams its statement text first.
     fn last_plp_payload(sent: &[u8]) -> Vec<u8> {
         const UNKNOWN_PLP_LENGTH: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let start = sent

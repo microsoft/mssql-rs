@@ -1068,6 +1068,84 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedValueIsSentWhole,
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
     ExecDirect("DROP TABLE #odd_sent_whole");
 }
+// Parity registry entry 59, the values this driver collects and converts whole
+// rather than streams: each loses the odd byte without a diagnostic, as a bound
+// value does. msodbcsql drops it too, so both legs store `ab`; this driver
+// returns SQL_SUCCESS, where msodbcsql builds with bug 50982 fixed warn 01000.
+// A streamed type is held back only between two collected parameters, since the
+// request cannot open until the later one is in; with a collected parameter on
+// one side only, the last two cases show it is still sent whole and rejected.
+ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountCollectedWideValueIsFloored,
+                  odbc_concurrency::kSingle) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool comparing_msodbcsql = target && std::string(target) == "msodbcsql";
+
+    // Each parameter is SQL_C_WCHAR at execution; the one marked odd gets the
+    // first five bytes of UTF-16 "abc", every other one "ab".
+    struct Param {
+        SQLSMALLINT sql_type;
+        SQLULEN column_size;
+        bool odd;
+    };
+    struct Case {
+        const char* name;
+        const char* sql;
+        std::vector<Param> params;
+        SQLUSMALLINT read;
+        bool sent_whole;
+    };
+    const Case cases[] = {
+        {"nchar(10)", "SELECT RTRIM(CAST(? AS nvarchar(20)))", {{SQL_WCHAR, 10, true}}, 1,
+         false},
+        {"varchar(max)", "SELECT CAST(? AS varchar(max))", {{SQL_VARCHAR, 0, true}}, 1, false},
+        {"nvarchar(max) between two collected nchar(10)",
+         "SELECT CAST(? AS nvarchar(20)), CAST(? AS nvarchar(max)), CAST(? AS nvarchar(20))",
+         {{SQL_WCHAR, 10, false}, {SQL_WVARCHAR, 0, true}, {SQL_WCHAR, 10, false}}, 2, false},
+        {"nvarchar(max) after a collected nchar(10)",
+         "SELECT CAST(? AS nvarchar(20)), CAST(? AS nvarchar(max))",
+         {{SQL_WCHAR, 10, false}, {SQL_WVARCHAR, 0, true}}, 2, true},
+        {"nvarchar(max) before a collected nchar(10)",
+         "SELECT CAST(? AS nvarchar(max)), CAST(? AS nvarchar(20))",
+         {{SQL_WVARCHAR, 0, true}, {SQL_WCHAR, 10, false}}, 1, true},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        ASSERT_SQL_OK(Prepare(c.sql), SQL_HANDLE_STMT, stmt_);
+        std::vector<SQLCHAR> tokens(c.params.size());
+        std::vector<SQLLEN> inds(c.params.size(), SQL_DATA_AT_EXEC);
+        for (size_t i = 0; i < c.params.size(); ++i) {
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, static_cast<SQLUSMALLINT>(i + 1),
+                                           SQL_PARAM_INPUT, SQL_C_WCHAR, c.params[i].sql_type,
+                                           c.params[i].column_size, 0, &tokens[i], 0, &inds[i]),
+                          SQL_HANDLE_STMT, stmt_);
+        }
+        SQLWCHAR abc[] = {'a', 'b', 'c'};
+        SQLRETURN rc = SQLExecute(stmt_);
+        ASSERT_EQ(SQL_NEED_DATA, rc);
+        SQLPOINTER value_ptr = nullptr;
+        while ((rc = SQLParamData(stmt_, &value_ptr)) == SQL_NEED_DATA) {
+            const size_t i = static_cast<SQLCHAR*>(value_ptr) - tokens.data();
+            ASSERT_LT(i, c.params.size());
+            const SQLLEN length = c.params[i].odd ? 5 : 4;
+            ASSERT_SQL_OK(SQLPutData(stmt_, abc, length), SQL_HANDLE_STMT, stmt_);
+        }
+        if (c.sent_whole && !comparing_msodbcsql) {
+            ASSERT_EQ(SQL_ERROR, rc);
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+        } else {
+            if (comparing_msodbcsql) {
+                ASSERT_TRUE(SQL_SUCCEEDED(rc))
+                    << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            } else {
+                ASSERT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            }
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ("ab", GetColumnChar(c.read));
+        }
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
+    }
+}
 
 // Truncation cuts on a UTF-16 unit boundary, which could split a surrogate pair
 // in half. It cannot: the trailing units must all be blanks for the trim to
