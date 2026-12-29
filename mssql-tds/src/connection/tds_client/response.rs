@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// What [`TdsClient::drain_stream_flagging_done_errors`] read.
+struct DrainedStream {
+    errors: Vec<SqlErrorInfo>,
+    saw_error_done: bool,
+}
+
 impl TdsClient {
     /// Collects a return value. While an `sp_prepexec` is in flight (an armed
     /// `pending_capture`) the `@handle` (RETURNVALUE ordinal 0) is diverted into
@@ -189,8 +195,18 @@ impl TdsClient {
     pub(in crate::connection) async fn drain_stream_or_retire(
         &mut self,
     ) -> TdsResult<Vec<SqlErrorInfo>> {
-        match self.drain_stream().await {
-            Ok(errors) => Ok(errors),
+        match self.drain_stream_flagging_done_errors().await {
+            // Callers decide success from the collected ERROR tokens alone, so an
+            // error-flagged DONE (DONE_ERROR, or DONE_SRVERROR in its place for a
+            // severe error, MS-TDS 2.2.7.6) with none would read as success.
+            Ok(drained) if drained.saw_error_done && drained.errors.is_empty() => {
+                self.execution_context.set_has_open_batch(false);
+                self.current_result_set_has_been_read_till_end = true;
+                Err(crate::error::Error::ProtocolError(
+                    "Server reported error in DONE token without preceding ERROR token".to_string(),
+                ))
+            }
+            Ok(drained) => Ok(drained.errors),
             Err(error) => {
                 self.execution_context.set_has_open_batch(false);
                 self.retire_after_failed_drain(&error);
@@ -209,9 +225,21 @@ impl TdsClient {
     /// only be parsed with the preceding COLMETADATA in the parser context.
     /// Skipping that step would leave unparsed row bytes in the transport and
     /// corrupt the connection for reuse.
+    ///
+    /// Callers that run after the request's error was already surfaced use this
+    /// form: that error's DONE still carries the error flag, which the
+    /// collected-errors list no longer explains.
     pub(in crate::connection) async fn drain_stream(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
+        Ok(self.drain_stream_flagging_done_errors().await?.errors)
+    }
+
+    /// [`Self::drain_stream`], also reporting whether any drained DONE-family
+    /// token carried an error flag ([`DoneToken::has_error`]). It returns only
+    /// after the token that ends the response, so nothing is left unread.
+    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<DrainedStream> {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        let mut saw_error_done = false;
         // A COLMETADATA reached at the top level of the drain must be parsed with
         // the same Always Encrypted awareness as advance_to_result_boundary: when
         // column encryption is negotiated the token carries a CEK-table prefix
@@ -221,7 +249,6 @@ impl TdsClient {
         let parser_context = ParserContext::ColumnEncryption(
             self.negotiated_settings.is_column_encryption_supported(),
         );
-        let mut saw_error_done = false;
         loop {
             let token = match self.next_response_token(&parser_context).await? {
                 // A row-returning result set began. Consume its rows via the
@@ -236,11 +263,7 @@ impl TdsClient {
             match &token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
-                    // MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for
-                    // a severe error.
-                    saw_error_done |= done
-                        .status
-                        .intersects(DoneStatus::ERROR | DoneStatus::SERVER_ERROR);
+                    saw_error_done |= done.has_error();
                 }
                 _ => {
                     self.apply_drain_side_effect(token, &mut collected_errors)?;
@@ -257,7 +280,10 @@ impl TdsClient {
                 break;
             }
         }
-        Ok(collected_errors)
+        Ok(DrainedStream {
+            errors: collected_errors,
+            saw_error_done,
+        })
     }
 
     /// Whether `token` is a DONE or DONEPROC that ends the response; see
@@ -335,21 +361,24 @@ impl TdsClient {
                         "Row read paused while draining a result set; the drain writer never requests a pause".to_string(),
                     ));
                 }
-                RowReadResult::Token(token) => match token {
-                    Tokens::Done(_) | Tokens::DoneProc(_) | Tokens::DoneInProc(_) => {
-                        info!(
-                            ?token,
-                            discarded_rows, "Draining DONE token ending result set"
-                        );
-                        return Ok(token);
+                RowReadResult::Token(token) => {
+                    self.retire_on_server_error_done(&token);
+                    match token {
+                        Tokens::Done(_) | Tokens::DoneProc(_) | Tokens::DoneInProc(_) => {
+                            info!(
+                                ?token,
+                                discarded_rows, "Draining DONE token ending result set"
+                            );
+                            return Ok(token);
+                        }
+                        Tokens::ColMetadata(_) => {
+                            return Err(crate::error::Error::ProtocolError(
+                                "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
+                            ));
+                        }
+                        other => self.apply_drain_side_effect(other, collected_errors)?,
                     }
-                    Tokens::ColMetadata(_) => {
-                        return Err(crate::error::Error::ProtocolError(
-                            "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
-                        ));
-                    }
-                    other => self.apply_drain_side_effect(other, collected_errors)?,
-                },
+                }
             }
         }
     }
@@ -489,6 +518,7 @@ impl TdsClient {
             return false;
         }
         for token in settlement.tokens {
+            self.retire_on_server_error_done(&token);
             if let Err(error) = self
                 .observe_response_token(&token)
                 .and_then(|_| self.apply_attention_side_effect(token))
@@ -1066,6 +1096,7 @@ impl TdsClient {
                 )),
             );
         }
+        self.retire_on_server_error_done(&token);
         if let Err(error) = self
             .observe_response_token(&token)
             .and_then(|()| self.observe_prepared_batch_done(&token))

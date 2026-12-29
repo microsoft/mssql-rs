@@ -1621,6 +1621,37 @@ async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
     assert!(client.has_open_batch());
 }
 
+/// A final DONEPROC with either error flag does not close the RPC tail as a
+/// success, on the buffered or the async path: it is parked for `advance`,
+/// which rejects it for want of an ERROR token. DONE_SRVERROR stands in for
+/// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn rpc_tail_leaves_an_error_flagged_done_proc_to_advance() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let mut payload = vec![0xff, TokenType::ReturnStatus as u8];
+        payload.extend_from_slice(&0_i32.to_le_bytes());
+        payload.extend(tail_done_bytes(TokenType::DoneProc, flag));
+        let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+        client.current_result_set_has_been_read_till_end = true;
+        client.current_result_ended_with_done_in_proc = true;
+
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Pending,
+            "{flag:?}"
+        );
+        assert!(!client.complete_current_result().await.unwrap(), "{flag:?}");
+        assert!(client.has_open_batch(), "{flag:?}");
+        match client.advance().await {
+            Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                message,
+                "Server reported error in DONE token without preceding ERROR token"
+            ),
+            other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+        }
+    }
+}
+
 /// A RETURNVALUE token ([MS-TDS] 2.2.7.19) for an unencrypted output parameter.
 /// `rest` is TYPE_INFO's variable part followed by the value.
 fn tail_return_value_bytes(ordinal: u16, name: &str, data_type: TdsDataType, rest: &[u8]) -> Vec<u8> {
@@ -1853,5 +1884,109 @@ async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
         }
         assert!(!client.row_already_positioned);
         assert_eq!(client.try_read_row_column(0).unwrap(), CursorPoll::Pending);
+    }
+}
+
+/// A DONE with an error flag and no ERROR token fails validation while the
+/// walk reads the response. When that DONE leaves the response unfinished (a
+/// DONEINPROC, MORE or RPC_IN_BATCH; MS-TDS 2.2.7.6-2.2.7.8) the stream must
+/// be dropped, or a follow-up that skips the liveness check reads the
+/// abandoned DONEPROC as its own reply.
+#[tokio::test]
+async fn an_unexplained_error_done_mid_response_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Execute,
+        Advance,
+        Rows,
+    }
+    let unfinished: [(fn() -> TokenType, DoneStatus); 4] = [
+        (|| TokenType::Done, DoneStatus::MORE),
+        (|| TokenType::DoneInProc, DoneStatus::MORE),
+        (|| TokenType::DoneInProc, DoneStatus::empty()),
+        (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
+    ];
+    for mode in [BatchErrorMode::Abort, BatchErrorMode::Continue] {
+        for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+            for (kind, status) in unfinished {
+                for read in [Read::Execute, Read::Advance, Read::Rows] {
+                    let case = format!("{mode:?} {flag:?} {:?} {status:?} {read:?}", kind());
+                    let mut tokens = Vec::new();
+                    match read {
+                        Read::Execute => {}
+                        Read::Advance => tokens.extend(tail_done_bytes(
+                            TokenType::Done,
+                            DoneStatus::MORE | DoneStatus::COUNT,
+                        )),
+                        Read::Rows => {
+                            tokens.extend(colmetadata_single_int_bytes("a"));
+                            tokens.extend(row_int_bytes(1));
+                        }
+                    }
+                    tokens.extend(tail_done_bytes(kind(), status | flag));
+                    tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                    let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+
+                    let failed = async {
+                        client
+                            .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
+                            .await?;
+                        match read {
+                            Read::Execute => {}
+                            Read::Advance => {
+                                client.advance().await?;
+                            }
+                            Read::Rows => while client.next_row().await?.is_some() {},
+                        }
+                        Ok::<_, crate::error::Error>(())
+                    }
+                    .await;
+                    assert!(
+                        matches!(failed, Err(crate::error::Error::ProtocolError(_))),
+                        "{case}: {failed:?}"
+                    );
+
+                    let next = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        client.save_transaction("point".into()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                    // Refused as busy (the batch is still open) or failed on the
+                    // dropped stream; never the abandoned DONEPROC read as success.
+                    assert!(
+                        matches!(
+                            next,
+                            Err(crate::error::Error::ConnectionClosed(_)
+                                | crate::error::Error::UsageError(_))
+                        ),
+                        "{case}: the follow-up read the abandoned DONEPROC: {next:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Control: a rejected DONE that ends the response leaves nothing unread, so
+    // the stream stays in sync and the connection stays usable.
+    for kind in [|| TokenType::Done, || TokenType::DoneProc] {
+        let (mut client, _peer) =
+            transaction_client_over_live_peer(&tail_done_bytes(kind(), DoneStatus::ERROR)).await;
+        let failed = client
+            .execute(
+                "q".to_string(),
+                ExecuteOptions::new().on_error(BatchErrorMode::Abort),
+            )
+            .await;
+        assert!(
+            matches!(failed, Err(crate::error::Error::ProtocolError(_))),
+            "{:?}: {failed:?}",
+            kind()
+        );
+        assert!(
+            !client.is_connection_dead(),
+            "{:?}: a rejected terminal DONE leaves the stream in sync",
+            kind()
+        );
     }
 }
