@@ -766,6 +766,43 @@ fn client_connection_id_tracks_physical_sessions_not_pool_resets() {
     assert_eq!(trace.client_connection_id(), Some(second));
 }
 
+#[tokio::test]
+async fn server_spid_snapshot_tracks_the_recovered_transport() {
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+    use crate::io::packet_reader::TdsPacketReader;
+
+    async fn transport_with_spid(spid: u16) -> AnyTransport {
+        let [hi, lo] = spid.to_be_bytes();
+        let mut transport =
+            create_network_transport_with_data(&[0x04, 0x01, 0, 9, hi, lo, 1, 0, 0xAB]);
+        assert_eq!(transport.read_byte().await.unwrap(), 0xAB);
+        AnyTransport::network(transport)
+    }
+
+    let first = transport_with_spid(0x1234).await;
+    let recovered = transport_with_spid(0xABCD).await;
+    let mut client = TdsClient::new(
+        first,
+        create_test_negotiated_settings_internal(),
+        ExecutionContext::new(),
+        ClientContext::default(),
+        Vec::new(),
+    );
+    let spid = client.share_server_spid();
+    assert_eq!(spid.get(), 0x1234);
+
+    client
+        .adopt_recovered_session(
+            recovered,
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(spid.get(), 0xABCD);
+}
+
 #[test]
 fn json_negotiation_is_replaced_on_session_recovery() {
     use crate::message::features::jsonfeature::JsonFeature;
@@ -1296,7 +1333,7 @@ async fn float16_rpc_requires_acknowledged_version_two_before_writes() {
                         Some(SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap())
                     };
                     let param = RpcParameter::new(
-                        Some("@v".to_string()),
+                        Some("@v".into()),
                         flags,
                         SqlType::Vector(value, 2, VectorBaseType::Float16),
                     );
@@ -1353,7 +1390,7 @@ async fn float32_rpc_preserves_legacy_versions_and_off_behavior() {
                     Some(SqlVector::try_from_f32(vec![1.0, -2.0]).unwrap())
                 };
                 let param = RpcParameter::new(
-                    Some("@v".to_string()),
+                    Some("@v".into()),
                     StatusFlags::NONE,
                     SqlType::Vector(value, 2, VectorBaseType::Float32),
                 );
@@ -1405,7 +1442,7 @@ async fn vector_tvp_checks_templates_and_cells_before_writes() {
 
     for (case, template, rows) in cases {
         let param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::NONE,
             SqlType::Table(
                 TvpTypeName::new(Some("dbo".to_string()), "VectorTable".to_string()),
@@ -1474,7 +1511,7 @@ async fn vector_tvp_preserves_supported_and_null_tables() {
                 }
                 .unwrap();
                 let param = RpcParameter::new(
-                    Some("@v".to_string()),
+                    Some("@v".into()),
                     StatusFlags::NONE,
                     SqlType::Table(
                         TvpTypeName::new(Some("dbo".to_string()), "VectorTable".to_string()),
@@ -1600,7 +1637,7 @@ async fn vector_validation_runs_after_recovery_check() {
         set_vector_ack(&mut client, Some((1, true)));
         client.reconnect_elapsed_for_test = Some(Duration::ZERO);
         let param = RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 2, VectorBaseType::Float16),
         );
@@ -1619,7 +1656,7 @@ fn parameter_feature_validation_uses_current_session_settings() {
 
     let mut client = create_test_client();
     let param = RpcParameter::new(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::BY_REF_VALUE,
         SqlType::Vector(None, 2, VectorBaseType::Float16),
     );

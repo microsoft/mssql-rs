@@ -138,7 +138,7 @@ async fn streamed_write_mixes_materialized_and_data_at_exec() {
     let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
 
     let materialized = RpcParameter::new(
-        Some("@id".to_string()),
+        Some("@id".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(7)),
     );
@@ -188,7 +188,7 @@ async fn streamed_write_mixes_materialized_and_data_at_exec() {
 async fn streamed_write_resumes_after_deferred_value() {
     let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
     let deferred = RpcParameter::new(
-        Some("@b".to_string()),
+        Some("@b".into()),
         StatusFlags::BY_REF_VALUE,
         SqlType::Int(None),
     )
@@ -229,7 +229,7 @@ async fn streamed_write_resumes_after_deferred_value() {
     assert!(matches!(
         client
             .end_streamed_param_with_deferred_value(RpcParameter::new(
-                Some("@b".to_string()),
+                Some("@b".into()),
                 StatusFlags::BY_REF_VALUE,
                 SqlType::Int(Some(123)),
             ))
@@ -350,7 +350,7 @@ async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
 async fn deferred_value_cannot_start_streamed_rpc() {
     let (mut client, _sent) = create_capturing_client(Vec::new());
     let deferred = RpcParameter::new(
-        Some("@b".to_string()),
+        Some("@b".into()),
         StatusFlags::NONE,
         SqlType::Int(None),
     )
@@ -1153,7 +1153,7 @@ mod value_binding {
     }
 
     fn int_param(name: &str, value: Option<i32>, flags: StatusFlags) -> RpcParameter {
-        RpcParameter::new(Some(name.to_string()), flags, SqlType::Int(value))
+        RpcParameter::new(Some(name.into()), flags, SqlType::Int(value))
     }
 
     fn take_sent(sent: &Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
@@ -1298,7 +1298,7 @@ mod value_binding {
     async fn materialized_tvp_is_sent_unnamed() {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
         let tvp = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Table(
                 TvpTypeName::new(Some("dbo".to_string()), "IntList".to_string()),
@@ -1407,7 +1407,7 @@ mod value_binding {
             create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         let mut streamed = streamed_varbinary("@P2");
         streamed = RpcParameter::data_at_exec(
-            streamed.name.take().map(ParameterName::into_string),
+            streamed.name.take(),
             StatusFlags::BY_REF_VALUE,
             StreamedSqlType::VarBinaryMax,
         );
@@ -1424,6 +1424,50 @@ mod value_binding {
         let values = client.get_return_values();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].param_name, "@P2");
+    }
+
+    /// `NeedData` returns each numbered name as given, both when the first
+    /// streamed parameter opens and when closing one opens the next, and
+    /// each is declared as `@P{n}` on the wire.
+    #[tokio::test]
+    async fn streamed_numbered_name_is_reported_unrendered() {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        let streamed = |number| {
+            RpcParameter::data_at_exec(
+                Some(ParameterName::numbered(number).unwrap()),
+                StatusFlags::NONE,
+                StreamedSqlType::VarBinaryMax,
+            )
+        };
+        let mut status = client
+            .begin_sp_executesql(
+                "SELECT @P1, @P2, @P3".to_string(),
+                vec![
+                    int_param("@P1", Some(7), StatusFlags::NONE),
+                    streamed(2),
+                    streamed(3),
+                ],
+                (),
+            )
+            .await
+            .unwrap();
+        for expected in [2, 3] {
+            let StreamedParamStatus::NeedData { param_name } = status else {
+                panic!("expected NeedData for @P{expected}, got {status:?}");
+            };
+            assert!(
+                matches!(param_name, ParameterName::Numbered(n) if n.get() == expected),
+                "{param_name:?}"
+            );
+            assert_eq!(param_name, format!("@P{expected}").as_str());
+            client.write_streamed_null().unwrap();
+            status = client.end_streamed_param().await.unwrap();
+        }
+        assert!(matches!(status, StreamedParamStatus::Complete(_)));
+        let sent = take_sent(&sent);
+        for declared in ["@P2 varbinary(max)", "@P3 varbinary(max)"] {
+            assert!(contains(&sent, &utf16le(declared)), "{declared}");
+        }
     }
 
     /// UTF-16LE `@params` declaration of `params`, in the given order.
@@ -1459,7 +1503,7 @@ mod value_binding {
 
     fn varbinary_value(name: &str, byte: u8) -> RpcParameter {
         RpcParameter::new(
-            Some(name.to_string()),
+            Some(name.into()),
             StatusFlags::NONE,
             SqlType::VarBinaryMax(Some(vec![byte])),
         )
@@ -1474,6 +1518,7 @@ mod value_binding {
     ) -> Vec<String> {
         let mut opened = Vec::new();
         while let StreamedParamStatus::NeedData { param_name } = status {
+            let param_name = param_name.into_string();
             let marker = 0xA0 + param_name.as_bytes()[2] - b'0';
             client.write_streamed_chunk(&[marker; 4]).await.unwrap();
             opened.push(param_name);
@@ -1697,7 +1742,7 @@ mod value_binding {
         let (mut client, sent) = create_capturing_client(vec![]);
         let long_name = format!("@{}", "x".repeat(300));
         let over_encoded = RpcParameter::new(
-            Some("@P2".to_string()),
+            Some("@P2".into()),
             StatusFlags::NONE,
             SqlType::Variant(Box::new(SqlType::Varchar(
                 Some(SqlString::new(
@@ -1743,7 +1788,7 @@ mod value_binding {
                     vec![
                         streamed_varbinary("@P1"),
                         RpcParameter::new(
-                            Some("@P2".to_string()),
+                            Some("@P2".into()),
                             StatusFlags::NONE,
                             SqlType::Varchar(
                                 Some(SqlString::from_utf8_string(text.to_string())),
@@ -1813,7 +1858,7 @@ mod value_binding {
                 vec![
                     streamed_varbinary("@P1"),
                     RpcParameter::new(
-                        Some("@P2".to_string()),
+                        Some("@P2".into()),
                         StatusFlags::NONE,
                         SqlType::NVarchar(
                             Some(SqlString::from_utf8_string(text.clone())),
@@ -1851,7 +1896,7 @@ mod value_binding {
     async fn every_streamed_close_is_followed_by_the_next_value() {
         let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
         let tvp = RpcParameter::new(
-            Some("@P4".to_string()),
+            Some("@P4".into()),
             StatusFlags::NONE,
             SqlType::Table(
                 TvpTypeName::new(Some("dbo".to_string()), "IntList".to_string()),
@@ -1953,7 +1998,7 @@ mod value_binding {
         let cek = [0x2a_u8; 32];
         insert_test_cek(&mut client, "@P2", cek.to_vec());
         // The ODBC driver records its output names as ordinals.
-        client.output_names_by_ordinal = vec![(3, ParameterName::positional(2))];
+        client.output_names_by_ordinal = vec![(3, ParameterName::numbered(2).unwrap())];
         let cipher = AeadAes256CbcHmacSha256::new(&cek)
             .unwrap()
             .encrypt(&987_654_i64.to_le_bytes(), ColumnEncryptionType::Randomized)

@@ -606,21 +606,29 @@ async fn the_allowance_does_not_span_the_next_row_set() {
     ));
 }
 
-/// `Continue` is not a blanket excuse: a DONE with the error flag and no
-/// preceding ERROR is still a protocol violation.
+/// `Continue` is not a blanket excuse: a DONE with either error flag and no
+/// preceding ERROR is still a protocol violation. DONE_SRVERROR stands in for
+/// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
 #[tokio::test]
 async fn continue_mode_still_rejects_an_unpaired_error_done() {
-    let mut client = create_test_client_with_tokens(vec![Tokens::Done(DoneToken {
-        status: DoneStatus::ERROR,
-        cur_cmd: CurrentCommand::Select,
-        row_count: 0,
-    })]);
-    client.batch_error_mode = BatchErrorMode::Continue;
+    for mode in [BatchErrorMode::Abort, BatchErrorMode::Continue] {
+        for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+            let mut client = create_test_client_with_tokens(vec![Tokens::Done(DoneToken {
+                status: flag,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            })]);
+            client.batch_error_mode = mode;
 
-    assert!(matches!(
-        client.advance_to_result_boundary().await,
-        Err(crate::error::Error::ProtocolError(_))
-    ));
+            match client.advance_to_result_boundary().await {
+                Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                    message,
+                    "Server reported error in DONE token without preceding ERROR token"
+                ),
+                other => panic!("{mode:?} {flag:?}: expected a protocol error, got {other:?}"),
+            }
+        }
+    }
 }
 
 /// `Abort` stays the default, so every existing caller keeps the

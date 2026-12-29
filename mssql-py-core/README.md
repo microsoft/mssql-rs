@@ -190,8 +190,10 @@ For SDK authors integrating the native runtime:
   Cancellation and driver-generated tenant diagnostics remain distinct.
   It does not enable a public pooling API or change
   the sync pool. Certificate credentials, trusted and other Entra pooling, MARS
-  and Always Encrypted remain unsupported; pooled transparent recovery is
-  disabled. See the
+  and Always Encrypted remain unsupported. Borrowed SQL password connections
+  recover transparently under `connect_retry_count` and `connect_retry_interval`
+  (the direct defaults when omitted; zero disables recovery); pooled Entra
+  connections, including `ActiveDirectoryDefault`, are not recovered. See the
   [pool contract](https://github.com/microsoft/mssql-rs/blob/main/mssql-py-core/src/pool/README.md#authentication-rollout-boundary)
   for the current authentication boundary and lifecycle.
 - [Connection settings](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)

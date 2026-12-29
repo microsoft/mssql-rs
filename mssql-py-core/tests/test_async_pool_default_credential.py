@@ -410,6 +410,50 @@ def test_invalid_combinations_fail_before_credentials_or_io(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("count", [1, 255])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_nonzero_retry_count_fails_before_credentials_or_io(silent_listener, sdk, count, disabled):
+    # Pooled Default is never recovered, since recovery would need a fresh credential.
+    listener, address = silent_listener
+
+    async def run():
+        context = {**default_context(address), "connect_retry_count": count}
+        async with default_pool(acquire_timeout=1) as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.InterfaceError, match="require connect_retry_count=0"):
+                await default_connect(context, active)
+            try:
+                accepted, _ = await asyncio.wait_for(
+                    asyncio.get_running_loop().sock_accept(listener), 0.25
+                )
+            except asyncio.TimeoutError:
+                pass
+            else:
+                accepted.close()
+                pytest.fail("a nonzero pooled Default retry count opened a socket")
+        assert not sdk.instances
+
+    asyncio.run(run())
+
+
+def test_omitted_retry_count_means_zero_and_connects(context, server, sdk):
+    async def run():
+        async with default_pool() as active:
+            for options in ({}, {"connect_retry_count": 0}):
+                connection = await default_connect({**context, **options}, active)
+                await select_one(connection)
+                await connection.close()
+        # Omission and an explicit 0 share the key, so the session is reused.
+        assert server.connection_count() == 1
+        assert received_tokens(server) == [FIRST_TOKEN]
+        assert not any(info.recovery_login for info in server.get_connections())
+        assert len(sdk.instances) == 2
+        assert_closed_once(sdk)
+
+    asyncio.run(run())
+
+
 def test_tenant_requires_the_private_pool_and_direct_default_is_unchanged(server, sdk):
     async def run():
         context = default_context(server.sql_address)

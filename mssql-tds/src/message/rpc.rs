@@ -731,9 +731,8 @@ mod tests {
     #[test]
     fn output_names_by_ordinal_count_leading_and_trailing_parameters() {
         let collation = SqlCollation::default();
-        let named = |name: &str, flags| {
-            RpcParameter::new(Some(name.to_string()), flags, SqlType::Int(None))
-        };
+        let named =
+            |name: &str, flags| RpcParameter::new(Some(name.into()), flags, SqlType::Int(None));
         let build = |binding| {
             SqlRpc::new(
                 RpcType::ProcId(RpcProcs::Execute),
@@ -874,12 +873,12 @@ mod tests {
             let filler = SqlString::from_utf8_string("x".repeat(600));
             let parameters = vec![
                 RpcParameter::new(
-                    Some("@ok".to_string()),
+                    Some("@ok".into()),
                     StatusFlags::NONE,
                     SqlType::NVarchar(Some(filler), 4000),
                 ),
                 RpcParameter::new(
-                    Some(format!("@{}", "n".repeat(name_len))),
+                    Some(format!("@{}", "n".repeat(name_len)).into()),
                     StatusFlags::NONE,
                     SqlType::Int(Some(1)),
                 ),
@@ -1756,7 +1755,7 @@ mod tests {
     }
 
     fn named(index: usize, flags: StatusFlags, value: SqlType) -> RpcParameter {
-        RpcParameter::new(Some(format!("@P{index}")), flags, value)
+        RpcParameter::new(Some(format!("@P{index}").into()), flags, value)
     }
 
     fn tvp(cell: SqlType, column: SqlType) -> SqlType {

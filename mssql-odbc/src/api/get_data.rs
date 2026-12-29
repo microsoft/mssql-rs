@@ -40,8 +40,9 @@ use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
     TextOutput, convert_datetime_c, convert_float_c, convert_guid_c, convert_integer_c, date_parts,
     datetime2_parts, datetimeoffset_parts, extract_datetime_parts, format_datetime_parts,
-    is_float_c_target, is_integer_c_target, is_typed_c_target, money_scaled, time_parts,
+    is_float_c_target, is_integer_c_target, is_typed_c_target, time_parts,
 };
+use crate::conversion::numeric_text::ExactNumeric;
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 use mssql_tds::datatypes::sql_string::{
@@ -774,21 +775,12 @@ unsafe fn try_write_complete_buffered_decimal(
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> bool {
     let parts = match value {
-        ColumnValues::Decimal(parts) | ColumnValues::Numeric(parts) => parts,
+        ColumnValues::Decimal(parts) | ColumnValues::Numeric(parts) => *parts,
         _ => return false,
     };
     let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let rendered = parts.format_into(&mut formatted).as_bytes();
-    let (prefix, rest): (&[u8], &[u8]) = if let Some(rest) = rendered.strip_prefix(b"0.") {
-        (b".", rest)
-    } else if let Some(rest) = rendered.strip_prefix(b"-0.") {
-        (b"-.", rest)
-    } else {
-        (b"", rendered)
-    };
-    let Some(rendered_len) = prefix.len().checked_add(rest.len()) else {
-        return false;
-    };
+    let rendered = ExactNumeric::Decimal(parts).render(&mut formatted);
+    let rendered_len = rendered.len();
     if (buffer_length as usize) <= rendered_len {
         return false;
     }
@@ -803,8 +795,7 @@ unsafe fn try_write_complete_buffered_decimal(
         );
         if !target_value_ptr.is_null() {
             let target = target_value_ptr.cast::<u8>();
-            std::ptr::copy_nonoverlapping(prefix.as_ptr(), target, prefix.len());
-            std::ptr::copy_nonoverlapping(rest.as_ptr(), target.add(prefix.len()), rest.len());
+            std::ptr::copy_nonoverlapping(rendered.as_ptr(), target, rendered_len);
             target.add(rendered_len).write_unaligned(0);
         }
     }
@@ -1544,6 +1535,8 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
+    // Exact numerics still truncate plainly here; bound fetch applies
+    // msodbcsql's rules (`fit_text`), which this path adopts in AB#52304.
     let as_text = match column_value_to_text(value) {
         Ok(t) => t,
         Err(TextError::Malformed) => {
@@ -4156,20 +4149,6 @@ fn finish_typed_conv(
     }
 }
 
-/// Formats a SQL Server `money` / `smallmoney` value (an integer scaled by
-/// 10^4) as a fixed 4-decimal string, without the precision loss of an
-/// intermediate `f64`.
-fn money_scaled_to_string(scaled: i64) -> String {
-    let neg = scaled < 0;
-    let abs = scaled.unsigned_abs();
-    format!(
-        "{}{}.{:04}",
-        if neg { "-" } else { "" },
-        abs / 10_000,
-        abs % 10_000
-    )
-}
-
 /// Formats a SQL Server `vector` as a JSON-style array of its float elements.
 fn format_vector(v: &mssql_tds::datatypes::sql_vector::SqlVector) -> String {
     use mssql_tds::datatypes::sql_vector::VectorData;
@@ -4200,39 +4179,6 @@ fn xml_to_text(bytes: &[u8]) -> Result<String, TextError> {
         .map(|c| u16::from_le_bytes(*c))
         .collect();
     String::from_utf16(&units).map_err(|_| TextError::Malformed)
-}
-
-/// Drops the leading zero from a value whose magnitude is below one.
-///
-/// msodbcsql renders these as `.5000` / `-.0001`, not `0.5000` / `-0.0001`, and
-/// applications that compare the rendered text see the difference. It strips
-/// unconditionally, so an exact zero renders `.0000` too.
-///
-/// Decimal and money reach that result through separate code, which is why both
-/// were verified rather than one assumed to follow the other:
-/// - `sqlccnvt.cpp` `numerictostring` — the digit loop breaks on
-///   `number.data[0] == 0 && i <= 0`, so it stops once the scale is satisfied
-///   and never emits an integer-part digit for a sub-one value.
-/// - `sqlccnvt.cpp` `BigintToChar`, called with `scale = 4` for money — loops
-///   while `value != 0 || cch <= scale` and emits the separator at
-///   `cch == scale`, arriving at the same shape.
-///
-/// `Real` and `Float` are deliberately **not** stripped. Float rendering goes
-/// through `DoubleToChar`, which has an explicit "put in leading zero before
-/// decimal point" branch, so msodbcsql really does render `0.5` for `FLOAT` and
-/// `.5000` for `DECIMAL`. The asymmetry is the parity-correct answer, not an
-/// oversight — removing it to make the two consistent would create a divergence.
-///
-/// Applied here rather than in `mssql-tds`'s formatters because this is the ODBC
-/// parity contract, not a general property of number formatting.
-fn strip_sub_one_leading_zero(s: String) -> String {
-    if let Some(rest) = s.strip_prefix("0.") {
-        format!(".{rest}")
-    } else if let Some(rest) = s.strip_prefix("-0.") {
-        format!("-.{rest}")
-    } else {
-        s
-    }
 }
 
 /// Capacity including the terminator, rounded down to preserve whole hex pairs.
@@ -4268,22 +4214,22 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError> {
     match v {
-        ColumnValues::TinyInt(x) => Ok(x.to_string()),
-        ColumnValues::SmallInt(x) => Ok(x.to_string()),
-        ColumnValues::Int(x) => Ok(x.to_string()),
-        ColumnValues::BigInt(x) => Ok(x.to_string()),
+        ColumnValues::TinyInt(_)
+        | ColumnValues::SmallInt(_)
+        | ColumnValues::Int(_)
+        | ColumnValues::BigInt(_)
+        | ColumnValues::Bit(_)
+        | ColumnValues::Decimal(_)
+        | ColumnValues::Numeric(_)
+        | ColumnValues::Money(_)
+        | ColumnValues::SmallMoney(_) => {
+            let mut buf = [0_u8; DECIMAL_STR_LEN];
+            Ok(ExactNumeric::from_value(v)
+                .map(|number| String::from_utf8_lossy(number.render(&mut buf)).into_owned())
+                .unwrap_or_default())
+        }
         ColumnValues::Real(x) => Ok(x.to_string()),
         ColumnValues::Float(x) => Ok(x.to_string()),
-        ColumnValues::Bit(x) => Ok(if *x { "1".into() } else { "0".into() }),
-        ColumnValues::Decimal(d) | ColumnValues::Numeric(d) => {
-            Ok(strip_sub_one_leading_zero(d.to_decimal_string()))
-        }
-        ColumnValues::Money(m) => Ok(strip_sub_one_leading_zero(money_scaled_to_string(
-            money_scaled(m.lsb_part, m.msb_part),
-        ))),
-        ColumnValues::SmallMoney(m) => Ok(strip_sub_one_leading_zero(money_scaled_to_string(
-            i64::from(m.int_val),
-        ))),
         ColumnValues::String(s) => Ok(s.to_utf8_string()),
         ColumnValues::Xml(x) => xml_to_text(&x.bytes),
         // `SqlJson::as_string` unwraps; decode fallibly.
@@ -9864,26 +9810,8 @@ mod tests {
         assert_last_diag(&s.diag_records, ERR_RESTRICTED_DATA_TYPE);
     }
 
-    /// The strip rule is only otherwise verified by the e2e parity suite, which
-    /// needs a live SQL Server and msodbcsql installed. Pinned here so a refactor
-    /// of `column_value_to_text` cannot drop it and still look green.
-    #[test]
-    fn sub_one_values_render_without_the_leading_zero() {
-        assert_eq!(strip_sub_one_leading_zero("0.5000".into()), ".5000");
-        assert_eq!(strip_sub_one_leading_zero("-0.0001".into()), "-.0001");
-        // msodbcsql strips unconditionally, so an exact zero loses its digit too.
-        assert_eq!(strip_sub_one_leading_zero("0.0000".into()), ".0000");
-
-        // At or above one, scale 0, and a bare integer are untouched.
-        assert_eq!(strip_sub_one_leading_zero("123.4500".into()), "123.4500");
-        assert_eq!(strip_sub_one_leading_zero("-1.5000".into()), "-1.5000");
-        assert_eq!(strip_sub_one_leading_zero("0".into()), "0");
-        assert_eq!(strip_sub_one_leading_zero("-0".into()), "-0");
-    }
-
-    /// Same reasoning as the strip rule: msodbcsql renders a uniqueidentifier
-    /// in upper case and `uuid`'s Display is lower case, so this is a one-word
-    /// change away from silently diverging again.
+    /// msodbcsql renders a uniqueidentifier in upper case and `uuid`'s Display is
+    /// lower case, so this is a one-word change away from silently diverging.
     #[test]
     fn guid_renders_in_upper_case() {
         let g = uuid::Uuid::parse_str("0123abcd-4567-89ef-0123-456789abcdef").unwrap();

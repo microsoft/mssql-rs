@@ -679,11 +679,23 @@ pub(crate) fn connect_mock_server_in_packets(
     connect_mock_server_configured(dbc, query, response, Vec::new(), None, true)
 }
 
+/// Connects to the mock through a relay that stamps each server packet with `spid`.
+pub(crate) fn connect_mock_server_with_spid(
+    dbc: &crate::handles::dbc::DbcHandle,
+    spid: u16,
+) -> MockServer {
+    let server = MockServer::start(|_| {});
+    let addr = start_packet_relay(&server.server_runtime, server.local_addr(), Some(spid));
+    connect_mock_client(dbc, addr, Default::default());
+    server
+}
+
 /// Listens for clients and connects each to `server_addr` through
 /// [`relay_in_packets`]; returns the address to connect to.
 fn start_packet_relay(
     runtime: &tokio::runtime::Runtime,
     server_addr: std::net::SocketAddr,
+    spid: Option<u16>,
 ) -> std::net::SocketAddr {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -704,6 +716,7 @@ fn start_packet_relay(
                     server_read,
                     client_write,
                     mssql_mock_tds::protocol::MAX_PACKET_SIZE,
+                    spid,
                 ));
             }
         });
@@ -718,6 +731,7 @@ async fn relay_in_packets(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     max_packet_size: usize,
+    spid: Option<u16>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut header = [0_u8; 8];
@@ -726,6 +740,9 @@ async fn relay_in_packets(
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         let mut body = vec![0; length.saturating_sub(header.len())];
         from.read_exact(&mut body).await?;
+        if let Some(spid) = spid {
+            header[4..6].copy_from_slice(&spid.to_be_bytes());
+        }
         if body.len() + header.len() <= max_packet_size {
             to.write_all(&header).await?;
             to.write_all(&body).await?;
@@ -759,7 +776,7 @@ fn connect_mock_server_configured(
         registry.register_with_trailing_info(query, response, trailing_info);
     });
     let client_addr = if relay {
-        start_packet_relay(&server.server_runtime, server.local_addr())
+        start_packet_relay(&server.server_runtime, server.local_addr(), None)
     } else {
         server.local_addr()
     };
@@ -795,6 +812,80 @@ pub(crate) fn connect_mock_client(
         .expect("mock client failed to connect");
 
     let mut state = dbc.inner.lock().unwrap();
-    state.wire.put_client_for_test(client);
+    state.wire.install(client);
     state.connection_state = ConnectionState::Connected;
+}
+
+/// Counts heap allocations made on the current thread inside
+/// [`allocations_during`], so a test can prove a path allocates nothing.
+/// Every other allocation passes straight through to the system allocator.
+///
+/// Not installed under Miri: on Windows, std's `System` allocator reads a
+/// header just before the pointer it returned, which Stacked Borrows rejects
+/// once a wrapper sits between it and the allocation, failing every test in
+/// the binary at teardown.
+#[cfg(not(miri))]
+struct CountingAllocator;
+
+#[cfg(not(miri))]
+thread_local! {
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(miri))]
+impl CountingAllocator {
+    fn record() {
+        // `try_with`: allocations during thread-local teardown are not counted
+        // rather than panicking inside the allocator.
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the counters are const-initialized thread-locals
+// without destructors, so touching them never allocates or re-enters.
+#[cfg(not(miri))]
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[cfg(not(miri))]
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+/// Runs `f` and returns how many allocations and reallocations it made on this
+/// thread, or `None` under Miri, where nothing is counted. Allocations by other
+/// threads are not counted.
+#[cfg(not(miri))]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    let result = f();
+    COUNTING.with(|counting| counting.set(false));
+    (result, Some(ALLOCATIONS.with(std::cell::Cell::get)))
+}
+
+#[cfg(miri)]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
+    (f(), None)
 }

@@ -123,9 +123,12 @@ Routine diagnostics redact both prepared objects and opaque fingerprints.
 
 No lease settings are accepted by this physical-spec seam. Native checkout
 applies requested isolation and creates fresh logical settings. Recovery values
-remain in the fingerprint; the pool foundation permits SQL-password recovery,
-but the native AQE adapter rejects nonzero recovery counts before admission
-until tracked recovery is integrated. The adapter supplies zero when omitted.
+remain in the fingerprint, so pooled sessions are reused only with the same
+effective count and interval. The native AQE adapter validates them (count
+0-255, interval 1-60 seconds). SQL password keeps the connection-string defaults
+(count 1, interval 10) when they are omitted, and zero disables recovery. Entra
+(including `ActiveDirectoryDefault`) and `token_provider` connections require a
+count of zero, which is also their default. See [pooled session recovery](#pooled-session-recovery).
 Managed identity uses the same physical-option classification with the identity
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
@@ -181,7 +184,10 @@ constructed. `DefaultAzureCredential` can resolve to a different identity over
 time and no verified stable binding contract exists, so the key is the exact
 token fingerprint, never a principal. The source and normalized tenant are added
 to the descriptor and the rotation family only to separate Default sessions from
-caller-provider sessions; they never merge two tokens.
+caller-provider sessions; they never merge two tokens. Pooled Default is never
+recovered: the adapter turns an omitted `connect_retry_count` into 0 and
+rejects a nonzero count with `InterfaceError` before any credential exists, and
+preparation rejects a nonzero count again.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -251,15 +257,15 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
   cleanup error and discards before rollback or capacity return.
 - Rust's key authority constructs canonical keys and expected authentication
   bindings for native checkout.
-  Native checkout owns pooled-context validation; the AQE adapter adds its
-  zero-recovery restriction. Checkout checks returned metadata for binding equality and
+  Native checkout owns pooled-context validation; the AQE adapter validates the
+  recovery settings and requires zero for Entra and exact-token modes. Checkout checks returned metadata for binding equality and
   non-token authentication before using a client.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
   Return drains and rolls back through operations that already never reconnect.
   Recovery is application pre-send work, never a substitute for reset acknowledgement
-  or a reason to reconnect during return. AQE must use tracked lease operations;
-  a raw client borrow alone does not enforce operation deadlines or discard on abandonment.
+  or a reason to reconnect during return. AQE borrows the client through
+  `OperationAccess`, which retires a lease whose client it leaves known dead.
 - Detached assigned-slot retirement rechecks acceptance and its original
   generation before return. Closure discards cached clients off-lock while
   retaining their capacity and shutdown-settlement accounting.
@@ -452,10 +458,30 @@ times out. `aclose()` joins that work within its original shutdown budget;
 timeout reports incomplete shutdown and a later `aclose()` can join again.
 This tracking also covers disabled-at-admission direct opens.
 
-Pooled AQE connections require `connect_retry_count=0`, so no token is acquired
-after login. `run_authenticated` keeps the binding and expiry checks for tracked
+Pooled AQE Entra connections require `connect_retry_count=0`, so no token is
+acquired after login. `run_authenticated` keeps the binding and expiry checks for tracked
 recovery work; an inactive callback always fails rather than invoking an old
 loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
+
+## Pooled session recovery
+
+Only pooled SQL password connections recover, through the TDS recovery engine;
+the pool has no reconnect loop of its own. Pooled Entra connections, including
+`ActiveDirectoryDefault`, and `token_provider` connections never recover. Physical opens use
+`TdsConnectionProvider::create_client`, so they retry with the same settings as
+a direct connect. Checkout discards a session whose
+socket is closed and opens or reuses another. On a borrowed connection, only an application request recovers,
+before it is sent, when recovery was negotiated and no transaction, unread batch
+or unrecoverable server state exists. A request that may have reached the server
+is never resent. The recovered session keeps the same lease and capacity slot;
+its server session (and SPID) may change, and session-bound prepared handles are
+prepared again. Statement timeouts are the same as on direct connections.
+
+`OperationAccess` in [async_handle.rs](../async_handle.rs) is AQE's exclusive
+client access for one claimed operation. When it ends with a pooled client known
+dead, including after failed, refused or interrupted recovery, the logical
+connection is broken: later operations raise `InterfaceError`, and close discards
+the lease and releases its slot instead of returning it to idle.
 
 ## Internal test and maintenance APIs
 

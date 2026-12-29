@@ -869,6 +869,15 @@ and AB#50757 (AQE/Python integration). Authentication includes operation-scoped 
 identity/expiry validation and successful-login metadata. SQL-only implementation does not prove
 authentication parity, and neither native slice proves user-visible AQE parity.
 
+AB#50757 enables recovery for pooled AQE connections with SQL password authentication only, using
+the TDS recovery engine on the borrowed connection. A pooled physical open goes through
+`TdsConnectionProvider::create_client`, so it retries with the same settings as a direct connect.
+Checkout discards closed sessions without reconnecting. A borrowed client left known
+dead, including after failed or refused recovery, retires the logical connection, which close then
+discards. Pooled Entra (including `ActiveDirectoryDefault`) and `token_provider` connections
+require a count of zero, their default,
+because recovering them needs a fresh credential.
+
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current
 `clear_session_bound_caches` does not clear every query metadata cache. Do not claim otherwise.
 No cursor-local prepared handle/result metadata survives the end of a logical connection's

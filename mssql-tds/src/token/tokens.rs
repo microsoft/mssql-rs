@@ -970,8 +970,12 @@ impl DoneToken {
         self.status.contains(DoneStatus::MORE)
     }
 
+    /// Whether the DONE reports a failed statement. MS-TDS 2.2.7.6 sends
+    /// `DONE_SRVERROR` in place of `DONE_ERROR` for a severe error, so either
+    /// flag counts.
     pub fn has_error(&self) -> bool {
-        self.status.contains(DoneStatus::ERROR)
+        self.status
+            .intersects(DoneStatus::ERROR | DoneStatus::SERVER_ERROR)
     }
 
     /// Whether the `DONE_COUNT` flag is set, meaning [`row_count`](Self::row_count)
@@ -1575,6 +1579,27 @@ mod coverage_tests {
         };
         assert!(!token2.has_more());
         assert!(!token2.has_error());
+    }
+
+    #[test]
+    fn done_token_has_error_reads_both_error_flags() {
+        let cases = [
+            (DoneStatus::ERROR, true),
+            (DoneStatus::SERVER_ERROR, true),
+            (DoneStatus::MORE | DoneStatus::SERVER_ERROR, true),
+            (DoneStatus::FINAL, false),
+            (DoneStatus::MORE | DoneStatus::COUNT, false),
+            (DoneStatus::ATTN, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+        ];
+        for (status, expected) in cases {
+            let token = DoneToken {
+                status,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            };
+            assert_eq!(token.has_error(), expected, "{status:?}");
+        }
     }
 
     #[test]
