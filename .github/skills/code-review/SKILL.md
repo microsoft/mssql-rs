@@ -412,6 +412,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `mark_known_dead()` callers. When a change converts an
   existing dead-flag return to an abort, ask whether its gate was ever right: a MORE-only gate
   then drops a stream whose response already ended. Require a terminal-DONE control per site.
+  When the rejection is a protocol mismatch, ask whether it also disarms session recovery
+  (through `retire_after_failed_drain`): a bare abort lets later cleanup read the dropped stream
+  as transport loss, so a later command reconnects past the desync.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a

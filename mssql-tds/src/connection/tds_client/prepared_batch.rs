@@ -84,17 +84,14 @@ impl TdsClient {
         if done.status.contains(DoneStatus::RPC_IN_BATCH) {
             batch.current = batch.remaining.next().map(PreparedBatchReadState::next_row);
             if batch.current.is_none() {
-                self.transport.abort_transport();
-                return Err(crate::error::Error::ProtocolError(
-                    "Batched RPC continuation does not match the submitted parameter sets"
-                        .to_string(),
+                return Err(self.reject_prepared_batch(
+                    "Batched RPC continuation does not match the submitted parameter sets",
                 ));
             }
         } else if done.has_more() {
-            self.transport.abort_transport();
-            return Err(crate::error::Error::ProtocolError(
-                "Batched RPC results ended without a final DONE".to_string(),
-            ));
+            return Err(
+                self.reject_prepared_batch("Batched RPC results ended without a final DONE")
+            );
         }
         Ok(())
     }
@@ -218,10 +215,20 @@ impl TdsClient {
     /// just mark it dead: `save_transaction` and `get_dtc_address` send without
     /// consulting the dead flag and would read those tokens as their own.
     fn abandon_batch_with_unread_tokens(&mut self) -> crate::error::Error {
-        self.transport.abort_transport();
-        crate::error::Error::ProtocolError(
-            "Server reported an error for a batched RPC without an ERROR token".to_string(),
+        self.reject_prepared_batch(
+            "Server reported an error for a batched RPC without an ERROR token",
         )
+    }
+
+    /// Fails a batch whose response disagrees with what was sent. The rest of
+    /// the response is unread, so the stream is dropped; the mismatch is a
+    /// desync, not a lost transport, so session recovery is disarmed too
+    /// (`retire_after_failed_drain`) - a later close that meets the dropped
+    /// stream would otherwise read as transport loss and leave it armed.
+    fn reject_prepared_batch(&mut self, message: &str) -> crate::error::Error {
+        let error = crate::error::Error::ProtocolError(message.to_string());
+        self.retire_after_failed_drain(&error);
+        error
     }
 
     pub(super) async fn drain_prepared_batch(
@@ -270,10 +277,8 @@ impl TdsClient {
                         // arm below would treat as a separator; no server has
                         // been observed sending it.
                         if !ended && row_indices.next().is_some() {
-                            self.transport.abort_transport();
-                            return Err(crate::error::Error::ProtocolError(
-                                "Batched RPC result set ended before every set reported"
-                                    .to_string(),
+                            return Err(self.reject_prepared_batch(
+                                "Batched RPC result set ended before every set reported",
                             ));
                         }
                         break;
@@ -316,9 +321,8 @@ impl TdsClient {
                             // No further RPC, yet the server says more tokens
                             // follow: the batch never reached a final DONE, so
                             // this connection cannot go back to the pool.
-                            self.transport.abort_transport();
-                            return Err(crate::error::Error::ProtocolError(
-                                "Batched RPC results ended without a final DONE".to_string(),
+                            return Err(self.reject_prepared_batch(
+                                "Batched RPC results ended without a final DONE",
                             ));
                         }
                         break;
@@ -326,10 +330,8 @@ impl TdsClient {
                     match row_indices.next() {
                         Some(next_index) => current_index = next_index,
                         None => {
-                            self.transport.abort_transport();
-                            return Err(crate::error::Error::ProtocolError(
-                                "Server returned more batched RPC results than were sent"
-                                    .to_string(),
+                            return Err(self.reject_prepared_batch(
+                                "Server returned more batched RPC results than were sent",
                             ));
                         }
                     }

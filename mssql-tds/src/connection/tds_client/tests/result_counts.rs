@@ -702,6 +702,9 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             let rows: Vec<_> = (0..sets).map(|set| Ok((set, Vec::new()))).collect();
             let mut statement =
                 PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+            // A protocol mismatch is a desync, not a lost transport: recovery
+            // must not silently reconnect past it.
+            client.recovery_context.session_recovery_negotiated = true;
 
             let failed = tokio::time::timeout(Duration::from_secs(5), async {
                 match read {
@@ -745,6 +748,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                 matches!(eof, Ok(Ok(_))),
                 "{case}: the rejection left the stream open"
             );
+            assert!(
+                !client.recovery_context.session_recovery_negotiated,
+                "{case}: the protocol mismatch left session recovery armed"
+            );
             if matches!(read, Read::BeginThenRows) {
                 // A failed row read leaves the batch open; close it as a caller
                 // would so the follow-up reaches the wire instead of the busy guard.
@@ -753,6 +760,10 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                     .unwrap_or_else(|_| panic!("{case}: close_query hung"));
                 assert!(closed.is_err(), "{case}");
                 assert!(client.is_connection_dead(), "{case}");
+                assert!(
+                    !client.recovery_context.session_recovery_negotiated,
+                    "{case}: close_query re-armed session recovery"
+                );
             }
 
             let next = tokio::time::timeout(Duration::from_secs(5), async {

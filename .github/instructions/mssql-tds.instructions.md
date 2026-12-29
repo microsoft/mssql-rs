@@ -333,7 +333,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. A bare `mark_known_dead()` is correct only
-  where the reader goes on to the response end or the wire is already in sync (DONE_ATTN).
+  where the reader goes on to the response end or the wire is already in sync (DONE_ATTN). A
+  rejection that is a protocol mismatch (a desync, not a lost transport) drops the stream through
+  `retire_after_failed_drain` with its `ProtocolError`, not a bare `abort_transport()`, so session
+  recovery is disarmed too: a later close or drain that meets the dropped stream fails with
+  `ConnectionClosed`, which reads as transport loss and leaves recovery armed. Its test arms
+  recovery and asserts it disarmed right after the rejection and after any cleanup call.
   *Audit question:* does every early return that stops mid-response abort the transport — new
   ones, pre-existing ones (list every `mark_known_dead()` caller that returns before the terminal
   DONE, including protocol-state checks such as count mismatches and an unacknowledged reset,
