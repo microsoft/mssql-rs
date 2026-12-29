@@ -1587,7 +1587,7 @@ async fn execute_sp_prepexec_retains_orphan_when_serialization_fails_before_send
     // Past the one-byte name bound, so validation rejects it before any
     // byte is written.
     let overlong_name = RpcParameter::new(
-        Some(format!("@{}", "p".repeat(300))),
+        Some(format!("@{}", "p".repeat(300)).into()),
         StatusFlags::NONE,
         SqlType::Int(Some(1)),
     );
@@ -1901,12 +1901,12 @@ fn build_sp_describe_request_names_params_and_marks_output() {
 
     let params = vec![
         RpcParameter::new(
-            Some("@id".to_string()),
+            Some("@id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         ),
         RpcParameter::new(
-            Some("@count".to_string()),
+            Some("@count".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::BigInt(None),
         ),
@@ -1934,7 +1934,7 @@ fn build_sp_describe_request_positional_and_named() {
         RpcParameter::new(None, StatusFlags::BY_REF_VALUE, SqlType::BigInt(None)),
     ];
     let named = vec![RpcParameter::new(
-        Some("@b".to_string()),
+        Some("@b".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(3)),
     )];
@@ -1958,7 +1958,7 @@ fn build_sp_describe_request_rejects_synthetic_named_collision() {
         SqlType::Int(Some(1)),
     )];
     let named = vec![RpcParameter::new(
-        Some("@CE_POS_0".to_string()),
+        Some("@CE_POS_0".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(2)),
     )];
@@ -1986,7 +1986,7 @@ async fn apply_parameter_encryption_rejects_forced_param_omitted_from_describe()
     let mut output_param_ceks = HashMap::new();
 
     let mut forced = RpcParameter::new(
-        Some("@p1".to_string()),
+        Some("@p1".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(42)),
     )

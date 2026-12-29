@@ -633,3 +633,114 @@ Remove-Item -LiteralPath $backup -Recurse -Force
     ), stdout
     assert "TDS:original tds" in stdout
     assert "BACKUP:original workspace" in stdout
+
+
+@pytest.mark.skipif(BASH is None, reason="Bash is unavailable")
+def test_odbc_perf_lab_bash_builds_both_legs_with_cdylib_lto(tmp_path):
+    source = (ROOT / "mssql-odbc-bench" / "perf-lab" / "run-benchmarks.sh").read_text(
+        encoding="utf-8"
+    )
+    build_fn = _section(source, "build_driver() {", "\ndriver_artifact() {")
+    assert 'build_driver "$REPO_ROOT" "$CANDIDATE_TARGET_DIR" "candidate"' in source
+    assert 'build_driver "$BASELINE_TREE" "$BASELINE_TARGET_DIR" "baseline"' in source
+    assert 'echo "driver_crate_type=cdylib"' in source
+
+    (tmp_path / "cand").mkdir()
+    (tmp_path / "base").mkdir()
+    calls_file = tmp_path / "calls.bin"
+    script = f"""set -euo pipefail
+cargo() {{
+    printf '%s\\0' "$#" "$PWD" "$CARGO_TARGET_DIR" "$@" >> "{calls_file.as_posix()}"
+}}
+{build_fn}
+build_driver "$PWD/cand" "$PWD/target-cand" "candidate"
+build_driver "$PWD/base" "$PWD/target-base" "baseline"
+"""
+    _write(tmp_path, "test-build.sh", script)
+    result = subprocess.run(
+        [BASH, "test-build.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    tokens = [token.decode("utf-8") for token in calls_file.read_bytes().split(b"\0")[:-1]]
+    calls = []
+    index = 0
+    while index < len(tokens):
+        argc = int(tokens[index])
+        cwd_seen = tokens[index + 1]
+        target_seen = tokens[index + 2]
+        argv = tokens[index + 3 : index + 3 + argc]
+        calls.append((cwd_seen, target_seen, argv))
+        index += 3 + argc
+    assert len(calls) == 2
+    expected_argv = [
+        "rustc",
+        "--manifest-path",
+        "mssql-odbc/Cargo.toml",
+        "--release",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
+    for (cwd_seen, target_seen, argv), src_name, target_name in zip(
+        calls, ("cand", "base"), ("target-cand", "target-base")
+    ):
+        assert cwd_seen.endswith(f"/{src_name}")
+        assert target_seen.endswith(f"/{target_name}")
+        assert argv == expected_argv
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_odbc_perf_lab_powershell_builds_both_legs_with_cdylib_lto(tmp_path):
+    source = ODBC_LAB_SCRIPT.read_text(encoding="utf-8")
+    assert "Build-Driver -SourceRoot $RepoRoot -TargetDir $CandidateTargetDir -Label 'candidate'" in source
+    assert "Build-Driver -SourceRoot $BaselineTree -TargetDir $BaselineTargetDir -Label 'baseline'" in source
+    assert '"driver_crate_type=cdylib"' in source
+
+    functions = powershell_functions(ODBC_LAB_SCRIPT, "Invoke-Native", "Build-Driver")
+    cand = tmp_path / "cand"
+    base = tmp_path / "base"
+    cand.mkdir()
+    base.mkdir()
+    calls_file = tmp_path / "calls.jsonl"
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{functions}
+function cargo {{
+    $global:LASTEXITCODE = 0
+    [pscustomobject]@{{
+        cwd = (Get-Location).Path
+        target = $env:CARGO_TARGET_DIR
+        argv = @($args)
+    }} | ConvertTo-Json -Compress | Add-Content -LiteralPath '{calls_file}' -Encoding utf8
+}}
+$env:CARGO_TARGET_DIR = 'original-target'
+Build-Driver -SourceRoot '{cand}' -TargetDir '{tmp_path / "target-cand"}' -Label 'candidate'
+Build-Driver -SourceRoot '{base}' -TargetDir '{tmp_path / "target-base"}' -Label 'baseline'
+Write-Output "RESTORED:$($env:CARGO_TARGET_DIR)"
+"""
+    )
+    assert "RESTORED:original-target" in stdout
+    calls = [
+        json.loads(line)
+        for line in calls_file.read_text(encoding="utf-8-sig").splitlines()
+        if line.strip()
+    ]
+    assert len(calls) == 2
+    expected_argv = [
+        "rustc",
+        "--manifest-path",
+        r"mssql-odbc\Cargo.toml",
+        "--release",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+    ]
+    for call, src_dir, target_dir in zip(
+        calls,
+        (cand, base),
+        (tmp_path / "target-cand", tmp_path / "target-base"),
+    ):
+        assert Path(call["cwd"]).resolve() == src_dir.resolve()
+        assert Path(call["target"]).resolve() == target_dir.resolve()
+        assert call["argv"] == expected_argv

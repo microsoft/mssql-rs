@@ -87,8 +87,23 @@ cargo build -p mssqlodbc
 ./mssql-odbc/scripts/finalize-artifact.ps1 -BuildProfile debug
 ```
 
-For an optimized build, add `--release` to `cargo build` and pass `release` to
-the finalization script. The script prints the artifact path under the
+For an optimized release build with full LTO, invoke `cargo rustc` with
+`--lib --crate-type cdylib` and pass `release` to the finalization script:
+
+```bash
+cargo rustc -p mssqlodbc --release --lib --crate-type cdylib
+bash mssql-odbc/scripts/finalize-artifact.sh release
+```
+
+```powershell
+cargo rustc -p mssqlodbc --release --lib --crate-type cdylib
+./mssql-odbc/scripts/finalize-artifact.ps1 -BuildProfile release
+```
+
+Because `mssql-odbc/Cargo.toml` also declares `rlib` for the `fuzz/` crate,
+plain `cargo build -p mssqlodbc --release` disables `[profile.release] lto = true`
+and falls back to `[profile.release.package.mssqlodbc] codegen-units = 1`
+without LTO. The finalization script prints the artifact path under the
 workspace Cargo target directory.
 
 ## Configuration and compatibility

@@ -3,45 +3,89 @@
 
 use std::num::NonZeroU16;
 
-/// An RPC parameter's name.
+use crate::core::TdsResult;
+use crate::error::Error;
+
+/// An RPC parameter's name, as declared in the `@params` string and sent with
+/// its value.
 ///
-/// Generated positional names (`@P1`, `@P2`, ...) are kept as their number and
-/// rendered on the stack only when written, as msodbcsql does
-/// (`sqlccmd.cpp` `CRPCSQLSender::SendParamList`): a driver names every
-/// parameter of every execute, and a warm `sp_execute` never writes them.
-#[doc(hidden)]
+/// A name takes one of two forms:
+///
+/// - [`Text`](Self::Text): any name the caller chooses, such as `@id` or a
+///   stored procedure's own parameter name. Use this when the name must match
+///   something the server already knows: a procedure argument, or a variable
+///   in SQL text the caller wrote. Build it with `"@id".into()`.
+/// - [`Numbered`](Self::Numbered): the generated name `@P{n}`, for drivers
+///   that rewrite `?` markers into `@P1`, `@P2`, ... Build it with
+///   [`ParameterName::numbered`]. It holds only the number and is rendered on
+///   the stack when written, as msodbcsql does (`sqlccmd.cpp`
+///   `CRPCSQLSender::SendParamList`), so naming every parameter of every
+///   execute allocates nothing and a warm `sp_execute` never renders it.
+///
+/// The number in `@P{n}` is the name's own number, not the parameter's RPC
+/// position (`ReturnValue::param_ordinal`), which also counts the wrapper
+/// procedure's arguments.
+///
+/// Names compare as text, so `ParameterName::numbered(1)?` equals
+/// `"@P1".into()`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum ParameterName {
+    /// A caller-chosen name, including its leading `@`, sent as given.
     Text(String),
-    /// `@P{n}`.
-    Ordinal(NonZeroU16),
+    /// The generated name `@P{n}`, kept as `n` until written.
+    Numbered(NonZeroU16),
+}
+
+impl From<String> for ParameterName {
+    fn from(name: String) -> Self {
+        Self::Text(name)
+    }
+}
+
+impl From<&str> for ParameterName {
+    fn from(name: &str) -> Self {
+        Self::Text(name.to_owned())
+    }
 }
 
 impl ParameterName {
-    /// `@P{ordinal}`, kept as a number when it fits in `u16`.
-    pub fn positional(ordinal: usize) -> Self {
-        match u16::try_from(ordinal).ok().and_then(NonZeroU16::new) {
-            Some(ordinal) => Self::Ordinal(ordinal),
-            None => Self::Text(format!("@P{ordinal}")),
-        }
+    /// The generated name `@P{number}`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UsageError`] when `number` is outside `1..=65535`. SQL Server
+    /// accepts at most 2,100 parameters per request ("Maximum capacity
+    /// specifications for SQL Server"), so a request the server accepts never
+    /// needs one.
+    pub fn numbered(number: usize) -> TdsResult<Self> {
+        u16::try_from(number)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .map(Self::Numbered)
+            .ok_or_else(|| {
+                Error::UsageError(format!(
+                    "Parameter number {number} is outside the supported range 1..=65535."
+                ))
+            })
     }
 
     pub(crate) fn render(&self) -> ParameterNameStr<'_> {
         match self {
             Self::Text(text) => ParameterNameStr::Text(text),
-            Self::Ordinal(ordinal) => ParameterNameStr::Ordinal(OrdinalName::new(*ordinal)),
+            Self::Numbered(number) => ParameterNameStr::Numbered(NumberedName::new(*number)),
         }
     }
 
     /// Runs `f` on the name as text. Callers comparing one name against many
-    /// render an ordinal once here instead of once per comparison.
+    /// render a numbered name once here instead of once per comparison.
     pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         f(&self.render())
     }
 
-    /// The ordinal `text` names when it is `@P{n}` (any case of `P`, no
-    /// leading zeros), so a search can compare ordinals as integers.
-    pub(crate) fn parse_ordinal(text: &str) -> Option<NonZeroU16> {
+    /// The number in `text` when it is `@P{n}` (any case of `P`, no leading
+    /// zeros), so a search can compare numbered names as integers.
+    pub(crate) fn parse_numbered(text: &str) -> Option<NonZeroU16> {
         let digits = text.strip_prefix('@')?.strip_prefix(['P', 'p'])?;
         if digits.is_empty()
             || digits.len() > 5
@@ -53,21 +97,48 @@ impl ParameterName {
         digits.parse::<u16>().ok().and_then(NonZeroU16::new)
     }
 
+    /// The name as an owned `String`, rendering a numbered name.
     pub fn into_string(self) -> String {
         match self {
             Self::Text(text) => text,
-            Self::Ordinal(ordinal) => OrdinalName::new(ordinal).to_string(),
+            Self::Numbered(number) => NumberedName::new(number).to_string(),
         }
     }
 }
 
-/// Text equality, so a positional name equals the same name supplied as text.
+/// Text equality, so a numbered name equals the same name supplied as text.
 impl PartialEq for ParameterName {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Ordinal(left), Self::Ordinal(right)) => left == right,
+            (Self::Numbered(left), Self::Numbered(right)) => left == right,
             _ => *self.render() == *other.render(),
         }
+    }
+}
+
+impl Eq for ParameterName {}
+
+impl PartialEq<str> for ParameterName {
+    fn eq(&self, other: &str) -> bool {
+        *self.render() == *other
+    }
+}
+
+impl PartialEq<&str> for ParameterName {
+    fn eq(&self, other: &&str) -> bool {
+        *self.render() == **other
+    }
+}
+
+impl PartialEq<ParameterName> for str {
+    fn eq(&self, other: &ParameterName) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<ParameterName> for &str {
+    fn eq(&self, other: &ParameterName) -> bool {
+        other == *self
     }
 }
 
@@ -85,16 +156,16 @@ impl std::fmt::Display for ParameterName {
 
 /// `@P` and up to five digits: `u16::MAX` is `@P65535`.
 #[derive(Clone, Copy)]
-pub(crate) struct OrdinalName {
+pub(crate) struct NumberedName {
     bytes: [u8; 7],
     len: u8,
 }
 
-impl OrdinalName {
-    fn new(ordinal: NonZeroU16) -> Self {
+impl NumberedName {
+    fn new(number: NonZeroU16) -> Self {
         let mut digits = [0u8; 5];
         let mut start = digits.len();
-        let mut rest = ordinal.get();
+        let mut rest = number.get();
         loop {
             start -= 1;
             digits[start] = b'0' + (rest % 10) as u8;
@@ -114,7 +185,7 @@ impl OrdinalName {
     }
 }
 
-impl std::ops::Deref for OrdinalName {
+impl std::ops::Deref for NumberedName {
     type Target = str;
 
     fn deref(&self) -> &str {
@@ -126,7 +197,7 @@ impl std::ops::Deref for OrdinalName {
 /// A [`ParameterName`] as text, borrowed or rendered on the stack.
 pub(crate) enum ParameterNameStr<'a> {
     Text(&'a str),
-    Ordinal(OrdinalName),
+    Numbered(NumberedName),
 }
 
 impl std::ops::Deref for ParameterNameStr<'_> {
@@ -135,7 +206,7 @@ impl std::ops::Deref for ParameterNameStr<'_> {
     fn deref(&self) -> &str {
         match self {
             Self::Text(text) => text,
-            Self::Ordinal(name) => name,
+            Self::Numbered(name) => name,
         }
     }
 }
@@ -149,10 +220,11 @@ impl std::fmt::Display for ParameterNameStr<'_> {
 #[cfg(test)]
 mod tests {
     use super::ParameterName;
+    use crate::error::Error;
 
     #[test]
-    fn positional_names_render_and_compare_as_text() {
-        for (ordinal, text) in [
+    fn numbered_names_render_and_compare_as_text() {
+        for (number, text) in [
             (1, "@P1"),
             (9, "@P9"),
             (10, "@P10"),
@@ -164,35 +236,51 @@ mod tests {
             (9999, "@P9999"),
             (10_000, "@P10000"),
             (65_535, "@P65535"),
-            (65_536, "@P65536"),
         ] {
-            let name = ParameterName::positional(ordinal);
-            assert_eq!(matches!(name, ParameterName::Ordinal(_)), ordinal <= 65_535);
+            let name = ParameterName::numbered(number).unwrap();
+            assert!(matches!(name, ParameterName::Numbered(_)));
             assert_eq!(format!("{name:?}"), format!("{text:?}"));
             // A mismatch here would silently switch prepared values from
             // ordinal to named binding.
             assert_eq!(name, ParameterName::Text(text.to_string()));
             assert_ne!(name, ParameterName::Text(text.to_lowercase()));
+            assert_eq!(name, text);
+            assert_eq!(text, name);
+            assert_ne!(name, text.to_lowercase().as_str());
+            assert_ne!(text.to_lowercase().as_str(), name);
             assert_eq!(name.into_string(), text);
         }
-        assert_ne!(ParameterName::positional(1), ParameterName::positional(10));
+        assert_ne!(
+            ParameterName::numbered(1).unwrap(),
+            ParameterName::numbered(10).unwrap()
+        );
     }
 
     #[test]
-    fn parse_ordinal_accepts_exactly_the_rendered_names() {
-        for ordinal in 1..=u16::MAX {
-            let name = ParameterName::positional(usize::from(ordinal));
-            let parsed = name.with_str(ParameterName::parse_ordinal);
-            assert_eq!(parsed.map(|n| n.get()), Some(ordinal));
+    fn numbered_outside_u16_range_is_a_usage_error() {
+        for number in [0, 65_536, usize::MAX] {
+            assert!(
+                matches!(ParameterName::numbered(number), Err(Error::UsageError(_))),
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_numbered_accepts_exactly_the_rendered_names() {
+        for number in 1..=u16::MAX {
+            let name = ParameterName::numbered(usize::from(number)).unwrap();
+            let parsed = name.with_str(ParameterName::parse_numbered);
+            assert_eq!(parsed.map(|n| n.get()), Some(number));
         }
         assert_eq!(
-            ParameterName::parse_ordinal("@p7").map(|n| n.get()),
+            ParameterName::parse_numbered("@p7").map(|n| n.get()),
             Some(7)
         );
         for text in [
             "@P0", "@P01", "@P65536", "@P", "P1", "@Q1", "@P1 ", "@P+1", "",
         ] {
-            assert_eq!(ParameterName::parse_ordinal(text), None, "{text:?}");
+            assert_eq!(ParameterName::parse_numbered(text), None, "{text:?}");
         }
     }
 }
