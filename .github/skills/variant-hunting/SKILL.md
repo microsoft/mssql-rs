@@ -35,16 +35,74 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      - *Snapshot/restore state:* cross initially absent vs pre-existing state (including
        pre-existing but empty, so existence is recorded separately from content), missing vs
        present values, each stored value type (including forms a convenience reader rewrites,
-       such as expandable strings), and sibling entries that cleanup must preserve.
+       such as expandable strings), sibling entries that cleanup must preserve, and mid-lifecycle
+       store `clear()` / reset while an incremental delta publisher remains active (verifying every
+       joined view observes a coherent snapshot before teardown and returns to `O(1)` deltas).
      - *Fixed-width and length-prefixed blocks:* for fixed-width options, headers, or TLV fields
        of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
        buffer and overrunning its end) rather than holding the declared length at `N`; for
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.
-     - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
-       supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
-       code-unit count exceeds `max`.
+     - *Omission sentinels:* cross omitted, explicitly empty, and nonempty input on every request
+       where zero length can change the operation's meaning, including public bindings that
+       can pass those forms through.
+     - *UTF-16 wire strings, column-count sentinels, and token bodies (including FFI wrappers):*
+       cross `max` BMP units, `max + 1` BMP units, supplementary surrogate-pair strings whose
+       scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`, and reserved
+       count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged. Take `max`
+       from what SQL Server accepts, not from the width of the length prefix, and also cross any
+       count that equals an in-band flag the receiver reads at the same position.
+     - *Mock wire-protocol validators:* whenever a parser rejects an unimplemented spec-valid
+       feature (such as extended TDS types or multi-command batching), verify every spec token ID,
+       flag bit, inner header format, optional-name rule, container column-type allowlist (auditing
+       every type ID in the spec table 1:1 against the spec's explicit prohibition list, e.g.,
+       permitting CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` in TVPs while rejecting `UDT`/`TVP` in
+       `BulkLoad`), and per-base-type payload width and value domain (including `DECIMAL`/`NUMERIC`
+       compact and padded values, `DATETIMEOFFSET` offsets at and beyond
+       ±840 minutes, and fixed-width `BIGBINARY`/`BIGCHAR`/`NCHAR` exact length inside
+       `sql_variant`), validate full metadata, value framing, and remaining message bytes before
+       returning `UnsupportedByMock`, and cross valid unimplemented forms (non-NULL payloads,
+       CLR-UDT and legacy-LOB TVP columns, column reordering, omitted defaulted cells, empty
+       optional names → `UnsupportedByMock`, zero client violations) against truncated/bad-header
+       metadata/values, width mismatches, and malformed tails (`Protocol`, client violation
+       recorded) across primary requests, trailing batches, BulkLoad, SMP, and non-SMP paths.
+       Does a width check stand in for a digit limit? Vary declared capacity, encoded width and
+       unscaled magnitude independently, including a declared capacity below the type's usual
+       width for its precision. When one axis maps onto bands of another (precision onto
+       storage width), test each setting at both edges of every band, not a sample of bands.
+       Cross both signs at and one above the largest magnitude
+       in each container, including nonzero high bytes where padding would otherwise be valid.
+     - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
+       directories (such as `PRELOGIN`), cross packet-header status (`0x00` continuation + EOF,
+       0-byte EOF, truncated header EOF, truncated payload EOF, empty non-EOM continuation EOF,
+       mid-handshake packet-type switch, rejected `IGNORE`/`RESETCONNECTION` vs ignored undefined
+       status bits, valid
+       multi-packet reassembly), missing or non-first required tokens, wrong lengths or disallowed
+       client enum/terminator values across every spec-defined option (distinguishing client-only
+       vs server-only widths/values and pre-TLS vs post-TLS transport-mode rules — such as
+       4-byte client `THREADID` vs empty server reply, and TDS 8.0 strict mode ignoring the
+       1-byte `ENCRYPTION` value — not only the extracted option), unknown option tokens, missing
+       terminators, truncated entries, duplicate tokens of
+       any kind, zero-length or non-empty option offsets pointing into the directory, pairwise
+       overlapping non-empty option payloads (including containment and partial tail overlap),
+       unreferenced interior gaps or trailing bytes alongside valid adjacent out-of-order ranges,
+       and ranges running past the body across every transport listener
+       (plain, wrapped TLS, strict TLS); for protocol-phase handoffs (such as `PRELOGIN` →
+       `LOGIN7` → `[MC-SMP]`), cross complete, partial, and malformed follow-up frames coalesced
+       into the same read as the preceding phase — including when the preceding phase is delayed
+       (such as `LOGIN_DELAY_KEY`) so mid-delay readers do not misparse next-phase headers, and
+       when the preceding message (`LOGIN7`, `FedAuthToken`) spans several packets, which must not
+       be answered before `EOM`; for
+       version-gated protocol rules (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS
+       7.4), cross every request kind (`SqlBatch`, `RpcRequest`, `TransactionManager`) on both
+       multiplexed and non-multiplexed paths with both older and newer negotiated versions; for
+       cancellation detection, cross a real cancellation with a malformed next-phase prefix
+       matching only its type or only its length. For multi-packet request reassemblers, cross
+       every unfinished request type interrupted by every other packet type (including `ATTENTION`
+       and mismatched `IGNORE`) on both multiplexed and non-multiplexed paths. For a reassembled
+       message with a spec maximum, cross exactly the maximum (accepted), one byte over at `EOM`,
+       and one byte over with no `EOM` ever sent, which must close without waiting.
      - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
        sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
        and supplementary characters), metadata maxima, and discrete nullable-type widths against
@@ -54,7 +112,16 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
        leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
        malformed inputs return a distinct parse error without mutating state rather than a
-       lookup-miss response.
+       lookup-miss response. Cross ignored padding bits with each meaningful flag and its
+       dependent tail on sibling requests (e.g. `COMMIT` and `ROLLBACK`).
+       When modelling a measured server outcome, cross it with every sibling request type and
+       argument form that could share it (e.g. `ROLLBACK` by empty, transaction, savepoint,
+       reused, case-differing and unknown name) and measure each; one left unmeasured is listed
+       as not modelled, never answered like its sibling.
+       Is omission equivalent to an explicit default? Cross omission, `DEFAULT`, `NULL`, zero,
+       documented values and alternate wire types with single and multiple result sets and
+       siblings using the same slot for user data. Vary default flags independently of payloads,
+       and named versus unnamed output parameters by direction. Verify against the server.
      - *Parameterized completion-token emitters and dispatchers:* cross every error branch
        (leading and terminal, first-set and following-set) with every completion-token context
        (such as batch `DONE` vs procedure `DONEINPROC`).
@@ -82,15 +149,27 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      just new unit or token-level tests. Include isolated runner fixtures that stage sibling
      scripts, and diagnostic/cache selectors that reconstruct the same authentication target.
      Cross explicit and derived inputs through the consuming entry point, not just its converter.
+     Procedures sharing a parameter contract are siblings too (such as an output handle shared by
+     prepare and prepare-execute calls): after fixing direction, echoed name or flags for one,
+     probe and pin each other procedure, because error states and messages differ per procedure.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
-     restored on each. Cross the drop with each state the call can hold at that `.await`, such
-     as an open result set or a parked write, not only with calls that start a command.
+     restored on each. If sibling operations drain unread results before sending, inject a drain
+     error at each entry point and assert the original diagnostic and unchanged server state.
+     Cross the drop with each state the call can hold at that `.await`, such as a parked drain
+     before dispatch, a parked write, or a pending reply after dispatch. For a parked drain,
+     assert both connection retirement and that the new request never reaches the peer.
+     When a read failure retires a connection, test that retirement also prevents every
+     follow-up request path from using the still-open transport; "known dead" alone is not a
+     guard if a sender writes before checking liveness. Use a real local transport with a
+     trailing valid response token, then try each direct-send follow-up path.
      Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
      when post-`.await` logic reconciles a side effect the callee may have committed before
      returning `Pending`, cross external poll-then-drop before and after commit across every send
      variant (non-final, final, header-only, abort/ignore) and direct owner drop without detach.
+     For callers that soften per-item errors, cross conversion and internal
+     failure with single-item, partial, empty and already-exhausted paths.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
@@ -109,6 +188,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
+   - **Executor / runtime:** a process-wide object (a cache, credential, client or pool) that
+     owns runtime-bound async state (a pooled connection, a spawned task, a timer) is used from
+     every caller's runtime, not only the one that created it. Cross a second consumer on its own
+     `current_thread` runtime while the first runtime is idle, and a drained or dropped first
+     runtime. A queue that tears down many owners serially is the same axis for teardown: cross
+     one owner whose teardown blocks with a later idle owner that must still be reclaimed.
    - **Recovery / generation:** cross the attempt limit with a deadline that prevents the
      first attempt, rules out the next interval or interrupts the final attempt. Compare
      the full diagnostic sequence with actual retry exhaustion. Cross best-effort cleanup
@@ -116,6 +201,23 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      (including unwrapped login errors) and after dispatch. Count logins and commands
      and check which diagnostic and handle survive. Check recovery triggered by the call itself or by a sibling in between,
      and state captured under the old connection generation reused afterwards.
+   - **Mode switch inside the call:** a call that itself flips a process-wide mode, such as lazy
+     initialization installing a sink, runs its remainder under the branch picked before the
+     switch. Test the call that performs the switch, from the off state in a fresh process, not
+     only calls before and after it.
+   - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
+     handler, under each cleanup order a host uses there (explicit child-first frees, handles left
+     for the parent's free, and each state whose release needs a round trip through a dependency's
+     runtime, such as unread results and server-side prepared handles), and a guard or entered
+     span held in a thread-local across teardown.
+     Follow it with a fresh thread: dependency thread-local storage can pass to the next thread
+     that reuses the id. Destructors run in reverse registration order, so register the holder at
+     each position between the teardown sentinels or guards and assert that position from inside
+     the holder: each one decides which state is already gone when it drops. Also cover a thread
+     whose first use comes after teardown, with state other code registered there before it
+     (std's thread handle), and host callbacks that run after the runtime's own cleanup:
+     pthread-key destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys
+     thread-locals first.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. For TLS I/O wrappers, probe installation at both immediate

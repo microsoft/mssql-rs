@@ -256,7 +256,7 @@ async fn begin_without_data_at_exec_delegates_and_returns_complete() {
         .begin_sp_executesql(
             "INSERT INTO t(id) VALUES (@id)".to_string(),
             vec![RpcParameter::new(
-                Some("@id".to_string()),
+                Some("@id".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(7)),
             )],
@@ -464,7 +464,7 @@ async fn begin_rejects_unnamed_data_at_exec_param() {
 async fn begin_rejects_encoded_byte_limit_on_data_at_exec_param() {
     let mut client = create_test_client_with_tokens(vec![]);
     let bad = RpcParameter::data_at_exec(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::NONE,
         StreamedSqlType::VarcharMax,
     )
@@ -1517,6 +1517,90 @@ async fn bulk_transaction_requests_use_subsecond_response_deadline() {
             .is_some_and(|remaining| remaining > Duration::ZERO
                 && remaining <= Duration::from_millis(200)))
     );
+}
+
+#[tokio::test]
+async fn rejected_transaction_names_leave_connection_usable() {
+    let name = "x".repeat(33);
+    let new_transaction = || CreateTxnParams {
+        level: TransactionIsolationLevel::ReadCommitted,
+        name: Some(name.clone()),
+    };
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    client.last_rows_affected = 7;
+    let errors = [
+        client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, Some(name.clone()))
+            .await,
+        client.commit_transaction(Some(name.clone()), None).await,
+        client.rollback_transaction(Some(name.clone()), None).await,
+        client.commit_transaction(None, Some(new_transaction())).await,
+        client.rollback_transaction(None, Some(new_transaction())).await,
+        client.save_transaction(name).await,
+    ];
+    for error in errors {
+        assert!(matches!(error, Err(UsageError(message)) if message.contains("32 UTF-16 code units")));
+    }
+    assert!(matches!(
+        client.save_transaction(String::new()).await,
+        Err(UsageError(message)) if message.contains("non-empty")
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(client.last_rows_affected, 7);
+
+    let result = client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    assert_eq!(result, StatementResult::End);
+    assert_eq!(sent.lock().unwrap()[0], 0x01);
+}
+
+#[tokio::test]
+async fn oversized_propagation_cookie_is_rejected_before_command_starts() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    client.last_rows_affected = 7;
+    let error = client
+        .execute_transaction_request(
+            TransactionManagementType::Propagate(vec![0; u16::MAX as usize + 1]),
+            ().into(),
+            None,
+        )
+        .await;
+    assert!(matches!(error, Err(UsageError(message)) if message.contains("65535 bytes")));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(client.last_rows_affected, 7);
+}
+
+#[tokio::test]
+async fn empty_rollback_name_preserves_active_transaction() {
+    use crate::token::tokens::{EnvChangeToken, EnvChangeTokenSubType};
+
+    let descriptor = 42u64;
+    let (mut client, sent) = create_capturing_client(vec![
+        Tokens::EnvChange(EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::RollbackTransaction,
+            change_type: (descriptor, 0u64).into(),
+        }),
+        done_no_more(),
+    ]);
+    client.execution_context.set_transaction_descriptor(descriptor);
+    client.last_rows_affected = 7;
+
+    assert!(matches!(
+        client.rollback_transaction(Some(String::new()), None).await,
+        Err(UsageError(message)) if message == "A named rollback requires a non-empty name."
+    ));
+    assert_eq!(
+        client.execution_context.get_transaction_descriptor(),
+        descriptor
+    );
+    assert_eq!(client.last_rows_affected, 7);
+    assert!(sent.lock().unwrap().is_empty());
+
+    client.rollback_transaction(None, None).await.unwrap();
+    assert!(!client.has_active_transaction());
+    // MS-TDS 2.2.5.3.2 and 2.2.6.9: descriptor and unnamed rollback in the emitted payload.
+    let sent = sent.lock().unwrap();
+    assert_eq!(&sent[18..26], &descriptor.to_le_bytes());
+    assert_eq!(&sent[30..], &[8, 0, 0, 0]);
 }
 
 #[tokio::test]

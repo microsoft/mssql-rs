@@ -1157,10 +1157,10 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
     let Some(mut client) = client else {
         return;
     };
-    // The rollback is a server round-trip, so it needs the scheduler's worker to
-    // drive the socket — and that worker is gone if the host is disconnecting
-    // from a static destructor or `onexit` handler during
-    // `DLL_PROCESS_DETACH`, where `block_on` would park this thread forever
+    // The rollback is a server round-trip through `block_on`. If the host is
+    // disconnecting from a static destructor or `onexit` handler during
+    // `DLL_PROCESS_DETACH`, a thread the OS terminated inside `block_on` may
+    // still own the runtime's core, and this thread would park forever
     // (AB#47510). Skipping costs nothing the exit does not already cost: the
     // server rolls the transaction back when the socket closes — the same
     // fallback the cursor-sweep bail-out above takes.
@@ -3007,6 +3007,42 @@ mod tests {
         );
     }
 
+    /// Unlike the per-borrower caches above, the case-sensitive collation flag
+    /// survives a pooled reset: msodbcsql reuses the same DBC and never clears
+    /// it, so a pooled connection that once used a `_CS_` database still
+    /// answers `SQL_IC_SENSITIVE` (measured with retail 18.7.1.1).
+    #[test]
+    fn reset_connection_keeps_the_case_sensitive_collation_flag() {
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+        use mssql_tds::token::tokens::SqlCollation;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_tokens(vec![]);
+        // Latin1_General_CS_AS: fIgnoreCase clear.
+        client.set_database_collation_for_test(
+            SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..]).unwrap(),
+        );
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.case_sensitive_collation_seen = true;
+        }
+
+        assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
+
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.case_sensitive_collation_seen);
+        assert!(
+            state
+                .wire
+                .client()
+                .is_some_and(|client| client.case_sensitive_collation_seen())
+        );
+    }
+
     #[test]
     fn unacknowledged_reset_poisons_client_on_the_carrying_request() {
         // The carrying request is where a failed reset surfaces, and `TdsClient`
@@ -3345,7 +3381,8 @@ mod tests {
 
     /// The AB#47510 guard on the `SQLDisconnect` rollback. A host that
     /// disconnects from a static destructor or `onexit` handler reaches this
-    /// after the loader has terminated the runtime's worker, where
+    /// after the loader has terminated the process's other threads, one of
+    /// which may still own the runtime's core, so
     /// `block_on(rollback_transaction())` can never complete. The flag is
     /// threaded in because a live test process always reads it as `false`;
     /// without that seam this arm is dead code under test.

@@ -2,7 +2,8 @@
 name: audit-test-honesty
 description: Catch cheating or vacuous tests — self-referential oracles, unanchored round-trips,
   vacuous asserts, swallowed failures, vacuously-satisfied loops, diverted paths, aggregate-keyed
-  oracles, setup inside timing windows, self-counted reuse, and single-point coverage — and
+  oracles, setup inside timing windows, timed holds behind "not yet" asserts, self-counted reuse,
+  and single-point coverage — and
   falsify load-bearing guards via targeted mutations. Use when writing or reviewing tests across
   mssql-rs crates, during periodic test sweeps, or after a weak test lets a bug slip through.
 ---
@@ -32,32 +33,62 @@ Do not flag legitimate patterns: explicit negative-case rejection checks (`is_er
 error-variant/SQLSTATE assertions), clearly commented smoke tests, or intentional opt-in
 integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in `mssql-tds/tests/`).
 
-## The fourteen cheating-smell patterns
+## The cheating-smell patterns
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
-   function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
-   bytes, or an independent external oracle.
+   function (or a copy of its logic) under test, or a unit test pins a mock's own fabricated
+   response shape (such as asserting that a prepare-only or unimplemented system procedure returns
+   result rows) instead of checking SQL Server's wire contract. *Audit question:* does the expected
+   token sequence match what SQL Server actually sends for this operation? *Fix:* assert against
+   hand-computed literals, spec bytes, or an independent external oracle. A procedure can return
+   metadata without rows. Measure omission independently of explicit defaults. Dropping column
+   descriptions while preserving handles, replacing a NULL output with no token or substituting
+   success for an error must fail the test. A **differential test** (fast path vs established
+   path) turns into this smell when a later change routes the established path through the fast
+   path's new helper: both sides then share that helper's logic, including its pointer and offset
+   arithmetic. Audit question: does the baseline still reach any code the candidate does not, for
+   each property the test claims to pin? *Fix:* pin the shared part with literal expected bytes,
+   lengths and untouched sentinels, at a nonzero row and displacement for delivery code. *Falsify:*
+   mutate the shared helper (for example drop an offset term) and confirm the literal test fails
+   while the differential test still passes.
 2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
    *Fix:* pair with a fixed-bytes test pinning exact wire bytes
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).
 3. **Vacuous value oracle.** Only checking `is_ok()` / `is_some()` / `!is_empty()` /
    `matches!(_, Variant(_))` without inspecting the decoded value, SQLSTATE, or bytes. *Fix:*
    assert the exact value/error. A check that reads a mock's evidence (negotiated modes, tokens,
-   counts) but not the violations the mock recorded while answering is this smell: the mock may
-   still answer deviations a server tolerates, so the evidence looks right for a broken client.
-   *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it. A **partial emitted-value oracle** is the same smell: asserting a
+   counts) — or discards the mock engine's returned telemetry struct with `_` (such as
+   `let (result, _) = task.await...`) — without asserting the recorded violation list is empty is
+   this smell: the mock may still answer deviations a server tolerates, so the responses and
+   `Ok(())` look right for a broken client. *Audit question:* does any success test destructure
+   `(result, _)` or skip asserting `protocol_violations.is_empty()`? *Falsify:* a record carrying
+   one tolerated violation, or a client mutant that commits one (such as a nonzero `SYN` `SEQNUM`),
+   must fail the check and name it. Reading a mock server's telemetry right after stopping its
+   accept loop without first waiting for every detached connection handler to close
+   (`is_transport_closed`) is the same smell: late teardown/`FIN`/EOF violations are published
+   only when each handler exits.
+   *Audit question:* does the test wait (with a timeout) for every detached handler to mark its
+   transport closed before asserting final `protocol_violations`? *Falsify:* inject a late
+   teardown/EOF violation after accept-loop shutdown and confirm waiting for transport closure
+   observes it. A **partial emitted-value oracle** is the same smell: asserting a
    stable prefix or command marker in generated shell, CLI or YAML output can stay green after a
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
-   accept an invalid input and confirm the test fails for that mutation. Likewise, asserting only
+   accept an invalid input and confirm the test fails for that mutation.
+   When the contract requires a specific error variant, `is_err()` accepts unrelated failures.
+   *Audit question:* could a timeout, protocol error, or I/O error satisfy a test that promises
+   `ConnectionClosed` (or another named variant)? *Required test shape:* assert the exact variant
+   with `matches!` and make an alternate error variant fail the test. Likewise, asserting only
    one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
    leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
    full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
-   field independently.
+   field independently. Can a wire error keep its number and token order but change severity?
+   Assert the measured class too and mutate it independently of the number.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
+   If an operation also assigns a name, can a successful follow-up ignore it? Use an operation
+   that resolves the exact name, and substitute a different name to falsify the oracle.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
    times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
    is double-gated behind both a random draw and a periodic step condition so one arm never runs.
@@ -89,6 +120,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    is tested alone while the other options acting on the same output are never combined with it.
    *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
    [`variant-hunting`](../variant-hunting/SKILL.md).
+   Does a split-message test read only after the last fragment or send the next frame only after
+   the reply? Check silence before the final fragment, then coalesce it with the next frame.
+   Falsify with an early reply and by dropping buffered bytes on that transport independently.
    Authentication fixtures with multiple principal aliases on one account can hide a wrong target.
    Ask whether removing the intended port or realm would still authenticate through an alias.
    Require a fixture with only the intended principal, a wrong-target rejection, and exact
@@ -180,7 +214,7 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     or only its mock peer? Bound the operation above its budget but below a deliberately
     oversized retry delay. Bypassing the delay guard must trip the watchdog even if the
     operation eventually returns the expected error.
-    Two related timing-test traps appear when shrinking budgets to speed up tests:
+    Three related timing-test traps appear when shrinking budgets to speed up tests:
     - **Live-clock assertions across shared-deadline loops:** a `1s` budget on an
       integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts
       when a second boundary falls between reading the clock and computing remaining time; and
@@ -204,6 +238,14 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       knob with each sibling knob exceed the test's elapsed bound or break a phase assertion?
       *Fix:* set sibling timeouts strictly above the elapsed ceiling (or assert phase-specific
       retries) and re-falsify every sibling-knob substitution mutant after tightening budgets.
+    - **Whole-response timing on split-delivery delays:** timing a multi-part response from
+      request submission through the final terminator collapses unheld prefix delivery and
+      trailing-packet withholding into one interval, so delaying the entire response and emitting
+      both parts together still passes. *Audit question:* if the peer delayed the whole response
+      and sent the payload and trailing marker back-to-back, would the test still pass? *Fix:*
+      read and assert the non-terminal prefix separately first, probe that no trailing packet
+      arrives during a short read timeout, then assert the trailing packet arrives after the
+      withhold interval; falsify by moving the delay ahead of the full response.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
@@ -221,6 +263,19 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     without testing multi-line or boundary inputs that shift physical offsets.
     *Fix:* dereference every emitted index or offset against the written artifact, including
     inputs with embedded line breaks or variable-width items.
+15. **Timed hold behind a "not yet" assertion.** A test asserts that something has *not* happened
+    yet (a release did not wait, a teardown left work running), and the work it watches ends after
+    a fixed sleep rather than on a signal the test sends. A slow or descheduled test thread lets
+    the sleep expire first, so a correct implementation fails; and when the work does finish,
+    nothing bounds how long a wrong one that waits for it blocks.
+    *Audit question:* does every "still running" assertion hold the watched work behind an explicit
+    release the test sends after asserting, with a bounded fallback so a wrong wait fails rather
+    than hangs?
+    *Fix:* park the work on a release signal with a timeout well above the suite's assertions, send
+    the release only after the negative assertion, then let the work run a short fixed tail so the
+    following "it waited" assertion still separates a join from no join.
+    *Falsify:* a mutant that waits where the test expects no wait must fail within the release
+    timeout, and one that skips a required wait must fail the positive assertion.
 
 ## Falsification protocol
 

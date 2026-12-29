@@ -1,8 +1,8 @@
 # Pipeline to create a PR from GitHub main into the Azure DevOps stable branch.
-# The pipeline source is GitHub microsoft/mssql-rs, so it triggers natively on
-# every update to main (via the Azure Pipelines GitHub App) and can also be run
-# manually. The Azure Repos mssql-rs repository is a 'git' resource we push the
-# sync branch to and open the PR against, authenticated with System.AccessToken.
+# It runs after each CI run on GitHub main completes (see the 'ci' pipeline
+# resource) and can also be run manually. The Azure Repos mssql-rs repository
+# is a 'git' resource we push the sync branch to and open the PR against,
+# authenticated with System.AccessToken.
 # The only push destination is sync/github-main-to-stable; manual runs do not
 # accept a destination parameter or variable.
 # Skips PR creation if:
@@ -15,12 +15,28 @@
 #   mssql-rs repository and permission to create pull requests.
 # - Force push permission is needed only on sync/github-main-to-stable, not stable.
 
-trigger:
-- main
+# No push trigger: the CI completion trigger below already runs once per push to
+# main, and keeping both would sync every push twice.
+trigger: none
 
 pr: none
 
 resources:
+  pipelines:
+  # Pipeline completion triggers fire when the source run ends succeeded or
+  # partiallySucceeded, never failed or canceled. CI on main ends partially
+  # succeeded when only continue-on-error jobs report issues. Both pipelines
+  # build GitHub microsoft/mssql-rs, so the triggered run checks out the same
+  # commit CI validated.
+  # A classic build-completion trigger in the definition settings overrides this
+  # one; the definition must have no UI triggers for it to take effect.
+  - pipeline: ci
+    source: '\Mssql-tds\GH-CI Build and Test'
+    trigger:
+      branches:
+        include:
+        - main
+
   repositories:
   # Azure Repos mssql-rs: we push the sync branch here and open the PR.
   # NOTE: 'name' and 'ref' are resolved before parameters, so they cannot be

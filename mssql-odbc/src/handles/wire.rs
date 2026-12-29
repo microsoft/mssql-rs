@@ -13,7 +13,7 @@
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 
-use mssql_tds::connection::tds_client::TdsClient;
+use mssql_tds::connection::tds_client::{TdsClient, TdsServerSpid};
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,17 +54,24 @@ pub(crate) enum LeaseReturn {
 pub(crate) struct ConnectionWire {
     // Allocate once per connection, not a large client move on every rowset.
     client: Option<Box<TdsClient>>,
+    server_spid: Option<TdsServerSpid>,
     owner: Option<WireOwner>,
     lease: Option<u64>,
     next_lease_id: u64,
 }
 
 impl ConnectionWire {
-    pub(crate) fn install(&mut self, client: TdsClient) {
+    /// The current session ID, even while the client is checked out.
+    pub(crate) fn server_spid(&self) -> Option<u16> {
+        self.server_spid.as_ref().map(TdsServerSpid::get)
+    }
+
+    pub(crate) fn install(&mut self, mut client: TdsClient) {
         debug_assert!(
             self.client.is_none() && self.lease.is_none(),
             "installing a client over a live session"
         );
+        self.server_spid = Some(client.share_server_spid());
         self.client = Some(Box::new(client));
         self.owner = None;
         self.lease = None;
@@ -74,12 +81,22 @@ impl ConnectionWire {
     pub(crate) fn uninstall(&mut self) -> Option<TdsClient> {
         self.owner = None;
         self.lease = None;
+        self.server_spid = None;
         self.client.take().map(|client| *client)
     }
 
     /// The parked client; `None` while a lease is out.
     pub(crate) fn client(&self) -> Option<&TdsClient> {
         self.client.as_deref()
+    }
+
+    /// Forces a non-consuming liveness probe of the parked client, even while a
+    /// statement holds the wire reserved for unread results. `None` while a
+    /// lease is out, since the client is then not here to probe.
+    pub(crate) fn probe_parked_client(&mut self) -> Option<bool> {
+        self.client
+            .as_deref_mut()
+            .map(TdsClient::probe_connection_dead)
     }
 
     pub(crate) fn statement_owner(&self) -> Option<*mut c_void> {
@@ -186,11 +203,13 @@ impl ConnectionWire {
     }
 
     pub(crate) fn put_client_for_test(&mut self, client: TdsClient) {
+        self.server_spid = None;
         self.client = Some(Box::new(client));
         self.lease = None;
     }
 
     pub(crate) fn clear_client_for_test(&mut self) -> Option<TdsClient> {
+        self.server_spid = None;
         self.client.take().map(|client| *client)
     }
 

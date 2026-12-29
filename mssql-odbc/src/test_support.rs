@@ -410,10 +410,10 @@ impl Drop for OtherConnection {
 ///
 /// The server runs on its own dedicated Tokio runtime/thread — never the
 /// DBC's own runtime — matching how a real SQL Server is a separate process
-/// that never competes with the driver for the runtime's worker thread. This
-/// is what lets a query-timeout regression test tell "the timeout bounded the
-/// wait" from "the server just answered quickly": the server can independently
-/// delay a response for seconds while the DBC-side call is timed.
+/// that never shares the driver's runtime. This is what lets a query-timeout
+/// regression test tell "the timeout bounded the wait" from "the server just
+/// answered quickly": the server can independently delay a response for
+/// seconds while the DBC-side call is timed.
 pub(crate) struct MockServer {
     address: std::net::SocketAddr,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -424,6 +424,38 @@ pub(crate) struct MockServer {
 }
 
 impl MockServer {
+    /// Starts a mock server with its registry configured before any clients log in.
+    pub(crate) fn start(configure: impl FnOnce(&mut mssql_mock_tds::QueryRegistry)) -> Self {
+        let server_runtime =
+            tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (address, shutdown_tx, server_handle, query_registry, connection_store) =
+            server_runtime.block_on(async {
+                let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+                    .await
+                    .expect("failed to start mock server");
+                let address = server.local_addr();
+                let registry = server.query_registry();
+                let connections = server.connection_store();
+                {
+                    let mut registry = registry.lock().await;
+                    configure(&mut registry);
+                }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let handle = tokio::spawn(async move {
+                    let _ = server.run_with_shutdown(rx).await;
+                });
+                (address, tx, handle, registry, connections)
+            });
+        Self {
+            address,
+            shutdown_tx: Some(shutdown_tx),
+            server_handle: Some(server_handle),
+            server_runtime,
+            query_registry,
+            connection_store,
+        }
+    }
+
     pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
         self.address
     }
@@ -438,6 +470,19 @@ impl MockServer {
     pub(crate) fn register_query(&self, query: &str, response: mssql_mock_tds::QueryResponse) {
         self.server_runtime.block_on(async {
             self.query_registry.lock().await.register(query, response);
+        });
+    }
+
+    pub(crate) fn register_result_sets(
+        &self,
+        query: &str,
+        result_sets: Vec<mssql_mock_tds::ResultSetResponse>,
+    ) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .register_result_sets(query, result_sets);
         });
     }
 
@@ -634,11 +679,23 @@ pub(crate) fn connect_mock_server_in_packets(
     connect_mock_server_configured(dbc, query, response, Vec::new(), None, true)
 }
 
+/// Connects to the mock through a relay that stamps each server packet with `spid`.
+pub(crate) fn connect_mock_server_with_spid(
+    dbc: &crate::handles::dbc::DbcHandle,
+    spid: u16,
+) -> MockServer {
+    let server = MockServer::start(|_| {});
+    let addr = start_packet_relay(&server.server_runtime, server.local_addr(), Some(spid));
+    connect_mock_client(dbc, addr, Default::default());
+    server
+}
+
 /// Listens for clients and connects each to `server_addr` through
 /// [`relay_in_packets`]; returns the address to connect to.
 fn start_packet_relay(
     runtime: &tokio::runtime::Runtime,
     server_addr: std::net::SocketAddr,
+    spid: Option<u16>,
 ) -> std::net::SocketAddr {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -659,6 +716,7 @@ fn start_packet_relay(
                     server_read,
                     client_write,
                     mssql_mock_tds::protocol::MAX_PACKET_SIZE,
+                    spid,
                 ));
             }
         });
@@ -673,6 +731,7 @@ async fn relay_in_packets(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     max_packet_size: usize,
+    spid: Option<u16>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut header = [0_u8; 8];
@@ -681,6 +740,9 @@ async fn relay_in_packets(
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         let mut body = vec![0; length.saturating_sub(header.len())];
         from.read_exact(&mut body).await?;
+        if let Some(spid) = spid {
+            header[4..6].copy_from_slice(&spid.to_be_bytes());
+        }
         if body.len() + header.len() <= max_packet_size {
             to.write_all(&header).await?;
             to.write_all(&body).await?;
@@ -709,44 +771,29 @@ fn connect_mock_server_configured(
     json_ack: Option<Vec<u8>>,
     relay: bool,
 ) -> MockServer {
-    use crate::handles::dbc::ConnectionState;
-    use mssql_mock_tds::MockTdsServer;
-    use mssql_tds::connection::client_context::ClientContext;
+    let server = MockServer::start(|registry| {
+        registry.set_json_ack(json_ack);
+        registry.register_with_trailing_info(query, response, trailing_info);
+    });
+    let client_addr = if relay {
+        start_packet_relay(&server.server_runtime, server.local_addr(), None)
+    } else {
+        server.local_addr()
+    };
+    connect_mock_client(dbc, client_addr, Default::default());
+    server
+}
+
+/// Installs a real mock-server connection on a DBC with the given client settings.
+pub(crate) fn connect_mock_client(
+    dbc: &DbcHandle,
+    client_addr: std::net::SocketAddr,
+    mut context: mssql_tds::connection::client_context::ClientContext,
+) {
     use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
     use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
-    use std::time::Duration;
-
-    let server_runtime =
-        tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
-    let (server_addr, shutdown_tx, server_handle, query_registry, connection_store) =
-        server_runtime.block_on(async {
-            let server = MockTdsServer::new("127.0.0.1:0")
-                .await
-                .expect("failed to start mock server");
-            let addr = server.local_addr();
-            let registry = server.query_registry();
-            let connections = server.connection_store();
-            registry.lock().await.set_json_ack(json_ack);
-            registry
-                .lock()
-                .await
-                .register_with_trailing_info(query, response, trailing_info);
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let handle = tokio::spawn(async move {
-                let _ = server.run_with_shutdown(rx).await;
-            });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            (addr, tx, handle, registry, connections)
-        });
-
-    let client_addr = if relay {
-        start_packet_relay(&server_runtime, server_addr)
-    } else {
-        server_addr
-    };
 
     let datasource = format!("tcp:{},{}", client_addr.ip(), client_addr.port());
-    let mut context = ClientContext::default();
     context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
     context.user_name = "sa".to_string();
     context.password = "unused-by-the-mock-server".to_string();
@@ -764,18 +811,81 @@ fn connect_mock_server_configured(
         .block_on(provider.create_client(context, &datasource, None))
         .expect("mock client failed to connect");
 
-    {
-        let mut state = dbc.inner.lock().unwrap();
-        state.wire.put_client_for_test(client);
-        state.connection_state = ConnectionState::Connected;
+    let mut state = dbc.inner.lock().unwrap();
+    state.wire.install(client);
+    state.connection_state = ConnectionState::Connected;
+}
+
+/// Counts heap allocations made on the current thread inside
+/// [`allocations_during`], so a test can prove a path allocates nothing.
+/// Every other allocation passes straight through to the system allocator.
+///
+/// Not installed under Miri: on Windows, std's `System` allocator reads a
+/// header just before the pointer it returned, which Stacked Borrows rejects
+/// once a wrapper sits between it and the allocation, failing every test in
+/// the binary at teardown.
+#[cfg(not(miri))]
+struct CountingAllocator;
+
+#[cfg(not(miri))]
+thread_local! {
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(miri))]
+impl CountingAllocator {
+    fn record() {
+        // `try_with`: allocations during thread-local teardown are not counted
+        // rather than panicking inside the allocator.
+        if COUNTING.try_with(std::cell::Cell::get).unwrap_or(false) {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the counters are const-initialized thread-locals
+// without destructors, so touching them never allocates or re-enters.
+#[cfg(not(miri))]
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.alloc(layout) }
     }
 
-    MockServer {
-        address: server_addr,
-        shutdown_tx: Some(shutdown_tx),
-        server_handle: Some(server_handle),
-        server_runtime,
-        query_registry,
-        connection_store,
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
     }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        Self::record();
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[cfg(not(miri))]
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+/// Runs `f` and returns how many allocations and reallocations it made on this
+/// thread, or `None` under Miri, where nothing is counted. Allocations by other
+/// threads are not counted.
+#[cfg(not(miri))]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    let result = f();
+    COUNTING.with(|counting| counting.set(false));
+    (result, Some(ALLOCATIONS.with(std::cell::Cell::get)))
+}
+
+#[cfg(miri)]
+pub(crate) fn allocations_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
+    (f(), None)
 }

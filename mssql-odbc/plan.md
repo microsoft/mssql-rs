@@ -298,24 +298,28 @@ AB#48149 capability ledger.
   read-only info functions may be called on that handle; anything else → HY010.
 - Each repeated (polling) call clears the previous diagnostic records, per spec.
 
-**Runtime implications (see `tokio.md`):**
-- True async ODBC requires a **`multi_thread`** Tokio runtime: `SQLExecDirect`
-  spawns the work via `runtime.spawn(...)`, stores the `JoinHandle` on the
-  statement, and returns `SQL_STILL_EXECUTING`. A worker thread drives the future
-  while the app thread is outside the driver; the polling re-call checks
-  `JoinHandle::is_finished()`. A `current_thread` runtime cannot do this (the
-  spawned task freezes once `block_on` returns).
-- `StmtState` gains a `pending: Option<JoinHandle<...>>` (or equivalent) plus the
-  async-enabled flag stored in the per-statement attribute table.
-- Ownership of the `TdsClient` must move into the spawned future and back on
-  completion (same take/return dance as the sync path, but across the spawn).
+**Runtime implications (see [`docs/tokio.md`](docs/tokio.md)):**
+- Polling runs on the connection's own `current_thread` runtime, poll-in-call:
+  the first `SQLExecDirect` creates the operation's future, keeps it on the
+  statement, and drives it inside `block_on` for a bounded slice; each re-call
+  drives it again and returns `SQL_STILL_EXECUTING` while it is pending. Do not
+  `runtime.spawn` it: a spawned task on a `current_thread` runtime freezes once
+  `block_on` returns.
+- `StmtState` gains a `pending: Option<Pin<Box<dyn Future<...>>>>` (or
+  equivalent) plus the async-enabled flag stored in the per-statement attribute
+  table.
+- The pending future owns the wire lease for the whole operation and returns it
+  on completion or cancel (same take/return dance as the sync path, held across
+  calls).
+- Notification mode (below) would need progress between calls, so a thread per
+  connection with async work in flight.
 
 **Out of scope for this phase (future):** the ODBC 3.8 notification method
 (`SQL_ATTR_ASYNC_STMT_EVENT`) — polling method only, matching the initial
 msodbcsql parity bar.
 
 **Milestone**: `SQLExecDirect` on an async-enabled statement returns
-`SQL_STILL_EXECUTING`, polls to completion on a worker thread, and `SQLCancel`
+`SQL_STILL_EXECUTING`, completes across repeated calls, and `SQLCancel`
 interrupts an in-flight query.
 
 ---

@@ -55,7 +55,7 @@ struct Config {
     std::string packet_size_keyword;
     std::string scenario;
     std::string write_mode;
-    /// Operations per `latency`, `params`, `lobwrite`, and `cursorfetch` sample;
+    /// Operations per `latency`, `params`, `escape`, `lobwrite`, and `cursorfetch` sample;
     /// 0 keeps the catalog size.
     std::size_t calls_override = 0;
 
@@ -191,14 +191,19 @@ enum class PyCursorWorkload {
     insert_lob_nvarchar,
     /// `fetchmany_mixed_1000_batch100`.
     fetchmany_mixed,
+    /// `{call proc(?, ...)}` with N `int` markers.
+    call_proc_int,
+    /// N `{fn ABS(?)}` `int` markers plus `{d}` and `{ts}` literals in one `SELECT`.
+    escape_fn_int,
 };
 
 /// One `mssql-python` benchmark workload and the ODBC calls its sample repeats.
 struct PyCursorSpec {
     const char* benchmark_name;
-    /// `params`, `lobwrite`, or `cursorfetch`.
+    /// `params`, `escape`, `lobwrite`, or `cursorfetch`.
     const char* scenario;
-    /// The `mssql-python` `performance/` workload this replays.
+    /// The `mssql-python` `performance/` workload this replays. No suite workload
+    /// uses ODBC escapes, so `escape` entries carry a name in the same style.
     const char* python_name;
     PyCursorWorkload kind;
     /// Parameter count, or streamed payload bytes for the LOB inserts.
@@ -207,9 +212,9 @@ struct PyCursorSpec {
     std::size_t operations_per_sample;
 };
 
-inline constexpr std::size_t kPyCursorWorkloadCount = 8;
+inline constexpr std::size_t kPyCursorWorkloadCount = 11;
 
-/// Return the fixed `params`/`lobwrite`/`cursorfetch` catalog.
+/// Return the fixed `params`/`escape`/`lobwrite`/`cursorfetch` catalog.
 const std::array<PyCursorSpec, kPyCursorWorkloadCount>& py_cursor_workloads();
 
 /// One SQLAlchemy 2.1 (`mssql+mssqlpython`) or Django (`mssql-django`,

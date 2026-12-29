@@ -230,14 +230,27 @@ pub(crate) struct SmpShared {
     /// Queued `DATA` frames that found no spare buffer.
     #[cfg(test)]
     frame_buffers_allocated: AtomicUsize,
+    /// `DATA` frames sent inline and through the driver task's queue, so a test
+    /// can assert which path its sends took.
+    #[cfg(test)]
+    inline_data_frames: AtomicUsize,
+    #[cfg(test)]
+    queued_data_frames: AtomicUsize,
+    /// Runs once a `DATA` frame's send credit is reserved and before the frame is
+    /// queued, with its session locked: when a driver task ending on another
+    /// thread leaves the sender a closed queue.
+    #[cfg(test)]
+    before_data_queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
 /// the 65,536 SIDs a connection can have.
 const STREAMING_BITS: u32 = 20;
 const STREAMING_MASK: u64 = (1 << STREAMING_BITS) - 1;
+/// Advances the catch-up epoch by 1 without changing the streaming count.
+const NEXT_EPOCH: u64 = 1 << STREAMING_BITS;
 /// Ends a stream: one fewer streaming session, the next catch-up epoch.
-const END_STREAM: u64 = (1 << STREAMING_BITS) - 1;
+const END_STREAM: u64 = NEXT_EPOCH - 1;
 
 /// The driver task's waker, as session readers poll the stream with it: a read
 /// that would block leaves the task, not the reader's future, registered.
@@ -269,6 +282,12 @@ impl SmpShared {
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
+            #[cfg(test)]
+            inline_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            queued_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_data_queued: Mutex::new(None),
         }
     }
 
@@ -368,6 +387,14 @@ impl SmpShared {
         self.stream_state.load(Ordering::SeqCst) >> STREAMING_BITS
     }
 
+    /// Requests a fresh catch-up generation without changing the streaming
+    /// session count, so only a read pass started *after* this call and ending
+    /// on an empty stream can satisfy [`Self::caught_up_to`] for the returned
+    /// epoch.
+    pub(crate) fn request_catch_up(&self) -> u64 {
+        (self.stream_state.fetch_add(NEXT_EPOCH, Ordering::SeqCst) >> STREAMING_BITS) + 1
+    }
+
     pub(crate) fn note_caught_up(&self, epoch: u64) {
         if self.caught_up.fetch_max(epoch, Ordering::SeqCst) < epoch {
             self.caught_up_notify.notify_waiters();
@@ -404,6 +431,53 @@ impl SmpShared {
     /// session's own order is kept by its fences ([`super::io::write_inline`]).
     pub(crate) fn has_queued_cmds(&self) -> bool {
         self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_cmds_count(&self) -> usize {
+        self.queued_cmds.load(Ordering::Relaxed)
+    }
+
+    /// Counts a `DATA` frame sent inline or queued for the driver task.
+    #[cfg(test)]
+    pub(crate) fn note_data_frame(&self, inline: bool) {
+        let frames = if inline {
+            &self.inline_data_frames
+        } else {
+            &self.queued_data_frames
+        };
+        frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The `DATA` frames sent so far, as `(inline, queued)`.
+    #[cfg(test)]
+    pub(crate) fn data_frame_paths(&self) -> (usize, usize) {
+        (
+            self.inline_data_frames.load(Ordering::Relaxed),
+            self.queued_data_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Sets the hook run between a `DATA` frame's credit reservation and its
+    /// queueing.
+    #[cfg(test)]
+    pub(crate) fn set_before_data_queued(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_data_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_data_queued(&self) {
+        let hook = self
+            .before_data_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// An empty buffer for a queued `DATA` frame of `len` bytes: a written
@@ -466,6 +540,7 @@ impl SmpShared {
     /// Frames that arrived while a response streamed may still be unread: a
     /// response streams, or the last one ended and no read pass caught up since.
     /// A `FIN` among them is not yet known to its session.
+    #[cfg(test)]
     pub(crate) fn arrivals_unseen(&self) -> bool {
         let state = self.stream_state.load(Ordering::SeqCst);
         state & STREAMING_MASK > 0
@@ -1199,6 +1274,33 @@ mod tests {
         // end_stream helper bumps epoch atomically with no session attached.
         shared.end_stream();
         assert_eq!(shared.catch_up_epoch(), 3);
+        assert!(shared.idle_catch_up_pending());
+
+        // request_catch_up mints a fresh generation without altering streaming count
+        // whether idle or streaming, so an already-acknowledged epoch cannot satisfy it.
+        shared.note_caught_up(3);
+        assert!(shared.caught_up_to(3));
+        assert!(!shared.idle_catch_up_pending());
+        let g4 = shared.request_catch_up();
+        assert_eq!(g4, 4);
+        assert!(!shared.demand_mode());
+        assert!(!shared.caught_up_to(g4));
+        assert!(shared.idle_catch_up_pending());
+        shared.note_caught_up(g4);
+        assert!(shared.caught_up_to(g4));
+        assert!(!shared.idle_catch_up_pending());
+
+        assert!(!shared.set_session_streaming(&a, true));
+        assert!(shared.demand_mode());
+        let g5 = shared.request_catch_up();
+        assert_eq!(g5, 5);
+        assert!(shared.demand_mode());
+        assert!(!shared.caught_up_to(g5));
+        assert!(!shared.idle_catch_up_pending());
+        shared.note_caught_up(g5);
+        assert!(shared.caught_up_to(g5));
+        assert!(shared.clear_session_streaming(&a));
+        assert_eq!(shared.catch_up_epoch(), 6);
         assert!(shared.idle_catch_up_pending());
 
         // Read waiter and queued command counters.

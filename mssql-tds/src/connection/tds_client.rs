@@ -21,7 +21,8 @@ use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::message::bulk_load::{StreamingBulkLoadWriter, build_insert_bulk_command};
 use crate::message::messages::{PacketType, ResetConnectionMode};
 use crate::message::parameters::rpc_parameters::{
-    RequestText, RpcParameter, StatusFlags, StreamedSqlType, build_parameter_list_string,
+    ParameterName, RequestText, RpcParameter, StatusFlags, StreamedSqlType,
+    build_parameter_list_string,
 };
 use crate::message::rpc::{RpcProcs, RpcType, SqlRpc, ValueBinding, write_rpc_value};
 use crate::message::transaction_management::{
@@ -55,6 +56,7 @@ use crate::{
     query::metadata::ColumnMetadata,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 mod always_encrypted;
@@ -459,7 +461,7 @@ pub enum StreamedParamStatus {
     /// [`TdsClient::end_execute_prepared_param`] for a prepared stream).
     NeedData {
         /// Name of the streamed parameter now awaiting its value chunks.
-        param_name: String,
+        param_name: ParameterName,
     },
     /// All streamed parameters have been written, and the server response has
     /// been positioned exactly as after a normal execute call.
@@ -602,7 +604,7 @@ struct StreamedWriteContext {
 struct StreamedPreparedContext {
     issued_id: Option<StatementId>,
     /// Parameter names of the issued plan's declaration, in order.
-    declaration: Box<[String]>,
+    declaration: Box<[ParameterName]>,
     orphaned: Option<StatementId>,
 }
 
@@ -678,6 +680,21 @@ impl ResultSetDescription {
     }
 }
 
+/// A read-only view of the current TDS session ID for a logical client.
+#[derive(Clone, Debug, Default)]
+pub struct TdsServerSpid(Arc<AtomicU16>);
+
+impl TdsServerSpid {
+    /// Reads the last packet header's SPID without borrowing the client or doing I/O.
+    pub fn get(&self) -> u16 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn update(&self, spid: u16) {
+        self.0.store(spid, Ordering::Relaxed);
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -685,6 +702,7 @@ impl ResultSetDescription {
 #[derive(Debug)]
 pub struct TdsClient {
     pub(crate) transport: AnyTransport,
+    shared_server_spid: Option<TdsServerSpid>,
     pub(crate) negotiated_settings: NegotiatedSettings,
     pub(crate) execution_context: ExecutionContext,
     pub(crate) recovery_context: Box<RecoveryContext>,
@@ -711,6 +729,10 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
+    /// A forced [`probe_connection_dead`](Self::probe_connection_dead) found
+    /// the socket dead. See that method for why this is kept apart from the
+    /// transport's known-dead verdict.
+    probe_found_dead: bool,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
     /// Per-statement affected-row counts captured (in order) from every counted
@@ -797,7 +819,7 @@ pub struct TdsClient {
     /// bound by ordinal. SQL Server returns such a value with an empty name;
     /// the name is restored so callers, and the CEK lookup above, see what a
     /// named send returns. msodbcsql pairs them by ordinal (`GetReturnValue`).
-    output_names_by_ordinal: Vec<(u16, String)>,
+    output_names_by_ordinal: Vec<(u16, ParameterName)>,
     /// State of the most recent `ReturnStatus` token, captured while draining a
     /// cursor RPC response and interpreted as a [`CursorStatus`](crate::cursor::CursorStatus).
     pub(in crate::connection) last_return_status: ReturnStatus,
@@ -845,6 +867,11 @@ pub struct TdsClient {
     /// One-shot evidence that the latest interrupted read reached DONE_ATTN and
     /// applied its drained control tokens while the transport remained live.
     interrupted_read_settled: bool,
+
+    /// Set while a transaction-manager response is being read. Still set at
+    /// the next request boundary means that read's future was dropped partway
+    /// through the response; see `settle_abandoned_transaction_response`.
+    transaction_response_pending: bool,
 
     /// Set while [`abandon_query`](Self::abandon_query) discards a response:
     /// discarded output parameters are not decrypted, as on the ATTENTION path.
@@ -1049,6 +1076,7 @@ impl TdsClient {
 
         let mut client = Self {
             transport,
+            shared_server_spid: None,
             negotiated_settings,
             execution_context,
             recovery_context: Box::new(recovery_context),
@@ -1059,6 +1087,7 @@ impl TdsClient {
             buffered_row_support: None,
             count_map: HashMap::new(),
             requests_admitted: 0,
+            probe_found_dead: false,
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             prepared_batch: None,
@@ -1090,6 +1119,7 @@ impl TdsClient {
             remaining_request_timeout: None,
             cancel_handle: None,
             interrupted_read_settled: false,
+            transaction_response_pending: false,
             discarding_response: false,
             empty_metadata: Vec::new(),
             active_row_read_state: ActiveRowReadState::Idle,
@@ -1183,15 +1213,20 @@ impl TdsClient {
     /// session must satisfy can be asserted without a live server.
     fn adopt_recovered_session(
         &mut self,
-        transport: AnyTransport,
+        mut transport: AnyTransport,
         settings: NegotiatedSettings,
         execution_context: ExecutionContext,
         info_messages: Vec<SqlInfoMessage>,
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
+        if let Some(spid) = &self.shared_server_spid {
+            transport.publish_session_spid(spid);
+        }
         self.transport = transport;
+        self.probe_found_dead = false;
         self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
+        let case_sensitive_collation_seen = self.negotiated_settings.case_sensitive_collation_seen;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
         // security context, impersonation and temp tables of the old one are
@@ -1201,6 +1236,9 @@ impl TdsClient {
         // moves backwards and an entry cached before the blip can match after
         // it, which is the one direction that is unsafe.
         self.negotiated_settings.database_change_count = database_changes.wrapping_add(1);
+        // msodbcsql keeps its case-sensitivity flags on the connection across a
+        // recovery, so a session that saw a case-sensitive collation still does.
+        self.negotiated_settings.case_sensitive_collation_seen |= case_sensitive_collation_seen;
         self.execution_context = execution_context;
 
         // Reset per-request state
@@ -1480,6 +1518,26 @@ impl TdsClient {
         error
     }
 
+    /// Marks the transport known-dead when `token` is a DONE carrying
+    /// `DONE_SRVERROR`. MS-TDS 2.2.7.6 reserves that flag for a severe error, and
+    /// SqlClient (`TdsParser.TryProcessDone`) reports it as a fatal-class error
+    /// whether or not an ERROR token came first, because the server breaks the
+    /// session. SqlClient skips that on its attention and reader-close drains;
+    /// every reader here retires anyway (see `docs/protocols/spec-ambiguities.md`,
+    /// MS-TDS 2.2.7.6). A preceding severity-16 ERROR would otherwise leave a
+    /// broken session eligible for pool reuse.
+    fn retire_on_server_error_done(&mut self, token: &Tokens) {
+        if let Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) = token
+            && done.status.contains(DoneStatus::SERVER_ERROR)
+        {
+            warn!(
+                token = Self::token_variant_name(token),
+                "DONE_SRVERROR received; marking connection dead"
+            );
+            self.transport.mark_known_dead();
+        }
+    }
+
     /// Returns the current database collation.
     ///
     /// If the collation changed after login (via an ENVCHANGE token), the
@@ -1518,6 +1576,14 @@ impl TdsClient {
     /// token without comparing names (`sqlctokn.cpp:2866-2882`).
     pub fn database_change_count(&self) -> u64 {
         self.negotiated_settings.database_change_count
+    }
+
+    /// Returns `true` once any database collation this session reported, at
+    /// login or on a later database change, compared identifiers
+    /// case-sensitively. Never reverts for the life of the session, matching
+    /// msodbcsql's `SQL_IDENTIFIER_CASE` (`sqlctokn.cpp:2994-2998`).
+    pub fn case_sensitive_collation_seen(&self) -> bool {
+        self.negotiated_settings.case_sensitive_collation_seen
     }
 
     /// Returns the language the connection is currently using.
@@ -1594,6 +1660,18 @@ impl TdsClient {
         self.negotiated_settings.client_connection_id
     }
 
+    /// Shares the cached SPID so it can be read while another operation owns
+    /// the client. A successful transparent reconnect updates the same view.
+    pub fn share_server_spid(&mut self) -> TdsServerSpid {
+        self.shared_server_spid
+            .get_or_insert_with(|| {
+                let spid = TdsServerSpid::default();
+                self.transport.publish_session_spid(&spid);
+                spid
+            })
+            .clone()
+    }
+
     /// Returns the character-set name the server sent in the login
     /// `CHARACTER_SET` `ENVCHANGE`, if any. Modern servers report a
     /// `SQL_COLLATION` change instead and send no character-set name, so this is
@@ -1614,7 +1692,8 @@ impl TdsClient {
     /// whenever the connection is explicitly closed or an I/O operation observes
     /// it broken. It is a cached read: it never touches the socket, so it is
     /// always safe to call regardless of connection state and never consumes
-    /// in-flight protocol data.
+    /// in-flight protocol data. It also reports `true` when a transaction
+    /// request's future was dropped before its response was fully read.
     ///
     /// A `true` result means the connection is definitively dead. A `false`
     /// result means it has not been observed dead — it may still have failed
@@ -1624,7 +1703,7 @@ impl TdsClient {
     /// that want a cheap, always-safe liveness check before handing out a
     /// connection.
     pub fn is_connection_dead(&self) -> bool {
-        self.transport.connection_known_dead()
+        self.transport.connection_known_dead() || self.transaction_response_pending
     }
 
     /// Marks the connection known-dead so [`is_connection_dead`] reports it
@@ -1831,6 +1910,7 @@ impl TdsClient {
         // recovery), so the settle lives in both; it is idempotent, so a path
         // that reaches it twice costs nothing.
         self.settle_abandoned_reset_verification();
+        self.settle_abandoned_transaction_response();
         // Same reasoning: a cursor RPC after a `Continue` batch must not inherit
         // that batch's error mode.
         self.reset_statement_walk_state();
@@ -1905,6 +1985,13 @@ impl TdsClient {
 
         let start = Instant::now();
         self.reconnect(reconnect_timeout, cancel_handle).await?;
+        // A reconnect can finish in the same poll that observes cancellation;
+        // the recovered session stays usable, but this request is not sent.
+        if cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            return Err(crate::error::Error::OperationCancelledError(
+                "Request was cancelled before it was sent".to_string(),
+            ));
+        }
         Ok(self.admit(start.elapsed()))
     }
 
@@ -2036,7 +2123,7 @@ pub struct PreparedStatement {
     id: Option<StatementId>,
     /// Parameter names of the live plan's `@params` declaration, in order;
     /// `None` when unknown.
-    declaration: Option<Box<[String]>>,
+    declaration: Option<Box<[ParameterName]>>,
 }
 
 impl PreparedStatement {
@@ -2069,7 +2156,7 @@ impl PreparedStatement {
         &self.sql
     }
 
-    fn materialize(&mut self, id: StatementId, declaration: Box<[String]>) {
+    fn materialize(&mut self, id: StatementId, declaration: Box<[ParameterName]>) {
         self.id = Some(id);
         self.declaration = Some(declaration);
     }
@@ -2099,7 +2186,7 @@ impl PreparedStatement {
 
 /// Names of `values` in order: the declaration `build_parameter_list_string`
 /// produces from them.
-fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[String]> {
+fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[ParameterName]> {
     values
         .into_iter()
         .filter_map(|value| value.name.clone())

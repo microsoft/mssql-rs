@@ -82,6 +82,49 @@ on the `master` branch.
   [the e2e README](../../mssql-odbc/tests/e2e/README.md).
 - A consumer-based divergence requires evidence from both the consumer's
   routing path and its delivery path.
+- Parity covers which call reports a diagnostic, not only its SQLSTATE. Ask
+  which API call reads the tokens that produce it (the fetch that reads past a
+  row set's DONE, the execute that finds an empty row set, the
+  `SQLMoreResults` that reaches an empty final row set, or the terminal
+  `SQLMoreResults`). Measure each call shape that can do so: bound and unbound
+  columns, single-row and block fetches, empty and non-empty first and final
+  row sets, and a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
+  `SQL_ROWSET_SIZE`) set before or after execute, and before `SQLPrepare` for
+  a prepared statement. Include the batch's earlier results (a row count
+  before or between row sets, and a message-only result such as PRINT or
+  low-severity RAISERROR, at execute and when `SQLMoreResults` lands on it)
+  and the tokens between a row set's DONE and the
+  return tokens: a counted `DONEINPROC` (an assignment under
+  `SET NOCOUNT OFF` at the procedure's end) versus a count-less one, so
+  measure `NOCOUNT ON` and `OFF` at the procedure's end. Classify such a
+  `DONEINPROC` by its count flag, not by its command tag.
+  Cross the axes: measure every row-set shape under each
+  cursor setting, since a shape can change which call reports only under one
+  setting. Every branch that opens a batch (row set first, count or message
+  first) must set the same reporting state; pin each branch under each cause
+  that defers reporting (a block cursor on a count-first batch, not only on a
+  row-set-first one). When a measured rule is reverted, invert its assertions
+  instead of deleting them, so a reintroduction fails. Pin each driver's reporting call in e2e. A test
+  that accepts the diagnostic from whichever call happens to post it cannot
+  fail when delivery moves. At an exact fetch budget, can read-ahead publish
+  an unbound rowset's outputs too soon? Fill the budget, assert the outputs
+  are untouched, then assert delivery on the next fetch.
+- Take any application setting an execute depends on (rowset size, bindings,
+  attributes) while staging that execute under its `EXEC_STARTED` claim, and
+  store it with the execute. Ask: can another thread change the setting
+  between staging and the code that reads it? Reading it after the wire I/O
+  lets a concurrent setter change the result of an execute already in
+  flight. Pin it with a test hook that runs the setter on another thread
+  after staging and asserts the staged value wins.
+- Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,
+  the IRD) must read one description source. When a fix changes what one of
+  them answers in a statement state, assert the others in that same state,
+  including the IRD's `SQL_DESC_COUNT` through `SQLGetStmtAttr`
+  (`SQL_ATTR_IMP_ROW_DESC`) and `SQLGetDescField` on both legs. Cover the
+  failure arm of every call that can end a batch (an execute, fetch or
+  `SQLMoreResults` that fails while reading the return tokens), not only its
+  success arm, and check the describe calls again after the terminal
+  `SQLMoreResults`.
 - Record every deliberate deviation that meets the registry's
   [entry criteria](../../mssql-odbc/docs/parity-deviations.md#updating-this-document)
   in that file as part of the same change. The registry entry must state what
@@ -91,6 +134,14 @@ on the `master` branch.
 - Do not register an unimplemented behavior as a deliberate deviation. Track
   it as an implementation gap instead. The registry explains the exact
   boundary between these categories.
+- A conversion or delivery helper is usually shared: bound fetch, the
+  column-at-a-time cursor path, `SQLGetData` and procedure output parameters
+  can all reach it. When a change alters what such a helper returns, list
+  every API that reaches it before stating the change's scope. For each one,
+  measure msodbcsql and pin the result in a test, or state that it is
+  unchanged and why. Describe the application-visible result (values,
+  SQLSTATEs, indicators) in [`docs/driver-guide.md`](../../mssql-odbc/docs/driver-guide.md)
+  in the same change.
 
 ### 2.2. ODBC version handling
 
@@ -152,6 +203,10 @@ on the `master` branch.
 - Use `.unwrap_or()`, `.unwrap_or_else()`, `.unwrap_or_default()`, or
   pattern matching instead.
 - For `Mutex::lock()`, return `SQL_ERROR` on poison — use `let Ok(state) = handle.inner.lock() else { return SQL_ERROR; }`. Do **not** recover via `e.into_inner()`.
+  A helper that reads handle or descriptor state returns a `Result` rather
+  than a default value (`false`, `0`, empty) on poison or a failed descriptor
+  lookup, so its callers post `HY000` and fail. Test each caller with the
+  lock poisoned.
 - Never use `unreachable!()`, `todo!()`, or `unimplemented!()` in non-test code.
   Use explicit error returns instead.
 - Array/slice access: prefer `.get()` over indexing (`[]`), which panics on
@@ -159,6 +214,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- When a block operation softens per-item conversion errors, can it also soften
+  an internal failure? Keep those outcomes separate. Cross a failed descriptor
+  read and a conversion error with single-item, partial, empty and
+  already-exhausted fetches; pin the return codes, diagnostics and buffer effects.
 - For best-effort cleanup before another command, did the connection check admit
   the cleanup? Propagate pre-admission failures by phase, not by an error list.
   Reject a recovery login and assert one attempt, the original diagnostic, a
@@ -380,6 +439,14 @@ on the `master` branch.
   Read the connection's atomic timeout only after taking the cancellation lock,
   so a waiting publisher cannot overwrite a newer budget with an older snapshot.
   Timeout changes must not restart an already-latched settlement deadline.
+- Deferred teardown that may block (dropping a runtime waits for its
+  `spawn_blocking` work, which a login timeout can abandon inside
+  `getaddrinfo` or Kerberos) must not run serially for many owners: one stuck
+  owner would hold every later one, and its resources, until it finished. Give
+  each owner its own teardown and join them all where the owning handle is
+  freed. Test shape: retire one owner whose teardown is held behind a release
+  signal, then an idle one, and assert the idle one is reclaimed before the
+  release.
 
 ### 7.1. Handle hierarchy and locking
 
@@ -561,7 +628,48 @@ on; these guarantees were verified against msodbcsql's behavior.
   boundary.
 - Never call `std::panic::catch_unwind` directly in this crate; always go
   through `ffi_entry!` so the panic-log message, return-code mapping, and
-  trailing trace are uniform.
+  trailing trace are uniform. Trace work that must not unwind outside a call,
+  such as in a thread-local destructor, goes through `report_guarded`.
+- **Entry points must work on a thread whose thread-locals are destroyed.**
+  Hosts call the driver from `atexit` handlers and C++ static destructors,
+  and `exit` on glibc and macOS destroys the calling thread's thread-locals
+  first.
+  `LocalKey::with` panics there, and a panic while reporting the result
+  escapes `catch_unwind` and aborts the process. Use `LocalKey::try_with`
+  and degrade on `AccessError`. Report every result through
+  `report_guarded`, including on the call whose `init_tracing` installs the
+  sink. Install trace subscribers only through `install_subscriber`, whose
+  `ThreadTeardownGate` stops dependency thread-locals (fmt buffers, registry
+  span stacks, slab thread IDs) from being touched after teardown. A new
+  layer with its own thread-locals needs a sentinel armed right after the
+  call that first registers them. When the gate drops one half of a paired
+  subscriber call, such as a span exit, the other half's per-thread state
+  must still be unwound: `thread_local` crate storage passes, uncleared, to
+  the next thread that reuses the id. Forward that half while the state it
+  unwinds is still alive rather than deferring it: a call forwarded in
+  between, such as the span's close, can turn a deferred exit into a no-op.
+  A sentinel only covers state the gated path registered first: state that
+  other code registered before the thread's first trace is destroyed with no
+  sentinel fired. Trace paths must therefore not read such state; std's
+  thread handle (`std::thread::current`) is the common case, destroyed
+  before `atexit` handlers on macOS and by std's pthread-key cleanup on
+  Linux.
+  Audit question: can this run after the thread's TLS is destroyed, and does
+  every thread-local it reaches — ours or a dependency's — tolerate that?
+  Test shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink and each host cleanup order (every
+  handle closed early; the connection and open cursor left for the handler;
+  the handler freeing them child-first, statement then connection then
+  environment, including each state whose free needs a server round trip
+  through the async runtime: a result not yet fully read, and an executed
+  prepared statement with its cursor closed), including a thread whose first
+  driver call is that one; a
+  thread-local destructor that calls the driver during thread teardown; a
+  pthread-key destructor that runs after std's cleanup key, on a thread that
+  never traced; a span held in a thread-local registered at each position
+  between the sentinels, checked from inside the holder and followed by a
+  fresh thread; and a panicking sink on the call that enables tracing.
+  Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
@@ -635,6 +743,11 @@ on; these guarantees were verified against msodbcsql's behavior.
   run. Round-trip latency differs across CI legs (the Linux ARM legs use a
   shared remote SQL host), so a count that passes against a local container
   fails there; see `BusyWait` in `shared_connection_busy_test.cpp`.
+- Read a character buffer the driver filled only within its size (`strnlen`, or
+  a scan bounded by the array), and fail the test when no terminator is found.
+  A regression can leave a sentinel-filled buffer unterminated, and then
+  `EXPECT_STREQ`, `strlen` or gtest's failure printer reads past it. Apply this
+  to every comparison in the file, not only the one a finding names.
 - Write new behavioral e2e tests with `ODBC_TEST_F` (from
   `odbc_concurrent_test.h`) instead of `TEST_F`. The body is unchanged; the macro
   also runs it across threads (`/CrossThread`, `/SharedEnv`, `/SharedStmt`), so
@@ -698,6 +811,18 @@ on; these guarantees were verified against msodbcsql's behavior.
   conversion will materialize (see deviation 7 in the
   [parity decision registry](../../mssql-odbc/docs/parity-deviations.md)).
 - Use `cargo nextest` (via `cargo btest`), not `cargo test`.
+- Anything process-wide in the lib test binary also runs under the Miri jobs
+  (nextest profile `miri-odbc`, on both the Linux and the Windows targets):
+  a `#[global_allocator]`, a panic hook, a global subscriber. On Windows,
+  std's `System` allocator reads a header before each pointer, and Miri
+  rejects that read once a wrapper allocator sits in between. Audit question:
+  does a test-only global change alter what every Miri test executes? Gate it
+  with `#[cfg(not(miri))]` and give its API a defined result under Miri (for
+  example `None` instead of a count). Before pushing, run one `memory_safety`
+  test with the CI toolchain for the Windows target. This works from Linux or
+  WSL: `cargo +nightly-2026-09-06 miri test -p mssqlodbc --lib --target
+  x86_64-pc-windows-msvc -- memory_safety` (`miriToolchain` in
+  `.pipeline/templates/validation-stages.yml`).
 - Small-stack regressions must connect on the constrained application thread,
   not just execute on it after connecting elsewhere. Include the real Driver
   Manager and cold TLS initialization: a direct Rust call omits their stack cost.
@@ -717,6 +842,21 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- A delivery fast path that computes its own slot, indicator or octet-length
+  pointers repeats address math the general path's tests already pin, so its
+  tests must pin that math again. Audit question: does any test drive this
+  path with a nonzero `SQL_ATTR_ROW_BIND_OFFSET_PTR`, a row index above 0, and
+  split indicator and octet-length pointers? Test shape: displace all three
+  pointers by one `SqlLen`, write row 1, assert each value in its displaced
+  slot and every other byte untouched, then drop `bind_offset` from each use in
+  turn and confirm the test fails.
+- The entry-point wrapper (`ffi_entry!`, `traced_entry`, and the trace-context
+  scope each call enters) runs on every API call, so anything added there,
+  including `#[cold]` or `#[inline]` hints and new guards, is a per-call cost.
+  Before and after the change, time a trivial entry point such as
+  `SQLGetEnvAttr` through a directly loaded release DLL, with tracing off and
+  with tracing on at the default level, and state both deltas in the PR. The
+  perf-lab pipelines run with tracing off, so they cannot show the traced cost.
 - Treat these as data-path contracts. Preserve them when changing the owning
   path, or update this section and its tests or parity entry in the same change:
   - `SQLExecDirect`, `SQLExecute`, and `SQLMoreResults` wait for the first row,

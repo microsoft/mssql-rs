@@ -470,6 +470,14 @@ pub(crate) struct StmtHandle {
     pub(crate) inner: Mutex<StmtState>,
 }
 
+/// Whether `columns` has a JSON or vector column, the types whose bindings
+/// fetch checks before reading a row (07006 / 22027).
+pub(crate) fn has_json_or_vector(columns: &[ColumnMetadata]) -> bool {
+    columns
+        .iter()
+        .any(|column| matches!(column.data_type, TdsDataType::Json | TdsDataType::Vector))
+}
+
 /// Mutable state within a statement handle, protected by `inner`.
 #[derive(Debug)]
 pub(crate) struct StmtState {
@@ -484,6 +492,8 @@ pub(crate) struct StmtState {
     pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
+    /// Whether the result has a JSON or vector column; derived in `refresh_metadata_caches`.
+    pub(crate) result_has_json_or_vector: bool,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
     pub(crate) plp_prefetch_scratch: Vec<u8>,
@@ -541,9 +551,26 @@ pub(crate) struct StmtState {
     /// since both it and `result_set_exhausted` describe facts about the
     /// same now-superseded result set.
     pub(crate) pending_fetch_error: Option<TdsError>,
-    /// Owned before the drained client can be reused by another statement.
-    /// Delivered once by SQLMoreResults using the bindings current at that call.
+    /// Outputs read with the batch's final DONE, owned before the drained
+    /// client can be reused by another statement; `None` when the batch
+    /// returned no values or status (`staged_outputs`). Delivered once, with
+    /// the bindings current at that call, by the call that read them
+    /// (`deliver_pending_output_params`), or by the terminal `SQLMoreResults`
+    /// under `outputs_await_more_results`.
     pub(crate) pending_output_params: Option<(Vec<ReturnValue>, Option<i32>)>,
+    /// The execute requested a rowset above one row, for which msodbcsql opens
+    /// a server cursor and reads the return tokens only when `SQLMoreResults`
+    /// closes it. `pending_output_params` then waits for `SQLMoreResults`
+    /// instead of the fetch or execute that read them.
+    pub(crate) outputs_await_more_results: bool,
+    /// The block cursor this execute requested, snapshotted while staging it so
+    /// a rowset size set during the execute cannot change it. Cleared with the
+    /// result metadata.
+    pub(crate) execute_block_cursor: bool,
+    /// A block cursor was requested at `SQLPrepare`. msodbcsql opens a server
+    /// cursor for a prepared statement only when one is requested at both the
+    /// prepare and the execute (measured on 18.07.0001).
+    pub(crate) prepared_block_cursor: bool,
     /// The prepared statement (rewritten SQL + server handle once materialized)
     /// stored by `SQLPrepare`, bundled with its `@P1..@Pn` marker count so the
     /// two can only be set together. The server-side prepare is deferred to
@@ -723,6 +750,19 @@ pub(crate) struct StmtState {
     /// one per result set begun. msodbcsql holds the final value once the batch
     /// is exhausted rather than advancing past it.
     pub(crate) current_command: SqlULen,
+    /// This execution's first row-returning result set once a later result has
+    /// replaced it, moved rather than copied, and kept only for a prepared
+    /// statement. It stands in for the server description msodbcsql's
+    /// `GetIRDField` gives a prepared statement without a result
+    /// (`GetServerMetadata`, `sqlcdesc.cpp:6046-6055`), which this driver does
+    /// not request (AB#52131).
+    pub(crate) first_row_set: Option<Vec<ColumnMetadata>>,
+    /// What `SQLNumResultCols`, `SQLColAttribute` and `SQLDescribeCol` describe
+    /// for a prepared statement after `SQLMoreResults` ended its batch: msodbcsql
+    /// keeps the prepared description there (`KEEP_PREPARED_INFO`,
+    /// `sqlcresl.cpp:221-231`). Kept until the statement's next result or
+    /// prepare, so an execute that never runs leaves it in place.
+    pub(crate) ended_batch_description: Option<Vec<ColumnMetadata>>,
 }
 
 /// Statement attributes msodbcsql stores and round-trips without acting on,
@@ -1910,6 +1950,23 @@ pub(crate) struct PreparedPlan {
     /// `{? = call proc(?)}` would already have become `{@P1 = call proc(@P2)}`,
     /// where the canonical return marker is no longer recognisable.
     pub(crate) original_sql: String,
+    /// Inputs of the execution-time escape translation that produced `stmt`'s
+    /// text, so re-executing escape SQL with the same inputs skips the scan.
+    ///
+    /// Only `SQLExecute` sets it, after it has installed that translation as
+    /// `stmt`; a new plan starts without it, and `stmt`'s text never changes in
+    /// place, so a present key always describes the current text.
+    pub(crate) escape_translation: Option<EscapeTranslation>,
+}
+
+/// Inputs that determine `translate_for_execution`'s output for a fixed
+/// `original_sql`, plus whether that output is a `{? = call}`.
+#[derive(Debug)]
+pub(crate) struct EscapeTranslation {
+    pub(crate) noscan: bool,
+    /// Output direction of each bound parameter, by ordinal.
+    pub(crate) output_flags: Vec<bool>,
+    pub(crate) returns_status: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2014,6 +2071,7 @@ impl StmtState {
         self.batch_exhausted = false;
         self.pending_fetch_error = None;
         self.pending_output_params = None;
+        self.outputs_await_more_results = false;
         self.deferred_array_update = None;
         self.error_result = false;
     }
@@ -2044,7 +2102,13 @@ impl StmtState {
     /// a new execution goes through [`Self::begin_batch`] instead, so that the
     /// command ordinal restarts rather than climbing across executions.
     pub(crate) fn begin_result_set(&mut self, metadata: Vec<ColumnMetadata>) {
-        self.column_metadata = metadata;
+        let replaced = std::mem::replace(&mut self.column_metadata, metadata);
+        if self.first_row_set.is_none()
+            && !replaced.is_empty()
+            && self.has_state(STMT_STATE_PREPARED)
+        {
+            self.first_row_set = Some(replaced);
+        }
         self.result_generation = self.result_generation.wrapping_add(1);
         self.refresh_metadata_caches();
         self.rows_returned = 0;
@@ -2059,13 +2123,16 @@ impl StmtState {
                 .iter()
                 .map(|column| column.column_name.encode_utf16().collect()),
         );
+        self.result_has_json_or_vector = has_json_or_vector(&self.column_metadata);
     }
 
     /// Clears result metadata and every cache derived from it.
     pub(crate) fn clear_result_metadata(&mut self) {
+        self.execute_block_cursor = false;
         self.column_metadata.clear();
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
+        self.result_has_json_or_vector = false;
     }
 
     /// Makes `metadata` the first result set of a new execution.
@@ -2078,7 +2145,24 @@ impl StmtState {
     /// query reports 1 again rather than continuing to climb.
     pub(crate) fn begin_batch(&mut self, metadata: Vec<ColumnMetadata>) {
         self.current_command = 0;
+        self.column_metadata.clear();
+        self.first_row_set = None;
+        self.ended_batch_description = None;
         self.begin_result_set(metadata);
+    }
+
+    /// The columns `SQLNumResultCols`, `SQLColAttribute` and `SQLDescribeCol`
+    /// describe: the current result's, or once `SQLMoreResults` has ended a
+    /// prepared statement's batch, its retained first row set. `None` when
+    /// there is nothing to describe, including while an execution is under way.
+    pub(crate) fn described_columns(&self) -> Option<&[ColumnMetadata]> {
+        if self.has_state(STMT_STATE_EXEC_CONTEXT) {
+            Some(&self.column_metadata)
+        } else if self.has_state(STMT_STATE_PREPARED) && !self.has_state(STMT_STATE_EXEC_STARTED) {
+            self.ended_batch_description.as_deref()
+        } else {
+            None
+        }
     }
 
     /// Whether `SQL_ATTR_MAX_ROWS` has already been satisfied for the current
@@ -2320,6 +2404,26 @@ impl Drop for StatementCancel<'_> {
 }
 
 impl StmtHandle {
+    /// Whether the ARD asks for more than one row per fetch, through either
+    /// `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE`: msodbcsql opens a server
+    /// cursor for either (measured on 18.07.0001). Takes no lock beneath STMT.
+    /// `Err` when the statement or its ARD cannot be read.
+    pub(crate) fn block_cursor_requested(&self) -> Result<bool, ()> {
+        let ard = {
+            let Ok(state) = self.inner.lock() else {
+                error!("reading the rowset size: stmt mutex poisoned");
+                return Err(());
+            };
+            state.effective_ard(self)
+        };
+        let desc = self.access_descriptor(StatementDescriptor::Ard, ard)?;
+        let Ok(desc) = desc.inner.lock() else {
+            error!("reading the rowset size: ard mutex poisoned");
+            return Err(());
+        };
+        Ok(desc.header.array_size > 1 || desc.header.rowset_size > 1)
+    }
+
     /// Re-resolves an explicit association under DBC -> STMT, then retains
     /// only DBC while the caller accesses DESC. Never retain across I/O.
     pub(crate) fn access_descriptor(
@@ -2569,11 +2673,15 @@ impl StmtHandle {
                 column_metadata: Vec::new(),
                 result_generation: 0,
                 column_names_utf16: Vec::new(),
+                result_has_json_or_vector: false,
                 plp_prefetch_scratch: Vec::new(),
                 result_set_exhausted: false,
                 batch_exhausted: false,
                 pending_fetch_error: None,
                 pending_output_params: None,
+                outputs_await_more_results: false,
+                execute_block_cursor: false,
+                prepared_block_cursor: false,
                 prepared: None,
                 parameter_definition_changed: None,
                 direct_marker_count: None,
@@ -2618,6 +2726,8 @@ impl StmtHandle {
                 qn_msgtext: String::new(),
                 qn_options: String::new(),
                 current_command: 0,
+                first_row_set: None,
+                ended_batch_description: None,
             }),
         }
     }

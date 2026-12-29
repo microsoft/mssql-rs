@@ -149,6 +149,14 @@ pub(crate) struct NegotiatedSettings {
     /// principal may have changed. Consumers caching per-database state pair
     /// this with the name so a same-name event still invalidates.
     pub database_change_count: u64,
+    /// Whether any database collation this session has reported, at login or in
+    /// a later `ENVCHANGE`, compared case-sensitively (`fIgnoreCase` clear).
+    ///
+    /// Sticky, as msodbcsql's `SERVCAP_ANSICASESENSITIVE` is: it only ever sets
+    /// that flag (`sqlctokn.cpp:2994-2998`), so a connection that has used a
+    /// case-sensitive database keeps reporting `SQL_IC_SENSITIVE` after
+    /// switching back. Survives a connection reset and session recovery.
+    pub case_sensitive_collation_seen: bool,
 }
 
 impl NegotiatedSettings {
@@ -183,7 +191,14 @@ impl NegotiatedSettings {
             login_ack_server_version,
             server_reported_name: None,
             database_change_count: 0,
+            case_sensitive_collation_seen: !database_collation.ignore_case(),
         }
+    }
+
+    /// Records a database collation the server reported in an `ENVCHANGE`.
+    pub(crate) fn apply_database_collation(&mut self, collation: SqlCollation) {
+        self.database_collation = collation;
+        self.case_sensitive_collation_seen |= !collation.ignore_case();
     }
 
     /// Restores the current database / language / collation to the values
@@ -293,10 +308,12 @@ pub(crate) fn create_test_negotiated_settings_internal() -> NegotiatedSettings {
         negotiated_encryption_settings: NegotiatedEncryptionSetting::NoEncryption,
     };
 
+    // Case-insensitive like a default (`_CI_AS`) database: fIgnoreCase,
+    // fIgnoreKana and fIgnoreWidth.
     let database_collation = SqlCollation {
         info: 0,
         lcid_language_id: 0x0409,
-        col_flags: 0,
+        col_flags: 0x0D,
         sort_id: 0,
     };
     NegotiatedSettings {
@@ -313,6 +330,7 @@ pub(crate) fn create_test_negotiated_settings_internal() -> NegotiatedSettings {
         login_ack_server_version: None,
         server_reported_name: None,
         database_change_count: 0,
+        case_sensitive_collation_seen: !database_collation.ignore_case(),
     }
 }
 
@@ -1017,6 +1035,7 @@ mod tests {
     use crate::message::features::session_recovery::SessionRecoveryFeature;
     use crate::message::login::Feature;
     use crate::token::data_classification::DataClassificationVersion;
+    use crate::token::tokens::SqlCollation;
 
     fn info_message(server_name: Option<&str>) -> SqlInfoMessage {
         SqlInfoMessage {
@@ -1049,6 +1068,48 @@ mod tests {
             before.wrapping_add(1),
             "the session's database was replaced, so per-database state must not survive"
         );
+    }
+
+    /// msodbcsql keeps its case-sensitivity flags across a connection reset, so
+    /// a reset back to a case-insensitive login database leaves the flag set.
+    #[test]
+    fn restoring_login_defaults_keeps_the_case_sensitive_flag() {
+        let mut ns = create_test_negotiated_settings_internal();
+        ns.case_sensitive_collation_seen = true;
+
+        ns.restore_login_defaults();
+
+        assert!(ns.case_sensitive_collation_seen);
+    }
+
+    #[test]
+    fn the_login_collation_seeds_the_case_sensitive_flag() {
+        let settings = |bytes: [u8; 5]| {
+            NegotiatedSettings::new(
+                create_test_negotiated_settings_internal().session_settings,
+                SqlCollation::try_from(&bytes[..]).unwrap(),
+                String::new(),
+                "master".to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        for ci in [
+            [0x09, 0x04, 0xD0, 0x00, 0x34], // SQL_Latin1_General_CP1_CI_AS
+            [0x09, 0x04, 0xF0, 0x00, 0x00], // Latin1_General_CI_AI
+            [0x09, 0x04, 0x10, 0x00, 0x00], // Latin1_General_CI_AS_KS_WS
+        ] {
+            assert!(!settings(ci).case_sensitive_collation_seen, "{ci:02x?}");
+        }
+        for cs in [
+            [0x09, 0x04, 0xC0, 0x00, 0x00], // Latin1_General_CS_AS
+            [0x09, 0x04, 0xE0, 0x00, 0x00], // Latin1_General_CS_AI
+            [0x09, 0x04, 0x00, 0x02, 0x00], // Latin1_General_BIN2
+            [0x09, 0x04, 0xC0, 0x00, 0x33], // SQL_Latin1_General_CP1_CS_AS
+        ] {
+            assert!(settings(cs).case_sensitive_collation_seen, "{cs:02x?}");
+        }
     }
 
     #[test]

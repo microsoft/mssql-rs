@@ -90,6 +90,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Use `thiserror` error types and `TdsResult<T>`. Never `unwrap()`, `expect()`, or `panic!` on
   paths reachable from network bytes or caller input.
 - Avoid blocking work on the Tokio runtime; thread cooperative cancellation through `CancelHandle`.
+- Do not assume one runtime drives everything. A consumer can give each connection its own
+  `current_thread` runtime, which only makes progress inside that connection's `block_on`. A
+  process-wide object (a cache, credential or client) therefore must not keep runtime-bound state
+  between uses: no pooled connections, spawned background tasks or timers that a later caller on
+  a different runtime depends on. Test shape: use the shared object from one `current_thread`
+  runtime, leave that runtime idle, then use it from a second `current_thread` runtime under a
+  timeout.
 - Restore acquired state on every exit. A session, token, lock or admission, spawned task, or
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
@@ -117,23 +124,36 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   charged by every consumer and never reset per call or per inner state-machine arm — including
   teardown fan-out and partial-I/O (`Ok(small)` / `Interrupted`) loops inside a budgeted poll
   driver (hoist operation counters outside the outer loop so consecutive frames/batches in one
-  poll share the cap). Test with a delay injected at each wait before the response, waits inside
+  poll share the cap). When a shared `&mut budget` is charged on either a direct-queued path or an
+  inline-dispatched path (using a flag to avoid double charging), assert the exact post-call
+  remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
+  hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
+  self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
+  independently. Test with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
-  the last one. Assert the error and admission count. Non-blocking or inline fast paths that
-  accept an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
-  already-expired deadline (`Instant::now() >= deadline`) before reserving credit, advancing
-  sequence accounting, or writing to an immediately-ready stream. *Audit question:* does every
-  fast path accepting a deadline check expiration before mutating state or emitting wire bytes
-  when the stream completes synchronously? *Required test shape:* call the fast path on an
-  immediately-ready stream with an already-expired deadline, assert zero bytes written and
-  unchanged accounting (verified by a subsequent valid call emitting the unskipped sequence), and
-  falsify by deleting the deadline guard.
-- Bound poll-driver teardown, partial I/O, half-close reads, and command-channel observation.
-  Inside a full-duplex poll driver, keep per-poll frame/operation caps enforced across graceful
-  teardown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted outside the
-  outer loop), and repeated `Interrupted` retries — and arm/fire the write-stall watchdog only
+  the last one. Assert the error and admission count. Non-blocking or inline fast paths that accept
+  an `Option<Instant>` deadline only to forward it on `Pending` must still reject an
+  already-expired deadline (`Instant::now() >= deadline`), cancellation (`CancelHandle`), and
+  transport death/abort (`is_dead()`) both at entry and again after acquiring any blocking
+  session/state lock — before reserving credit, advancing sequence accounting, or writing to an
+  immediately-ready stream. *Audit question:* does every fast path accepting a deadline or cancel
+  handle check expiration, cancellation, and transport liveness before and after any blocking lock
+  acquisition before mutating state or emitting wire bytes when the stream completes synchronously?
+  *Required test shape:* call the fast path on an immediately-ready stream with an already-expired
+  deadline or cancelled handle and under deterministic pre-lock contention that crosses the
+  deadline or triggers cancel/abort/retire/death before the lock is acquired, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify each under-lock guard independently.
+- Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
+  reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
+  fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
+  caps enforced across graceful teardown fan-out, partial `poll_read`/`poll_write` loops (with
+  counters hoisted outside the outer loop and incomplete inline reads charged against the caller's
+  shared budget without advancing catch-up state), and repeated `Interrupted` retries (yielding,
+  self-waking, or handing remaining partial writes off to the driver once the cap is reached) —
+  and arm/fire the write-stall watchdog only
   when write/flush I/O actually returns `Poll::Pending`, never when a per-poll fairness yield
   (`BudgetReached`) pauses immediately-ready partial writes; keep any staged-queue predicate
   queried under the stream lock strictly `O(1)` via an incremental push/pop counter; drain
@@ -145,14 +165,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   stream; and keep polling the command channel during graceful teardown so an explicit ungraceful
   shutdown preempts a wedged teardown write/flush/`poll_shutdown` (failing both shutdown waiters
   and rejecting trailing non-abort commands while ignoring sender drop so graceful teardown
-  finishes). *Audit question:* can teardown fan-out, a partial-I/O loop, or a linear staged-queue
-  scan exceed the per-poll work cap; can a backpressured or half-closing peer deadlock or abort an
-  active, staged, or past-budget graceful shutdown; or can dropping the last sender during a wedged
-  write/flush or escalating to an ungraceful shutdown during wedged graceful teardown hang without
-  aborting? *Required test shape:* drive > 2× budget multi-poll teardown across delimited and
-  coalesced streams (including mid-shutdown abort preemption), single- and multi-frame partial
-  reads/writes (plus `Interrupted`, exact-boundary idle yield, and expired-deadline partial-write
-  vs. genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
+  finishes). *Audit question:* can teardown fan-out, a driver or inline partial-I/O/`Interrupted`
+  loop, or a linear staged-queue scan exceed the per-poll work cap while holding the stream lock;
+  can a backpressured or half-closing peer deadlock or abort an active, staged, or past-budget
+  graceful shutdown; or can dropping the last sender during a wedged write/flush or escalating to
+  an ungraceful shutdown during wedged graceful teardown hang without aborting? *Required test
+  shape:* drive > 2× budget multi-poll teardown across delimited and coalesced streams (including
+  mid-shutdown abort preemption), driver and inline single- and multi-frame partial reads/writes
+  (plus repeated `Interrupted` retries verifying self-wake/handoff, cancellation fairness, and
+  unmodified catch-up state, exact-boundary idle yield, and expired-deadline partial-write vs.
+  genuine `Pending` stall legs under `#[tokio::test(start_paused = true)]` with deterministic
   `tokio::time::advance` rather than real-clock `Instant::now() - 1ms` synchronous `Sleep` polls),
   small-duplex backpressured shutdown plus peer half-close EOF during active, staged
   (`Writing`/`Flushing`), and past-budget shutdown (with intervening inline read, non-shutdown EOF,
@@ -181,10 +203,33 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   validity check and the admission; never reuse a handle or session captured before it. Install
   hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
   call, recovery by a sibling between check and admit, and a failure before the hook would exist.
+- Advance epoch barriers per wait, drain synchronously before certifying reuse, and never
+  acknowledge catch-up while a partial frame is buffered. When an async catch-up barrier compares
+  an acknowledged epoch against the current epoch without minting a fresh generation on entry, a
+  synchronous reuse predicate short-circuits on a cached `acknowledged == current` / idle flag
+  without checking liveness and draining inline, or a read pass marks caught-up / `WouldBlock` on
+  `Poll::Pending` while partial inbound frame bytes remain in the read buffer, an unread or
+  mid-flight peer close notification (or dead/busy transport) can be certified safe for session
+  reuse. *Audit question:* can an async catch-up barrier or synchronous reuse predicate return
+  `true` when `acknowledged == current`, when the transport is dead/busy, or when an incomplete
+  frame sits buffered in `rx` on `Poll::Pending`? *Required test shape:* invoke both async barriers
+  and synchronous reuse checks with an unread peer termination at initial epoch 0 (streaming and
+  idle), after a completed catch-up, under a dead transport, unread EOF, held stream (with an
+  earlier stale-epoch acknowledgment for async waits), and split across two reads (partial header
+  buffered on `Poll::Pending`), plus a real loopback `TcpStream` `current_thread` runtime test
+  where peer close/EOF arrives outside `block_on` (verifying async catch-up yields via
+  `tokio::task::yield_now` *before* minting the catch-up epoch so an already-runnable driver cannot
+  acknowledge it with stale readiness before `park_yield` refreshes OS socket readiness, including
+  an already-runnable driver leg, and synchronous reuse checks probe OS-level EOF via
+  `is_connection_dead`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
+- Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading
+  to no context on `AccessError`. Hosts call drivers from exit handlers after the thread's
+  thread-locals are destroyed, where `LocalKey::with` panics. Test by calling the path from a
+  thread-local destructor.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
 - Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
   method of a pooled or reused struct — and recursively on every nested helper it delegates to —
@@ -195,6 +240,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- `cargo fmt` (and `cargo bfmt`) skips files pulled in with `include!`, such as
+  `src/connection/tds_client/tests/*.rs`, and rustfmt leaves any statement it cannot fit in
+  `max_width` as written. After editing those files, run `rustfmt --edition 2024 --check` on them
+  and apply its changes to the lines you touched. Bind long `matches!` subjects to a local first.
+- If a zero-length field means an omitted argument, can explicit empty input silently select a
+  different operation? Test both inputs: assert the omitted form's wire bytes and reject the
+  explicit empty form before changing command state or writing bytes. When an active resource
+  could be discarded, seed its identity, assert it survives rejection, then release it normally.
 - For a stream wrapper used during TLS setup, which handshake entry points install it, and
   which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
@@ -215,6 +268,90 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE and
+  route every read, decode or unexpected-token failure through `retire_after_failed_drain` (which
+  exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead`. Precedence of
+  server ERRORs collected before that failure depends on where retirement is decided: a consumer
+  that retires *before* returning (the Abort-mode drain after a statement error in
+  `advance_to_result_boundary`, `consume_transaction_response`) returns the ERRORs as the primary
+  error; one whose caller decides retirement from the returned error type (`close_query`, the
+  `Continue` walk via `abandon_failed_statement`) must return the drain failure and log the
+  discarded ERRORs. *Audit question:* what does the caller see, and is the connection reusable,
+  when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
+  *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
+  (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
+  recovery disarmed, and the error variant the site's precedence requires); falsify by removing
+  the retire call and by flipping the precedence. Every read after a non-final DONE is a new
+  `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
+  both `begin_command` and `check_connection`, as for reset verification) and pin it with the
+  external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through
+  each boundary returns `Error::ConnectionClosed(_)`, not merely any error). For
+  transaction-manager responses, a returned read failure must also abort the transport after
+  `retire_after_failed_drain` marks it dead: some
+  transaction APIs send without checking the cached dead flag. Preserve the settled-ATTENTION
+  exemption. Does the warning claim retirement even when ATTENTION settled? Log the actual
+  retirement outcome and assert it alongside connection liveness in the settled-cancellation test.
+  Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
+  final DONE, then verify both a direct-send transaction request and DTC-address request fail
+  instead of accepting that DONE.
+- A new cached dead-state input (a pending-response flag, a retirement marker) must feed every
+  public liveness reader, not only `is_connection_dead`: forced probes and pre-send checks that
+  read `connection_known_dead()` directly bypass it, and a socket peek sees the abandoned bytes as
+  alive. *Audit question:* when a liveness input is added, or a liveness reader arrives by merge,
+  does every reader that can be called before the next request boundary report that state?
+  *Required test shape:* in the state's regression, assert each public reader (cached check and
+  forced probe) reports dead over a healthy live peer, and falsify by reverting each reader to the
+  transport flag.
+- A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE and DONEPROC
+  (clear of both `DONE_MORE` and `DONE_RPCINBATCH`, MS-TDS 2.2.7.6/2.2.7.8) and never ends on a
+  DONEINPROC (2.2.7.7), matching the shared parser's response-end bookkeeping, not `!has_more()`
+  alone. *Audit question:* does every DONE-family arm agree with `ends_response` on which token
+  ends the response? *Required test shape:* for each DONE kind, put a non-`MORE` intermediate
+  (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
+  assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
+- A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
+  `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error).
+  `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. A helper that
+  consumes a DONE returns the token (or its error flags) to its caller, never a reduced value
+  such as "batch ended", or the caller cannot apply the failure check. *Audit question:*
+  can a severe-error DONE with no ERROR token complete the request as success? Audit every site
+  that consumes a DONE-family token, not only `has_error()` callers, and in every read mode: a
+  checker that runs only in one mode (for example only while per-row state is retained) leaves
+  the other modes' DONE arms unchecked. A caller of a shared drain helper that decides success
+  from collected ERROR tokens alone is such a site: the helper must report the error flags and
+  that caller must reject a flagged DONE with no ERROR token. *Required test
+  shape:* drive each error flag, alone and after a `DONE_MORE`, with no ERROR token, assert the
+  exact failure, and falsify with an ERROR-only mutant; repeat with the DONE ending a row-returning
+  result set when the path drains one, and repeat per read mode for each DONE kind the mode
+  consumes standalone (DONEINPROC as well as DONEPROC/DONE).
+- A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
+  even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
+  `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
+  row-set drain, attention settlement) consume a severe-error DONE and leave the connection
+  pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
+  `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
+- A request that fails with response tokens still unread drops the stream
+  (`abort_transport`), not just the dead flag: some requests send without checking liveness and
+  would read the leftover tokens as their own reply. *Audit question:* does every new early
+  return that stops mid-response abort the transport, including rejections made newly reachable
+  by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
+  widened predicate, shared validation helpers included, not only the reject sites the change
+  adds. Does it judge "response ended" from the
+  token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
+  not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
+  any rejection after it needs the same check. *Required test shape:* over a real duplex
+  transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
+  the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
+  with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
+  Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
+  site, and a control where the rejected DONE ends the response and the connection stays usable,
+  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
+- Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
+  `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
+  *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
+  *Required test shape:* drive the path with a distinctive token value, capture warn logs and the
+  returned error, assert the returned error's full message (exact equality, not a prefix match)
+  and that the log names the variant without the value.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

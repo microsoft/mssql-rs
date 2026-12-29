@@ -5,7 +5,9 @@
 #include "odbc_test_fixture.h"
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 
 class CallRoutingTest : public ODBCTest {
@@ -364,6 +366,153 @@ ODBC_TEST_F(CallRoutingTest, DataAtExecutionInputOutputPrecedesBoundAndOutputArg
         EXPECT_EQ(static_cast<SQLLEN>(expected.size()), text_length);
         EXPECT_EQ(number * 2, output);
         EXPECT_EQ(static_cast<SQLLEN>(sizeof(SQLINTEGER)), output_length);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// A prepared {?=call} re-executed: the return status reaches the output binding
+// on every execute. The plan reuse of AB#52250 is pinned by the Rust unit tests.
+//
+// Benefits-from-mock-tds: assert the re-executes send sp_execute on the
+// retained handle rather than re-preparing translated text.
+ODBC_TEST_F(CallRoutingTest, PreparedReturnStatusCallReexecutes) {
+    ExecDirect("CREATE PROCEDURE #route @v int AS RETURN @v");
+    SQLINTEGER status = -1, input = 0;
+    SQLLEN status_length = 0, input_length = 0;
+    ASSERT_SQL_OK(Prepare("{?=call #route(?)}"), SQL_HANDLE_STMT, stmt_);
+    BindInt(1, SQL_PARAM_OUTPUT, status, status_length);
+    BindInt(2, SQL_PARAM_INPUT, input, input_length);
+    for (SQLINTEGER value : {5, 9, 5}) {
+        SCOPED_TRACE(value);
+        status = -1;
+        input = value;
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        Exhaust();
+        EXPECT_EQ(value, status);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// msodbcsql UnitTests/PrepExecRPC Variation_4: several canonical calls in one
+// prepared statement, re-executed, then a re-prepare of different calls on the
+// same handle.
+//
+// Benefits-from-mock-tds: assert the second execute reuses the handle and the
+// re-prepare drops it.
+ODBC_TEST_F(CallRoutingTest, PreparedMultiCallStatementsReexecuteAndReprepare) {
+    ExecDirect("CREATE PROCEDURE #route_one @a int AS SELECT @a*2");
+    ExecDirect("CREATE PROCEDURE #route_two AS SELECT 7");
+    ExecDirect("CREATE PROCEDURE #route_three @a int,@b int AS SELECT @a*10+@b");
+    auto read_ints = [this](std::initializer_list<SQLINTEGER> expected) {
+        bool first = true;
+        for (SQLINTEGER value : expected) {
+            if (!first) {
+                ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+            }
+            first = false;
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLINTEGER result = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &result, 0, nullptr),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(value, result);
+        }
+        Exhaust();
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    };
+    SQLINTEGER a = 0, b = 0, c = 0;
+    SQLLEN a_length = 0, b_length = 0, c_length = 0;
+    ASSERT_SQL_OK(Prepare("{call #route_one(?)};{call #route_two}"), SQL_HANDLE_STMT, stmt_);
+    BindInt(1, SQL_PARAM_INPUT, a, a_length);
+    for (SQLINTEGER value : {3, 4}) {
+        SCOPED_TRACE(value);
+        a = value;
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        read_ints({value * 2, 7});
+    }
+
+    ASSERT_SQL_OK(Prepare("{call #route_three(?,?)};{call #route_one(?)};{call #route_two}"),
+                  SQL_HANDLE_STMT, stmt_);
+    BindInt(2, SQL_PARAM_INPUT, b, b_length);
+    BindInt(3, SQL_PARAM_INPUT, c, c_length);
+    a = 1;
+    b = 2;
+    c = 5;
+    ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+    read_ints({12, 10, 7});
+}
+
+// A prepared {call} whose first execute fails at the server (the procedure
+// does not exist yet) executes once it exists, without another SQLPrepare.
+//
+// Benefits-from-mock-tds: assert which request the recovering execute sends.
+ODBC_TEST_F(CallRoutingTest, PreparedCallRecoversAfterServerError) {
+    ASSERT_SQL_OK(Prepare("{call #route_late(?)}"), SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER input = 21;
+    SQLLEN input_length = 0;
+    BindInt(1, SQL_PARAM_INPUT, input, input_length);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+    SQLHSTMT other = AllocStmt();
+    auto create = ODBCTestUtils::ToSqlTStr("CREATE PROCEDURE #route_late @a int AS SELECT @a*2");
+    ASSERT_SQL_OK(SQLExecDirect(other, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, other);
+    FreeStmt(other);
+
+    for (SQLINTEGER value : {21, 4}) {
+        SCOPED_TRACE(value);
+        input = value;
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER result = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &result, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(value * 2, result);
+        Exhaust();
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// SQL_ATTR_NOSCAN changed between SQLPrepare and SQLExecute applies from the
+// next prepare: msodbcsql substitutes escapes only in SQLPrepare
+// (sqlccmd.cpp:600-617). Measured on 18.7.1.1.
+//
+// Skipped on mssql-odbc until AB#52256: it applies the setting in force at
+// SQLExecute, so both arms below fail there.
+ODBC_TEST_F(CallRoutingTest, NoscanChangedAfterPrepare) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (!target || std::string(target) != "msodbcsql") {
+        GTEST_SKIP() << "NOSCAN is applied at SQLExecute, not SQLPrepare - AB#52256";
+    }
+    ExecDirect("CREATE PROCEDURE #route @a int AS SELECT @a*2");
+    SQLINTEGER input = 21;
+    SQLLEN input_length = 0;
+    for (SQLULEN at_prepare : {SQL_NOSCAN_OFF, SQL_NOSCAN_ON}) {
+        SCOPED_TRACE(at_prepare);
+        const SQLULEN at_execute = at_prepare == SQL_NOSCAN_OFF ? SQL_NOSCAN_ON : SQL_NOSCAN_OFF;
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_NOSCAN,
+                                     reinterpret_cast<SQLPOINTER>(at_prepare), 0),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(Prepare("{call #route(?)}"), SQL_HANDLE_STMT, stmt_);
+        BindInt(1, SQL_PARAM_INPUT, input, input_length);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_NOSCAN,
+                                     reinterpret_cast<SQLPOINTER>(at_execute), 0),
+                      SQL_HANDLE_STMT, stmt_);
+        const SQLRETURN rc = SQLExecute(stmt_);
+        if (at_prepare == SQL_NOSCAN_OFF) {
+            ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLINTEGER result = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &result, 0, nullptr),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(42, result);
+            Exhaust();
+        } else {
+            // The untranslated {call} reaches the server, which rejects it.
+            EXPECT_EQ(SQL_ERROR, rc);
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+        }
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
     }
 }

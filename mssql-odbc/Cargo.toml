@@ -9,9 +9,13 @@ e2e-test-client-code-page = []
 
 [lib]
 name = "mssqlodbc"
-# `rlib` is added alongside `cdylib` so the `fuzz/` crate can link the driver as
-# an ordinary Rust dependency (a cdylib-only crate can't be used with `extern
-# crate`). It has no effect on the shipped dynamic library.
+# `rlib` is listed alongside `cdylib` so `fuzz/` can link the driver as a normal
+# Rust dependency (a cdylib-only crate can't be used with `extern crate`).
+# Cargo silently disables `[profile.release] lto = true` whenever `rlib` is
+# paired with `cdylib` (rust-lang/cargo#4611, rust-lang/cargo#14612), so
+# shipped release builds must use `cargo rustc --release --lib --crate-type
+# cdylib`. `[profile.release.package.mssqlodbc] codegen-units = 1` in the root
+# Cargo.toml provides a deterministic fallback for plain `cargo build --release`.
 crate-type = ["cdylib", "rlib"]
 
 [lints]
@@ -21,6 +25,13 @@ workspace = true
 mssql-tds = { path = "../mssql-tds", features = ["azure-authentication"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 tracing = { version = "0.1.43", features = ["log"] }
+# Already dependencies of `tracing` / `tracing-subscriber`, named directly for
+# the thread-teardown gate in tracing_init.rs: `span::Current` is the type it
+# delegates, and its probe must share the subscriber's `thread_local` thread
+# ids. 1.1.10 is the first release whose `ThreadLocal::get` cannot panic once
+# the thread's id has been released.
+tracing-core = "0.1"
+thread_local = "1.1.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["clock"] }
 # `RowWriter` exposes UUID values without first boxing them as `ColumnValues`.

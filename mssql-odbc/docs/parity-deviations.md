@@ -1912,11 +1912,29 @@ msodbcsql build is measured.
     server-side close (KILL, failover, restart) within 1 s of a response
     fails the next request, where msodbcsql usually polls and recovers
     transparently. Back-to-back requests here never poll, where msodbcsql
-    polls about once every 5 ms. Connection-dead attributes are unaffected:
-    `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict in both drivers, and
-    msodbcsql's forced probe, `SQL_COPT_SS_CONNECTION_DEAD`
-    (`CheckConnection(true)`, `odbc/sqlcmisc.cpp:3127-3151`), is not
-    implemented here. The window counts from when the client frames the final
+    polls about once every 5 ms. The connection-dead attributes follow
+    msodbcsql's split: `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict,
+    and the forced probe, `SQL_COPT_SS_CONNECTION_DEAD`
+    (`CheckConnection(true)`, `odbc/sqlcmisc.cpp:3133-3175`), polls the
+    socket regardless of the window when the client is parked on the
+    connection. A dead verdict already recorded is returned without polling
+    again; a client leased to an in-flight request, or a stream with no
+    non-consuming check, reads `SQL_CD_FALSE`, which means "not known dead",
+    not "alive". A probe that finds the socket closed makes the next request
+    recover even inside the window, and leaves `SQL_ATTR_CONNECTION_DEAD`
+    reading alive until a request fails. An application that needs a close
+    inside the window seen before its next request can read
+    `SQL_COPT_SS_CONNECTION_DEAD` first
+    ([AB#52138](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52138)).
+    Parity was measured only for an idle connection the server killed: the
+    `ForcedProbe*` tests in `session_recovery_test.cpp` pass on both drivers
+    over TCP on Windows, against msodbcsql `SQL_DRIVER_VER` 18.07.0001. The
+    TCP probe peeks the receive queue, as msodbcsql's Unix SNI path does, so
+    a close queued behind unread bytes reads alive until those bytes are
+    read. msodbcsql on Windows instead checks `WSAPoll(POLLWRNORM)` for
+    `POLLERR`/`POLLHUP`/`POLLNVAL` (`sni_tcpwsaprovider.cpp`); that case was
+    not measured.
+    The window counts from when the client frames the final
     packet, not when it arrived, so a close that occurs while a response's
     tail sits unread in client buffers is also missed if the next request
     follows within 1 s of reading it; SqlClient has the same exposure. Chosen
@@ -1943,3 +1961,53 @@ msodbcsql build is measured.
     `pending_cleanup_preserves_rejected_login_without_retrying_the_command`
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
+
+57. **A block cursor requested before execute is not a server cursor.** With
+    `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE` above 1 before a direct
+    execute, or before both `SQLPrepare` and `SQLExecute`, msodbcsql asks for a
+    server cursor. SQL Server declines one for a procedure call, and msodbcsql
+    returns `SQL_SUCCESS_WITH_INFO` from the execute with `01000` (native 16954,
+    "Executing SQL directly; no cursor."). This driver has no server cursors and
+    returns `SQL_SUCCESS`. Both drivers then read the procedure's return tokens
+    only when `SQLMoreResults` ends the batch, so a truncated or unconvertible
+    output is reported there (`SQL_NO_DATA` with `01004`, or `SQL_ERROR` with
+    `22018`), whether or not the row set is empty, and the fetches report
+    nothing. When the batch starts with a count, msodbcsql's execute lands on a
+    separate result carrying the `01000` (`SQLRowCount` -1) and reaches the
+    count one `SQLMoreResults` later; this driver's execute lands on the count.
+    Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server
+    17.00.4025 LocalDB. Pinned by
+    `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce` in
+    `tests/e2e/tests/output_params_test.cpp`; see
+    [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128).
+
+58. **A `decimal` or `numeric` whose integer digits do not fit a `SQL_C_WCHAR`
+    buffer reports `22003`.** msodbcsql truncates these values to text by
+    stripping trailing fractional zeros and then the decimal point before
+    reporting `01004`, and reports `22003` when only integer digits are left
+    and they do not fit (`ConvertToChar` and `SizeToFit` in
+    `odbc/sqlccnvt.cpp`). This driver follows those rules for bound columns
+    and procedure output parameters delivered as `SQL_C_CHAR` or `SQL_C_WCHAR`
+    (`fit_text` in `src/conversion/numeric_text.rs`), with one exception.
+    Through `SQL_C_WCHAR`, msodbcsql returns `SQL_SUCCESS` with only the
+    leading digits that fit and their byte length:
+    `CAST(12345 AS DECIMAL(10,0))` into a 6-byte buffer arrives as `12` with
+    indicator 4, where the same value into a 3-byte `SQL_C_CHAR` buffer is
+    `22003`. This driver reports `22003`
+    for both targets, because a success that silently drops integer digits
+    hands the application a wrong number with nothing to signal it.
+    Measured against msodbcsql 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`):
+    188 of 4,032 bound and `SQLGetData` cases and 20 of 252 output-parameter
+    cases, all of this shape; every other case matches `fit_text`.
+    `ConvertToWChar` narrows through
+    `ConvertToChar`, but the caller that turns its `22003` into success was
+    not traced, so the measurement is the evidence here. Pinned by
+    `bound_row_writer_truncates_exact_numerics_like_msodbcsql` and the e2e
+    `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`,
+    which asserts each driver's result. The diagnostic is the record msodbcsql
+    posts for `SQL_C_CHAR`: `[22003]`, native 0, `Numeric value out of range`.
+    Signed off by Theekshna Kotian (product owner) on 2026-12-28 (option A in
+    the PR #1197 discussion). Bound fetch follows these rules since
+    [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
+    `SQLGetData` still reports every truncation as `01004` until
+    [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).
