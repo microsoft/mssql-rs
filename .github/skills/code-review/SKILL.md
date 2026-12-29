@@ -217,7 +217,9 @@ Check these in addition to the general areas above.
 - **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
   If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
-  `cargo btest` pass. Flag a checked box that the CI run contradicts.
+  `cargo btest` pass. Flag a checked box that the CI run contradicts. `cargo bfmt` skips
+  files reached only through `include!`; run `rustfmt --edition 2024 --check` on any such
+  file the PR changes.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
   redundant validation or duplicated logic.
 

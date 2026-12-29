@@ -215,8 +215,8 @@ impl TdsClient {
     }
 
     /// Tokens for the rest of the batch are still unread. Drop the stream, not
-    /// just mark it dead: `save_transaction` and `get_dtc_address` send without
-    /// consulting the dead flag and would read those tokens as their own.
+    /// just mark it dead: `get_dtc_address` sends without consulting the dead
+    /// flag and would read those tokens as its own.
     fn abandon_batch_with_unread_tokens(&mut self) -> crate::error::Error {
         self.transport.abort_transport();
         crate::error::Error::ProtocolError(
