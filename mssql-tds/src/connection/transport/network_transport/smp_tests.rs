@@ -8284,6 +8284,224 @@ async fn smp_parsed_attention_drain_retires_connection_on_fatal_error() {
     }
 }
 
+/// Parsed cancellation drain (`drain_to_attention_ack`) must publish
+/// `mark_connection_broken()` as soon as a fatal `ERROR` (`severity >= 20`) or
+/// `DONE_SRVERROR` is consumed — before the next `.await` — so a stalled peer
+/// (`Pending` + drop) or a peer `FIN` without `DONE_ATTN` (SQL Server's real
+/// `RAISERROR(20)` sequence) immediately retires the shared `[MC-SMP]`
+/// connection and marks a Direct transport known-dead.
+#[tokio::test(start_paused = true)]
+async fn smp_parsed_attention_drain_retires_before_next_await_on_fatal_prefix() {
+    let error_bytes = |severity: u8| -> [u8; 17] {
+        [
+            0xAA, 0x0E, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, severity, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ]
+    };
+
+    // 1. SMP: fatal prefix -> peer FIN without DONE_ATTN (both class-20 ERROR
+    //    and DONE_SRVERROR after EOM, plus class-16 + DONE_ERROR control).
+    for (label, prefix, send_fin, expect_retired) in [
+        (
+            "SMP class-20 ERROR + DONE_ERROR (EOM) + FIN without DONE_ATTN",
+            tabular_packet(&[&error_bytes(20)[..], &done_token(0x0002)].concat(), true),
+            true,
+            true,
+        ),
+        (
+            "SMP class-16 ERROR + DONE_SRVERROR (EOM) + FIN without DONE_ATTN",
+            tabular_packet(&[&error_bytes(16)[..], &done_token(0x0102)].concat(), true),
+            true,
+            true,
+        ),
+        (
+            "SMP class-20 ERROR (non-EOM) + stalled peer (no FIN, no DONE_ATTN)",
+            tabular_packet(&error_bytes(20), false),
+            false,
+            true,
+        ),
+        (
+            "SMP DONE_SRVERROR (EOM) + stalled peer (no FIN, no DONE_ATTN)",
+            tabular_packet(&done_token(0x0100), true),
+            false,
+            true,
+        ),
+        (
+            "SMP control: class-16 ERROR + DONE_ERROR (EOM) + FIN spares siblings",
+            tabular_packet(&[&error_bytes(16)[..], &done_token(0x0002)].concat(), true),
+            true,
+            false,
+        ),
+    ] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let template = transport.smp_transport_template();
+        let sibling_session = mux.open_session().unwrap();
+        let sibling_sid = sibling_session.sid();
+        let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!(
+            (syn.flags, syn.sid),
+            (SmpFlags::Syn, sibling_sid),
+            "{label}"
+        );
+
+        transport
+            .send(&tabular_packet(b"query", true))
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.cancel_token.clone();
+        let read_task = tokio::spawn(async move {
+            let res = transport
+                .receive_token(&ParserContext::None(()), None, Some(&cancel))
+                .await;
+            (transport, res)
+        });
+        tokio::task::yield_now().await;
+        cancel_trigger.cancel();
+
+        let (attn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((attn.flags, attn.sid), (SmpFlags::Data, 0), "{label}");
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, prefix.len(), 1, 8).unwrap(),
+            &prefix,
+        )
+        .await;
+        if send_fin {
+            write_smp_frame(&mut server, SmpHeader::fin(0, 1, 8), &[]).await;
+        }
+
+        // For stalled SMP cases, retiring immediately on the fatal token wakes
+        // the drain well before the 5 s attention timeout without needing time
+        // to advance.
+        let (transport, read_res) = timeout(Duration::from_secs(1), read_task)
+            .await
+            .expect(label)
+            .unwrap();
+        assert!(
+            matches!(
+                read_res,
+                Err(crate::error::Error::OperationCancelledError(_))
+            ),
+            "{label}: expected OperationCancelledError, got {read_res:?}"
+        );
+        assert!(TdsTransport::connection_known_dead(&transport), "{label}");
+        assert_eq!(mux.is_dead(), expect_retired, "{label}: mux.is_dead");
+        assert_eq!(
+            TdsTransport::connection_known_dead(&sibling),
+            expect_retired,
+            "{label}: sibling cached liveness"
+        );
+        if expect_retired {
+            assert!(
+                sibling.send(&tabular_packet(b"sib", true)).await.is_err(),
+                "{label}: sibling send must fail immediately"
+            );
+        } else {
+            let ping = tabular_packet(b"sib", true);
+            sibling.send(&ping).await.expect(label);
+            loop {
+                let (hdr, body) = read_peer_frame(&mut server).await.expect(label);
+                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_sid {
+                    assert_eq!(body, ping, "{label}");
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Direct (non-MARS) fatal prefix -> Pending + dropped drain future:
+    //    `mark_connection_broken()` must already have set `known_dead` before
+    //    the drain parks on the next `.await`, whereas a non-fatal prefix
+    //    leaves `known_dead` false when dropped while parked.
+    for (label, prefix, expect_dead) in [
+        (
+            "Direct class-20 ERROR + Pending/drop sets known_dead immediately",
+            tabular_packet(&error_bytes(20), false),
+            true,
+        ),
+        (
+            "Direct DONE_SRVERROR + Pending/drop sets known_dead immediately",
+            tabular_packet(&done_token(0x0100), true),
+            true,
+        ),
+        (
+            "Direct control: class-16 ERROR + Pending/drop leaves known_dead false",
+            tabular_packet(&error_bytes(16), false),
+            false,
+        ),
+    ] {
+        let (client, mut server) = duplex(4096);
+        let context = ClientContext::default();
+        let ssl_handler = SslHandler {
+            server_host_name: context.transport_context.get_server_name().clone(),
+            encryption_options: context.encryption_options.clone(),
+        };
+        let mut transport = NetworkTransport::new(
+            Box::new(client),
+            ssl_handler,
+            512,
+            EncryptionSetting::PreferOff,
+            false,
+        );
+        server.write_all(&prefix).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let drain = transport.wait_for_attention_ack(&ParserContext::None(()), None, deadline);
+            tokio::pin!(drain);
+            // Poll once: consumes the buffered prefix packet, then parks at
+            // `Pending` waiting for DONE_ATTN from the silent peer.
+            let poll = futures::poll!(&mut drain);
+            assert!(
+                poll.is_pending(),
+                "{label}: drain must park waiting for DONE_ATTN"
+            );
+            // Drop `drain` while parked at `Pending` without advancing time.
+        }
+        assert_eq!(
+            TdsTransport::connection_known_dead(&transport),
+            expect_dead,
+            "{label}: known_dead after Pending/drop"
+        );
+    }
+
+    // 3. SMP `first_token` fatal prefix handed directly into `wait_for_attention_ack`
+    //    followed by Pending + drop retires the shared connection before the
+    //    loop's first `.await`.
+    let (mut transport, mut server) = create_smp_network_transport(512).await;
+    let mux = transport.smp_session_for_test().multiplexer();
+    let template = transport.smp_transport_template();
+    let sibling_session = mux.open_session().unwrap();
+    let mut sibling = NetworkTransport::from_smp_session(sibling_session, &template);
+    let _ = read_peer_frame(&mut server).await.unwrap();
+    let first_fatal = Tokens::Error(crate::token::tokens::ErrorToken {
+        number: 50000,
+        state: 1,
+        severity: 20,
+        message: "fatal".to_string(),
+        server_name: String::new(),
+        proc_name: String::new(),
+        line_number: 1,
+    });
+    {
+        let drain = transport.wait_for_attention_ack(
+            &ParserContext::None(()),
+            Some(first_fatal),
+            Instant::now() + Duration::from_secs(5),
+        );
+        tokio::pin!(drain);
+        let _ = futures::poll!(&mut drain);
+    }
+    assert!(TdsTransport::connection_known_dead(&transport));
+    assert!(mux.is_dead());
+    assert!(TdsTransport::connection_known_dead(&sibling));
+    assert!(sibling.send(&tabular_packet(b"sib", true)).await.is_err());
+}
+
 /// Unread complete responses ending in `DONE_SRVERROR` (`SmpSettlement::Discard`
 /// or `Close` after `FinReceived`) and unapplied `attention_settlement` tokens
 /// holding `DONE_SRVERROR` or a class-20+ `ERROR` must retire the shared

@@ -2705,14 +2705,7 @@ impl NetworkTransport {
         )
         .await
         {
-            Ok(Ok((settlement, saw_fatal_error))) => {
-                if saw_fatal_error {
-                    // A class-20+ ERROR or DONE_SRVERROR breaks the physical
-                    // connection (and on `[MC-SMP]`, all sibling sessions),
-                    // even if settlement token retention overflowed or no
-                    // client later replays `attention_settlement`.
-                    self.mark_connection_broken();
-                }
+            Ok(Ok(settlement)) => {
                 if matches!(self.stream, Some(TransportIo::Smp(_))) {
                     // The acknowledgement ends the cancelled request, so a
                     // framing tail that fails ends this session only. Packets
@@ -2771,7 +2764,13 @@ impl NetworkTransport {
         }
     }
 
-    /// Advances drain metadata and records client-visible control tokens.
+    /// Advances drain metadata, publishes fatal retirement immediately, and
+    /// records client-visible control tokens.
+    ///
+    /// Retires the connection as soon as a class-20+ `ERROR` or `DONE_SRVERROR`
+    /// is consumed (before the next `.await`), so a stalled read, dropped drain
+    /// future, peer `FIN` without `DONE_ATTN`, or retention overflow never
+    /// leaves the transport or `[MC-SMP]` siblings alive.
     ///
     /// Returns true only for a final DONE-family ATTN. [MS-TDS: DONE] defines
     /// `DONE_MORE` as non-final with subsequent data streams to follow; stopping
@@ -2779,9 +2778,9 @@ impl NetworkTransport {
     ///
     /// [MS-TDS: DONE]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/3c06f110-98bd-4d5b-b836-b1ba66452cb7
     fn apply_attention_token(
+        &mut self,
         context: &mut AttentionDrainContext,
         settlement: &mut AttentionSettlement,
-        saw_fatal_error: &mut bool,
         token: Tokens,
     ) -> bool {
         match token {
@@ -2796,7 +2795,7 @@ impl NetworkTransport {
             Tokens::Done(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
                 if done.status.contains(DoneStatus::SERVER_ERROR) {
-                    *saw_fatal_error = true;
+                    self.mark_connection_broken();
                 }
                 context.metadata = None;
                 settlement.push(Tokens::Done(done));
@@ -2805,7 +2804,7 @@ impl NetworkTransport {
             Tokens::DoneProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
                 if done.status.contains(DoneStatus::SERVER_ERROR) {
-                    *saw_fatal_error = true;
+                    self.mark_connection_broken();
                 }
                 context.metadata = None;
                 settlement.push(Tokens::DoneProc(done));
@@ -2814,7 +2813,7 @@ impl NetworkTransport {
             Tokens::DoneInProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
                 if done.status.contains(DoneStatus::SERVER_ERROR) {
-                    *saw_fatal_error = true;
+                    self.mark_connection_broken();
                 }
                 context.metadata = None;
                 settlement.push(Tokens::DoneInProc(done));
@@ -2822,7 +2821,7 @@ impl NetworkTransport {
             }
             Tokens::Error(err) => {
                 if err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY {
-                    *saw_fatal_error = true;
+                    self.mark_connection_broken();
                 }
                 settlement.push(Tokens::Error(err));
                 false
@@ -2990,20 +2989,14 @@ impl NetworkTransport {
         &mut self,
         parser_context: &ParserContext,
         first_token: Option<Tokens>,
-    ) -> TdsResult<(AttentionSettlement, bool)> {
+    ) -> TdsResult<AttentionSettlement> {
         let mut context = self.attention_drain_context(parser_context);
         let mut settlement = AttentionSettlement::default();
-        let mut saw_fatal_error = false;
 
         if let Some(token) = first_token
-            && Self::apply_attention_token(
-                &mut context,
-                &mut settlement,
-                &mut saw_fatal_error,
-                token,
-            )
+            && self.apply_attention_token(&mut context, &mut settlement, token)
         {
-            return Ok((settlement, saw_fatal_error));
+            return Ok(settlement);
         }
 
         loop {
@@ -3023,14 +3016,9 @@ impl NetworkTransport {
                 self.nbc_bitmap_scratch = nbc_bitmap_scratch;
 
                 if let Some(token) = self.discard_interrupted_row_result(result?).await?
-                    && Self::apply_attention_token(
-                        &mut context,
-                        &mut settlement,
-                        &mut saw_fatal_error,
-                        token,
-                    )
+                    && self.apply_attention_token(&mut context, &mut settlement, token)
                 {
-                    return Ok((settlement, saw_fatal_error));
+                    return Ok(settlement);
                 }
                 continue;
             }
@@ -3038,13 +3026,8 @@ impl NetworkTransport {
             let parser_context =
                 ParserContext::ColumnEncryption(context.column_encryption_supported);
             let token = receive_token_internal(self, &*PARSER_REGISTRY, &parser_context).await?;
-            if Self::apply_attention_token(
-                &mut context,
-                &mut settlement,
-                &mut saw_fatal_error,
-                token,
-            ) {
-                return Ok((settlement, saw_fatal_error));
+            if self.apply_attention_token(&mut context, &mut settlement, token) {
+                return Ok(settlement);
             }
         }
     }

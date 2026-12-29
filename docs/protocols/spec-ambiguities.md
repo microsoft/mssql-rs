@@ -691,6 +691,7 @@ recovery is disarmed for that connection where SqlClient would keep it.
 `completing_a_failed_row_set_accepts_an_error_flagged_done_proc`,
 `settle_smp_session_retires_on_attention_ack_with_server_error`,
 `smp_parsed_attention_drain_retires_connection_on_fatal_error`,
+`smp_parsed_attention_drain_retires_before_next_await_on_fatal_prefix`,
 `smp_discard_and_drop_retire_connection_on_unread_fatal_error`, and
 `tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection` in `mssql-tds`
 (`mssql-tds/src/connection/transport/network_transport/smp_io.rs`), and live by
