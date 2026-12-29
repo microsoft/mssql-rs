@@ -84,14 +84,14 @@ impl TdsClient {
         if done.status.contains(DoneStatus::RPC_IN_BATCH) {
             batch.current = batch.remaining.next().map(PreparedBatchReadState::next_row);
             if batch.current.is_none() {
-                self.transport.mark_known_dead();
+                self.transport.abort_transport();
                 return Err(crate::error::Error::ProtocolError(
                     "Batched RPC continuation does not match the submitted parameter sets"
                         .to_string(),
                 ));
             }
         } else if done.has_more() {
-            self.transport.mark_known_dead();
+            self.transport.abort_transport();
             return Err(crate::error::Error::ProtocolError(
                 "Batched RPC results ended without a final DONE".to_string(),
             ));
@@ -260,8 +260,9 @@ impl TdsClient {
                         });
                         // The DONE that ended this result set carried no MORE.
                         // If sets are still outstanding it ended the stream
-                        // early, so there are unread tokens and the connection
-                        // cannot be reused.
+                        // early, so there are unread tokens: drop the stream
+                        // so a request that skips the liveness check cannot
+                        // read them.
                         //
                         // This arm keys off MORE while the DONE arm below keys
                         // off RPC_IN_BATCH, on the assumption that the server
@@ -270,7 +271,7 @@ impl TdsClient {
                         // rather than continue - loudly, but on a healthy
                         // connection. No server has been observed doing it.
                         if row_indices.next().is_some() {
-                            self.transport.mark_known_dead();
+                            self.transport.abort_transport();
                             return Err(crate::error::Error::ProtocolError(
                                 "Batched RPC result set ended before every set reported"
                                     .to_string(),
@@ -316,7 +317,7 @@ impl TdsClient {
                             // No further RPC, yet the server says more tokens
                             // follow: the batch never reached a final DONE, so
                             // this connection cannot go back to the pool.
-                            self.transport.mark_known_dead();
+                            self.transport.abort_transport();
                             return Err(crate::error::Error::ProtocolError(
                                 "Batched RPC results ended without a final DONE".to_string(),
                             ));
@@ -326,7 +327,7 @@ impl TdsClient {
                     match row_indices.next() {
                         Some(next_index) => current_index = next_index,
                         None => {
-                            self.transport.mark_known_dead();
+                            self.transport.abort_transport();
                             return Err(crate::error::Error::ProtocolError(
                                 "Server returned more batched RPC results than were sent"
                                     .to_string(),

@@ -1323,10 +1323,11 @@ impl TdsClient {
             "Request carrying the RESETCONNECTION bit produced output without a ResetConnection \
              ENVCHANGE; marking connection dead"
         );
-        // Clearing first keeps the failure to a single report: the caller's
-        // error drain reads more tokens on the same dead connection.
+        // Clearing first keeps the failure to a single report. The rest of the
+        // response is unread, so drop the stream rather than only flag it:
+        // `save_transaction` and `get_dtc_address` send without checking.
         self.reset_state = ResetAckState::Idle;
-        self.transport.mark_known_dead();
+        self.transport.abort_transport();
         Err(crate::error::Error::ConnectionResetNotAcknowledged)
     }
 

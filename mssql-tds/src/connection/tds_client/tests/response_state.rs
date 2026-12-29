@@ -354,6 +354,135 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
     }
 }
 
+/// A drain that gives up on a token it cannot decode leaves the rest of the
+/// response unread. `retire_after_failed_drain` must drop the stream, not only
+/// flag it dead, or a follow-up that skips the liveness check reads the
+/// abandoned final DONEPROC as its own reply.
+#[tokio::test]
+async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Execute,
+        Rows,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    // BeginTransaction ENVCHANGE with a 1-byte body: rejected on decode.
+    let undecodable = [0xE3_u8, 1, 0, 8];
+    let error = error_token_bytes(50_000, 16, "statement failed");
+    let row_set = [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat();
+    let cases = [
+        (BatchErrorMode::Abort, Read::Execute, vec![error.clone()]),
+        (
+            BatchErrorMode::Abort,
+            Read::Rows,
+            vec![row_set.clone(), error.clone()],
+        ),
+        (BatchErrorMode::Continue, Read::Execute, vec![]),
+        (BatchErrorMode::Continue, Read::Rows, vec![row_set]),
+    ];
+    for (mode, read, lead) in cases {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{mode:?} {read:?} {next_request:?}");
+            let mut tokens = lead.concat();
+            tokens.extend(undecodable);
+            tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+
+            let failed = async {
+                client
+                    .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
+                    .await?;
+                if matches!(read, Read::Rows) {
+                    while client.next_row().await?.is_some() {}
+                }
+                Ok::<_, crate::error::Error>(())
+            }
+            .await;
+            match (mode, &failed) {
+                (
+                    BatchErrorMode::Abort,
+                    Err(crate::error::Error::SqlServerError { diagnostics }),
+                ) => {
+                    assert_eq!(diagnostics.errors[0].number, 50_000, "{case}")
+                }
+                (BatchErrorMode::Continue, Err(crate::error::Error::ProtocolError(m))) => {
+                    assert_eq!(
+                        m, "Invalid BeginTransaction ENVCHANGE token length 1 (expected 11)",
+                        "{case}"
+                    )
+                }
+                _ => panic!("{case}: {failed:?}"),
+            }
+            assert!(client.is_connection_dead(), "{case}: {failed:?}");
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            assert!(
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the abandoned final DONEPROC: {next:?}"
+            );
+        }
+    }
+}
+
+/// A request carrying RESETCONNECTION that produces output without the
+/// acknowledging ENVCHANGE fails on that first token, with the rest of its
+/// response unread; the stream must be dropped before a follow-up send.
+#[tokio::test]
+async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    for mode in [BatchErrorMode::Abort, BatchErrorMode::Continue] {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{mode:?} {next_request:?}");
+            let tokens = [
+                tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE),
+                tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
+            ]
+            .concat();
+            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+            client.prepare_reset_connection(false);
+
+            let failed = client
+                .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
+                .await;
+            assert!(
+                matches!(
+                    failed,
+                    Err(crate::error::Error::ConnectionResetNotAcknowledged)
+                ),
+                "{case}: {failed:?}"
+            );
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            assert!(
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the unacknowledged request's DONEPROC: {next:?}"
+            );
+        }
+    }
+}
+
 /// A DONE with DONE_SRVERROR breaks the session even after a non-fatal ERROR
 /// explained it (MS-TDS 2.2.7.6; SqlClient `TdsParser.TryProcessDone` adds a
 /// fatal-class error for it), so every reader retires the connection. The

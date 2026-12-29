@@ -285,10 +285,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
   external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through
-  each boundary returns `Error::ConnectionClosed(_)`, not merely any error). For
-  transaction-manager responses, a returned read failure must also abort the transport after
-  `retire_after_failed_drain` marks it dead: some
-  transaction APIs send without checking the cached dead flag. Preserve the settled-ATTENTION
+  each boundary returns `Error::ConnectionClosed(_)`, not merely any error).
+  `retire_after_failed_drain` drops the stream (`abort_transport`, no I/O) as well as marking it
+  dead, because the drain stopped with tokens unread and some requests send without checking the
+  cached dead flag. Preserve the settled-ATTENTION
   exemption. Does the warning claim retirement even when ATTENTION settled? Log the actual
   retirement outcome and assert it alongside connection liveness in the settled-cancellation test.
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
@@ -332,8 +332,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
-  would read the leftover tokens as their own reply. *Audit question:* does every new early
-  return that stops mid-response abort the transport, including rejections made newly reachable
+  would read the leftover tokens as their own reply. A bare `mark_known_dead()` is correct only
+  where the reader goes on to the response end or the wire is already in sync (DONE_ATTN).
+  *Audit question:* does every early return that stops mid-response abort the transport — new
+  ones, pre-existing ones (list every `mark_known_dead()` caller that returns before the terminal
+  DONE, including protocol-state checks such as count mismatches and an unacknowledged reset),
+  and rejections made newly reachable
   by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
   widened predicate, shared validation helpers included, not only the reject sites the change
   adds. Does it judge "response ended" from the
@@ -345,7 +349,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,
-  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
+  so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. A site whose error
+  also reaches `retire_after_failed_drain` survives the dead-flag mutant alone: revert both
+  together to show the case discriminates. A follow-up refused as busy proves only the busy
+  guard: when the rejection leaves the batch open, call `close_query()` first, as a caller would.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
   *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?

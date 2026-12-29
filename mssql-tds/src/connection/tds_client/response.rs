@@ -148,21 +148,21 @@ impl TdsClient {
     ///
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
-    /// What this does not do: it does not close the socket. A caller reusing
-    /// this `TdsClient` directly is still stopped by the known-dead gate in
+    /// The stream is dropped without I/O (`abort_transport`), not just flagged
+    /// dead: the drain stopped with tokens unread, and `save_transaction` and
+    /// `get_dtc_address` send without consulting the dead flag, so they would
+    /// read those tokens as their own reply. `close_transport` is the wrong
+    /// remedy: it writes a TLS close_notify on a socket we just failed to read
+    /// from, and its `?` returns before `self.stream = None`. A caller reusing
+    /// this `TdsClient` is stopped by the known-dead gate in
     /// [`Self::check_and_reconnect`]: after a desync it returns
     /// `ConnectionClosed`, and after a transport loss it attempts session
-    /// recovery when it is available. Closing the socket here is the wrong remedy:
-    /// `close_transport` writes a TLS close_notify on a socket we just failed to
-    /// read from, and its `?` returns before `self.stream = None`, so a
-    /// swallowed error would leave the stream alive in exactly the degraded case
-    /// retirement exists for. This drain path only marks the session dead;
-    /// interrupted writes additionally discard their transport without I/O.
+    /// recovery when it is available.
     pub(super) fn retire_after_failed_drain(&mut self, error: &crate::error::Error) {
         if self.take_settled_drain_interruption(error) {
             return;
         }
-        self.transport.mark_known_dead();
+        self.transport.abort_transport();
         if !Self::drain_failure_lost_the_transport(error) {
             self.recovery_context.session_recovery_negotiated = false;
         }

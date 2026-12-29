@@ -625,6 +625,118 @@ async fn prepared_batch_rejection_drops_the_stream_before_a_followup_send() {
 }
 
 #[tokio::test]
+async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Drain,
+        Begin,
+        BeginThenRows,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let row_set = || [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat();
+    let done_proc = |status| tail_done_bytes(TokenType::DoneProc, status);
+    let cases: [(Read, usize, Vec<u8>, &str); 6] = [
+        (
+            Read::Drain,
+            1,
+            done_proc(DoneStatus::RPC_IN_BATCH),
+            "Server returned more batched RPC results than were sent",
+        ),
+        (
+            Read::Drain,
+            1,
+            done_proc(DoneStatus::MORE),
+            "Batched RPC results ended without a final DONE",
+        ),
+        (
+            Read::Drain,
+            2,
+            [
+                row_set(),
+                tail_done_bytes(TokenType::Done, DoneStatus::empty()),
+            ]
+            .concat(),
+            "Batched RPC result set ended before every set reported",
+        ),
+        (
+            Read::Begin,
+            1,
+            done_proc(DoneStatus::RPC_IN_BATCH),
+            "Batched RPC continuation does not match the submitted parameter sets",
+        ),
+        (
+            Read::Begin,
+            1,
+            done_proc(DoneStatus::MORE),
+            "Batched RPC results ended without a final DONE",
+        ),
+        (
+            Read::BeginThenRows,
+            1,
+            [row_set(), done_proc(DoneStatus::RPC_IN_BATCH)].concat(),
+            "Batched RPC continuation does not match the submitted parameter sets",
+        ),
+    ];
+    for (read, sets, response, expected) in cases {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{read:?} sets={sets} {expected:?} {next_request:?}");
+            let tokens = [response.clone(), done_proc(DoneStatus::empty())].concat();
+            let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+            let statement_id = client.register_prepared_handle_for_test(42);
+            let rows: Vec<_> = (0..sets).map(|set| Ok((set, Vec::new()))).collect();
+
+            let failed = async {
+                match read {
+                    Read::Drain => {
+                        client
+                            .execute_sp_execute_batch_for_test(statement_id, rows)
+                            .await?;
+                    }
+                    Read::Begin | Read::BeginThenRows => {
+                        let mut statement =
+                            PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+                        client
+                            .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
+                            .await?;
+                        if matches!(read, Read::BeginThenRows) {
+                            while client.next_row().await?.is_some() {}
+                        }
+                    }
+                }
+                Ok::<_, crate::error::Error>(())
+            }
+            .await;
+            assert!(
+                matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
+                "{case}: {failed:?}"
+            );
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            // A failed row read leaves the batch open, so both follow-ups are
+            // refused as busy before they send; never the abandoned DONEPROC
+            // read as success.
+            let refused_as_busy = matches!(read, Read::BeginThenRows)
+                && matches!(next, Err(crate::error::Error::UsageError(_)));
+            assert!(
+                refused_as_busy || matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the rejected batch's final DONEPROC: {next:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
     // server error. The shortfall is carried on `complete` so the ODBC
