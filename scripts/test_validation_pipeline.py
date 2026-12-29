@@ -2077,7 +2077,8 @@ def test_aces_macos_producers_cover_queue_and_job_budgets(stage_name):
     signer_script = (_ROOT / ".pipeline" / "scripts" / "vpn" / "sign-csr.sh").read_text(encoding="utf-8")
     default_csr_wait = re.search(r"\$\{CSR_WAIT_SECONDS:-(\d+)\}", signer_script)[1]
     queue_seconds = int(wait["env"].get("CSR_WAIT_SECONDS", default_csr_wait))
-    assert queue_seconds == 90 * 60
+    # Build 205060 published the CSR up to 164 minutes after signer startup.
+    assert queue_seconds > 164 * 60
 
     consumer_minutes = consumer["timeoutInMinutes"]
     assert host["maxLifetimeMinutes"] * 60 >= queue_seconds + (consumer_minutes + 5) * 60
@@ -2164,6 +2165,21 @@ def test_macos_wheel_task_passes_only_native_interpreter_architectures():
         },
         "addToPath": True,
     }
+
+
+def test_windows_wheel_retries_only_the_selected_python_install():
+    selector = "${{ if eq(parameters.osType, 'Windows') }}"
+    steps = next(group[selector] for group in load_template("build-python-wheels-template.yml")["steps"]
+                 if selector in group)
+    [install] = [step for step in steps if "retryCountOnTaskFailure" in step]
+    assert install["task"] == "UsePythonVersion@0"
+    assert install["retryCountOnTaskFailure"] == 2
+    assert install["inputs"] == {
+        "versionSpec": "${{ parameters.pythonVersions[0] }}",
+        "architecture": "${{ parameters.architecture }}",
+        "addToPath": True,
+    }
+    assert not install.get("continueOnError")
 
 
 def test_aces_maturin_install_and_build_select_job_python():

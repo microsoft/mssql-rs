@@ -324,6 +324,8 @@ always cleans up the upstream checkout. Hosted macOS PR jobs build, install,
 and verify the runtime without starting SQL Server. On ACES, the job connects
 to remote SQL Server over the P2S VPN after the smoke check succeeds, runs
 the driver tests, publishes their results, and tears down the VPN connection.
+The main CI VPN signers wait up to 180 minutes for a certificate request to
+cover ACES queueing; the paired SQL hosts stay up for that wait and the tests.
 Native build, packaging, dependency, and import failures remain blocking.
 
 To advance the pin, review the upstream commit comparison, replace the full SHA,
@@ -649,6 +651,8 @@ and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`
 and pins the pulled image with a stopped `sqlserver-image-hold` container
 (`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
 prunes (`docker image prune -af`) cannot delete it before `start` runs.
+If the pin times out, the failure shows the per-command limit and whether a
+Docker server version probe responded within the remaining pull budget.
 `start` charges preflight file/image/network checks, `docker rm`/`docker run
 --pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
 absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
