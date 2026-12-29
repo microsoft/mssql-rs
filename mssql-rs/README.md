@@ -122,7 +122,8 @@ doesn't replace the original error. If an in-flight call is dropped,
 discard the connection; SQL Server may already have acted on the request.
 
 `save_transaction(name)` creates a savepoint and `rollback_to_savepoint(name)`
-undoes later work while keeping the transaction open. Names must be nonempty
+undoes later work while keeping the transaction open; the rollback also removes
+that savepoint. Names must be nonempty
 and at most 32 UTF-16 code units. A name matching the enclosing transaction
 makes SQL Server roll back everything; the method then returns an error instead of `Ok`.
 See the [savepoint notes](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#savepoints).

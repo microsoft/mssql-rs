@@ -483,6 +483,11 @@ impl Client {
     ///
     /// Uses a Transaction Manager rollback request that carries the name. The
     /// transaction can still be committed or fully rolled back afterwards.
+    /// The rollback also removes the named savepoint and any created after it,
+    /// so rolling back to it again needs another [`Self::save_transaction`].
+    /// If the name was reused, each rollback removes the latest savepoint with
+    /// that name, and the next one reaches the earlier savepoint; once none
+    /// remain, SQL Server returns error 6401.
     /// Unread results are drained first. Name rules, including collation-based
     /// matching, follow [`Self::save_transaction`], and an empty name is
     /// rejected rather than sent, because SQL Server treats it as a full
@@ -521,10 +526,13 @@ impl Client {
     /// yields `UsageError`. Otherwise the method returns the dead-connection,
     /// drain, or I/O error unchanged, or
     /// [`SqlServerError`](mssql_tds::error::Error::SqlServerError) from the
-    /// server: 3903 outside a transaction, or 6401 for an unknown savepoint
-    /// (including a case mismatch on a case-sensitive database), after which
-    /// the transaction is still active. Both server errors leave the connection
-    /// usable.
+    /// server: 3903 outside a transaction, or 6401 for an unknown or
+    /// already-rolled-back savepoint (including a case mismatch on a
+    /// case-sensitive database). With the default `XACT_ABORT OFF`, the
+    /// transaction is still active after 6401. With `XACT_ABORT ON`, SQL Server
+    /// rolls back the entire transaction and this method still returns the
+    /// 6401 error; check `@@TRANCOUNT` before continuing. Both server errors
+    /// leave the connection usable.
     pub async fn rollback_to_savepoint<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
         let name = name.into();
         validate_savepoint_name(&name)?;

@@ -444,6 +444,53 @@ async fn live_duplicate_savepoint_names_roll_back_to_the_latest() {
 }
 
 #[tokio::test]
+async fn live_rolling_back_to_a_savepoint_consumes_it() {
+    let mut client = savepoint_client().await;
+    let sum = "SELECT ISNULL(SUM(n), 0) FROM #savepoints";
+    client.begin_transaction().await.expect("begin");
+    insert(&mut client, 1).await;
+    client.save_transaction("sp").await.expect("first save");
+    insert(&mut client, 2).await;
+    client.save_transaction("later").await.expect("later save");
+    client.save_transaction("sp").await.expect("second save");
+    insert(&mut client, 4).await;
+
+    client.rollback_to_savepoint("sp").await.expect("to latest");
+    assert_eq!(scalar(&mut client, sum).await, 3);
+    insert(&mut client, 8).await;
+    client
+        .rollback_to_savepoint("sp")
+        .await
+        .expect("to earlier");
+    assert_eq!(scalar(&mut client, sum).await, 1);
+    assert_sql_error(client.rollback_to_savepoint("later").await, 6401);
+    assert_sql_error(client.rollback_to_savepoint("sp").await, 6401);
+
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 1);
+    client.commit_transaction().await.expect("commit");
+    assert_eq!(scalar(&mut client, sum).await, 1);
+}
+
+#[tokio::test]
+async fn live_unknown_savepoint_under_xact_abort_ends_the_transaction() {
+    let mut client = savepoint_client().await;
+    client
+        .simple_query("SET XACT_ABORT ON")
+        .await
+        .expect("XACT_ABORT ON");
+    client.begin_transaction().await.expect("begin");
+    insert(&mut client, 1).await;
+    client.save_transaction("sp").await.expect("save");
+
+    assert_sql_error(client.rollback_to_savepoint("unknown").await, 6401);
+
+    assert!(!client.is_connection_dead());
+    assert_eq!(scalar(&mut client, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(count(&mut client).await, 0);
+    assert_sql_error(client.commit_transaction().await, 3902);
+}
+
+#[tokio::test]
 async fn live_invalid_savepoint_requests_keep_the_session_usable() {
     let mut client = savepoint_client().await;
     let session = scalar(&mut client, "SELECT CAST(@@SPID AS int)").await;
