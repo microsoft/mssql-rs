@@ -302,6 +302,92 @@ async fn consume_done_token_rejects_either_error_flag_without_an_error_token() {
     }
 }
 
+/// ROW and RETURNSTATUS Debug output carries application values, so a token a
+/// response consumer does not expect is named by variant in its error and logs.
+#[tokio::test]
+async fn unexpected_token_diagnostics_omit_the_token_payload() {
+    use tracing::instrument::WithSubscriber;
+    #[derive(Debug, Clone, Copy)]
+    enum Site {
+        BulkLoad,
+        NextRow,
+        ResultBoundary,
+        Drain,
+    }
+    // 0x12345678 stands in for a decoded application value.
+    let return_status = || Tokens::ReturnStatus(ReturnStatusToken { value: 0x1234_5678 });
+    let row = || {
+        Tokens::Row(crate::token::tokens::RowToken::new(vec![ColumnValues::Int(
+            0x1234_5678,
+        )]))
+    };
+    for (site, token, expected_error, expected_log) in [
+        (
+            Site::BulkLoad,
+            return_status(),
+            Some("Unexpected token while executing bulk load: ReturnStatus"),
+            Some("Unexpected token during bulk load token=\"ReturnStatus\""),
+        ),
+        (
+            Site::NextRow,
+            return_status(),
+            Some("Unexpected token while finding the next row: ReturnStatus"),
+            None,
+        ),
+        (
+            Site::ResultBoundary,
+            row(),
+            Some("Unexpected token while moving to next result boundary: Row"),
+            Some("Unexpected token in advance_to_result_boundary token=\"Row\""),
+        ),
+        (
+            Site::Drain,
+            row(),
+            None,
+            Some("Skipping token while draining token=\"Row\""),
+        ),
+    ] {
+        let mut client = create_test_client_with_tokens(vec![token, done_no_more()]);
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("off,mssql_tds=info")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.reopen().unwrap())
+            .finish();
+        let error = async {
+            match site {
+                Site::BulkLoad => client.consume_done_token().await.err(),
+                Site::NextRow => {
+                    let token = client.next_response_token(&ParserContext::None(())).await;
+                    client.handle_row_read_token(token.unwrap()).await.err()
+                }
+                Site::ResultBoundary => client.advance_to_result_boundary().await.err(),
+                Site::Drain => {
+                    assert!(client.drain_stream().await.unwrap().is_empty());
+                    None
+                }
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let message = match &error {
+            Some(Error::UsageError(message) | Error::ProtocolError(message)) => {
+                Some(message.as_str())
+            }
+            None => None,
+            Some(other) => panic!("{site:?}: unexpected error {other:?}"),
+        };
+        assert_eq!(message, expected_error, "{site:?}");
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        if let Some(expected_log) = expected_log {
+            assert!(logs.contains(expected_log), "{site:?}: {logs}");
+        }
+        assert!(!logs.contains("305419896"), "{site:?}: {logs}");
+    }
+}
+
 /// A bulk-load rejection on an error-flagged DONE with MORE leaves the rest of
 /// the response unread, so a follow-up that skips the liveness check must find
 /// the stream gone instead of reading the abandoned final DONE as its reply.
