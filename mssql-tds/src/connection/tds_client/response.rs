@@ -221,40 +221,54 @@ impl TdsClient {
         let parser_context = ParserContext::ColumnEncryption(
             self.negotiated_settings.is_column_encryption_supported(),
         );
+        let mut saw_error_done = false;
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = match self.next_response_token(&parser_context).await? {
+                // A row-returning result set began. Consume its rows via the
+                // row-decoding path and judge the DONE that ends it below.
+                Tokens::ColMetadata(colmetadata) => {
+                    self.drain_result_set_rows(colmetadata, &mut collected_errors)
+                        .await?
+                }
+                token => token,
+            };
 
-            match token {
+            match &token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
-                    info!(?done.status);
-                    if !done.has_more() {
-                        if !collected_errors.is_empty() || done.has_error() {
-                            self.abort_pending_prepare_capture();
-                        }
-                        break;
-                    }
+                    saw_error_done |= done.has_error();
                 }
-                Tokens::ColMetadata(colmetadata) => {
-                    // A row-returning result set began. Consume its rows via the
-                    // row-decoding path; the trailing DONE tells us whether the
-                    // batch continues.
-                    let batch_ended = self
-                        .drain_result_set_rows(colmetadata, &mut collected_errors)
-                        .await?;
-                    if batch_ended {
-                        break;
-                    }
+                _ => {
+                    self.apply_drain_side_effect(token, &mut collected_errors)?;
+                    continue;
                 }
-                other => self.apply_drain_side_effect(other, &mut collected_errors)?,
+            }
+            // MS-TDS 2.2.7.6-2.2.7.8: MORE clear alone does not end the
+            // response. A DONEINPROC never does, and DONE_RPCINBATCH on a DONE
+            // or DONEPROC means another RPC's tokens follow. Stopping there
+            // leaves them unread on a connection that still reports healthy.
+            if Self::ends_response(&token) {
+                // Checked only here: sp_prepexec can return its `@handle`
+                // after a failed statement's DONEINPROC, and that capture must
+                // land before an unfulfilled one is aborted.
+                if !collected_errors.is_empty() || saw_error_done {
+                    self.abort_pending_prepare_capture();
+                }
+                break;
             }
         }
         Ok(collected_errors)
     }
 
+    /// Whether `token` is a DONE or DONEPROC that ends the response.
+    pub(super) fn ends_response(token: &Tokens) -> bool {
+        matches!(token, Tokens::Done(done) | Tokens::DoneProc(done) if done.ends_response())
+    }
+
     /// Consumes every ROW/NBCROW token of one result set (given its
-    /// `metadata`), discarding the decoded values, and returns `true` when the
-    /// result set's DONE token terminates the batch (no MORE flag).
+    /// `metadata`), discarding the decoded values, and returns the DONE,
+    /// DONEPROC or DONEINPROC token that ends it, so the caller can judge
+    /// whether it also ends the response or an RPC.
     ///
     /// Rows are read with [`ColumnPolicy::SkipAll`] into a [`DiscardRowWriter`],
     /// so `receive_row_into` fully consumes each row — including PLP payloads —
@@ -263,7 +277,7 @@ impl TdsClient {
         &mut self,
         metadata: Arc<ColMetadataToken>,
         collected_errors: &mut Vec<SqlErrorInfo>,
-    ) -> TdsResult<bool> {
+    ) -> TdsResult<Tokens> {
         // Rows are skipped, so no cell decryptor is resolved: encrypted columns
         // are consumed as raw ciphertext bytes without decoding. Resolving a
         // decryptor here would add key-store round trips and decryption
@@ -310,12 +324,12 @@ impl TdsClient {
                     ));
                 }
                 RowReadResult::Token(token) => match token {
-                    Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
+                    Tokens::Done(_) | Tokens::DoneProc(_) | Tokens::DoneInProc(_) => {
                         info!(
-                            ?done,
+                            ?token,
                             discarded_rows, "Draining DONE token ending result set"
                         );
-                        return Ok(!done.has_more());
+                        return Ok(token);
                     }
                     Tokens::ColMetadata(_) => {
                         return Err(crate::error::Error::ProtocolError(

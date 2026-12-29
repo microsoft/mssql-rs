@@ -1506,3 +1506,138 @@ async fn a_cancellation_during_a_procedure_tail_read_ends_the_look_ahead_after_i
         Err(crate::error::Error::OperationCancelledError(_))
     ));
 }
+
+/// MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or a DONE or DONEPROC with
+/// DONE_RPCINBATCH, does not end the response even with MORE clear. The
+/// drain after a surfaced statement error must read on to the real end, or
+/// the next request reads the leftover DONEPROC as its own reply (#1220).
+#[tokio::test]
+async fn drain_after_statement_error_reads_to_the_done_that_ends_the_response() {
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Execute,
+        NextRow,
+        TrailingRowSet,
+    }
+    let row_set = || {
+        let mut bytes = colmetadata_single_int_bytes("n");
+        bytes.extend(row_int_bytes(7));
+        bytes
+    };
+    // `None` is the control: the response ends at a terminal DONE.
+    let unfinished = [
+        Some(("DONEINPROC", DoneStatus::empty())),
+        Some(("DONEPROC", DoneStatus::RPC_IN_BATCH)),
+        None,
+    ];
+    for entry in [Entry::Execute, Entry::NextRow, Entry::TrailingRowSet] {
+        for done in &unfinished {
+            let shape = format!("{entry:?} {done:?}");
+            let mut response = Vec::new();
+            if matches!(entry, Entry::NextRow) {
+                response.extend(row_set());
+            }
+            response.extend(error_token_bytes(1222, 16, "lock timeout"));
+            let status = if matches!(entry, Entry::TrailingRowSet) {
+                response.extend(done_bytes(DONE_MORE_ERROR));
+                response.extend(row_set());
+                DoneStatus::empty()
+            } else {
+                DoneStatus::ERROR
+            };
+            match done {
+                Some((kind, flags)) => {
+                    let kind = if *kind == "DONEINPROC" {
+                        TokenType::DoneInProc
+                    } else {
+                        TokenType::DoneProc
+                    };
+                    response.extend(tail_done_bytes(kind, *flags | status));
+                    response.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+                }
+                None => response.extend(tail_done_bytes(TokenType::Done, status)),
+            }
+            let (mut client, mut peer) = transaction_client_over_live_peer(&response).await;
+
+            let error = match entry {
+                Entry::NextRow => {
+                    client.execute("q".to_string(), ()).await.unwrap();
+                    assert!(
+                        ResultSet::next_row(&mut client).await.unwrap().is_some(),
+                        "{shape}"
+                    );
+                    ResultSet::next_row(&mut client).await.unwrap_err()
+                }
+                Entry::Execute | Entry::TrailingRowSet => {
+                    client.execute("q".to_string(), ()).await.unwrap_err()
+                }
+            };
+            assert_eq!(expect_sql_error(error).errors[0].number, 1222, "{shape}");
+            assert!(!client.is_connection_dead(), "{shape}");
+
+            let mut followup = error_token_bytes(50001, 16, "follow-up reply");
+            followup.extend(done_bytes(DONE_ERROR_FINAL));
+            let packet = TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&followup)
+                .build();
+            tokio::io::AsyncWriteExt::write_all(&mut peer, &packet)
+                .await
+                .unwrap();
+            let reply =
+                tokio::time::timeout(Duration::from_secs(5), client.save_transaction("p".into()))
+                    .await
+                    .unwrap_or_else(|_| panic!("{shape}: follow-up hung"));
+            let reply = reply.expect_err(&format!("{shape}: read a leftover token as its reply"));
+            assert_eq!(expect_sql_error(reply).errors[0].number, 50001, "{shape}");
+            assert!(!client.is_connection_dead(), "{shape}");
+        }
+    }
+}
+
+/// SQL Server 2025 returns sp_prepexec's `@handle` after the failed
+/// statement's DONEINPROC; the drain must capture it before the response ends.
+#[tokio::test]
+async fn drain_after_statement_error_captures_handle_after_done_in_proc() {
+    let failed_statement = || {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::ERROR,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    for returns_handle in [true, false] {
+        let mut tokens = vec![
+            Tokens::Error(error_token_with_severity(16)),
+            failed_statement(),
+        ];
+        if returns_handle {
+            tokens.push(Tokens::ReturnValue(ae_return_value_token(
+                "@handle",
+                ColumnValues::Int(9),
+                None,
+            )));
+        }
+        tokens.push(done_proc_no_more());
+        let mut client = create_test_client_with_tokens(tokens);
+        let mut statement = PreparedStatement::new("SELECT 1");
+
+        let result = client
+            .execute_prepared(&mut statement, Vec::new(), &mut None, ())
+            .await;
+
+        assert!(result.is_err(), "returns_handle={returns_handle}");
+        let captured = statement
+            .id()
+            .and_then(|id| client.prepared_handles.get(&id).copied());
+        assert_eq!(
+            captured,
+            returns_handle.then_some(9),
+            "returns_handle={returns_handle}"
+        );
+        assert!(
+            client.pending_capture.is_none(),
+            "returns_handle={returns_handle}"
+        );
+        assert!(!client.has_open_batch(), "returns_handle={returns_handle}");
+    }
+}

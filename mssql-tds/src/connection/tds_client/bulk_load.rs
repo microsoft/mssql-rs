@@ -303,6 +303,7 @@ impl TdsClient {
 
         loop {
             let token = self.next_response_token(&parser_context).await?;
+            let ends_response = Self::ends_response(&token);
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
@@ -322,8 +323,9 @@ impl TdsClient {
                         rows_affected = done.row_count;
                     }
 
-                    // Stop when we receive a DONE token without the MORE flag
-                    if !done.has_more() {
+                    // MS-TDS 2.2.7.6-2.2.7.8: a DONEINPROC, or DONE_RPCINBATCH,
+                    // leaves tokens unread even with MORE clear.
+                    if ends_response {
                         break;
                     }
                 }

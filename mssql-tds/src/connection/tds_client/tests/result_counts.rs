@@ -563,6 +563,53 @@ async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
     assert!(result.rows[0].has_result_set);
 }
 
+/// A row set ending in a DONEINPROC with MORE clear ends its statement, not
+/// its RPC (MS-TDS 2.2.7.7): the RPC's DONEPROC still decides the set.
+#[tokio::test]
+async fn prepared_batch_drain_reads_past_a_row_set_done_in_proc_without_more() {
+    let statement_done = || {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::empty(),
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 7,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        statement_done(),
+        Tokens::ReturnStatus(crate::token::tokens::ReturnStatusToken { value: 0 }),
+        rpc_done(DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        statement_done(),
+        rpc_done(DoneStatus::COUNT),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, None), (1, true, Some(7))]);
+    assert!(!client.is_connection_dead());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());
