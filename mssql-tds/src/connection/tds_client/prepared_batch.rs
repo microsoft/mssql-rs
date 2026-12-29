@@ -259,20 +259,16 @@ impl TdsClient {
                             has_info: self.info_messages.len() != info_count,
                         });
                         // The DONE that ended this result set carried no MORE.
-                        // If it also ended the response (MS-TDS 2.2.7.6), the
-                        // reply is short but nothing is left unread: report it
-                        // as incomplete, as the DONE arm below does. Otherwise
-                        // (a DONEINPROC, or RPC_IN_BATCH) tokens remain, so
-                        // with sets still outstanding drop the stream so a
-                        // request that skips the liveness check cannot read
-                        // them.
-                        //
-                        // This arm keys off MORE while the DONE arm below keys
-                        // off RPC_IN_BATCH, on the assumption that the server
-                        // moves the two together for a batched RPC. A DONE
-                        // carrying RPC_IN_BATCH with MORE clear would fail here
-                        // rather than continue - loudly, but on a healthy
-                        // connection. No server has been observed doing it.
+                        // A short reply is safe to return only when that DONE
+                        // also ended the response (MS-TDS 2.2.7.6): nothing is
+                        // left unread, so it is reported as incomplete, as the
+                        // DONE arm below does. Any other DONE (a DONEINPROC, or
+                        // one carrying RPC_IN_BATCH) leaves tokens unread, so
+                        // with sets still outstanding drop the stream: a request
+                        // that skips the liveness check would read them. That
+                        // includes RPC_IN_BATCH with MORE clear, which the DONE
+                        // arm below would treat as a separator; no server has
+                        // been observed sending it.
                         if !ended && row_indices.next().is_some() {
                             self.transport.abort_transport();
                             return Err(crate::error::Error::ProtocolError(

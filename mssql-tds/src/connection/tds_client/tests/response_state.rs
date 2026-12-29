@@ -392,7 +392,7 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
             tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
             let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
 
-            let failed = async {
+            let failed = tokio::time::timeout(Duration::from_secs(5), async {
                 let result = client
                     .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
                     .await;
@@ -408,8 +408,9 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
                     result?;
                 }
                 Ok::<_, crate::error::Error>(())
-            }
-            .await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the failed read hung"));
             match (mode, &failed) {
                 (
                     BatchErrorMode::Abort,
@@ -464,9 +465,12 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
             let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
             client.prepare_reset_connection(false);
 
-            let failed = client
-                .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
-                .await;
+            let failed = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.execute("q".to_string(), ExecuteOptions::new().on_error(mode)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the failed execute hung"));
             assert!(
                 matches!(
                     failed,

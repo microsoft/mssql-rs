@@ -8917,6 +8917,9 @@ pub(crate) mod tests {
     /// read runs twice, once with the in-flight read never finishing and once
     /// with the peer finishing it after ATTENTION but withholding DONE_ATTN;
     /// the explicit send also runs with its ATTENTION write stalled part-way.
+    /// A read that starts on a transport already known dead (its reader meant
+    /// to go on to the response end) sends no ATTENTION, so the unread
+    /// response is dropped there too.
     #[tokio::test(start_paused = true)]
     async fn an_unacknowledged_attention_drops_the_stream_on_every_read() {
         #[derive(Debug, Clone, Copy)]
@@ -8934,6 +8937,7 @@ pub(crate) mod tests {
             Silent,
             CompletesRead,
             StallsAttentionWrite,
+            AlreadyDead,
         }
         let reads = [
             Read::Token,
@@ -8945,7 +8949,13 @@ pub(crate) mod tests {
         ];
         let legs = reads
             .into_iter()
-            .flat_map(|read| [(read, Peer::Silent), (read, Peer::CompletesRead)])
+            .flat_map(|read| {
+                [
+                    (read, Peer::Silent),
+                    (read, Peer::CompletesRead),
+                    (read, Peer::AlreadyDead),
+                ]
+            })
             .chain([
                 (Read::SendAttention, Peer::Silent),
                 (Read::SendAttention, Peer::StallsAttentionWrite),
@@ -8984,6 +8994,11 @@ pub(crate) mod tests {
             });
             let mut transport = build_duplex_transport(client_side);
             transport.data_classification_version = Some(DataClassificationVersion::Version2);
+            if peer_mode == Peer::AlreadyDead {
+                crate::connection::transport::tds_transport::TdsTransport::mark_known_dead(
+                    &mut transport,
+                );
+            }
             let context = int4_row_context(1);
             let cancel = cancelled_handle();
             let row_pause_state = || RowPauseState {
@@ -9098,8 +9113,12 @@ pub(crate) mod tests {
             let eof = timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await;
             assert!(
                 matches!(eof, Ok(Ok(_))),
-                "{case}: the stream outlived the unacknowledged ATTENTION"
+                "{case}: the stream outlived the unsettled response"
             );
+            if peer_mode == Peer::AlreadyDead {
+                assert!(received.is_empty(), "{case}: sent {received:?}");
+                continue;
+            }
             assert_eq!(
                 received.first(),
                 Some(&(PacketType::Attention as u8)),

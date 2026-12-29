@@ -703,27 +703,28 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             let mut statement =
                 PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
 
-            let failed = match read {
-                Read::Drain => client
-                    .execute_sp_execute_batch_for_test(statement_id, rows)
-                    .await
-                    .map(|_| ()),
-                Read::Begin => client
-                    .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
-                    .await
-                    .map(|_| ()),
-                Read::BeginThenRows => {
-                    client
+            let failed = tokio::time::timeout(Duration::from_secs(5), async {
+                match read {
+                    Read::Drain => client
+                        .execute_sp_execute_batch_for_test(statement_id, rows)
+                        .await
+                        .map(|_| ()),
+                    Read::Begin => client
                         .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
                         .await
-                        .unwrap_or_else(|error| panic!("{case}: begin failed: {error:?}"));
-                    async {
+                        .map(|_| ()),
+                    Read::BeginThenRows => {
+                        client
+                            .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
+                            .await
+                            .unwrap_or_else(|error| panic!("{case}: begin failed: {error:?}"));
                         while client.next_row().await?.is_some() {}
-                        Ok::<_, crate::error::Error>(())
+                        Ok(())
                     }
-                    .await
                 }
-            };
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the rejected read hung"));
             assert!(
                 matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
                 "{case}: {failed:?}"
@@ -778,10 +779,13 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         let statement_id = client.register_prepared_handle_for_test(42);
         let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
 
-        let result = client
-            .execute_sp_execute_batch_for_test(statement_id, rows)
-            .await
-            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.execute_sp_execute_batch_for_test(statement_id, rows),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the drain read past the terminal DONE"))
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
         assert!(!result.complete, "{case}");
         assert_eq!(result.rows.len(), 1, "{case}");
         assert!(result.rows[0].has_result_set, "{case}");
@@ -825,6 +829,7 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
         server.abort();
     }
 }
+
 #[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
