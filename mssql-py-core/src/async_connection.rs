@@ -51,8 +51,11 @@ pub(crate) fn optional_context_string(
         .transpose()
 }
 
-/// Lists every authentication source in the context other than `exclusive`.
-fn auth_conflicts(dict: &Bound<'_, PyDict>, exclusive: &str) -> PyResult<Vec<&'static str>> {
+/// Lists every authentication source in the context other than `exclusive`, if any.
+fn auth_conflicts(
+    dict: &Bound<'_, PyDict>,
+    exclusive: Option<&str>,
+) -> PyResult<Vec<&'static str>> {
     let trusted_connection = optional_context_string(dict, "trusted_connection")?;
     let trusted_connection = match trusted_connection.as_deref() {
         Some(value) if value.eq_ignore_ascii_case("yes") => true,
@@ -74,7 +77,7 @@ fn auth_conflicts(dict: &Bound<'_, PyDict>, exclusive: &str) -> PyResult<Vec<&'s
         }
     }
     for key in ["access_token", "entra_id_token_factory"] {
-        if key != exclusive && dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
+        if exclusive != Some(key) && dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
             conflicts.push(key);
         }
     }
@@ -82,7 +85,7 @@ fn auth_conflicts(dict: &Bound<'_, PyDict>, exclusive: &str) -> PyResult<Vec<&'s
 }
 
 pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
-    let conflicts = auth_conflicts(dict, "")?;
+    let conflicts = auth_conflicts(dict, None)?;
     if !conflicts.is_empty() {
         return Err(InterfaceError::new_err(format!(
             "token_provider cannot be combined with: {}",
@@ -106,7 +109,7 @@ pub(crate) fn validate_access_token_context(dict: &Bound<'_, PyDict>) -> PyResul
         .ok()
         .filter(|token| !token.is_empty())
         .ok_or_else(|| InterfaceError::new_err("access_token must be a non-empty string"))?;
-    let conflicts = auth_conflicts(dict, "access_token")?;
+    let conflicts = auth_conflicts(dict, Some("access_token"))?;
     if !conflicts.is_empty() {
         return Err(InterfaceError::new_err(format!(
             "access_token cannot be combined with: {}",
