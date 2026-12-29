@@ -100,6 +100,10 @@ impl PoolLease {
             .activate(factory, current_binding, margin)
     }
 
+    pub(crate) fn client(&self) -> &TdsClient {
+        self.slot.value().expect("published client").client()
+    }
+
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {
         self.slot
             .value_mut()
