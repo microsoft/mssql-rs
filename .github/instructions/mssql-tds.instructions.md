@@ -299,6 +299,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `NetworkTransport` whose stream's `poll_shutdown` fails (and one where it stays `Pending`, with
   the close future dropped). Then assert `get_dtc_address` returns `Error::ConnectionClosed(_)` and
   the peer receives zero bytes. Falsify by skipping the abort.
+- Releasing a transport stream must drop every owner of the base socket, on success as well as
+  failure: the TLS extraction handle shares it, so clearing only `stream` leaves the socket open
+  (CLOSE_WAIT) until the transport itself drops. *Audit question:* when a path sets the stream to
+  `None`, does it also clear every handle sharing that stream? *Required test shape:* close or
+  abort a transport whose stream sits behind an extraction handle, then assert a peer write fails
+  with `BrokenPipe` (stream dropped, not merely shut down). Falsify by leaving the handle set.
 - A new cached dead-state input (a pending-response flag, a retirement marker) must feed every
   public liveness reader, not only `is_connection_dead`: forced probes and pre-send checks that
   read `connection_known_dead()` directly bypass it, and a socket peek sees the abandoned bytes as

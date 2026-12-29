@@ -1790,6 +1790,7 @@ impl NetworkTransport {
             stream.shutdown().await?;
         }
         guard.transport.stream = None;
+        guard.transport.extractable_stream_handle = None;
         guard.closed = true;
         Ok(())
     }
@@ -4838,6 +4839,27 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(received.is_empty(), "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn close_transport_releases_every_stream_owner_when_shutdown_succeeds() {
+        use crate::test_packet_support::build_transport_over;
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = duplex(64);
+        let (handle, wrapper) = extractable_stream::ExtractableStreamHandle::new(Box::new(inner));
+        let mut transport = build_transport_over(Box::new(wrapper));
+        transport.extractable_stream_handle = Some(handle);
+
+        transport.close_transport().await.unwrap();
+
+        assert!(transport.stream.is_none());
+        assert!(transport.extractable_stream_handle.is_none());
+        assert_eq!(
+            peer.write_all(&[1]).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "a clean close must drop the base stream, not leave it owned by the extraction handle"
+        );
     }
 
     impl AsyncRead for HookTrackingStream {
