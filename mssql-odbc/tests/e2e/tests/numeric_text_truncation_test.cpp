@@ -38,6 +38,28 @@
 //      rowset is SQL_ROW_ERROR while its neighbours are delivered; both legs.
 //  11. RangeEndsTruncateLikeMsodbcsql              - money's maximum and
 //      numeric(38,38); both legs.
+//
+// SQLGetData follows the same rules (AB#52304), and msodbcsql does not return
+// these values in parts: after a 01004 the next call on the column is an empty
+// SQL_SUCCESS (length 0, for any target type), then SQL_NO_DATA; after a 22003
+// the next call is SQL_NO_DATA.
+//  12. GetDataTruncatesLikeMsodbcsql              - fit, zero-strip fit, prefix
+//      with 01004, "0" substitution, 22003 and BufferLength 0, then the
+//      follow-up calls, for every type on both targets, in five row shapes: one
+//      column, nine columns, a MAX column after, a MAX column before, and a
+//      sql_variant; both legs.
+//  13. GetDataAfterTruncationFindsNothingLeft     - follow-ups after a 01004
+//      into a 0-byte buffer (01004, still drained), SQL_C_SLONG and
+//      SQL_C_BINARY (empty success), SQL_C_TYPE_DATE (07006, still drained);
+//      after a 22003 any type is SQL_NO_DATA; both legs.
+//  14. GetDataTruncationDoesNotLeakIntoTheNextValue - after a 01004 with no
+//      follow-up, the next row, SQLCloseCursor or SQL_CLOSE plus re-execute
+//      read the same ordinal whole; both legs.
+//  15. GetDataWcharDecimalIntegerOverflow          - registry entry 58 through
+//      SQLGetData; asserted per leg.
+//  16. GetDataDefaultTruncationFollowUp            - registry entry 59: after a
+//      SQL_C_DEFAULT 01004, msodbcsql answers SQL_NO_DATA, this driver an
+//      empty success first; asserted per leg.
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -123,6 +145,93 @@ protected:
             ADD_FAILURE() << "no terminator within the buffer";
         }
         return std::string(buf, length);
+    }
+
+    // One SQLGetData call and what it should return. `text` is checked when a
+    // character call succeeds into room for a terminator; `indicator` whenever
+    // the call succeeds.
+    struct GetDataCall {
+        SQLSMALLINT target;
+        SQLLEN buffer_length;
+        SQLRETURN rc;
+        const char* sqlstate;
+        const char* text;
+        SQLLEN indicator;
+    };
+
+    void ExpectGetData(SQLUSMALLINT column, const GetDataCall& c) {
+        SCOPED_TRACE("SQLGetData type " + std::to_string(c.target) + " into " +
+                     std::to_string(c.buffer_length));
+        unsigned char buf[64];
+        std::memset(buf, 0xA5, sizeof(buf));
+        SQLLEN ind = -12345;
+        SQLRETURN rc = SQLGetData(stmt_, column, c.target, buf, c.buffer_length, &ind);
+        EXPECT_EQ(c.rc, rc);
+        if (c.sqlstate[0] != '\0') {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, c.sqlstate);
+        }
+        if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) {
+            return;
+        }
+        // SQL_C_DEFAULT is SQL_C_CHAR for these types.
+        const SQLSMALLINT text_target = c.target == SQL_C_DEFAULT ? SQL_C_CHAR : c.target;
+        const SQLLEN unit = text_target == SQL_C_WCHAR ? 2 : 1;
+        if ((text_target == SQL_C_CHAR || text_target == SQL_C_WCHAR) && c.buffer_length >= unit) {
+            EXPECT_EQ(c.text, DeliveredText(text_target, buf));
+        }
+        EXPECT_EQ(c.indicator, ind);
+    }
+
+    // Where the number sits in the row decides which path delivers it.
+    enum class RowShape { alone, wide, max_after, max_before, variant };
+
+    // Executes `expr` in `shape`, fetches the row and returns the number's
+    // column, having read any column before it.
+    SQLUSMALLINT OpenNumberRow(RowShape shape, const std::string& expr) {
+        std::string sql;
+        switch (shape) {
+        case RowShape::alone:
+            sql = "SELECT " + expr;
+            break;
+        case RowShape::wide:
+            sql = "SELECT " + expr + ", 1, 2, 3, 4, 5, 6, 7, 8";
+            break;
+        case RowShape::max_after:
+            sql = "SELECT " + expr + ", CAST(REPLICATE('x', 10) AS VARCHAR(MAX))";
+            break;
+        case RowShape::max_before:
+            sql = "SELECT CAST(REPLICATE('x', 10) AS VARCHAR(MAX)), " + expr;
+            break;
+        case RowShape::variant:
+            sql = "SELECT CAST(" + expr + " AS SQL_VARIANT)";
+            break;
+        }
+        SCOPED_TRACE(sql);
+        EXPECT_SQL_OK(ExecDirect(sql), SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        if (shape != RowShape::max_before) {
+            return 1;
+        }
+        char lob[32];
+        SQLLEN lob_ind = 0;
+        EXPECT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, lob, sizeof(lob), &lob_ind),
+                      SQL_HANDLE_STMT, stmt_);
+        return 2;
+    }
+
+    // `first`, then what msodbcsql answers next: after a 01004 an empty
+    // success and then SQL_NO_DATA, otherwise SQL_NO_DATA.
+    void ExpectGetDataThenFollowUps(SQLUSMALLINT column, const GetDataCall& first) {
+        ExpectGetData(column, first);
+        if (first.rc == SQL_SUCCESS_WITH_INFO) {
+            ExpectGetData(column, {first.target, 64, SQL_SUCCESS, "", "", 0});
+        }
+        ExpectGetData(column, {first.target, 64, SQL_NO_DATA, "", "", 0});
+    }
+
+    static bool ComparingMsodbcsql() {
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        return target && std::string(target) == "msodbcsql";
     }
 
     // Writes `value` back through a procedure output parameter of `sql_type`.
@@ -401,4 +510,152 @@ ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, RangeEndsTruncateLikeMsodbcsql,
     CheckBound(SQL_C_CHAR, {numeric, 39, SQL_SUCCESS_WITH_INFO, "01004",
                             ".1234567890123456789012345678901234567", 39});
     CheckBound(SQL_C_CHAR, {numeric, 2, SQL_SUCCESS_WITH_INFO, "01004", "0", 39});
+}
+
+// Every SQLGetData outcome of one value, then its follow-ups, in each row
+// shape. The literal answers were measured on msodbcsql 18.7.1.1.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataTruncatesLikeMsodbcsql,
+                  odbc_concurrency::kAllModes) {
+    const struct {
+        const char* expr;
+        GetDataCall first;
+    } cases[] = {
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 6, SQL_SUCCESS, "", "12.34", 5}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 5, SQL_SUCCESS_WITH_INFO, "01004", "12.3", 7}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 4, SQL_SUCCESS_WITH_INFO, "01004", "12", 7}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 2, SQL_SUCCESS_WITH_INFO, "01004", "1", 7}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 1, SQL_ERROR, "22003", "", 0}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_CHAR, 0, SQL_ERROR, "22003", "", 0}},
+        {"CAST(1234567.0000 AS DECIMAL(18,4))", {SQL_C_CHAR, 9, SQL_SUCCESS, "", "1234567", 7}},
+        {"CAST(1234567.0000 AS DECIMAL(18,4))", {SQL_C_CHAR, 7, SQL_ERROR, "22003", "", 0}},
+        {"CAST(0.5 AS DECIMAL(18,4))", {SQL_C_CHAR, 2, SQL_SUCCESS_WITH_INFO, "01004", "0", 5}},
+        {"CAST(-0.5 AS DECIMAL(18,4))", {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "0", 6}},
+        {"CAST(12.5 AS NUMERIC(38,10))", {SQL_C_CHAR, 5, SQL_SUCCESS, "", "12.5", 4}},
+        {"CAST(12.34 AS MONEY)", {SQL_C_CHAR, 4, SQL_SUCCESS_WITH_INFO, "01004", "12.", 7}},
+        {"CAST(12.34 AS MONEY)", {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7}},
+        {"CAST(12.34 AS MONEY)", {SQL_C_CHAR, 2, SQL_ERROR, "22003", "", 0}},
+        {"CAST(0.5 AS SMALLMONEY)", {SQL_C_CHAR, 2, SQL_SUCCESS_WITH_INFO, "01004", "0", 5}},
+        {"CAST(12345 AS INT)", {SQL_C_CHAR, 6, SQL_SUCCESS, "", "12345", 5}},
+        {"CAST(12345 AS INT)", {SQL_C_CHAR, 5, SQL_ERROR, "22003", "", 0}},
+        {"CAST(1 AS BIT)", {SQL_C_CHAR, 2, SQL_SUCCESS, "", "1", 1}},
+        {"CAST(1 AS BIT)", {SQL_C_CHAR, 1, SQL_ERROR, "22003", "", 0}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_WCHAR, 12, SQL_SUCCESS, "", "12.34", 10}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_WCHAR, 13, SQL_SUCCESS, "", "12.34", 10}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_WCHAR, 9, SQL_SUCCESS_WITH_INFO, "01004", "12", 14}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_WCHAR, 8, SQL_SUCCESS_WITH_INFO, "01004", "12", 14}},
+        {"CAST(12.3400 AS DECIMAL(18,4))", {SQL_C_WCHAR, 3, SQL_ERROR, "22003", "", 0}},
+        {"CAST(12.34 AS MONEY)", {SQL_C_WCHAR, 6, SQL_SUCCESS_WITH_INFO, "01004", "12", 14}},
+        {"CAST(12.34 AS MONEY)", {SQL_C_WCHAR, 4, SQL_ERROR, "22003", "", 0}},
+        {"CAST(12345 AS INT)", {SQL_C_WCHAR, 12, SQL_SUCCESS, "", "12345", 10}},
+        {"CAST(12345 AS INT)", {SQL_C_WCHAR, 10, SQL_ERROR, "22003", "", 0}},
+    };
+    for (RowShape shape : {RowShape::alone, RowShape::wide, RowShape::max_after,
+                           RowShape::max_before, RowShape::variant}) {
+        for (const auto& c : cases) {
+            SCOPED_TRACE(std::string(c.expr) + " shape " + std::to_string(static_cast<int>(shape)));
+            const SQLUSMALLINT column = OpenNumberRow(shape, c.expr);
+            ExpectGetDataThenFollowUps(column, c.first);
+            SQLCloseCursor(stmt_);
+        }
+    }
+}
+
+// What is left after a 01004 is nothing, whatever the next call asks for; a
+// target the number cannot convert to is still refused first.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataAfterTruncationFindsNothingLeft,
+                  odbc_concurrency::kAllModes) {
+    const std::string decimal = "CAST(12.3400 AS DECIMAL(18,4))";
+    for (RowShape shape : {RowShape::alone, RowShape::wide, RowShape::max_after}) {
+        SCOPED_TRACE(static_cast<int>(shape));
+        SQLUSMALLINT column = OpenNumberRow(shape, decimal);
+        ExpectGetData(column, {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+        ExpectGetData(column, {SQL_C_CHAR, 0, SQL_SUCCESS_WITH_INFO, "01004", "", 0});
+        ExpectGetData(column, {SQL_C_CHAR, 1, SQL_SUCCESS, "", "", 0});
+        ExpectGetData(column, {SQL_C_CHAR, 64, SQL_NO_DATA, "", "", 0});
+        SQLCloseCursor(stmt_);
+
+        for (SQLSMALLINT then : {SQL_C_SLONG, SQL_C_BINARY, SQL_C_WCHAR}) {
+            column = OpenNumberRow(shape, decimal);
+            ExpectGetData(column, {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+            ExpectGetData(column, {then, 16, SQL_SUCCESS, "", "", 0});
+            ExpectGetData(column, {SQL_C_CHAR, 64, SQL_NO_DATA, "", "", 0});
+            SQLCloseCursor(stmt_);
+        }
+
+        column = OpenNumberRow(shape, decimal);
+        ExpectGetData(column, {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+        ExpectGetData(column, {SQL_C_TYPE_DATE, 16, SQL_ERROR, "07006", "", 0});
+        ExpectGetData(column, {SQL_C_CHAR, 64, SQL_SUCCESS, "", "", 0});
+        ExpectGetData(column, {SQL_C_CHAR, 64, SQL_NO_DATA, "", "", 0});
+        SQLCloseCursor(stmt_);
+
+        for (SQLSMALLINT then : {SQL_C_CHAR, SQL_C_SLONG}) {
+            column = OpenNumberRow(shape, "CAST(1234567.0000 AS DECIMAL(18,4))");
+            ExpectGetData(column, {SQL_C_CHAR, 3, SQL_ERROR, "22003", "", 0});
+            ExpectGetData(column, {then, 64, SQL_NO_DATA, "", "", 0});
+            SQLCloseCursor(stmt_);
+        }
+    }
+}
+
+// A truncated value left without its follow-up must not colour the next value
+// read at the same ordinal.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataTruncationDoesNotLeakIntoTheNextValue,
+                  odbc_concurrency::kAllModes) {
+    const std::string two_rows = "SELECT v FROM (VALUES (1, CAST(12.3400 AS DECIMAL(18,4))), "
+                                 "(2, CAST(56.7800 AS DECIMAL(18,4)))) AS t(o, v) ORDER BY o";
+    ASSERT_SQL_OK(ExecDirect(two_rows), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectGetData(1, {SQL_C_CHAR, 3, SQL_SUCCESS_WITH_INFO, "01004", "12", 7});
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectGetData(1, {SQL_C_CHAR, 64, SQL_SUCCESS, "", "56.7800", 7});
+    SQLCloseCursor(stmt_);
+
+    for (bool close_cursor : {true, false}) {
+        SCOPED_TRACE(close_cursor ? "SQLCloseCursor" : "SQLFreeStmt(SQL_CLOSE)");
+        ASSERT_SQL_OK(ExecDirect(two_rows), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ExpectGetData(1, {SQL_C_WCHAR, 6, SQL_SUCCESS_WITH_INFO, "01004", "12", 14});
+        if (close_cursor) {
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        } else {
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        }
+        ASSERT_SQL_OK(ExecDirect(two_rows), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ExpectGetData(1, {SQL_C_WCHAR, 64, SQL_SUCCESS, "", "12.3400", 14});
+        SQLCloseCursor(stmt_);
+    }
+}
+
+// Registry entry 58 through SQLGetData. Asserted per leg so a msodbcsql build
+// that changes this fails here.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataWcharDecimalIntegerOverflow,
+                  odbc_concurrency::kAllModes) {
+    OpenNumberRow(RowShape::alone, "CAST(1234567.0000 AS DECIMAL(18,4))");
+    if (ComparingMsodbcsql()) {
+        ExpectGetData(1, {SQL_C_WCHAR, 14, SQL_SUCCESS, "", "123456", 12});
+    } else {
+        ExpectGetData(1, {SQL_C_WCHAR, 14, SQL_ERROR, "22003", "", 0});
+    }
+    ExpectGetData(1, {SQL_C_WCHAR, 64, SQL_NO_DATA, "", "", 0});
+    SQLCloseCursor(stmt_);
+}
+
+// Registry entry 59. msodbcsql marks a SQL_C_DEFAULT read done even when it
+// truncated, so its next call is SQL_NO_DATA; this driver resolves the default
+// to SQL_C_CHAR first and answers like SQL_C_CHAR. Asserted per leg.
+ODBC_TEST_F_MODES(NumericTextTruncationLiveTest, GetDataDefaultTruncationFollowUp,
+                  odbc_concurrency::kAllModes) {
+    for (const char* expr : {"CAST(12.3400 AS DECIMAL(18,4))", "CAST(12.34 AS MONEY)"}) {
+        SCOPED_TRACE(expr);
+        OpenNumberRow(RowShape::alone, expr);
+        ExpectGetData(1, {SQL_C_DEFAULT, 4, SQL_SUCCESS_WITH_INFO, "01004",
+                          std::string(expr).find("MONEY") != std::string::npos ? "12." : "12", 7});
+        if (!ComparingMsodbcsql()) {
+            ExpectGetData(1, {SQL_C_DEFAULT, 64, SQL_SUCCESS, "", "", 0});
+        }
+        ExpectGetData(1, {SQL_C_DEFAULT, 64, SQL_NO_DATA, "", "", 0});
+        SQLCloseCursor(stmt_);
+    }
 }

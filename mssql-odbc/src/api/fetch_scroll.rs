@@ -3252,7 +3252,8 @@ unsafe fn deliver_number(
 /// Delivers a number's ASCII text, as [`ExactNumeric::render`] produces it,
 /// into one `SQL_C_CHAR` or `SQL_C_WCHAR` slot of `capacity` elements, widening
 /// each byte to one UTF-16 unit for the wide target and truncating as
-/// [`fit_text`] describes.
+/// [`fit_text`] describes. `SQLGetData` passes its one length pointer as both
+/// `indicator` and `octet_length`, which writes the length once.
 ///
 /// A `22003` writes nothing, as the other fetch conversions' range errors do;
 /// msodbcsql writes a prefix and a zero length, which ODBC leaves undefined
@@ -3261,7 +3262,7 @@ unsafe fn deliver_number(
 /// # Safety
 /// `slot` is null or writable for `capacity` target elements; `indicator` and
 /// `octet_length` follow [`clear_stale_null_indicator`]'s contract.
-unsafe fn deliver_number_text(
+pub(crate) unsafe fn deliver_number_text(
     slot: *mut u8,
     capacity: usize,
     wide: bool,
