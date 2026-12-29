@@ -326,6 +326,9 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Formatter discovery can skip a sibling while still rejecting the batch.** Does the gate
+  name every drifted file, and do checked-in build helpers have a Cargo module path too?
+  Distinguish checked-in sources from generated output.
 - **A changed shared conversion helper changes every caller.** When a diff changes what a
   conversion or delivery helper returns, does its stated scope list every API that reaches the
   helper (for ODBC: bound fetch, cursor fetch, `SQLGetData` and output parameters)? Grep the

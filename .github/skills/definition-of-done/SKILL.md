@@ -59,7 +59,10 @@ There is no "silently partial" bucket:
   caller that selects it — and a CI filter such as `-E 'test(…)'` narrower than the tests the
   target declares, so the rest of the target runs nowhere.
 - **A gate that cannot fail.** A gate whose failure path no test executes may never fail: give
-  each gate a test that drives it to its failure. A gate that reads a cost through one of several
+  each gate a test that drives it to its failure. When changing formatter discovery, check for
+  other checked-in sources reachable only through macros (including build-script helpers), and
+  require the real format gate to report injected drift in each newly covered source.
+  A gate that reads a cost through one of several
   counters of different scope cannot fail on a cost its counter does not see: name, for each
   workload class, the counter whose scope holds the cost, and record it with each measurement. A
   recorded provenance field (toolchain, version, commit) guards nothing until something compares

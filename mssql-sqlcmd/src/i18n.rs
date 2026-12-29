@@ -320,13 +320,13 @@ fn user_default_ui_language() -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../i18n/build_i18n.rs"]
+mod build_i18n;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[allow(dead_code)]
-    mod build_i18n {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/i18n/build_i18n.rs"));
-    }
 
     #[test]
     fn normalizes_bcp47_posix_lcid_and_special_zh_forms() {

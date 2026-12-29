@@ -1,8 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// This file is reached only through include! from build.rs and unit tests, so
-// cargo fmt does not discover it. Run `rustfmt --edition 2024 i18n/build_i18n.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
