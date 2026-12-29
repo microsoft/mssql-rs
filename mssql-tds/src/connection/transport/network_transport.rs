@@ -8917,6 +8917,9 @@ pub(crate) mod tests {
     /// read runs twice, once with the in-flight read never finishing and once
     /// with the peer finishing it after ATTENTION but withholding DONE_ATTN;
     /// the explicit send also runs with its ATTENTION write stalled part-way.
+    /// A peer that answers ATTENTION with an undecodable token fails the
+    /// drain instead of timing it out, and a peer that has gone fails the
+    /// ATTENTION write; both must drop the stream as well.
     /// A read that starts on a transport already known dead (its reader meant
     /// to go on to the response end) sends no ATTENTION, so the unread
     /// response is dropped there too.
@@ -8938,6 +8941,8 @@ pub(crate) mod tests {
             CompletesRead,
             StallsAttentionWrite,
             AlreadyDead,
+            RejectsAcknowledgement,
+            Gone,
         }
         let reads = [
             Read::Token,
@@ -8954,11 +8959,14 @@ pub(crate) mod tests {
                     (read, Peer::Silent),
                     (read, Peer::CompletesRead),
                     (read, Peer::AlreadyDead),
+                    (read, Peer::RejectsAcknowledgement),
                 ]
             })
             .chain([
                 (Read::SendAttention, Peer::Silent),
                 (Read::SendAttention, Peer::StallsAttentionWrite),
+                (Read::SendAttention, Peer::RejectsAcknowledgement),
+                (Read::SendAttention, Peer::Gone),
             ]);
         for (read, peer_mode) in legs {
             let case = format!("{read:?} {peer_mode:?}");
@@ -8981,16 +8989,29 @@ pub(crate) mod tests {
             } else {
                 MAX_BUFFER_SIZE
             };
-            let (client_side, mut peer) = duplex(width);
+            let (client_side, peer) = duplex(width);
+            // A peer that has gone fails the ATTENTION write itself.
+            let peer = (peer_mode != Peer::Gone).then_some(peer);
+            // An undecodable token where DONE_ATTN should be: the drain fails.
+            let rejection = TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&[0x01])
+                .build();
             let peer_task = tokio::spawn(async move {
+                let mut peer = peer?;
                 let mut received = Vec::new();
-                if peer_mode == Peer::CompletesRead {
+                if matches!(
+                    peer_mode,
+                    Peer::CompletesRead | Peer::RejectsAcknowledgement
+                ) {
                     let mut attention = [0_u8; PacketWriter::PACKET_HEADER_SIZE];
                     peer.read_exact(&mut attention).await.unwrap();
                     received.extend_from_slice(&attention);
                     peer.write_all(&completion).await.unwrap();
+                    if peer_mode == Peer::RejectsAcknowledgement {
+                        peer.write_all(&rejection).await.unwrap();
+                    }
                 }
-                (peer, received)
+                Some((peer, received))
             });
             let mut transport = build_duplex_transport(client_side);
             transport.data_classification_version = Some(DataClassificationVersion::Version2);
@@ -9098,10 +9119,14 @@ pub(crate) mod tests {
                             Duration::from_secs(ATTENTION_TIMEOUT_SECONDS),
                         )
                         .await;
-                        assert!(
-                            matches!(acknowledged, Ok(false)),
-                            "{case}: {acknowledged:?}"
-                        );
+                        if matches!(peer_mode, Peer::RejectsAcknowledgement | Peer::Gone) {
+                            assert!(acknowledged.is_err(), "{case}: {acknowledged:?}");
+                        } else {
+                            assert!(
+                                matches!(acknowledged, Ok(false)),
+                                "{case}: {acknowledged:?}"
+                            );
+                        }
                     }
                 }
             })
@@ -9109,10 +9134,17 @@ pub(crate) mod tests {
             assert!(result.is_ok(), "{case}: the read hung");
             assert!(is_known_dead(&transport), "{case}");
 
-            let (mut peer, mut received) = timeout(Duration::from_secs(1), peer_task)
+            let peer = timeout(Duration::from_secs(1), peer_task)
                 .await
                 .unwrap_or_else(|_| panic!("{case}: the peer never saw ATTENTION or EOF"))
                 .unwrap();
+            let Some((mut peer, mut received)) = peer else {
+                assert!(
+                    transport.stream.is_none(),
+                    "{case}: the stream outlived the failed ATTENTION send"
+                );
+                continue;
+            };
             let eof = timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await;
             assert!(
                 matches!(eof, Ok(Ok(_))),

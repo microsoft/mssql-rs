@@ -365,13 +365,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   after the peer reads the follow-up request, never preloaded with the first response, and puts
   a token only that reply carries (a distinctive INFO) before its DONE, asserting the client
   received it: a success status alone is satisfied by any leftover DONE, DONE_ATTN included. An
-  interruption has several failure arms
-  that each set the dead flag on their own (the read starts on a transport already known dead
-  and sends no ATTENTION; the read never finishes; it finishes but DONE_ATTN never arrives; the
-  ATTENTION write itself stalls); a silent peer on a live transport reaches only the second, so
-  give the matrix a leg per arm (a transport marked dead first, asserting nothing was sent; a
-  peer that completes the read then withholds DONE_ATTN; a peer that never drains the
-  ATTENTION) and falsify each arm's abort on its own. Bound every awaited client call and every
+  interruption has several failure arms that each set the dead flag on their own (the read
+  starts on a transport already known dead and sends no ATTENTION; the read never finishes; it
+  finishes but DONE_ATTN never arrives; the drain toward DONE_ATTN fails on a bad token; the
+  ATTENTION write stalls; the ATTENTION write fails); a silent peer on a live transport reaches
+  only the second, so give the matrix a leg per arm (a transport marked dead first, asserting
+  nothing was sent; a peer that completes the read then withholds DONE_ATTN; one that answers
+  ATTENTION with an undecodable token; a peer that never drains the ATTENTION; a peer dropped
+  before the write, asserting the transport's stream is gone since EOF cannot be observed) and
+  falsify each arm's abort on its own. Bound every awaited client call and every
   peer-task join in these tests with a timeout whose message names the regression, so a reader
   that runs past the response end, or a client that neither writes nor closes, fails instead of
   hanging. When a gate changes, rewrite the comment that explains
