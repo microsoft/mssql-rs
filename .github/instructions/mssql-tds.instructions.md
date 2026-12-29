@@ -330,7 +330,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early
   return that stops mid-response abort the transport, including rejections made newly reachable
-  by widening a shared predicate such as `has_error()`? Does it judge "response ended" from the
+  by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
+  widened predicate, shared validation helpers included, not only the reject sites the change
+  adds. Does it judge "response ended" from the
   token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
   not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
   any rejection after it needs the same check. *Required test shape:* over a real duplex
