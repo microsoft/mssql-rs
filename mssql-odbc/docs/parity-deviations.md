@@ -2016,22 +2016,24 @@ msodbcsql build is measured.
     whole, and SQL Server rejects the statement.** msodbcsql sends only whole
     UTF-16 code units of a data-at-execution `SQL_C_WCHAR` value, rejoining a
     unit split across pieces, and drops a trailing half unit: the first five
-    bytes of UTF-16 `abc` are stored as `ab`. It then returns
-    `SQL_SUCCESS_WITH_INFO` with `01000` "SQL_C_WCHAR data has an odd number
-    of bytes; the incomplete last character was not sent"
-    (`NoteOddWideInput`/`PostOddWideInput` in `odbc/sqlccmd.cpp`; msodbcsql
-    bugs 50590 and 50982). This driver writes every byte the application
-    supplies to the PLP stream of an untranscoded `nvarchar` or `xml`
-    parameter, so SQL Server fails the statement. `nvarchar` reports `42000`,
-    native 8028 ("The incoming tabular data stream (TDS) remote procedure call
-    (RPC) protocol stream is incorrect"), and `xml` reports `42000`, native
-    9420 (an XML parse error). The connection stays usable. The driver does
-    not silently change the value an application streams; the error surfaces
-    the invalid UTF-16 input instead of storing a shortened value. The
-    server's message counts `sp_executesql`'s own parameters, so it can name a
-    different parameter number than the application's. Bound values with an
-    odd length and `SQL_C_WCHAR` input converted to `varchar` or `text` still
-    drop the byte without a diagnostic; msodbcsql also drops it but warns.
-    `json` fails the closing `SQLParamData` with `22026`. Measured against
-    msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided by the change author
-    for [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
+    bytes of UTF-16 `abc` are stored as `ab`. It reports the drop as `01000`
+    "SQL_C_WCHAR data has an odd number of bytes; the incomplete last
+    character was not sent", which turns `SQL_SUCCESS` into
+    `SQL_SUCCESS_WITH_INFO` (`NoteOddWideInput`/`PostOddWideInput` in
+    `odbc/sqlccmd.cpp`; msodbcsql bugs 50590 and 50982). This driver writes
+    every byte the application supplies to the PLP stream of an untranscoded
+    `nvarchar` or `xml` parameter, so SQL Server fails the statement:
+    `nvarchar` reports `42000`, native 8028 ("The incoming tabular data
+    stream (TDS) remote procedure call (RPC) protocol stream is incorrect"),
+    and `xml` reports `42000`, native 9420 (an XML parse error). The
+    connection stays usable. The driver does not silently change a value an
+    application streams; the error surfaces the invalid UTF-16 input instead
+    of storing a shortened value. The server numbers the parameter within the
+    RPC, after the procedure's own parameters, so a prepared statement's
+    first parameter is reported as parameter 4 of `sp_prepexec`. Bound values
+    with an odd length, and `SQL_C_WCHAR` input converted to `varchar` or
+    `text`, drop the byte without a diagnostic; msodbcsql drops it and warns.
+    A `json` parameter fails the closing `SQLParamData` with `22026`.
+    Measured against msodbcsql on SQL Server 2022 and 2025 LocalDB. Decided
+    by the change author for
+    [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
