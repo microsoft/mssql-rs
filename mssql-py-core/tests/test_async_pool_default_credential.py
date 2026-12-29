@@ -285,6 +285,51 @@ def test_rotation_opens_a_new_session_and_never_reuses_another_tokens_session(
     asyncio.run(run())
 
 
+def test_new_token_per_credential_logs_in_every_connect_and_retires_the_idle_session(
+    context, server, sdk
+):
+    # Models a Default source whose token cache lives only in the credential
+    # instance: every driver-owned credential returns a token no earlier one did.
+    tokens = [f"pooled-default-token-instance-{index}-0000000000" for index in range(4)]
+    messages = []
+
+    class Logger:
+        def py_core_log(self, level, message, _module, _line):
+            messages.append((level, message))
+
+    def transports_closed():
+        return [info.transport_closed for info in server.get_connections()]
+
+    async def run():
+        sdk.tokens = tokens
+        # max_size is per key, so an idle old-token session never blocks the new
+        # token; retirement is observed directly as the server-side transport close.
+        async with default_pool(max_size=1, acquire_timeout=5) as active:
+            for index, token in enumerate(tokens):
+                connection = await default_connect(context, active, python_logger=Logger())
+                await select_one(connection)
+                await connection.close()
+                assert server.connection_count() == index + 1
+                assert received_tokens(server)[-1] == token
+                expected = [True] * index + [False]
+                await settle(lambda: transports_closed() == expected)
+                assert transports_closed() == expected
+
+        assert len(sdk.instances) == len(tokens)
+        assert [credential.token for credential in sdk.instances] == tokens
+        for credential in sdk.instances:
+            assert credential.calls == [((SCOPE,), {"tenant_id": TENANT})]
+        assert_closed_once(sdk)
+        assert received_tokens(server) == tokens
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(run())
+    # Repeated logins and retirement are silent: no warning and no error.
+    assert [str(warning.message) for warning in caught] == []
+    assert [message for level, message in messages if level >= 30] == []
+
+
 def test_disabled_admission_opens_directly_with_one_credential_per_connect(
     context, server, sdk
 ):

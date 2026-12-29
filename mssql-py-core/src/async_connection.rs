@@ -247,6 +247,16 @@ impl PyAsyncConnection {
     /// exact token keys the lookup because Default can switch identities. It
     /// requests the same fixed Azure Public scope, so the national cloud check
     /// above also rejects pooled Default before any credential exists.
+    /// Pooled Default reuses a session only when it returns the identical token.
+    /// The credential is created per connect, so a source whose token cache
+    /// lives only in that instance (an environment service principal or
+    /// workload identity) is expected to return a new token on every connect,
+    /// which logs in again and retires the previous token's idle sessions, with
+    /// no error or warning. Managed identity and the Azure CLI, Azure Developer
+    /// CLI and Azure PowerShell sources are expected to keep reuse only while
+    /// the managed identity endpoint or the tool returns its own cached token.
+    /// When reuse matters, omit Authentication and pass a long-lived,
+    /// caller-owned caching credential as `token_provider`.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]

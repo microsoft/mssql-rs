@@ -527,6 +527,18 @@ lookup precedes login, the caller supplies the trusted concrete Azure Public
 tenant (`entra_tenant`) and the driver requests that tenant; the server's
 FEDAUTHINFO cannot choose it.
 
+The driver creates one `DefaultAzureCredential` per logical connect so idle
+sessions hold no credential, which also discards any token cache that lives only
+in that instance. Reuse therefore needs Default to return the identical token.
+Sources with an instance-only in-memory cache (environment service principal,
+workload identity) are expected to return a new token per connect, so every
+connect logs in again and retires the previous token's idle sessions, with no
+error or warning. Managed identity and the developer CLI sources are expected to
+keep reuse only while the managed identity endpoint or the tool returns its own
+cached token. The per-source detail is in `mssql-py-core/src/pool/README.md`;
+callers that need reuse pass a long-lived caller-owned credential as
+`token_provider`.
+
 Known expiry uses Doc 1's margin policy. Unknown raw-token expiry is explicit:
 the driver cannot promise proactive expiry refresh; it may reuse an authenticated
 session under the exact-token key and let the server decide a new login. No

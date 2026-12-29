@@ -575,6 +575,8 @@ pub(crate) fn connect<'py>(
                 validate_public_server(context.client_context())?;
                 // Driver-owned and created per token attempt on the caller loop;
                 // closed once its Python work settles, which pool shutdown joins.
+                // This drops any instance-only token cache; reuse limits are in
+                // pool/README.md.
                 let adapter =
                     AsyncPythonEntraIdTokenFactory::built_in(py, BuiltInEntraCredential::Default)?
                         .with_cleanup_guard(Arc::new(pool.inner.register()?));

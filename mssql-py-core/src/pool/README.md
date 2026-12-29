@@ -377,6 +377,34 @@ national cloud server fails `validate_public_server` before any credential is
 constructed. Without `pool`, direct Default keeps requesting the server's
 validated FEDAUTHINFO tenant and resource.
 
+Pooled Default reuses a session only when `DefaultAzureCredential` returns the
+identical token. The credential is created per logical connect and closed after
+it, so idle clients hold no credential, and any token cache that lives only in
+that instance is discarded with it. A source with such a cache is expected to
+return a new token on every connect; each new token logs in again and retires
+the previous token's idle clients, with no error or warning. The driver passes
+only `authority`, so no persistent cache is configured. Checked against
+azure-identity 1.27.1, the chain members are expected to behave as follows:
+
+- `EnvironmentCredential` (client secret or certificate) and
+  `WorkloadIdentityCredential` cache in an in-memory MSAL cache owned by the
+  instance: a new token per connect, so no reuse.
+- `ManagedIdentityCredential` also caches per instance, so every connect calls
+  the managed identity endpoint. Reuse holds only while that endpoint returns
+  its own cached token, which azure-identity does not control.
+- `AzureCliCredential`, `AzureDeveloperCliCredential` and
+  `AzurePowerShellCredential` do not cache and run the tool on every call.
+  Reuse holds only while the tool returns its own cached token.
+- `SharedTokenCacheCredential` reads the persistent cache shared by Microsoft
+  developer tools, so reuse holds while that cached access token is valid.
+- `VisualStudioCodeCredential` is not characterized here.
+
+When reuse matters, omit `Authentication` and pass one long-lived, caller-owned
+credential with its own cache (for example a `ClientSecretCredential` or
+`ManagedIdentityCredential` kept for the application's lifetime) as
+`token_provider`, so that cache survives across connects. The CLI credentials
+do not cache, so they keep the tool-dependent behavior above either way.
+
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
 managed-identity-only compatibility alias, and supplying both is rejected. An
