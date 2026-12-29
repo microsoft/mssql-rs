@@ -4,8 +4,8 @@
 //! TDS Protocol implementation for the mock server
 
 use crate::query_response::{
-    QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY,
-    TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
+    ColumnDefinition, QueryRegistry, TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY,
+    TM_COMMIT_DELAY_KEY, TM_COMMIT_ERROR_KEY, TM_INFO_KEY, TM_ROLLBACK_DELAY_KEY, TerminalError,
 };
 use bytes::{Buf, BufMut, BytesMut};
 use std::io;
@@ -289,8 +289,6 @@ pub(crate) struct SessionRecoveryRequest {
     pub(crate) carries_session_state: bool,
     /// `RecoveryDatabase` of `SessionRecoveryDataToBe`, absent when it keeps
     /// the initial database.
-    // Consumed by the follow-up mock server wave (Part of #953).
-    #[allow(dead_code)]
     pub(crate) database: Option<String>,
 }
 
@@ -512,26 +510,233 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
     (auth_info, recovery)
 }
 
-/// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
-pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
+/// Validates a client PRELOGIN option directory and returns whether `MARS` (`0x04`)
+/// was requested (`MS-TDS 2.2.6.5`).
+///
+/// Enforces `[MS-TDS] 2.2.6.5` on a client `PRELOGIN` body under pre-TLS
+/// (TDS 7.x) rules:
+/// - `VERSION` (`0x00`, 6 bytes) is the required first option token,
+/// - `TERMINATOR` (`0xFF`) ends the option directory,
+/// - no option token repeats and no undefined token (`0x08..=0xFE`) appears,
+/// - every option offset lies at or after the directory and within `packet_body`,
+/// - non-empty option payloads form a pairwise non-overlapping exact partition of
+///   the data section after the directory (no overlaps, gaps, or trailing bytes),
+/// - every defined option matches its spec length and client value domain
+///   (`ENCRYPTION`, `INSTOPT`, 4-byte `THREADID`, `MARS`, `TRACEID`,
+///   `FEDAUTHREQUIRED`, `NONCEOPT`).
+pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, ProtocolError> {
+    parse_prelogin_mars_requested_for_mode(packet_body, false)
+}
+
+/// Same as [`parse_prelogin_mars_requested`], parameterized by `strict_tls`:
+/// in TDS 8.0 strict-TLS mode (`strict_tls = true`), `[MS-TDS] 2.2.6.5` states
+/// that the client's `ENCRYPTION` option value is ignored (while structural
+/// option-directory validation and 1-byte `ENCRYPTION` length still apply).
+pub(crate) fn parse_prelogin_mars_requested_for_mode(
+    packet_body: &[u8],
+    strict_tls: bool,
+) -> Result<bool, ProtocolError> {
+    const PL_VERSION: u8 = 0x00;
+    const PL_ENCRYPTION: u8 = 0x01;
+    const PL_INSTOPT: u8 = 0x02;
+    const PL_THREADID: u8 = 0x03;
+    const PL_MARS: u8 = 0x04;
+    const PL_TRACEID: u8 = 0x05;
+    const PL_FEDAUTHREQUIRED: u8 = 0x06;
+    const PL_NONCEOPT: u8 = 0x07;
+    const PL_TERMINATOR: u8 = 0xFF;
+
     let mut pos = 0usize;
-    while pos < packet_body.len() {
-        let token = packet_body[pos];
-        if token == 0xFF {
-            break;
+    let mut entries = Vec::new();
+    let data_start = loop {
+        let Some(&token) = packet_body.get(pos) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory missing TERMINATOR (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        if token == PL_TERMINATOR {
+            break pos + 1;
         }
-        if pos + 5 > packet_body.len() {
-            break;
-        }
-        let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
-        let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
+        let Some(entry) = packet_body.get(pos..pos + 5) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory entry is truncated (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        let offset = u16::from_be_bytes([entry[1], entry[2]]) as usize;
+        let length = u16::from_be_bytes([entry[3], entry[4]]) as usize;
+        entries.push((token, offset, length));
         pos += 5;
-        // MS-TDS 2.2.6.5: MARS option data is a single BYTE.
-        if token == 0x04 {
-            return length == 1 && packet_body.get(offset) == Some(&0x01);
+    };
+
+    // MS-TDS 2.2.6.5: VERSION MUST be the first token, and its payload is 6 bytes
+    // (UL_VERSION 4 bytes + US_SUBBUILD 2 bytes); otherwise the server MUST close.
+    let Some(&(first_token, _, first_len)) = entries.first() else {
+        return Err(ProtocolError::Protocol(
+            "PRELOGIN option directory missing required first VERSION token (MS-TDS 2.2.6.5)"
+                .into(),
+        ));
+    };
+    if first_token != PL_VERSION {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN first token must be VERSION (0x00), got 0x{first_token:02x} (MS-TDS 2.2.6.5)"
+        )));
+    }
+    if first_len != 6 {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN VERSION option length must be 6, got {first_len} (MS-TDS 2.2.6.5)"
+        )));
+    }
+
+    let mut seen = [false; 256];
+    let mut mars_requested = false;
+    let mut non_empty_ranges: Vec<(usize, usize, u8)> = Vec::with_capacity(entries.len());
+    for &(token, offset, length) in &entries {
+        if seen[usize::from(token)] {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN contains duplicate option token 0x{token:02x} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        seen[usize::from(token)] = true;
+        let end = offset.checked_add(length).ok_or_else(|| {
+            ProtocolError::Protocol("PRELOGIN option offset + length overflow".into())
+        })?;
+        if offset < data_start || end > packet_body.len() {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{token:02x} data range {offset}..{end} is out of bounds \
+                 for directory end {data_start} and body length {} (MS-TDS 2.2.6.5)",
+                packet_body.len()
+            )));
+        }
+        if length > 0 {
+            non_empty_ranges.push((offset, end, token));
+        }
+        match token {
+            PL_VERSION => {}
+            PL_ENCRYPTION => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN ENCRYPTION option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                if !strict_tls {
+                    let val = packet_body[offset];
+                    // MS-TDS 2.2.6.5: applies to TDS 7.x only (ignored in TDS 8.0 strict mode);
+                    // ENCRYPT_CLIENT_CERT (0x80) is valid only with OFF/ON/REQ, never with
+                    // ENCRYPT_NOT_SUP (0x82 terminates the connection).
+                    if !matches!(val, 0x00..=0x03 | 0x80 | 0x81 | 0x83) {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN ENCRYPTION option value 0x{val:02x} is undefined or disallowed \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                }
+            }
+            PL_INSTOPT => {
+                // MS-TDS 2.2.6.5: B_INSTVALIDITY = *BYTE %x00 (NUL-terminated MBCS string,
+                // or just %x00 when empty).
+                if length == 0 {
+                    return Err(ProtocolError::Protocol(
+                        "PRELOGIN INSTOPT payload must be at least 1 byte ending in 0x00 \
+                         (MS-TDS 2.2.6.5)"
+                            .into(),
+                    ));
+                }
+                let inst = &packet_body[offset..end];
+                if inst.last() != Some(&0x00) || inst[..inst.len() - 1].contains(&0x00) {
+                    return Err(ProtocolError::Protocol(
+                        "PRELOGIN INSTOPT payload must be a NUL-terminated string (MS-TDS 2.2.6.5)"
+                            .into(),
+                    ));
+                }
+            }
+            PL_THREADID if length != 4 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN client THREADID option length must be 4, got {length} \
+                     (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_THREADID => {}
+            PL_MARS => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN MARS option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                mars_requested = match packet_body[offset] {
+                    0x00 => false,
+                    0x01 => true,
+                    other => {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN MARS option value must be 0x00 or 0x01, got 0x{other:02x} \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                };
+            }
+            PL_TRACEID if length != 36 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN TRACEID option length must be 36, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_TRACEID => {}
+            PL_FEDAUTHREQUIRED => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN FEDAUTHREQUIRED option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                // MS-TDS 2.2.6.5: if a client PRELOGIN contains FEDAUTHREQUIRED, it MUST
+                // specify 0x01 (0x00 is only valid in a server PRELOGIN response).
+                let val = packet_body[offset];
+                if val != 0x01 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN client FEDAUTHREQUIRED option value must be 0x01, got \
+                         0x{val:02x} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+            }
+            PL_NONCEOPT if length != 32 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN NONCEOPT option length must be 32, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_NONCEOPT => {}
+            other => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN contains unknown option token 0x{other:02x} (MS-TDS 2.2.6.5)"
+                )));
+            }
         }
     }
-    false
+
+    // Require non-empty option payloads to partition `data_start..packet_body.len()`
+    // with no overlaps, interior gaps, or unreferenced trailing bytes, while still
+    // permitting valid adjacent out-of-order payload ranges.
+    non_empty_ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut cursor = data_start;
+    for &(start, end, token) in &non_empty_ranges {
+        if start < cursor {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{token:02x} ({start}..{end}) overlaps earlier option ending \
+                 at {cursor} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        if start > cursor {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN contains unreferenced gap bytes {cursor}..{start} before option \
+                 0x{token:02x} (MS-TDS 2.2.6.5)"
+            )));
+        }
+        cursor = end;
+    }
+    if cursor != packet_body.len() {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN contains unreferenced trailing bytes {cursor}..{} (MS-TDS 2.2.6.5)",
+            packet_body.len()
+        )));
+    }
+
+    Ok(mars_requested)
 }
 
 /// Build a PreLogin response packet
@@ -889,16 +1094,20 @@ pub fn build_login_ack() -> BytesMut {
 
 /// Build a LoginAck token response with explicit TDS version and server major version.
 pub fn build_login_ack_with_version(tds_version: u32, server_major_version: u8) -> BytesMut {
-    login_ack(tds_version, server_major_version, DEFAULT_COLLATION)
+    build_login_ack_with_version_and_collation(tds_version, server_major_version, DEFAULT_COLLATION)
 }
 
 /// [`build_login_ack`] with `collation`, five TDS collation bytes, as the
 /// database collation the login reports.
 pub fn build_login_ack_with_collation(collation: [u8; 5]) -> BytesMut {
-    login_ack(0x74000004, 16, collation)
+    build_login_ack_with_version_and_collation(0x74000004, 16, collation)
 }
 
-fn login_ack(tds_version: u32, server_major_version: u8, collation: [u8; 5]) -> BytesMut {
+pub(crate) fn build_login_ack_with_version_and_collation(
+    tds_version: u32,
+    server_major_version: u8,
+    collation: [u8; 5],
+) -> BytesMut {
     let mut token_data = BytesMut::new();
 
     // LoginAck token (0xAD)
@@ -1050,6 +1259,7 @@ pub(crate) fn build_attention_ack_packet_from(first_id: u8) -> BytesMut {
 pub const TM_BEGIN_XACT: u16 = 5;
 pub const TM_COMMIT_XACT: u16 = 7;
 pub const TM_ROLLBACK_XACT: u16 = 8;
+pub const TM_SAVE_XACT: u16 = 9;
 
 /// Parse the RequestType field from a TransactionManager (0x0E) packet body.
 ///
@@ -1101,10 +1311,38 @@ pub fn parse_transaction_manager_flags(packet_body: &[u8]) -> Option<u8> {
     if request_type != TM_COMMIT_XACT && request_type != TM_ROLLBACK_XACT {
         return None;
     }
+    let (_, end) = transaction_manager_name(packet_body)?;
+    packet_body.get(end).copied()
+}
+
+/// The B_VARBYTE at `at` and the offset past it.
+fn b_varbyte(body: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let end = at + 1 + usize::from(*body.get(at)?);
+    Some((body.get(at + 1..end)?, end))
+}
+
+/// Where a transaction manager request's RequestPayload starts (MS-TDS 2.2.6.9).
+fn transaction_manager_payload_at(packet_body: &[u8]) -> Option<usize> {
     let all_headers_len = u32::from_le_bytes(packet_body.get(..4)?.try_into().ok()?) as usize;
-    let name_at = all_headers_len + 2;
-    let name_len = usize::from(*packet_body.get(name_at)?);
-    packet_body.get(name_at + 1 + name_len).copied()
+    all_headers_len.checked_add(2)
+}
+
+/// A commit or rollback's `XACT_NAME`, or a save's `XACT_SAVEPOINT_NAME`, and the
+/// offset past it (MS-TDS 2.2.6.9).
+fn transaction_manager_name(packet_body: &[u8]) -> Option<(&[u8], usize)> {
+    b_varbyte(packet_body, transaction_manager_payload_at(packet_body)?)
+}
+
+/// The `BEGIN_XACT_NAME` of a BEGIN, or of a commit or rollback with `fBeginXact`,
+/// which may omit it (MS-TDS 2.2.6.9).
+fn begun_transaction_name(request_type: u16, packet_body: &[u8]) -> &[u8] {
+    let at = if request_type == TM_BEGIN_XACT {
+        transaction_manager_payload_at(packet_body).map(|at| at + 1)
+    } else {
+        transaction_manager_name(packet_body).map(|(_, end)| end + 2)
+    };
+    at.and_then(|at| b_varbyte(packet_body, at))
+        .map_or(&[], |(name, _)| name)
 }
 
 /// [`build_transaction_manager_response`]; with `begin_next`, a commit or
@@ -1158,7 +1396,44 @@ pub fn build_transaction_manager_response_for(request_type: u16, begin_next: boo
         }
     }
 
-    tokens.extend_from_slice(&build_done_token(0));
+    tokens.extend_from_slice(&build_transaction_manager_done(0));
+    tokens
+}
+
+/// `CurCmd` of every `DONE` answering a transaction manager request, success or
+/// error, as SQL Server 2025 sends it (MS-TDS 2.2.6.9 and 2.2.7.6;
+/// `docs/protocols/spec-ambiguities.md`).
+const TM_DONE_CUR_CMD: u16 = 0x00FD;
+
+fn build_transaction_manager_done(status: u16) -> BytesMut {
+    build_done_token_for_command(status, TM_DONE_CUR_CMD, 0)
+}
+
+/// An ERROR token and the `DONE_ERROR` that ends a refused transaction manager
+/// request, with the rollback ENVCHANGE where `rollback` puts it.
+fn build_transaction_manager_error_tokens(
+    error: &crate::query_response::TerminalError,
+    state: u8,
+    rollback: Rollback,
+) -> BytesMut {
+    let envchange = || {
+        let mut tokens = build_transaction_manager_response_for(TM_ROLLBACK_XACT, false);
+        tokens.split_to(tokens.len() - build_done_token(0).len())
+    };
+    let mut tokens = BytesMut::new();
+    if rollback == Rollback::BeforeError {
+        tokens.extend_from_slice(&envchange());
+    }
+    tokens.extend_from_slice(&build_error_token_with_state(
+        error.number,
+        state,
+        error.severity,
+        &error.message,
+    ));
+    if rollback == Rollback::AfterError {
+        tokens.extend_from_slice(&envchange());
+    }
+    tokens.extend_from_slice(&build_transaction_manager_done(DONE_ERROR));
     tokens
 }
 
@@ -1195,6 +1470,10 @@ pub fn build_info_token(info: &crate::query_response::InfoMessage) -> BytesMut {
 }
 
 fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
+    build_error_token_with_state(number, 1, severity, message)
+}
+
+fn build_error_token_with_state(number: u32, state: u8, severity: u8, message: &str) -> BytesMut {
     let mut buf = BytesMut::new();
 
     buf.put_u8(TokenType::Error as u8);
@@ -1202,7 +1481,7 @@ fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     buf.put_u16_le(0); // placeholder for token length
 
     buf.put_u32_le(number);
-    buf.put_u8(1); // state
+    buf.put_u8(state);
     buf.put_u8(severity);
 
     put_us_varchar(&mut buf, message, "ERROR message");
@@ -1243,13 +1522,17 @@ pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -
     build_leading_error_tokens_with_done(error, TokenType::Done)
 }
 
-/// Tokens SQL Server answers a COMMIT with when no transaction is active.
+const COMMIT_WITHOUT_TRANSACTION_MESSAGE: &str =
+    "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.";
+
+/// Tokens SQL Server answers a COMMIT with when no transaction is active
+/// (error 3902, state 3, class 16; docs/protocols/spec-ambiguities.md).
 pub fn build_commit_without_transaction_tokens() -> BytesMut {
-    build_terminal_error_tokens(&crate::query_response::TerminalError::new(
-        3902,
-        16,
-        "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
-    ))
+    build_transaction_manager_error_tokens(
+        &crate::query_response::TerminalError::new(3902, 16, COMMIT_WITHOUT_TRANSACTION_MESSAGE),
+        3,
+        Rollback::None,
+    )
 }
 
 /// Prefixes a transaction manager response's `tokens` with INFO tokens.
@@ -1280,14 +1563,181 @@ pub(crate) struct TransactionManagerAnswer {
     pub(crate) completion_delay: Option<Duration>,
 }
 
-/// Answers a transaction manager request, or refuses it with `refusal`. Every
-/// outcome takes its delay and [`TM_INFO_KEY`]'s INFO from `registry`, as
-/// those keys promise for failures too.
+/// How the mock answers a transaction manager request.
+pub(crate) enum TmAnswer {
+    /// Do what the request asks (MS-TDS 2.2.6.9).
+    Run,
+    /// Roll back to a savepoint: the transaction continues, so no ENVCHANGE.
+    ToSavepoint,
+    /// Fail with `error` in `state`, sending the rollback ENVCHANGE where
+    /// `rollback` says.
+    Fail {
+        error: TerminalError,
+        state: u8,
+        rollback: Rollback,
+    },
+}
+
+/// Whether a refused transaction manager request also ended the transaction,
+/// and whether SQL Server 2025 sent its rollback ENVCHANGE before or after the
+/// ERROR (docs/protocols/spec-ambiguities.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rollback {
+    None,
+    BeforeError,
+    AfterError,
+}
+
+impl TmAnswer {
+    fn fail(number: u32, state: u8, message: impl Into<String>, rollback: Rollback) -> Self {
+        Self::Fail {
+            error: TerminalError::new(number, 16, message),
+            state,
+            rollback,
+        }
+    }
+}
+
+/// UTF-16LE `name` as text.
+fn utf16_name(name: &[u8]) -> String {
+    let units: Vec<u16> = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// What a `TM_ROLLBACK_XACT` name can refer to on one connection, and the
+/// transaction outcomes SQL Server 2025 gives TM requests
+/// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.5.3.2 and 2.2.6.9). Only names
+/// set by TM requests are known: the mock runs no `SAVE TRAN` or `BEGIN TRAN` text.
+#[derive(Debug, Default)]
+pub(crate) struct TransactionNames {
+    /// The `BEGIN_XACT_NAME` that began the transaction, matched exactly.
+    transaction: Vec<u8>,
+    /// Savepoint names, lowercased because they match case-insensitively.
+    savepoints: Vec<String>,
+}
+
+impl TransactionNames {
+    /// How to answer `packet_body`, a request of `request_type`, given whether
+    /// another MARS session has a `pending` request or unsent output and any
+    /// injected error registered in `registry` (`TM_COMMIT_ERROR_KEY`); tracks
+    /// the names the answer leaves without mutating state on refused requests
+    /// that emit no rollback `ENVCHANGE`.
+    pub(crate) fn decide(
+        &mut self,
+        registry: &QueryRegistry,
+        request_type: u16,
+        packet_body: &[u8],
+        pending: bool,
+    ) -> TmAnswer {
+        let name = transaction_manager_name(packet_body).map_or(&[][..], |(name, _)| name);
+        let begin_next = parse_transaction_manager_flags(packet_body)
+            .is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0);
+        let named_rollback = request_type == TM_ROLLBACK_XACT && !name.is_empty();
+        let key = utf16_name(name).to_lowercase();
+        // The latest savepoint of that name wins over the transaction's own name.
+        let savepoint = self
+            .savepoints
+            .iter()
+            .rposition(|saved| named_rollback && *saved == key);
+        if named_rollback && savepoint.is_none() && name != self.transaction {
+            let name = utf16_name(name);
+            return TmAnswer::fail(
+                6401,
+                1,
+                format!(
+                    "Cannot roll back {name}. No transaction or savepoint of that name was found."
+                ),
+                Rollback::None,
+            );
+        }
+        if pending
+            && request_type == TM_BEGIN_XACT
+            && parse_transaction_descriptor_header(packet_body).is_some_and(|(d, _)| d == 0)
+        {
+            return TmAnswer::fail(
+                3988,
+                1,
+                "New transaction is not allowed because there are other threads running in the \
+                 session.",
+                Rollback::None,
+            );
+        }
+        if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() {
+            // Injected error 3902: no transaction is active, so SQL Server
+            // answers 3902 (state 3) even beside pending MARS output, without
+            // ENVCHANGE 10 or installing any fBeginXact restart name
+            // (docs/protocols/spec-ambiguities.md).
+            return TmAnswer::fail(3902, 3, COMMIT_WITHOUT_TRANSACTION_MESSAGE, Rollback::None);
+        }
+        // State 1 for COMMIT, 2 for SAVE and 3 for a savepoint rollback.
+        let state = match request_type {
+            TM_COMMIT_XACT => Some(1),
+            TM_SAVE_XACT => Some(2),
+            _ => savepoint.map(|_| 3),
+        };
+        let ended = if let Some(state) = state.filter(|_| pending) {
+            TmAnswer::fail(
+                3981,
+                state,
+                "The transaction operation cannot be performed because there are pending \
+                 requests working on this transaction.",
+                Rollback::AfterError,
+            )
+        } else if pending && request_type == TM_ROLLBACK_XACT && begin_next {
+            // The rollback happens; the new transaction is refused.
+            TmAnswer::fail(
+                3988,
+                1,
+                "New transaction is not allowed because there are other threads running in the \
+                 session.",
+                Rollback::BeforeError,
+            )
+        } else if let Some(at) = savepoint {
+            if !begin_next {
+                self.savepoints.truncate(at);
+                return TmAnswer::ToSavepoint;
+            }
+            // MS-TDS 2.2.6.9 says fBeginXact is ignored here; SQL Server fails the
+            // request and ends the transaction (docs/protocols/spec-ambiguities.md).
+            TmAnswer::fail(
+                3978,
+                1,
+                "Beginning a new transaction after rollback to save point is not allowed.",
+                Rollback::AfterError,
+            )
+        } else {
+            match request_type {
+                TM_SAVE_XACT => self.savepoints.push(key),
+                TM_BEGIN_XACT | TM_COMMIT_XACT | TM_ROLLBACK_XACT => {
+                    self.savepoints.clear();
+                    self.transaction = if request_type == TM_BEGIN_XACT || begin_next {
+                        begun_transaction_name(request_type, packet_body).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                _ => {}
+            }
+            return TmAnswer::Run;
+        };
+        *self = Self::default();
+        ended
+    }
+}
+
+/// Answers a transaction manager request as `how` says. Every outcome takes its
+/// delay and [`TM_INFO_KEY`]'s INFO from `registry`, as those keys promise for
+/// failures too.
 pub(crate) fn answer_transaction_manager_request(
     registry: &QueryRegistry,
     request_type: u16,
     flags: Option<u8>,
-    refusal: Option<&TerminalError>,
+    how: &TmAnswer,
 ) -> TransactionManagerAnswer {
     let delay_key = match request_type {
         TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
@@ -1298,12 +1748,14 @@ pub(crate) fn answer_transaction_manager_request(
     let delay = delay_key
         .and_then(|key| registry.get(key))
         .and_then(|response| response.delay);
-    let outcome = match refusal {
-        Some(error) => build_terminal_error_tokens(error),
-        None if request_type == TM_COMMIT_XACT && registry.get(TM_COMMIT_ERROR_KEY).is_some() => {
-            build_commit_without_transaction_tokens()
-        }
-        None => build_transaction_manager_response_for(
+    let outcome = match how {
+        TmAnswer::Fail {
+            error,
+            state,
+            rollback,
+        } => build_transaction_manager_error_tokens(error, *state, *rollback),
+        TmAnswer::ToSavepoint => build_transaction_manager_done(0),
+        TmAnswer::Run => build_transaction_manager_response_for(
             request_type,
             flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
         ),
@@ -1313,7 +1765,7 @@ pub(crate) fn answer_transaction_manager_request(
         None => outcome,
     };
     // A refused BEGIN begins nothing, so it has no ENVCHANGE to send early.
-    let completion_delay = (request_type == TM_BEGIN_XACT && refusal.is_none())
+    let completion_delay = (request_type == TM_BEGIN_XACT && matches!(how, TmAnswer::Run))
         .then(|| registry.get(TM_BEGIN_COMPLETION_DELAY_KEY))
         .flatten()
         .and_then(|response| response.delay);
@@ -1397,8 +1849,9 @@ pub fn build_query_results(
 /// The answer to `sp_prepexec` or `sp_execute` running `response`
 /// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
 /// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
-/// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
-/// DONEPROC. A terminal error in any set is the last set sent, closing with
+/// `sp_prepexec`'s output handle when `handle` is given, and DONEPROC. The
+/// handle is unnamed, as SQL Server echoes the unnamed `@handle` that
+/// `mssql-tds` sends. A terminal error in any set is the last set sent, closing with
 /// `DONEINPROC` before `RETURNSTATUS` and `DONEPROC` carrying `DONE_ERROR`
 /// (`MS-TDS 2.2.7.8`).
 pub fn build_procedure_results(
@@ -1407,6 +1860,24 @@ pub fn build_procedure_results(
     following: &[crate::query_response::ResultSetResponse],
     trailing_info: &[crate::query_response::InfoMessage],
     handle: Option<i32>,
+) -> BytesMut {
+    let handle = handle.map(|handle| (&[0][..], handle));
+    build_procedure_results_with_handle(
+        response,
+        data_classification,
+        following,
+        trailing_info,
+        handle,
+    )
+}
+
+/// [`build_procedure_results`] with the handle under the request's B_VARCHAR name.
+pub(crate) fn build_procedure_results_with_handle(
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    following: &[crate::query_response::ResultSetResponse],
+    trailing_info: &[crate::query_response::InfoMessage],
+    handle: Option<(&[u8], i32)>,
 ) -> BytesMut {
     let mut result = BytesMut::new();
     let ended_with_error = append_result_sets(
@@ -1418,34 +1889,54 @@ pub fn build_procedure_results(
         TokenType::DoneInProc,
         true,
     );
-    append_procedure_end(&mut result, handle, ended_with_error);
-    frame_message(PacketType::TabularResult, result)
+    result.extend_from_slice(&build_return_status_token(0));
+    if let Some((name, handle)) = handle {
+        append_handle(&mut result, name, Some(handle));
+    }
+    finish_procedure(result, ended_with_error)
 }
 
 /// The answer to a procedure that returns no rows, such as `sp_unprepare`.
 pub fn build_procedure_done_response() -> BytesMut {
-    let mut result = BytesMut::new();
-    append_procedure_end(&mut result, None, false);
-    frame_message(PacketType::TabularResult, result)
+    finish_procedure(build_return_status_token(0), false)
 }
 
-/// `MS-TDS 2.2.6.6`: ERROR followed by DONEPROC (`DONE_ERROR`, `CurCmd` `0xE0`)
-/// for an RPC suppressed by `NoExecFlag` (`0xFE`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn build_procedure_error_done_response(
-    number: u32,
-    severity: u8,
-    message: &str,
+/// Describes columns without executing the statement or emitting rows.
+/// `status` is 8182 for several result sets. See `docs/protocols/spec-ambiguities.md` (MS-TDS 2.2.6.6).
+pub(crate) fn build_procedure_prepare_response(
+    columns: &[ColumnDefinition],
+    status: i32,
+    name: &[u8],
+    handle: i32,
 ) -> BytesMut {
     let mut result = BytesMut::new();
-    result.extend_from_slice(&build_error_token(number, severity, message));
-    result.extend_from_slice(&build_done_family_token(
-        TokenType::DoneProc,
-        DONE_ERROR,
-        0x00E0,
-        0,
-    ));
-    frame_message(PacketType::TabularResult, result)
+    if !columns.is_empty() {
+        append_column_metadata(&mut result, columns);
+        result.extend_from_slice(&build_done_family_token(
+            TokenType::DoneInProc,
+            DONE_MORE | 0x0010, // DONE_COUNT: zero rows (MS-TDS 2.2.7.7).
+            0x00C1,
+            0,
+        ));
+    }
+    result.extend_from_slice(&build_return_status_token(status));
+    append_handle(&mut result, name, Some(handle));
+    finish_procedure(result, false)
+}
+
+/// Error 214 returns a NULL handle (MS-TDS 2.2.6.6 in `docs/protocols/spec-ambiguities.md`).
+pub(crate) fn build_procedure_error_done_response(
+    number: u16,
+    state: u8,
+    message: &str,
+    null_handle: Option<&[u8]>,
+) -> BytesMut {
+    let mut result = build_error_token_with_state(number.into(), state, 16, message);
+    if let Some(name) = null_handle {
+        result.extend_from_slice(&build_return_status_token(number.into()));
+        append_handle(&mut result, name, None);
+    }
+    finish_procedure(result, true)
 }
 
 /// The answer to a request the mock has nothing registered for: a lone DONE.
@@ -1453,14 +1944,8 @@ pub fn build_done_response() -> BytesMut {
     frame_message(PacketType::TabularResult, build_done_token(0))
 }
 
-/// RETURNSTATUS 0, the `@handle` output parameter when there is one, and
-/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9. Sets
-/// `DONE_ERROR` (`MS-TDS 2.2.7.8`) when `has_error` is true.
-fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>, has_error: bool) {
-    result.extend_from_slice(&build_return_status_token(0));
-    if let Some(handle) = handle {
-        result.extend_from_slice(&build_int_return_value_token(0, "@handle", handle));
-    }
+/// DONEPROC under `CurCmd` 0xE0 (MS-TDS 2.2.7.8 and 4.9).
+fn finish_procedure(mut result: BytesMut, has_error: bool) -> BytesMut {
     let status = if has_error { DONE_ERROR } else { 0x0000 };
     result.extend_from_slice(&build_done_family_token(
         TokenType::DoneProc,
@@ -1468,6 +1953,7 @@ fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>, has_error: b
         0x00E0,
         0,
     ));
+    frame_message(PacketType::TabularResult, result)
 }
 
 /// Appends `response`'s result set, preceded by its leading error, and each of
@@ -1529,67 +2015,43 @@ fn build_return_status_token(status: i32) -> BytesMut {
 /// INTN's TYPE_INFO type (MS-TDS 2.2.5.4.3), the nullable INT of every handle.
 pub(crate) const INTN: u8 = 0x26;
 
-/// RETURNVALUE (MS-TDS 2.2.7.19) carrying the nullable INT output parameter
-/// `name` at `ordinal`.
-fn build_int_return_value_token(ordinal: u16, name: &str, value: i32) -> BytesMut {
-    let mut token = BytesMut::new();
+/// MS-TDS 2.2.7.19: `sp_prepare` and `sp_prepexec` echo the request's B_VARCHAR,
+/// even when unnamed, with flags 0 (docs/protocols/spec-ambiguities.md).
+fn append_handle(token: &mut BytesMut, name: &[u8], value: Option<i32>) {
     token.put_u8(TokenType::ReturnValue as u8);
-    token.put_u16_le(ordinal);
-    put_b_varchar(&mut token, name, "RETURNVALUE parameter name");
+    token.put_u16_le(0);
+    token.put_slice(name);
     token.put_u8(0x01); // Status: an output parameter.
     token.put_u32_le(0); // UserType
-    token.put_u16_le(0x0001); // Flags: fNullable
+    token.put_u16_le(0); // Flags
     token.put_u8(INTN);
     token.put_u8(4); // TYPE_INFO: maximum length
-    token.put_u8(4); // Value length
-    token.put_i32_le(value);
-    token
+    if let Some(value) = value {
+        token.put_u8(4);
+        token.put_i32_le(value);
+    } else {
+        token.put_u8(0);
+    }
 }
 
-/// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
-/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
-/// procedure) closing the set.
-fn append_result_set(
-    result: &mut BytesMut,
-    response: &crate::query_response::QueryResponse,
-    data_classification: &[u8],
-    trailing_info: &[crate::query_response::InfoMessage],
-    more: bool,
-    done: TokenType,
-) {
-    if let Some(terminal_error) = &response.terminal_error {
-        for info in &response.info_tokens {
-            result.extend_from_slice(&build_info_token(info));
-        }
-        result.extend_from_slice(&build_error_token(
-            terminal_error.number,
-            terminal_error.severity,
-            &terminal_error.message,
-        ));
-        for info in trailing_info {
-            result.extend_from_slice(&build_info_token(info));
-        }
-        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
-        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
-        return;
-    }
-
+fn append_column_metadata(result: &mut BytesMut, columns: &[ColumnDefinition]) {
     result.put_u8(TokenType::ColMetadata as u8);
     // MS-TDS 2.2.7.4 reserves 0xFFFF for NoMetaData.
-    let col_count = u16::try_from(response.columns.len())
+    let col_count = u16::try_from(columns.len())
         .ok()
         .filter(|&n| n != u16::MAX)
         .expect("ColMetadata column count must be below 0xFFFF");
     result.put_u16_le(col_count); // Column count
 
     // Serialize each column
-    for col in &response.columns {
+    for col in columns {
         result.put_u32_le(0); // UserType
         // MS-TDS 2.2.5.4.2-2.2.5.4.3 and 2.2.7.4: SQL Server sends INTN (0x26) only
         // for nullable columns, and Microsoft.Data.SqlClient 8.0.0 (TdsParser.cs:
         // `col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`)
         // reads a non-nullable INTN column as fixed-length INT4, misreading its
-        // length byte as data. Every column here accepts NULL, so all carry fNullable.
+        // length byte as data (`docs/protocols/spec-ambiguities.md`). Every column
+        // here accepts NULL, so all carry fNullable.
         result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
@@ -1623,7 +2085,37 @@ fn append_result_set(
         // MS-TDS 2.2.5.1 and 2.2.7.4: B_VARCHAR length counts 16-bit units.
         put_b_varchar(result, &col.name, "ColMetadata column name");
     }
+}
 
+/// Appends ColMetadata, an optional DATACLASSIFICATION token, rows,
+/// `trailing_info`, and the `done` token (DONE, or DONEINPROC inside a
+/// procedure) closing the set.
+fn append_result_set(
+    result: &mut BytesMut,
+    response: &crate::query_response::QueryResponse,
+    data_classification: &[u8],
+    trailing_info: &[crate::query_response::InfoMessage],
+    more: bool,
+    done: TokenType,
+) {
+    if let Some(terminal_error) = &response.terminal_error {
+        for info in &response.info_tokens {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        result.extend_from_slice(&build_error_token(
+            terminal_error.number,
+            terminal_error.severity,
+            &terminal_error.message,
+        ));
+        for info in trailing_info {
+            result.extend_from_slice(&build_info_token(info));
+        }
+        let status = DONE_ERROR | if more { DONE_MORE } else { 0x0000 };
+        result.extend_from_slice(&build_done_family_token(done, status, 0x00C1, 0));
+        return;
+    }
+
+    append_column_metadata(result, &response.columns);
     // DATACLASSIFICATION follows COLMETADATA when the query reads classified columns.
     result.extend_from_slice(data_classification);
 
@@ -1927,11 +2419,8 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
 
 /// Header types within ALL_HEADERS: Query Notifications (MS-TDS 2.2.5.3.1),
 /// Transaction Descriptor (2.2.5.3.2) and Trace Activity (2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const HEADER_TYPE_QUERY_NOTIFICATIONS: u16 = 0x0001;
 const HEADER_TYPE_TRANSACTION_DESCRIPTOR: u16 = 0x0002;
-#[allow(dead_code)]
 const HEADER_TYPE_TRACE_ACTIVITY: u16 = 0x0003;
 
 /// Parses the ALL_HEADERS block that leads a `SqlBatch`/`RpcRequest` packet
@@ -1997,24 +2486,19 @@ const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
 
 /// A Trace Activity header's HeaderLength: its own 6 bytes, then a 16-byte
 /// activity GUID and a 4-byte ActivitySequence (MS-TDS 2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
 
 /// The error answering a request `MS-TDS 2.2.5.3.3` requires the server to
 /// reject "with a TDS protocol error". Neither `2.2.5.3.3` nor `3.3.5.9` names
 /// a specific error number or message and SQL Server's is unverified, so this
-/// is the mock's own stand-in.
-#[allow(dead_code)]
+/// is the mock's own stand-in (`docs/protocols/spec-ambiguities.md`).
 pub(crate) const TRACE_ACTIVITY_REJECTION: &str =
     "TDS protocol error: a Trace Activity header below TDS 7.4 (MS-TDS 2.2.5.3.3)";
 
 /// The RequestTypes MS-TDS 2.2.6.9 defines for a transaction manager request.
-#[allow(dead_code)]
 const TM_REQUEST_TYPES: [u16; 7] = [0, 1, 5, 6, 7, 8, 9];
 
 /// What [`check_request_body`] found in the body of a request.
-#[allow(dead_code)]
 pub(crate) struct RequestBodyCheck {
     /// Every rule the body breaks, each naming its section.
     pub(crate) breaches: Vec<String>,
@@ -2036,12 +2520,11 @@ pub(crate) struct RequestBodyCheck {
 /// Header values are not checked: under MARS, `Microsoft.Data.SqlClient` 8.0.0
 /// (`TdsParser.cs` `WriteMarsHeaderData`, writing `IncrementAndObtainOpenResultCount`)
 /// sends an `OutstandingRequestCount` above 1 for concurrent autocommit readers
-/// (`MS-TDS 2.2.5.3.2`). SQLText is not decoded, as a lone
+/// (`MS-TDS 2.2.5.3.2` in `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
 /// surrogate is text rather than wire structure, and it follows ALL_HEADERS
 /// directly because the mock negotiates no enclave (2.2.6.7). The body starts
 /// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
 /// 7.1, which have none (2.2.5.3), are not modeled.
-#[allow(dead_code)]
 pub(crate) fn check_request_body(
     packet_type: PacketType,
     body: &[u8],
@@ -2251,16 +2734,13 @@ fn tm_payload_breach(request_type: u16, payload: &[u8]) -> Option<String> {
                 let Some((&flags, tail)) = r.split_first() else {
                     return Err("truncated before XACT_FLAGS (MS-TDS 2.2.6.9)".into());
                 };
-                if flags & !TM_BEGIN_NEW_XACT != 0 {
-                    Err(format!(
-                        "reserved XACT_FLAGS 0x{flags:02X} (MS-TDS 2.2.6.9)"
-                    ))
-                } else if flags & TM_BEGIN_NEW_XACT != 0 && !tail.is_empty() {
-                    check_tm_begin(tail)
-                } else if flags & TM_BEGIN_NEW_XACT == 0 && !tail.is_empty() {
-                    Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
-                } else {
+                // MS-TDS 2.2.6.9 / 2.2.5.1: ignore the seven FRESERVEDBITs.
+                if tail.is_empty() {
                     Ok(())
+                } else if flags & TM_BEGIN_NEW_XACT != 0 {
+                    check_tm_begin(tail)
+                } else {
+                    Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
                 }
             })
         }
@@ -2321,6 +2801,75 @@ fn query_notifications_breaches(data: &[u8]) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod test_oracle {
     use super::{MAX_PACKET_SIZE, PACKET_HEADER_SIZE};
+
+    /// MS-TDS 2.2.6.6 RPC framing for `sp_prepare 'SELECT 1'` with `RETURN_METADATA`.
+    pub(crate) const PREPARE_WITH_METADATA: &[u8] = &[
+        22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // ALL_HEADERS
+        0xff, 0xff, 11, 0, 0, 0, // ProcID and OptionFlags
+        0, 1, 0x26, 4, 0, // output handle
+        0, 0, 0xe7, 2, 0, 9, 4, 0xd0, 0, 0x34, 0xff, 0xff, // NULL @params
+        0, 0, 0xe7, 16, 0, 9, 4, 0xd0, 0, 0x34, 16, 0, // @stmt
+        b'S', 0, b'E', 0, b'L', 0, b'E', 0, b'C', 0, b'T', 0, b' ', 0, b'1', 0, // SELECT 1
+        0, 0, 0x26, 4, 4, 1, 0, 0, 0, // @options
+    ];
+
+    pub(crate) fn prepare_requests() -> [Vec<u8>; 3] {
+        let mut invalid = PREPARE_WITH_METADATA.to_vec();
+        let n = invalid.len();
+        invalid[n - 4] = 0;
+        [
+            invalid,
+            PREPARE_WITH_METADATA[..n - 9].to_vec(),
+            PREPARE_WITH_METADATA.to_vec(),
+        ]
+    }
+
+    /// SQL Server 2025 LocalDB: see MS-TDS 2.2.6.6 in docs/protocols/spec-ambiguities.md.
+    pub(crate) fn assert_prepare_columns(tokens: &[u8], column: &str, name: &str, handle: i32) {
+        // One nullable INT column in the mock's representation (MS-TDS 2.2.7.4).
+        let mut expected = vec![0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0x26, 4];
+        expected.push(column.encode_utf16().count().try_into().unwrap());
+        expected.extend(column.encode_utf16().flat_map(u16::to_le_bytes));
+        expected.extend_from_slice(&[0xff, 0x11, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x79, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0xac, 0, 0, name.encode_utf16().count().try_into().unwrap()]);
+        expected.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0x26, 4, 4]);
+        expected.extend_from_slice(&handle.to_le_bytes());
+        expected.extend_from_slice(&[0xfe, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tokens, expected);
+    }
+
+    pub(crate) fn assert_prepare_option_error(tokens: &[u8], name: &str) {
+        assert_eq!(tokens[0], 0xaa);
+        assert_eq!(&tokens[3..9], &[214, 0, 0, 0, 3, 16]);
+        let size = usize::from(u16::from_le_bytes([tokens[9], tokens[10]])) * 2;
+        let message = "Procedure expects parameter '@options' of type 'int'.";
+        assert_eq!(
+            &tokens[11..11 + size],
+            message
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        let end = 3 + usize::from(u16::from_le_bytes([tokens[1], tokens[2]]));
+        assert_eq!(&tokens[11 + size..end], &[0, 0, 1, 0, 0, 0]);
+        let mut tail = vec![
+            0x79,
+            214,
+            0,
+            0,
+            0,
+            0xac,
+            0,
+            0,
+            name.encode_utf16().count().try_into().unwrap(),
+        ];
+        tail.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        tail.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0x26, 4, 0]); // explicit NULL
+        tail.extend_from_slice(&[0xfe, 2, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&tokens[end..], tail);
+    }
 
     /// The payload of `wire`, one message framed as MS-TDS 2.2.3.1 requires:
     /// every packet within the [`MAX_PACKET_SIZE`] the mock grants, packet IDs
@@ -2453,11 +3002,10 @@ mod tests {
         }
     }
 
-    /// The client's MARS option is read wherever a well-formed directory puts
-    /// it (MS-TDS 2.2.6.5). The parser checks bounds, not the directory's
-    /// shape: an entry that ends the body is still read, even with its data
-    /// inside the directory, and one that would read past the end reads as no
-    /// request.
+    /// Validates client PRELOGIN option directories (MS-TDS 2.2.6.5): VERSION
+    /// (6 bytes) must come first, TERMINATOR (0xFF) must end the directory, all
+    /// option data ranges must stay after the directory and within the body, and
+    /// MARS (when present) must be 1 byte of 0x00 or 0x01.
     #[test]
     fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
         // VERSION at 11 and MARS at 17, after two entries and the terminator.
@@ -2465,39 +3013,365 @@ mod tests {
             0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF,
         ];
         let version = [16, 0, 0, 0, 0, 0];
-        for (case, body, requested) in [
+        let version_only = [0x00, 0x00, 0x06, 0x00, 0x06, 0xFF];
+        // VERSION + 4-byte THREADID + terminator.
+        let with_thread_id = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x04, 0xFF,
+        ];
+        // VERSION + empty NUL-terminated INSTOPT ([0x00]) + ENCRYPT_CLIENT_CERT_REQ (0x83) + FEDAUTH (0x01).
+        let with_valid_options = [
+            &[
+                0x00, 0x00, 0x15, 0x00, 0x06, 0x01, 0x00, 0x1B, 0x00, 0x01, 0x02, 0x00, 0x1C, 0x00,
+                0x01, 0x06, 0x00, 0x1D, 0x00, 0x01, 0xFF,
+            ][..],
+            &version,
+            &[0x83, 0x00, 0x01],
+        ]
+        .concat();
+        // Valid adjacent out-of-order payloads: MARS at 11..12, VERSION at 12..18.
+        let reversed_adjacent = [
+            0x00, 0x00, 0x0C, 0x00, 0x06, 0x04, 0x00, 0x0B, 0x00, 0x01, 0xFF,
+        ];
+        for (case, body, expected) in [
+            (
+                "VERSION only (no MARS)",
+                [&version_only[..], &version].concat(),
+                false,
+            ),
+            (
+                "VERSION + 4-byte client THREADID",
+                [&with_thread_id[..], &version, &[0, 0, 0, 1]].concat(),
+                false,
+            ),
+            (
+                "VERSION + valid ENCRYPTION/INSTOPT/FEDAUTH",
+                with_valid_options,
+                false,
+            ),
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
             (
+                "adjacent reversed payloads (MARS before VERSION)",
+                [&reversed_adjacent[..], &[1], &version].concat(),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                parse_prelogin_mars_requested(&body).expect(case),
+                expected,
+                "{case}"
+            );
+        }
+
+        for (case, body) in [
+            ("empty body", vec![]),
+            ("terminator only (missing VERSION)", vec![0xFF]),
+            (
+                "MARS without VERSION",
+                vec![0x04, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x01],
+            ),
+            (
+                "MARS aliasing VERSION minor-version byte",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x0C, 0x00, 0x01, 0xFF, 0x10, 0x01,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
+            (
+                "partial tail overlap between VERSION and ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x10, 0x00, 0x02, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x02,
+                ],
+            ),
+            (
+                "identical non-empty ranges for VERSION and INSTOPT",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x0B, 0x00, 0x06, 0xFF, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+            ),
+            (
+                "oversized ENCRYPTION (length 2) alongside MARS on",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x00, 0x01,
+                ],
+            ),
+            (
+                "zero-length ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "invalid ENCRYPTION byte value 0x05",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x05,
+                ],
+            ),
+            (
+                "ENCRYPT_CLIENT_CERT with ENCRYPT_NOT_SUP (0x82)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x82,
+                ],
+            ),
+            (
+                "duplicate ENCRYPTION token",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x01, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x02,
+                ],
+            ),
+            (
+                "INSTOPT length 0 (MS-TDS 2.2.6.5 requires *BYTE %x00)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "INSTOPT missing NUL terminator",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x05, 0xFF, 16, 0, 0, 0,
+                    0, 0, b'M', b'S', b'S', b'Q', b'L',
+                ],
+            ),
+            (
+                "INSTOPT with embedded NUL before terminator",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x04, 0xFF, 16, 0, 0, 0,
+                    0, 0, b'A', 0x00, b'B', 0x00,
+                ],
+            ),
+            (
+                "THREADID length 0 (server-only; client UL_THREADID must be 4 bytes)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "THREADID length 3 (must be 4)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x03, 0xFF, 16, 0, 0, 0,
+                    0, 0, 1, 2, 3,
+                ],
+            ),
+            (
+                "zero-length THREADID with offset pointing into directory",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "TRACEID length 0 (must be 36)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x05, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "TRACEID length 16 (must be 36)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x05, 0x00, 0x11, 0x00, 0x10, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 16],
+                ]
+                .concat(),
+            ),
+            (
+                "FEDAUTHREQUIRED length 2 (must be 1)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x02, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x01, 0x00,
+                ],
+            ),
+            (
+                "FEDAUTHREQUIRED client value 0x00 (MS-TDS 2.2.6.5 requires 0x01)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x00,
+                ],
+            ),
+            (
+                "FEDAUTHREQUIRED invalid value 2",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x02,
+                ],
+            ),
+            (
+                "NONCEOPT length 31 (must be 32)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x07, 0x00, 0x11, 0x00, 0x1F, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 31],
+                ]
+                .concat(),
+            ),
+            (
+                "unknown PRELOGIN option token 0x08",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x08, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x00,
+                ],
+            ),
+            (
+                "unreferenced trailing bytes after VERSION payload",
+                vec![
+                    0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, 16, 0, 0, 0, 0, 0, 0xDE, 0xAD,
+                ],
+            ),
+            (
+                "unreferenced gap between VERSION and MARS payloads",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x13, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0xAA, 0xBB, 0x01,
+                ],
+            ),
+            (
+                "VERSION not first",
+                vec![
+                    0x04, 0x00, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x0C, 0x00, 0x06, 0xFF, 0x01, 16, 0,
+                    0, 0, 0, 0,
+                ],
+            ),
+            (
+                "duplicate VERSION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x00, 0x00, 0x0B, 0x00, 0x06, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "VERSION length 5",
+                vec![0x00, 0x00, 0x06, 0x00, 0x05, 0xFF, 16, 0, 0, 0, 0],
+            ),
+            (
+                "VERSION length 7",
+                vec![0x00, 0x00, 0x06, 0x00, 0x07, 0xFF, 16, 0, 0, 0, 0, 0, 0],
+            ),
+            (
                 "MARS length 2 running past body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 2 inside body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01, 0x00],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01, 0x00],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 0",
-                vec![0x04, 0x00, 0x06, 0x00, 0x00, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x00, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
-                "an entry ending the body, its data inside it",
-                vec![0x04, 0x00, 0x04, 0x00, 0x01],
-                true,
+                "MARS invalid value 2",
+                [&directory[..], &version, &[2]].concat(),
+            ),
+            (
+                "duplicate MARS",
+                [
+                    &[
+                        0x00, 0x00, 0x10, 0x00, 0x06, 0x04, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00,
+                        0x16, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                    &[1],
+                ]
+                .concat(),
+            ),
+            (
+                "data overlapping directory",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x04, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
                 "data offset at the end",
-                vec![0x04, 0x00, 0x05, 0x00, 0x01],
-                false,
+                [&directory[..], &version].concat(),
             ),
-            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x00], false),
-            ("an entry cut short", vec![0x04, 0x00], false),
+            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x06]),
+            ("an entry cut short", vec![0x00, 0x00]),
         ] {
-            assert_eq!(parse_prelogin_mars_requested(&body), requested, "{case}");
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{case} must return ProtocolError"
+            );
         }
+        for (case, body) in [
+            (
+                "strict mode ignores ENCRYPTION 0x20",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x01,
+                ],
+            ),
+            (
+                "strict mode ignores ENCRYPTION 0x82",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x82, 0x01,
+                ],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "pre-TLS mode must reject {case}"
+            );
+            assert!(
+                parse_prelogin_mars_requested_for_mode(&body, true).expect(case),
+                "{case} must negotiate MARS"
+            );
+        }
+        // Strict mode still enforces ENCRYPTION option length == 1.
+        assert!(matches!(
+            parse_prelogin_mars_requested_for_mode(
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x20, 0x00, 0x01,
+                ],
+                true
+            ),
+            Err(ProtocolError::Protocol(_))
+        ));
     }
 
     #[test]
@@ -3205,45 +4079,416 @@ mod tests {
             TM_BEGIN_COMPLETION_DELAY_KEY,
             QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
         );
-        let refusal = TerminalError::new(3988, 16, "refused");
-        for (case, request_type, refused, names, completion_delay) in [
+        for (case, step, names, completion_delay) in [
+            ("COMMIT", "COMMIT", ["ERROR 3902", "DONE"], None),
+            ("COMMIT +nt", "COMMIT +nt", ["ERROR 3902", "DONE"], None),
             (
-                "COMMIT",
-                TM_COMMIT_XACT,
-                false,
+                "COMMIT beside pending",
+                "!COMMIT",
                 ["ERROR 3902", "DONE"],
                 None,
             ),
             (
-                "ROLLBACK",
-                TM_ROLLBACK_XACT,
-                false,
-                ["ENVCHANGE 10", "DONE"],
+                "COMMIT +nt beside pending",
+                "!COMMIT +nt",
+                ["ERROR 3902", "DONE"],
                 None,
             ),
-            (
-                "BEGIN",
-                TM_BEGIN_XACT,
-                false,
-                ["ENVCHANGE 8", "DONE"],
-                Some(delay),
-            ),
-            (
-                "refused BEGIN",
-                TM_BEGIN_XACT,
-                true,
-                ["ERROR 3988", "DONE"],
-                None,
-            ),
+            ("ROLLBACK", "ROLLBACK", ["ENVCHANGE 10", "DONE"], None),
+            ("BEGIN", "BEGIN", ["ENVCHANGE 8", "DONE"], Some(delay)),
+            ("refused BEGIN", "!BEGIN", ["ERROR 3988", "DONE"], None),
         ] {
-            let answer = answer_transaction_manager_request(
-                &registry,
-                request_type,
-                None,
-                refused.then_some(&refusal),
-            );
+            let mut tx_names = TransactionNames::default();
+            let (pending, request_type, body) = tm_step(step);
+            let how = tx_names.decide(&registry, request_type, &body, pending);
+            let flags = parse_transaction_manager_flags(&body);
+            let answer = answer_transaction_manager_request(&registry, request_type, flags, &how);
             assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
             assert_eq!(answer.completion_delay, completion_delay, "{case}");
+            let status = if names[0].starts_with("ERROR") { 2 } else { 0 };
+            assert!(
+                answer
+                    .tokens
+                    .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                "{case}"
+            );
+            if request_type == TM_COMMIT_XACT {
+                assert_eq!(
+                    answer.tokens,
+                    build_commit_without_transaction_tokens(),
+                    "{case}: 3902 wire bytes must match build_commit_without_transaction_tokens"
+                );
+            }
+        }
+
+        // An injected 3902 on COMMIT with fBeginXact must not install the
+        // restart name or wipe prior tracked names.
+        for with_prior_tx in [false, true] {
+            let mut tx_names = TransactionNames::default();
+            if with_prior_tx {
+                for setup in ["BEGIN t", "SAVE sp"] {
+                    let (pending, request_type, body) = tm_step(setup);
+                    tx_names.decide(&registry, request_type, &body, pending);
+                }
+            }
+            let (pending, request_type, body) = tm_step("COMMIT +nt");
+            let how = tx_names.decide(&registry, request_type, &body, pending);
+            let flags = parse_transaction_manager_flags(&body);
+            let answer = answer_transaction_manager_request(&registry, request_type, flags, &how);
+            assert_eq!(
+                test_oracle::token_names(&answer.tokens),
+                ["ERROR 3902", "DONE"],
+                "with_prior_tx={with_prior_tx}"
+            );
+            let (_, rb_type, rb_nt) = tm_step("ROLLBACK nt");
+            let rb_how = tx_names.decide(&registry, rb_type, &rb_nt, false);
+            let rb_answer =
+                answer_transaction_manager_request(&registry, rb_type, Some(0), &rb_how);
+            assert_eq!(
+                test_oracle::token_names(&rb_answer.tokens),
+                ["ERROR 6401", "DONE"],
+                "refused COMMIT +nt must not install restart name nt (with_prior_tx={with_prior_tx})"
+            );
+            if with_prior_tx {
+                let (_, rb_type, rb_sp) = tm_step("ROLLBACK sp");
+                let sp_how = tx_names.decide(&registry, rb_type, &rb_sp, false);
+                assert!(
+                    matches!(sp_how, TmAnswer::ToSavepoint),
+                    "refused COMMIT +nt must preserve prior savepoint sp"
+                );
+                let (_, rb_type, rb_t) = tm_step("ROLLBACK t");
+                let t_how = tx_names.decide(&registry, rb_type, &rb_t, false);
+                assert!(
+                    matches!(t_how, TmAnswer::Run),
+                    "refused COMMIT +nt must preserve prior transaction name t"
+                );
+            }
+        }
+    }
+
+    /// A step `"[!]VERB [NAME] [+NEXT]"`: `!` sends it beside another MARS
+    /// session's pending request, `+NEXT` sets `fBeginXact` with that
+    /// `BEGIN_XACT_NAME`. A BEGIN carries descriptor 0, anything else 1.
+    fn tm_step(step: &str) -> (bool, u16, Vec<u8>) {
+        let b_varbyte = |text: &str| {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            [vec![bytes.len() as u8], bytes].concat()
+        };
+        let mut words = step.trim_start_matches('!').split(' ');
+        let verb = words.next().unwrap();
+        let (mut name, mut next) = ("", None);
+        for word in words {
+            match word.strip_prefix('+') {
+                Some(begun) => next = Some(begun),
+                None => name = word,
+            }
+        }
+        let (request_type, payload) = match verb {
+            "BEGIN" => (TM_BEGIN_XACT, [vec![0], b_varbyte(name)].concat()),
+            "SAVE" => (TM_SAVE_XACT, b_varbyte(name)),
+            "COMMIT" | "ROLLBACK" => {
+                let flags = next.map_or(vec![0], |begun| [vec![1, 0], b_varbyte(begun)].concat());
+                let request_type = if verb == "COMMIT" {
+                    TM_COMMIT_XACT
+                } else {
+                    TM_ROLLBACK_XACT
+                };
+                (request_type, [b_varbyte(name), flags].concat())
+            }
+            _ => unreachable!("{step}"),
+        };
+        let mut body = [22u32.to_le_bytes(), 18u32.to_le_bytes()].concat();
+        body.extend(2u16.to_le_bytes());
+        body.extend(u64::from(request_type != TM_BEGIN_XACT).to_le_bytes());
+        body.extend(1u32.to_le_bytes());
+        body.extend(request_type.to_le_bytes());
+        body.extend(payload);
+        (step.starts_with('!'), request_type, body)
+    }
+
+    /// Each sequence replays a probe against SQL Server 2025 LocalDB 17.0.4025.3
+    /// over raw TDS 7.4 without MARS, and each step expects the tokens it answered
+    /// (docs/protocols/spec-ambiguities.md, MS-TDS 2.2.6.9 and 2.2.5.3.2). For `!`
+    /// steps, `System.Data.SqlClient` over MARS showed only the error number or
+    /// success, so their tokens follow the raw answers.
+    #[test]
+    fn transaction_names_resolve_rollbacks_as_sql_server_2025() {
+        const BEGUN: &str = "ENVCHANGE 8, DONE";
+        const ENDED: &str = "ENVCHANGE 10, DONE";
+        const KEPT: &str = "DONE";
+        const UNKNOWN: &str = "ERROR 6401, DONE";
+        const PENDING: &str = "ERROR 3981, ENVCHANGE 10, DONE";
+        let registry = QueryRegistry::new();
+        for (case, steps) in [
+            (
+                "rollback to a savepoint keeps the transaction and uses up the savepoint",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ][..],
+            ),
+            (
+                "a reused name rolls back to the latest, then the one before",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "a reused name keeps the savepoints before its latest",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("SAVE b", KEPT),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK b", KEPT),
+                    ("ROLLBACK sp", KEPT),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "later savepoints are discarded",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE a", KEPT),
+                    ("SAVE b", KEPT),
+                    ("ROLLBACK a", KEPT),
+                    ("ROLLBACK b", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "savepoints match in any case",
+                &[("BEGIN", BEGUN), ("SAVE sp", KEPT), ("ROLLBACK SP", KEPT)],
+            ),
+            (
+                "the transaction's name matches exactly",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("ROLLBACK T", UNKNOWN),
+                    ("ROLLBACK t", ENDED),
+                ],
+            ),
+            (
+                "an unknown name keeps the transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("ROLLBACK zz", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "a savepoint wins over the transaction's name until used up",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("SAVE t", KEPT),
+                    ("ROLLBACK t", KEPT),
+                    ("ROLLBACK t", ENDED),
+                ],
+            ),
+            (
+                "COMMIT forgets savepoints",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("COMMIT +nt", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "a full ROLLBACK forgets savepoints",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK +nt", "ENVCHANGE 10, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK sp", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "COMMIT with fBeginXact names the next transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("COMMIT +nt", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK t", UNKNOWN),
+                    ("ROLLBACK nt", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact with an empty name leaves the next transaction unnamed",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("COMMIT +", "ENVCHANGE 9, ENVCHANGE 8, DONE"),
+                    ("ROLLBACK t", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact after a savepoint rollback fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK sp +nt", "ERROR 3978, ENVCHANGE 10, DONE"),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK sp", UNKNOWN),
+                ],
+            ),
+            (
+                "fBeginXact after a full rollback names the next transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK +nt", "ENVCHANGE 10, ENVCHANGE 8, DONE"),
+                    ("SAVE sp", KEPT),
+                    ("ROLLBACK nt", ENDED),
+                ],
+            ),
+            (
+                "fBeginXact does not rescue an unknown name",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK zz +nt", UNKNOWN),
+                    ("ROLLBACK", ENDED),
+                ],
+            ),
+            (
+                "beside a pending request, a savepoint rollback fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE sp", KEPT),
+                    ("!ROLLBACK sp", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK sp", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, SAVE fails and ends the transaction",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("SAVE a", KEPT),
+                    ("!SAVE b", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK a", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, COMMIT fails and ends the transaction",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("!COMMIT", PENDING),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK t", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, fBeginXact doesn't rescue COMMIT",
+                &[("BEGIN", BEGUN), ("!COMMIT +nt", PENDING)],
+            ),
+            (
+                "beside a pending request, a full ROLLBACK with fBeginXact begins nothing",
+                &[
+                    ("BEGIN", BEGUN),
+                    ("!ROLLBACK +nt", "ENVCHANGE 10, ERROR 3988, DONE"),
+                    ("BEGIN", BEGUN),
+                    ("ROLLBACK nt", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, a full ROLLBACK runs",
+                &[("BEGIN", BEGUN), ("SAVE sp", KEPT), ("!ROLLBACK", ENDED)],
+            ),
+            (
+                "beside a pending request, ROLLBACK naming the transaction runs",
+                &[("BEGIN t", BEGUN), ("!ROLLBACK t", ENDED)],
+            ),
+            (
+                "beside a pending request, an unknown name still gets 6401",
+                &[
+                    ("BEGIN t", BEGUN),
+                    ("!ROLLBACK T", UNKNOWN),
+                    ("!ROLLBACK zz", UNKNOWN),
+                ],
+            ),
+            (
+                "beside a pending request, an outer BEGIN fails",
+                &[("!BEGIN", "ERROR 3988, DONE")],
+            ),
+        ] {
+            let mut names = TransactionNames::default();
+            for (step, expected) in steps {
+                let (pending, request_type, body) = tm_step(step);
+                let how = names.decide(&registry, request_type, &body, pending);
+                let flags = parse_transaction_manager_flags(&body);
+                let answer =
+                    answer_transaction_manager_request(&registry, request_type, flags, &how);
+                assert_eq!(
+                    test_oracle::token_names(&answer.tokens).join(", "),
+                    *expected,
+                    "{case}: {step}"
+                );
+                // MS-TDS 2.2.7.6: Status, CurCmd 0xFD as SQL Server 2025 sends it, no rows.
+                let status = if expected.contains("ERROR") { 2 } else { 0 };
+                assert!(
+                    answer
+                        .tokens
+                        .ends_with(&[0xFD, status, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                    "{case}: {step}"
+                );
+            }
+        }
+
+        // 3981 and 3978 end the transaction, after which SQL Server answers a
+        // rollback with 3903, which the mock doesn't model; it still must not
+        // roll back to a savepoint of the ended transaction.
+        for ending in ["!ROLLBACK sp", "ROLLBACK sp +nt"] {
+            let mut names = TransactionNames::default();
+            for step in ["BEGIN", "SAVE sp", ending] {
+                let (pending, request_type, body) = tm_step(step);
+                names.decide(&registry, request_type, &body, pending);
+            }
+            let (_, request_type, body) = tm_step("ROLLBACK sp");
+            assert!(
+                matches!(
+                    names.decide(&registry, request_type, &body, false),
+                    TmAnswer::Fail { .. }
+                ),
+                "after {ending}"
+            );
+        }
+
+        // 3981 states as measured: 1 for COMMIT, 2 for SAVE, 3 for a savepoint
+        // rollback, with or without fBeginXact.
+        for (step, expected) in [
+            ("!COMMIT", 1),
+            ("!COMMIT +nt", 1),
+            ("!SAVE b", 2),
+            ("!ROLLBACK sp", 3),
+            ("!ROLLBACK sp +nt", 3),
+        ] {
+            let mut names = TransactionNames::default();
+            for setup in ["BEGIN", "SAVE sp"] {
+                let (pending, request_type, body) = tm_step(setup);
+                names.decide(&registry, request_type, &body, pending);
+            }
+            let (pending, request_type, body) = tm_step(step);
+            let how = names.decide(&registry, request_type, &body, pending);
+            assert!(
+                matches!(how, TmAnswer::Fail { ref error, state, .. }
+                    if error.number == 3981 && state == expected),
+                "{step}"
+            );
+            let answer = answer_transaction_manager_request(&registry, request_type, None, &how);
+            // MS-TDS 2.2.7.10: TokenType, Length, Number, then State.
+            assert_eq!(answer.tokens[7], expected, "{step}");
         }
     }
 
@@ -3734,7 +4979,12 @@ mod tests {
 
         // RETURNVALUE parameter name B_VARCHAR overflow.
         assert!(
-            std::panic::catch_unwind(|| build_int_return_value_token(0, &bmp_256, 1)).is_err(),
+            std::panic::catch_unwind(|| put_b_varchar(
+                &mut BytesMut::new(),
+                &bmp_256,
+                "RETURNVALUE parameter name"
+            ))
+            .is_err(),
             "RETURNVALUE 256-unit name must be rejected"
         );
 
