@@ -685,17 +685,25 @@ recovery is disarmed for that connection where SqlClient would keep it.
 [`Microsoft.Data.SqlClient` `TdsParser.TryProcessDone`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
 (the `DONE_SRVERROR` branch); live SQL Server 2025 LocalDB (`17.0.4025.3`) MARS `RAISERROR(..., 20, 1) WITH LOG` probes.
 
-**Pinned by.** `done_token_has_error_reads_both_error_flags`,
-`a_server_error_done_retires_the_connection_on_every_read_path`,
-`a_server_error_done_ending_a_row_set_retires_the_connection`,
-`completing_a_failed_row_set_accepts_an_error_flagged_done_proc`,
+**Pinned by.** `done_token_has_error_reads_both_error_flags` (`mssql-tds/src/token/tokens.rs`),
+`a_server_error_done_retires_the_connection_on_every_read_path`
+(`mssql-tds/src/connection/tds_client/tests/response_state.rs`),
+`a_server_error_done_ending_a_row_set_retires_the_connection` and
+`completing_a_failed_row_set_accepts_an_error_flagged_done_proc`
+(`mssql-tds/src/connection/tds_client/tests/statement_errors.rs`),
 `settle_smp_session_retires_on_attention_ack_with_server_error`,
 `smp_parsed_attention_drain_retires_connection_on_fatal_error`,
 `smp_parsed_attention_drain_retires_before_next_await_on_fatal_prefix`,
 `smp_discard_and_drop_retire_connection_on_unread_fatal_error`, and
-`tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection` in `mssql-tds`
+`tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection`
+(`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`),
+`unframed_scanner_reassembles_split_header_and_multi_chunk_packets`,
+`unframed_scanner_ignores_flag_like_tail_on_non_final_packet`,
+`unframed_scanner_finds_flag_in_second_message_and_resets_tail_at_eom`, and
+`unframed_scanner_rejects_short_and_empty_non_eom_headers`
 (`mssql-tds/src/connection/transport/network_transport/smp_io.rs`), and live by
-`test_server_error_done_fails_and_retires_the_connection`.
+`test_server_error_done_fails_and_retires_the_connection`
+(`mssql-tds/tests/test_client_read_apis.rs`).
 
 ## MS-TDS 2.2.7.7 — Token after a procedure call's `EXEC` `DONEINPROC`
 

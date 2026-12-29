@@ -42,7 +42,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
        buffer and overrunning its end) rather than holding the declared length at `N`; for
        a header read while it may still be arriving, cross splits before and after the byte
-       that completes each field a check reads, not only a whole header; for
+       that completes each field a check reads, not only a whole header; for an incremental
+       multi-chunk packet scanner, cross every split offset `1..N` inside the packet header,
+       sentinel-shaped payload tails on non-final packets, multi-message boundaries (finding a
+       signal in a second message and clearing rolling tail state across EOM), and below-header
+       or empty-continuation lengths; for
        sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
        valid bytes, a length shorter than the inner field, and a length overrunning the outer
        buffer.

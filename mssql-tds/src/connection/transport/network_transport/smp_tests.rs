@@ -8779,6 +8779,12 @@ async fn smp_discard_and_drop_retire_connection_on_unread_fatal_error() {
     let big_p3 = tabular_packet(&[b"tail", &srverr_done[..]].concat(), true);
     let combined_three_packets = [&big_p1[..], &big_p2[..], &big_p3[..]].concat();
     assert!(combined_three_packets.len() > 1024);
+    // Same layout with packet 2 sized to 509 B (512 + 509 = 1021 B) so the
+    // first 3 bytes of packet 3's 8-byte TDS header sit in `pending_bytes` and
+    // the remaining 5 header bytes + payload spill into `smp.pending`.
+    let big_p2_hdr_split = tabular_packet(&[0x66u8; 501], false);
+    let combined_header_split = [&big_p1[..], &big_p2_hdr_split[..], &big_p3[..]].concat();
+    assert_eq!(big_p1.len() + big_p2_hdr_split.len(), 1021);
     let malformed_pkt = vec![0x01, 0x01, 0x00, 0x08, 0, 0, 0, 0];
     let fin_cases = [
         FinQueueCase {
@@ -8814,6 +8820,12 @@ async fn smp_discard_and_drop_retire_connection_on_unread_fatal_error() {
         FinQueueCase {
             label: "DONE_SRVERROR across pending_bytes + smp.pending + FIN",
             pre_read: Some(combined_three_packets),
+            frames: vec![],
+            expect_retired: true,
+        },
+        FinQueueCase {
+            label: "DONE_SRVERROR TDS header split across pending_bytes + smp.pending + FIN",
+            pre_read: Some(combined_header_split),
             frames: vec![],
             expect_retired: true,
         },

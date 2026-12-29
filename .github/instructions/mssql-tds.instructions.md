@@ -407,7 +407,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and settlement/teardown path, drive a fatal ERROR and a severity-16 ERROR + `DONE_SRVERROR`
   (including split across a skipped unread packet tail, queued unframed behind peer `FIN`, and
   inside unread EOM / retained cancellation buffers) asserting local death and sibling failure,
-  paired with `DONE_ERROR` controls asserting liveness and sibling survival.
+  paired with `DONE_ERROR` controls asserting liveness and sibling survival; for an incremental
+  packet scanner, also pin every header-split offset (`1..8`), non-final sentinel-shaped tails,
+  multi-message tail resets, and short/empty-continuation headers.
 - Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
   protocol capabilities) must flow through its multiplexed session template into both live and
   parked sibling transports rather than zero-initializing per session. *Audit question:* when a

@@ -1529,3 +1529,157 @@ impl NetworkTransport {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tabular_packet(payload: &[u8], end_of_message: bool) -> Vec<u8> {
+        let len = u16::try_from(PacketWriter::PACKET_HEADER_SIZE + payload.len())
+            .expect("test packet length fits u16")
+            .to_be_bytes();
+        let mut pkt = vec![
+            PacketType::TabularResult as u8,
+            u8::from(end_of_message),
+            len[0],
+            len[1],
+            0,
+            0,
+            1,
+            0,
+        ];
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn done_bytes(status: u16) -> [u8; DONE_TOKEN_LEN] {
+        let [lo, hi] = status.to_le_bytes();
+        [TokenType::Done as u8, lo, hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn unframed_scanner_reassembles_split_header_and_multi_chunk_packets() {
+        let srverr_pkt = tabular_packet(&[b"x".as_slice(), &done_bytes(0x0102)].concat(), true);
+        let err_pkt = tabular_packet(&[b"x".as_slice(), &done_bytes(0x0002)].concat(), true);
+
+        for split in 1..PacketWriter::PACKET_HEADER_SIZE {
+            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+            scanner.feed(&srverr_pkt[..split]);
+            assert!(!scanner.found && !scanner.malformed, "pre-split={split}");
+            scanner.feed(&srverr_pkt[split..]);
+            assert!(scanner.found && !scanner.malformed, "srverr split={split}");
+
+            let mut control = UnframedTdsServerErrorScanner::new(&[]);
+            control.feed(&err_pkt[..split]);
+            control.feed(&err_pkt[split..]);
+            assert!(
+                !control.found && !control.malformed,
+                "control split={split}"
+            );
+        }
+
+        // 1-byte-at-a-time streaming across a two-packet (non-EOM + EOM) message.
+        let srverr = done_bytes(0x0102);
+        let multi_pkt = [
+            tabular_packet(&[b"row".as_slice(), &srverr[..5]].concat(), false),
+            tabular_packet(&srverr[5..], true),
+        ]
+        .concat();
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        for byte in multi_pkt.chunks(1) {
+            scanner.feed(byte);
+        }
+        assert!(scanner.found && !scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_ignores_flag_like_tail_on_non_final_packet() {
+        let srverr = done_bytes(0x0102);
+        let err = done_bytes(0x0002);
+        let non_final_with_flag = tabular_packet(&[b"row".as_slice(), &srverr].concat(), false);
+        let clean_eom = tabular_packet(&[b"more".as_slice(), &err].concat(), true);
+
+        // Non-final packet alone ending in DONE(SRVERROR)-shaped row bytes.
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        scanner.feed(&non_final_with_flag);
+        assert!(!scanner.found && !scanner.malformed);
+
+        // Followed by a clean EOM packet: still must not fire.
+        scanner.feed(&clean_eom);
+        assert!(!scanner.found && !scanner.malformed);
+
+        // Control: followed by an empty EOM packet, those same bytes ARE the
+        // message's final DONE and must set `found`.
+        let mut empty_eom_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        empty_eom_scanner.feed(&non_final_with_flag);
+        empty_eom_scanner.feed(&tabular_packet(&[], true));
+        assert!(empty_eom_scanner.found && !empty_eom_scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_finds_flag_in_second_message_and_resets_tail_at_eom() {
+        let srverr = done_bytes(0x0102);
+        let healthy = tabular_packet(&[b"ok".as_slice(), &done_bytes(0x0000)].concat(), true);
+        let fatal = tabular_packet(&[b"err".as_slice(), &srverr].concat(), true);
+
+        // Healthy first EOM message followed by fatal second EOM message (one
+        // chunk, and also split inside the second message's header).
+        let combined = [&healthy[..], &fatal[..]].concat();
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        scanner.feed(&combined);
+        assert!(scanner.found && !scanner.malformed);
+
+        let split_in_second_header = healthy.len() + 3;
+        let mut split_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        split_scanner.feed(&combined[..split_in_second_header]);
+        assert!(!split_scanner.found && !split_scanner.malformed);
+        split_scanner.feed(&combined[split_in_second_header..]);
+        assert!(split_scanner.found && !split_scanner.malformed);
+
+        // Cross-EOM tail reset: first EOM message ends with the opening 5 bytes
+        // of DONE(SRVERROR) and the second EOM message holds only the trailing
+        // 8 zero bytes. `check_eom` must clear `last_len` so bytes cannot merge
+        // across message boundaries into a fake DONE(SRVERROR).
+        let msg1 = tabular_packet(&srverr[..5], true);
+        let msg2 = tabular_packet(&srverr[5..], true);
+        let mut reset_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        reset_scanner.feed(&msg1);
+        reset_scanner.feed(&msg2);
+        assert!(!reset_scanner.found && !reset_scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_rejects_short_and_empty_non_eom_headers() {
+        let trailing_fatal = tabular_packet(&done_bytes(0x0102), true);
+        let cases: [(&str, [u8; PacketWriter::PACKET_HEADER_SIZE]); 5] = [
+            ("len 0 EOM", [0x04, 0x01, 0x00, 0x00, 0, 0, 1, 0]),
+            ("len 1 EOM", [0x04, 0x01, 0x00, 0x01, 0, 0, 1, 0]),
+            ("len 7 EOM", [0x04, 0x01, 0x00, 0x07, 0, 0, 1, 0]),
+            ("len 8 non-EOM", [0x04, 0x00, 0x00, 0x08, 0, 0, 1, 0]),
+            ("non-tabular type", [0x01, 0x01, 0x00, 0x08, 0, 0, 1, 0]),
+        ];
+
+        for (label, bad_header) in cases {
+            let wire = [&bad_header[..], &trailing_fatal[..]].concat();
+
+            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+            scanner.feed(&wire);
+            assert!(
+                scanner.malformed && !scanner.found,
+                "{label} (single chunk): malformed={} found={}",
+                scanner.malformed,
+                scanner.found
+            );
+
+            let mut split_scanner = UnframedTdsServerErrorScanner::new(&[]);
+            split_scanner.feed(&wire[..4]);
+            split_scanner.feed(&wire[4..]);
+            assert!(
+                split_scanner.malformed && !split_scanner.found,
+                "{label} (split header): malformed={} found={}",
+                split_scanner.malformed,
+                split_scanner.found
+            );
+        }
+    }
+}
