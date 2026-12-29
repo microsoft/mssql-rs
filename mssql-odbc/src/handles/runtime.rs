@@ -204,13 +204,11 @@ fn release_connection_runtime(
 /// `block_on` drive the reactor itself, so a round trip that has to wait
 /// costs one wakeup instead of a worker hop (ADO 50014).
 ///
-/// The reactor serves one connection's socket plus the runtime's waker, so a
-/// tick rarely has more than a few events; a MultiSubnetFailover login racing
-/// up to 64 sockets only defers the excess to the next tick, since unreturned
-/// events stay queued in the IOCP or epoll ready list. Tokio's default batch
-/// of 1024 sizes mio's Windows `GetQueuedCompletionStatusEx` array at 32 KB,
-/// which mio zeroes before every wait and the kernel allocates and frees a
-/// pool block for inside `NtRemoveIoCompletionEx`, on every round trip.
+/// The reactor serves this connection's socket and the runtime's waker, so a
+/// tick rarely has more than a few events; extras (a MultiSubnetFailover login
+/// races up to 64 sockets) stay queued for the next tick. Above 16 entries,
+/// Windows `GetQueuedCompletionStatusEx` gets slower per call (kernel pool
+/// allocation); Tokio's default of 1024 costs ~2 µs more per wait.
 pub(crate) fn new_connection_runtime(reaper: Weak<RuntimeReaper>) -> io::Result<ConnectionRuntime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
