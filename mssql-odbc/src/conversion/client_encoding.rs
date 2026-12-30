@@ -245,22 +245,36 @@ mod tests {
 
     /// glibc bug 35016: CP949 consumes the undefined pair `A2 E8` before it
     /// reports `EILSEQ`. Nothing more is skipped, in the middle of a value or at
-    /// its end.
+    /// its end. The strict decoder says independently what this glibc makes of
+    /// the pair: a fixed glibc maps it to a character, and the lossy result
+    /// must then carry that character where it would otherwise carry `?`.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_cp949_pair_iconv_already_consumed_is_not_skipped_again() {
         let encoding = ClientEncoding::for_code_page(949).unwrap();
-        for (bytes, expected) in [
-            (&b"{\"k\":\"\xa2\xe8x\"}"[..], "{\"k\":\"?x\"}"),
-            (&b"a\xa2\xe8"[..], "a?"),
-            (&b"\xa2\xe8\xa2\xe8b"[..], "??b"),
-        ] {
-            let decoded = encoding.decode_lossy(bytes);
-            // A glibc with bug 35016 fixed decodes the pair, not `?`.
-            if decoded.as_deref().is_ok_and(|text| !text.contains('?')) {
-                continue;
+        let pair = match encoding.decode(b"\xa2\xe8") {
+            Ok(text) => {
+                assert_eq!(text.chars().count(), 1, "the pair is one character");
+                text.into_owned()
             }
-            assert_eq!(decoded.unwrap(), expected, "bytes {bytes:02x?}");
+            Err(error) => {
+                assert_eq!(error, ConvError::InvalidCharacterValue);
+                "?".to_owned()
+            }
+        };
+        for (bytes, expected) in [
+            (
+                &b"{\"k\":\"\xa2\xe8x\"}"[..],
+                format!("{{\"k\":\"{pair}x\"}}"),
+            ),
+            (&b"a\xa2\xe8"[..], format!("a{pair}")),
+            (&b"\xa2\xe8\xa2\xe8b"[..], format!("{pair}{pair}b")),
+        ] {
+            assert_eq!(
+                encoding.decode_lossy(bytes).unwrap(),
+                expected,
+                "bytes {bytes:02x?}"
+            );
         }
     }
 

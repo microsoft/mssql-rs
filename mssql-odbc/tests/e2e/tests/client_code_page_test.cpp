@@ -957,7 +957,7 @@ ODBC_TEST_F(ClientCodePageTest, MalformedServerBytesDecodeWithoutError) {
 // rejected by glibc 2.35 iconv without being consumed, and is not a DBCS lead
 // byte. CP949 A2 E8 is the pair glibc bug 35016 consumes before rejecting it;
 // skipping after it lost the closing quote and made the value invalid JSON.
-TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte) {
+ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte) {
     struct UndefinedBytes {
         unsigned code_page;
         const char* bytes;
