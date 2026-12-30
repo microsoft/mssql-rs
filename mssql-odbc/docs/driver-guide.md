@@ -492,9 +492,9 @@ AB#47565; this change affects retrieval only.
 ## Exact numerics as text
 
 A `decimal`, `numeric`, `money` or `smallmoney` value delivered as
-`SQL_C_CHAR` or `SQL_C_WCHAR` to a bound column or a procedure output parameter
-(including a `sql_variant` holding one) is shortened the way msodbcsql shortens
-it when the buffer is too small:
+`SQL_C_CHAR` or `SQL_C_WCHAR` to a bound column, a procedure output parameter
+or `SQLGetData` (including a `sql_variant` holding one) is shortened the way
+msodbcsql shortens it when the buffer is too small:
 
 - Trailing fractional zeros are dropped, then a trailing decimal point, only as
   far as the buffer needs. If the value then fits, the call succeeds without a
@@ -503,7 +503,13 @@ it when the buffer is too small:
 - Otherwise the value is truncated with `01004` and the full length reported.
   A `decimal` prefix never ends in a decimal point; `money` may (`12.`).
 - If the integer digits cannot fit, the conversion fails with `22003` and the
-  buffer is not written. For a `decimal`, that is when no fractional digit
+  buffer is not written (msodbcsql writes the digits that fit). Bound columns
+  and `SQLGetData` also leave the length untouched, where msodbcsql writes 0;
+  a procedure output parameter's indicator is set to 0, as in msodbcsql
+  (`SQLBindParameter`'s shared length/indicator; an octet-length pointer bound
+  separately through the APD stays untouched; see
+  [parity deviation 58](parity-deviations.md)).
+  For a `decimal`, that is when no fractional digit
   remains to cut; for `money`, when the digits before the point do not fit.
   A buffer of one character or less is always `22003`.
 - A value below one in a 2-character buffer (3 when negative) is delivered as
@@ -518,10 +524,35 @@ msodbcsql's before any truncation (AB#52369).
 bytes. One difference from msodbcsql is deliberate: a `decimal` or `numeric`
 whose integer digits do not fit a `SQL_C_WCHAR` buffer reports `22003` here,
 where msodbcsql returns `SQL_SUCCESS` with the digits cut off (see
-[parity deviation 58](parity-deviations.md)). `SQLGetData` still truncates
-these values without the zero stripping and reports `01004` until AB#52304.
-So does a narrow client code page that does not encode digits as ASCII, such
-as UTF-32LE.
+[parity deviation 58](parity-deviations.md)).
+
+`SQLGetData` applies these rules to the first call on the column, where a
+non-null buffer of `BufferLength` 0 is `22003` like any buffer too small for
+one character. It does not return these values in parts, as msodbcsql does
+not. After a `01004`, nothing of the value is left: the next call on the column
+returns `SQL_SUCCESS` with length 0 (an empty string for a character target,
+nothing for another type), and the call after that `SQL_NO_DATA`. Two
+follow-ups leave the column in that state instead: a character call with no
+room for the terminator (`BufferLength` 0), which returns `01004` with length
+0, and a C type the number cannot convert to, which returns `07006`. Reading
+the value again in a larger buffer therefore needs the row again, so size the
+buffer from the column's display size (at most 40 characters plus the
+terminator). After a `22003` the column is consumed and the next call returns
+`SQL_NO_DATA`. On a column already read, msodbcsql first rejects a C type the
+value cannot convert to with `07006`, where this driver returns `SQL_NO_DATA`
+([AB#52427](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52427)).
+A first call with `SQL_C_DEFAULT` that truncates is also
+followed by an empty success here, where msodbcsql returns `SQL_NO_DATA` at
+once ([parity deviation 59](parity-deviations.md)). A null `TargetValuePtr`
+(which the Windows Driver Manager rejects with `HY009`) on the first call
+reports the full length and consumes the column; on a follow-up after a
+`01004` it reports length 0 like any other follow-up.
+
+A narrow client code page that does not encode digits as ASCII, such as
+UTF-32LE, keeps the general character conversion for all of these APIs: plain
+`01004` truncation of the whole text, and through `SQLGetData` the next call
+returns the rest of the text. msodbcsql has no such client encoding to compare
+with.
 
 ## Temporal character literals
 

@@ -956,7 +956,7 @@ pub(crate) async fn reconnect_with_policy(
     timeout: Duration,
     cancel_handle: Option<&CancelHandle>,
 ) -> TdsResult<ConnectionParts> {
-    use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use crate::connection_provider::tds_connection_provider::{TdsConnectionProvider, boxed};
     use crate::error::Error;
 
     let deadline = Instant::now() + timeout;
@@ -1016,12 +1016,14 @@ pub(crate) async fn reconnect_with_policy(
             cancel_handle,
             attempt_within(
                 remaining,
-                TdsConnectionProvider::connect_with_transport_context(
-                    &reconnect_ctx,
-                    transport_context,
-                    Some(Box::new(snapshot.clone())),
-                    None,
-                ),
+                boxed(|| {
+                    TdsConnectionProvider::connect_with_transport_context(
+                        &reconnect_ctx,
+                        transport_context,
+                        Some(Box::new(snapshot.clone())),
+                        None,
+                    )
+                }),
             ),
         )
         .await;
