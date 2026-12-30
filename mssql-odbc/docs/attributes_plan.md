@@ -94,23 +94,25 @@ strings but preserves attributes set explicitly. Connected sets return
 and attach-file setters check a non-null input's length before the state check
 (`sqlcmisc.cpp:1657-1688`, `:2637-2641`). A direct Windows msodbcsql
 18.07.0001 probe returned `HY090` for `-5` and `SQL_IS_POINTER` in both
-states, and `HY011` for a valid-length connected set.
+states, and `HY011` for a valid-length connected set. On Unix, the wide setter
+also accepts `SQL_NTS * sizeof(SQLWCHAR)` for these string attributes, matching
+unixODBC's doubled-wide-terminator compatibility path.
 
 On Unix, unixODBC can replay wide pre-connect attributes through the
-unsuffixed `SQLSetConnectAttr` entry point. For `SQL_COPT_SS_ATTACHDBFILENAME`,
-an explicit byte length that includes a NUL selects wide replay, as in
-msodbcsql (`sqlcmisc.cpp`, the `memchr` check in `SQLSetConnectAttr`). A
-NUL-free explicit length and `SQL_NTS` are ANSI and decode with the DBC's
-client encoding before entering the shared wide setter. Wide callers should
-include the terminating NUL in the explicit byte length; ANSI callers should
-use `SQL_NTS` or a byte count that excludes the terminator.
+unsuffixed `SQLSetConnectAttr` entry point. ANSI pre-connect strings decode
+with the DBC's client encoding, matching msodbcsql's `CP_ACP` conversion in
+`sqlcmisc.cpp`. For `SQL_COPT_SS_ATTACHDBFILENAME`, an explicit byte length
+that includes a NUL selects wide replay, as in msodbcsql's `memchr` check.
+Wide callers should include the terminating NUL in the explicit byte length;
+ANSI callers should use `SQL_NTS` or a byte count that excludes the terminator.
 
 `SERVER_SPN` and `APPLICATION_INTENT` retain a pre-existing Unix divergence:
 explicit-length UTF-8 with only trailing NUL padding is treated as ANSI.
 Native applies the NUL-based wide replay rule to both as well. A follow-up
-should align those attributes and measure the impact on applications passing
-padded ANSI buffers. For ANSI values, use `SQL_NTS` or a byte count that excludes
-the terminator; connection-string keywords also avoid the replay ambiguity.
+should align that padding behavior and measure its impact on applications
+passing padded ANSI buffers. For ANSI values, use `SQL_NTS` or a byte count
+that excludes the terminator; connection-string keywords also avoid the replay
+ambiguity.
 
 As in msodbcsql, the unsuffixed entry point returns `HY090` before checking
 connection state or decoding when a string's byte length is negative (except
