@@ -9028,6 +9028,46 @@ mod tests {
         }
     }
 
+    /// A nine-column row delivers a fitting number straight from the buffered
+    /// row, leaving the value there; one that truncates, a one-column row and
+    /// a null target take it into the captured path instead.
+    #[test]
+    fn get_data_number_routes_a_fitting_wide_row_value_directly() {
+        let value = number_value_dec("12.3400", 18, 4);
+        let h = TestHandles::with_env_dbc_stmt();
+        let value_left_in_row = || {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            state
+                .buffered_get_data_row
+                .as_ref()
+                .is_some_and(|row| row.values[0].is_some())
+        };
+        for (width, target_type, buffer_length, direct) in [
+            (9, SQL_C_CHAR, 64, true),
+            (9, SQL_C_WCHAR, 128, true),
+            (9, SQL_C_CHAR, 6, true),
+            (9, SQL_C_CHAR, 5, false),
+            (1, SQL_C_CHAR, 64, false),
+        ] {
+            let case = format!("{width} {target_type} {buffer_length}");
+            number_row(&h, &value, width);
+            let read = read_number(&h, target_type, buffer_length);
+            assert!(
+                read.rc == SQL_SUCCESS || read.rc == SQL_SUCCESS_WITH_INFO,
+                "{case}"
+            );
+            assert_eq!(value_left_in_row(), direct, "{case}");
+        }
+
+        number_row(&h, &value, 9);
+        let mut length = UNTOUCHED_LENGTH;
+        let rc =
+            unsafe { sql_get_data(h.stmt, 1, SQL_C_CHAR, std::ptr::null_mut(), 64, &mut length) };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert!(!value_left_in_row());
+    }
+
     /// msodbcsql 18.7.1.1's typed follow-ups after a `01004`, on values out of
     /// range for most of those types: an empty success for every type the
     /// number converts to, without the `22003` or `01S07` a first call would
