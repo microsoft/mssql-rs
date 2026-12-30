@@ -238,6 +238,16 @@ impl TdsClient {
         error
     }
 
+    /// A read or side effect that fails mid-drain leaves the rest of the
+    /// response unread, and the caller closes the batch on any error, so no
+    /// later drain consumes it: drop the stream as `drain_stream_or_retire`
+    /// does. The DONE rejections retire through their own sites instead,
+    /// because a terminal one keeps session recovery as it was.
+    fn retire_failed_batch_drain(&mut self, error: crate::error::Error) -> crate::error::Error {
+        self.retire_after_failed_drain(&error);
+        error
+    }
+
     pub(super) async fn drain_prepared_batch(
         &mut self,
         row_indices: Vec<usize>,
@@ -260,7 +270,10 @@ impl TdsClient {
         loop {
             let token = match row_set_done.take() {
                 Some(done) => done,
-                None => self.next_response_token(&parser_context).await?,
+                None => self
+                    .next_response_token(&parser_context)
+                    .await
+                    .map_err(|error| self.retire_failed_batch_drain(error))?,
             };
             match token {
                 Tokens::ColMetadata(metadata) => {
@@ -270,7 +283,10 @@ impl TdsClient {
                     // statement, and DONE_RPCINBATCH, not MORE, says another
                     // set follows. A DONE or DONEPROC with MORE alone stays a
                     // statement boundary inside the RPC.
-                    let done = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    let done = self
+                        .drain_result_set_rows(metadata, &mut errors)
+                        .await
+                        .map_err(|error| self.retire_failed_batch_drain(error))?;
                     if let Tokens::Done(statement) | Tokens::DoneProc(statement) = &done
                         && statement.has_more()
                         && !statement.status.contains(DoneStatus::RPC_IN_BATCH)
@@ -339,7 +355,9 @@ impl TdsClient {
                 Tokens::Error(error_token) => {
                     errors.push(self.record_error_token(&error_token));
                 }
-                other => self.apply_drain_side_effect(other, &mut errors)?,
+                other => self
+                    .apply_drain_side_effect(other, &mut errors)
+                    .map_err(|error| self.retire_failed_batch_drain(error))?,
             }
         }
 

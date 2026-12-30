@@ -282,9 +282,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `include!` (such as `connection/tds_client/tests/*.rs`) is never checked. *Audit question:* is
   any changed file reached only through `include!`? Run `rustfmt --edition 2024 --check <file>` on
   each such file and format the lines the change adds, keeping a trailing newline.
-- A response consumer that loops over `DONE_MORE` (MS-TDS 2.2.7.6) must read to the final DONE and
-  route every read, decode or unexpected-token failure through `retire_after_failed_drain` (which
-  exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead`. Precedence of
+- A response consumer that loops past a non-final DONE (`DONE_MORE`, MS-TDS 2.2.7.6, or a batched
+  RPC's `DONE_RPCINBATCH` sets) must read to the final DONE and
+  route every read, decode, unexpected-token or token side-effect failure (an ENVCHANGE or
+  SESSIONSTATE it rejects) through `retire_after_failed_drain` (which
+  exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead` or a bare `?`
+  whose caller only closes the batch. Precedence of
   server ERRORs collected before that failure depends on where retirement is decided: a consumer
   that retires *before* returning (the Abort-mode drain after a statement error in
   `advance_to_result_boundary`, `consume_transaction_response`) returns the ERRORs as the primary
@@ -294,8 +297,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
   *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
   (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
-  recovery disarmed, and the error variant the site's precedence requires); falsify by removing
-  the retire call and by flipping the precedence. Every read after a non-final DONE is a new
+  recovery disarmed, and the error variant the site's precedence requires), plus a decode failure
+  and a rejected side effect at the top level and inside a row set, with and without a preceding
+  fatal ERROR that has already marked the connection dead; falsify by removing
+  the retire call at each site and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
   external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through

@@ -342,8 +342,8 @@ impl TdsClient {
                 Err(error) => {
                     self.settle_interrupted_read(&error);
                     // See `fail_read`: the stream cannot be trusted after a
-                    // token the client could not read past, and the
-                    // prepared-batch drain does not retire on its own.
+                    // token the client could not read past, whichever drain
+                    // called here.
                     if Self::leaves_a_token_unread(&error) {
                         return Err(self.abandon_failed_statement(error));
                     }

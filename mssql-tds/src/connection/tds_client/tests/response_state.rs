@@ -522,9 +522,8 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
                 "{case}: {failed:?}"
             );
             assert!(client.is_connection_dead(), "{case}");
-            // Recovery keeps each mode's policy from `main`: the reset site
-            // only drops the stream, so Abort leaves recovery as it was, and
-            // Continue disarms it through `abandon_failed_statement`.
+            // The reset site only drops the stream, so Abort leaves recovery
+            // as it was; Continue disarms it through `abandon_failed_statement`.
             assert_eq!(
                 client.recovery_context.session_recovery_negotiated,
                 matches!(mode, BatchErrorMode::Abort),

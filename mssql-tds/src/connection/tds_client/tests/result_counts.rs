@@ -975,6 +975,108 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
 }
 
 #[tokio::test]
+async fn prepared_batch_drain_failure_drops_the_stream_before_a_followup_send() {
+    use crate::token::parsers::common::test_utils::MockReader;
+    use tokio::io::AsyncReadExt;
+    #[derive(Debug, Clone, Copy)]
+    enum At {
+        TopLevel,
+        InRowSet,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let b_varchar = |value: &str| {
+        let utf16 = MockReader::encode_utf16(value);
+        [vec![(utf16.len() / 2) as u8], utf16].concat()
+    };
+    // ENVCHANGE type 4, packet size (MS-TDS 2.2.7.9), is a login-time change.
+    // Mid-response a well-formed one fails the drain's side effect and a
+    // malformed value fails the token read, each with tokens still unread.
+    let packet_size_change = |new_value: &str| {
+        let body = [vec![4u8], b_varchar(new_value), b_varchar("4096")].concat();
+        [
+            vec![TokenType::EnvChange as u8],
+            (body.len() as u16).to_le_bytes().to_vec(),
+            body,
+        ]
+        .concat()
+    };
+    // Severity 20 marks the connection dead before the drain gives up.
+    let mut fatal_error = error_token_bytes(4060, 20, "fatal");
+    fatal_error[8] = 20;
+    let final_done = tail_done_bytes(TokenType::DoneProc, DoneStatus::empty());
+
+    for at in [At::TopLevel, At::InRowSet] {
+        for (new_value, expected) in [
+            ("8192", "packet_size change unexpected"),
+            ("x", "Invalid new packet size"),
+        ] {
+            for fatal in [false, true] {
+                for next_request in [Next::Save, Next::DtcAddress] {
+                    let case = format!("{at:?} {expected:?} fatal={fatal} {next_request:?}");
+                    let mut tokens = Vec::new();
+                    if matches!(at, At::InRowSet) {
+                        tokens.extend(colmetadata_single_int_bytes("a"));
+                        tokens.extend(row_int_bytes(1));
+                    }
+                    if fatal {
+                        tokens.extend_from_slice(&fatal_error);
+                    }
+                    tokens.extend(packet_size_change(new_value));
+                    tokens.extend_from_slice(&final_done);
+                    let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+                    let statement_id = client.register_prepared_handle_for_test(42);
+
+                    let failed = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        client.execute_sp_execute_batch_for_test(
+                            statement_id,
+                            vec![Ok((0, Vec::new()))],
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the failed drain hung"));
+                    assert!(
+                        matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected),
+                        "{case}: {failed:?}"
+                    );
+                    assert!(client.is_connection_dead(), "{case}");
+                    let eof = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        peer.read_to_end(&mut Vec::new()),
+                    )
+                    .await;
+                    assert!(
+                        matches!(eof, Ok(Ok(_))),
+                        "{case}: the failed drain left the stream open"
+                    );
+                    assert!(
+                        !client.recovery_context.session_recovery_negotiated,
+                        "{case}: the desync left session recovery armed"
+                    );
+
+                    let next = tokio::time::timeout(Duration::from_secs(5), async {
+                        match next_request {
+                            Next::Save => client.save_transaction("point".into()).await,
+                            Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                    assert!(
+                        matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: the follow-up read the failed batch's final DONEPROC: {next:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
     // server error. The shortfall is carried on `complete` so the ODBC
