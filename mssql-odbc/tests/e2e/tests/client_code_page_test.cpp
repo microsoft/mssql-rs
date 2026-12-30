@@ -958,6 +958,7 @@ ODBC_TEST_F(ClientCodePageTest, MalformedServerBytesDecodeWithoutError) {
 // rejected by glibc 2.35 iconv without being consumed, and is not a DBCS lead
 // byte. CP949 A2 E8 is the pair glibc bug 35016 consumes before rejecting it;
 // skipping after it lost the closing quote and made the value invalid JSON.
+// glibc defines every byte of CP437, CP850 and CP1256, so they have no case.
 // Darwin's system iconv can discard an invalid byte without reporting it, and
 // these bytes are unmeasured there, so macOS is skipped as in the unit tests.
 ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte) {
@@ -971,7 +972,7 @@ ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte
     static const UndefinedBytes kUndefined[] = {
         {874, "\xDB"},  {932, "\x80"},  {936, "\xFF"},  {949, "\xFF"},  {949, "\xA2\xE8"},
         {950, "\xFF"},  {1250, "\x81"}, {1251, "\x98"}, {1252, "\x81"}, {1253, "\xD2"},
-        {1255, "\xD9"},
+        {1254, "\x81"}, {1255, "\xD9"}, {1257, "\x81"}, {1258, "\x81"},
     };
     std::vector<std::string> cases;
     for (const UndefinedBytes& entry : kUndefined) {

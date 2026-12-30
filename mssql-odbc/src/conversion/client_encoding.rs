@@ -201,7 +201,7 @@ mod tests {
     /// AB#52278: every byte glibc 2.35 rejects without consuming it, which is
     /// not a DBCS lead byte, is replaced on its own, so the character after it
     /// survives. msodbcsql's `Globalization.h` skipped the next byte too until
-    /// its PR 9227.
+    /// its PR 9227. glibc defines every byte of CP437, CP850 and CP1256.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn an_invalid_single_byte_keeps_the_character_after_it() {
@@ -218,6 +218,10 @@ mod tests {
             (1251, 0x98, '?'),
             (1252, 0x81, '?'),
             (1253, 0xd2, '?'),
+            (1254, 0x81, '?'),
+            (1255, 0xd9, '?'),
+            (1257, 0x81, '?'),
+            (1258, 0x81, '?'),
         ] {
             let encoding = ClientEncoding::for_code_page(code_page).unwrap();
             let mut input = b"{\"k\":\"".to_vec();
@@ -231,6 +235,28 @@ mod tests {
                 encoding.decode_lossy(&[invalid, b' ']).unwrap(),
                 format!("{replacement} "),
                 "code page {code_page}, byte {invalid:#04x} before a space"
+            );
+        }
+    }
+
+    /// glibc's CP1255 and CP1258 decoders hold back a base character that a
+    /// following mark could combine with. msodbcsql's `EncodingConverter::Convert`
+    /// writes the default character before its end-of-loop flush emits that
+    /// character, so the replacement comes first; this driver keeps the order.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_held_back_base_character_follows_the_replacement() {
+        for (code_page, input, expected) in [
+            (1258, &b"a\x81x"[..], "?ax"),
+            (1258, &b"a\x81"[..], "?a"),
+            (1255, &b"\xe0\xd9x"[..], "?\u{05d0}x"),
+            (1258, &b"\"\x81x"[..], "\"?x"),
+        ] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            assert_eq!(
+                encoding.decode_lossy(input).unwrap(),
+                expected,
+                "code page {code_page}, input {input:02x?}"
             );
         }
     }
