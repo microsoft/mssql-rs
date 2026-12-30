@@ -435,6 +435,36 @@ function Save-MtSymbols([string]$DriverDll) {
 # Run the (already-built) ctest suite, writing JUnit XML to $JunitName inside
 # the build dir. $LegEnv holds environment for this leg only. Returns ctest's
 # exit code without aborting the script.
+# SQL Server 2025 (verified on 17.0.5065.9) does not key cached plans on the
+# client's JSON feature negotiation, so a plan compiled for one driver replays
+# its column type to the other: native json (0xF4) to a client that never
+# negotiated it — msodbcsql 18.6 then fails with no diagnostic record — or
+# varchar to one that did. Trivial test queries are cached only when compiling
+# them takes measurable time, so the leak shows up under the stress profile.
+# Flushing before each comparison leg keeps one leg's plans out of the other.
+function Clear-ServerPlanCache([string]$DriverName) {
+    $trust = if ($env:ODBC_TEST_TRUST_CERT) { $env:ODBC_TEST_TRUST_CERT } else { 'Yes' }
+    $cs = "Driver={$DriverName};Server=$($env:ODBC_TEST_SERVER);TrustServerCertificate=$trust;"
+    if ($env:ODBC_TEST_ENCRYPT) { $cs += "Encrypt=$($env:ODBC_TEST_ENCRYPT);" }
+    if ($env:ODBC_TEST_UID) {
+        $cs += "Uid=$($env:ODBC_TEST_UID);Pwd=$($env:ODBC_TEST_PWD);"
+    } else {
+        $cs += 'Trusted_Connection=Yes;'
+    }
+    $conn = New-Object System.Data.Odbc.OdbcConnection $cs
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = 'DBCC FREEPROCCACHE WITH NO_INFOMSGS'
+        $null = $cmd.ExecuteNonQuery()
+        Write-Host "Flushed the server plan cache"
+    } catch {
+        Write-Host "Warning: could not flush the server plan cache: $($_.Exception.Message)"
+    } finally {
+        $conn.Dispose()
+    }
+}
+
 function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName, [string]$RustDriverDll, [hashtable]$LegEnv = @{}) {
     Write-Host ""
     Write-Host "=== Running e2e tests against $Label ==="
@@ -952,6 +982,9 @@ try {
 
     # Run 1: the Rust driver, registered under its own name.
     Register-RustDriver $DriverPath
+    if ($CompareWithMsodbcsql) {
+        Clear-ServerPlanCache $RustDriverName
+    }
     $RustExit = Invoke-CtestRun "mssql-odbc" "junit-mssql-odbc.xml" $RustDriverName $DriverPath
     Assert-TestsExecuted $RustJunit "mssql-odbc"
 
@@ -979,6 +1012,7 @@ try {
     if ($MsodbcsqlDll) {
         Set-MsodbcsqlOverride $RefDriverPath
     }
+    Clear-ServerPlanCache $MsodbcsqlName
     $MsExit = Invoke-CtestRun "msodbcsql" "junit-msodbcsql.xml" $MsodbcsqlName "" $script:MsLegEnv
     Assert-TestsExecuted $MsJunit "msodbcsql"
 
