@@ -490,20 +490,24 @@ impl Client {
     /// remain, SQL Server returns error 6401, unless the name also matches the
     /// enclosing transaction, which then rolls back entirely, as described
     /// below.
-    /// Unread results are drained first. Name rules, including collation-based
-    /// matching, follow [`Self::save_transaction`], and an empty name is
-    /// rejected rather than sent, because SQL Server treats it as a full
-    /// rollback. See [drain errors](Self#transaction-drain-errors) and
+    /// Unread results are drained first. Savepoint names follow the rules of
+    /// [`Self::save_transaction`], including collation-based matching, and an
+    /// empty name is rejected rather than sent, because SQL Server treats it as
+    /// a full rollback. See [drain errors](Self#transaction-drain-errors) and
     /// [transaction deadlines](Self#transaction-deadlines).
     ///
     /// **SQL Server also accepts the name of the enclosing transaction** (for
     /// example, from `BEGIN TRANSACTION name`) and, when no savepoint with that
     /// name remains, rolls back the *entire* transaction. The protocol has no
-    /// way to prevent this. When a transaction was active before the call and
-    /// none is active after it, this method returns an error rather than `Ok`.
-    /// That error means the rollback already happened: all of the transaction's
-    /// work was undone and no transaction remains. Do not retry it as a
-    /// savepoint rollback.
+    /// way to prevent this. Unlike savepoint names, the transaction's name
+    /// matches only in the exact case, even on a case-insensitive database;
+    /// any other case returns error 6401. When a transaction was active before
+    /// the call and none is active after it, this method returns an error
+    /// rather than `Ok`. That error means the rollback already happened: all of
+    /// the transaction's work was undone and no transaction remains. Do not
+    /// retry it as a savepoint rollback. SqlClient's
+    /// `SqlTransaction.Rollback(string)` instead treats the transaction's name
+    /// as an ordinary full rollback; this method is for savepoints only.
     ///
     /// When `client` has no active transaction, this example commits only id 1.
     /// Inside an outer transaction, the commit only decrements `@@TRANCOUNT`,
@@ -526,7 +530,12 @@ impl Client {
     /// All errors are [`Error::Tds`]. An invalid name yields
     /// [`UsageError`](mssql_tds::error::Error::UsageError) without any I/O, and
     /// a rollback that ended the entire transaction, as described above, also
-    /// yields `UsageError`. Otherwise the method returns the dead-connection,
+    /// yields `UsageError`. The two leave opposite states, and `UsageError`
+    /// alone doesn't say which: only a name that is empty or longer than 32
+    /// UTF-16 code units is rejected before any I/O, leaving the transaction
+    /// untouched, so a `UsageError` for any other name means no transaction
+    /// remains. `SELECT @@TRANCOUNT` confirms the state. Otherwise the method
+    /// returns the dead-connection,
     /// drain, or I/O error unchanged, or
     /// [`SqlServerError`](mssql_tds::error::Error::SqlServerError) from the
     /// server: 3903 outside a transaction, or 6401 for an unknown or
@@ -1216,7 +1225,7 @@ mod tests {
 
         #[tokio::test]
         async fn rollback_that_ends_the_transaction_is_reported() {
-            let (mut client, _) = client_with_unread_result(
+            let (mut client, sent) = client_with_unread_result(
                 vec![env_change_begin_transaction(7), done_select_no_more()],
                 vec![env_change_rollback_transaction(), done_no_more()],
             )
@@ -1224,7 +1233,15 @@ mod tests {
 
             let result = client.rollback_to_savepoint("outer").await;
 
-            assert!(is_usage_error(&result), "{result:?}");
+            assert!(
+                matches!(&result, Err(Error::Tds(TdsError::UsageError(message)))
+                    if message.contains("rolled back the entire transaction")),
+                "{result:?}"
+            );
+            let mut expected = TM_ROLLBACK_XACT.to_le_bytes().to_vec();
+            expected.extend(b_varbyte_name("outer"));
+            expected.push(0); // XACT_FLAGS: no new transaction.
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
             assert!(!client.inner.has_active_transaction());
             assert!(!client.is_connection_dead());
         }

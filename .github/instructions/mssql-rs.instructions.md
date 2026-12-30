@@ -55,7 +55,18 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
   operation on a named server object such as a savepoint, state whether it consumes the object and
   what a repeated operation reaches once it is gone, including other objects sharing the name.
   Pin each claim live: once under each relevant option value, and by repeating the operation.
-  When a claim changes, grep the rustdoc, `docs/` and the README for it and update every copy.
+- Explain a method's behavior once, in its rustdoc. The README and `docs/` give a one-line
+  summary and link there. Copies drift, so before adding a paragraph outside the rustdoc, ask
+  whether a link would do.
+- When a method accepts more than one kind of server name (a savepoint and a transaction name),
+  state each kind's matching rules separately rather than inheriting another method's rules.
+  Pin each kind live with a different-case name, and include a database whose collation differs
+  from the server default.
+- When one error variant can report opposite states (rejected before I/O vs. already acted on by
+  the server), document how a caller tells them apart.
+- For a method acting on a server object, test it live against an object created by the facade
+  and one created in T-SQL, in each transaction kind (facade, nested, T-SQL `BEGIN`, implicit),
+  and in its main use case, such as recovering after a failed statement.
 
 ## Validation
 

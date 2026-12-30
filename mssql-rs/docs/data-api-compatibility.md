@@ -81,48 +81,9 @@ it, committing the work only when it reaches zero; one rollback undoes all level
 ### Savepoints
 
 Savepoint names are sent as protocol data, so quotes, brackets, and semicolons
-need no escaping. Name matching, reuse, and the error outside a transaction are
-described in the rustdoc for
-[`Client::save_transaction`](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/src/client.rs).
-Undo work after a savepoint with
-[`Client::rollback_to_savepoint`](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/src/client.rs).
-A rollback reaches the latest savepoint with that name and keeps the
-transaction open for more work, commit, or full rollback. It also removes that
-savepoint and any created after it: rolling back to the same name again
-reaches an earlier savepoint with that name, or returns 6401 if none remains.
-If the name also matches the enclosing transaction, the rollback after the
-last such savepoint undoes the whole transaction instead, which is reported as
-described below.
-
-SQL Server also accepts the enclosing transaction's name (from
-`BEGIN TRANSACTION name`) in a rollback request and, when no savepoint with
-that name remains, rolls back the whole transaction. MS-TDS 2.2.6.9 has no
-savepoint-only flag that would prevent this.
-`rollback_to_savepoint` reports it as an
-`Error::Tds(UsageError)` when a transaction was active before the call and
-none is active after it. The rollback has already happened at that point, and
-the connection remains usable. An empty name, which SQL Server treats as a full
-rollback, is rejected without being sent. Outside a transaction, SQL Server
-returns error 628 for a save and 3903 for a rollback. An unknown savepoint,
-including a case mismatch on a case-sensitive database, returns 6401. With the
-default `XACT_ABORT OFF` the transaction stays active; with `XACT_ABORT ON`,
-SQL Server rolls back the entire transaction and the method still returns the
-6401 error, so check `@@TRANCOUNT` before continuing.
-
-When `client` has no active transaction, this example commits only id 1. Inside
-an outer transaction, the commit only decrements `@@TRANCOUNT`, so id 1 stays
-uncommitted until the outer transaction commits.
-
-```rust
-async fn keep_first(client: &mut mssql_rs::Client) -> mssql_rs::Result<()> {
-    client.begin_transaction().await?;
-    client.execute("INSERT INTO items (id) VALUES (1)", &[]).await?;
-    client.save_transaction("before_second").await?;
-    client.execute("INSERT INTO items (id) VALUES (2)", &[]).await?;
-    client.rollback_to_savepoint("before_second").await?;
-    client.commit_transaction().await
-}
-```
+need no escaping. Name matching, consumption, the transaction-name fallback,
+errors, and an example are documented in the rustdoc for
+[`Client::save_transaction` and `Client::rollback_to_savepoint`](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/src/client.rs).
 
 ## Conversions and rows
 
