@@ -3,9 +3,15 @@
 
 #include "odbc_test_fixture.h"
 
+#include <chrono>
 #include <functional>
 #include <future>
 #include <pthread.h>
+#include <thread>
+
+#ifndef SQL_COPT_SS_CONNECTION_DEAD
+#define SQL_COPT_SS_CONNECTION_DEAD 1244
+#endif
 
 // Keep this in its own executable so the first connection also exercises cold
 // TLS initialization. Unlike a direct Rust call, unixODBC consumes stack too.
@@ -36,6 +42,64 @@ protected:
         ASSERT_EQ(0, pthread_join(worker, nullptr));
         result.get();
     }
+
+    // Column 1 of the first row of |sql| on |stmt|, as text.
+    static std::string Scalar(SQLHSTMT stmt, const std::string& sql) {
+        const SqlTString text = ODBCTestUtils::ToSqlTStr(sql);
+        EXPECT_SQL_OK(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(text.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt);
+        EXPECT_SQL_OK(SQLFetch(stmt), SQL_HANDLE_STMT, stmt);
+        SQLCHAR value[128] = {};
+        SQLLEN length = 0;
+        EXPECT_SQL_OK(SQLGetData(stmt, 1, SQL_C_CHAR, value, sizeof(value), &length),
+                      SQL_HANDLE_STMT, stmt);
+        SQLFreeStmt(stmt, SQL_CLOSE);
+        return reinterpret_cast<const char*>(value);
+    }
+
+    // KILLs session |spid| from a second connection and waits until the server
+    // has dropped it and dbc_ sees its socket dead. SPIDs are reused, so the
+    // connection is matched by its connect_time too.
+    void KillFromSecondConnection(const std::string& spid, const std::string& connect_time) {
+        SQLHDBC admin = SQL_NULL_HDBC;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &admin), SQL_HANDLE_ENV, env_);
+        const SqlTString connstr = ODBCTestUtils::BuildConnectionString();
+        ASSERT_SQL_OK(SQLDriverConnect(admin, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                       static_cast<SQLSMALLINT>(connstr.size()), nullptr, 0,
+                                       nullptr, SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, admin);
+        SQLHSTMT stmt = SQL_NULL_HSTMT;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, admin, &stmt), SQL_HANDLE_DBC, admin);
+        const SqlTString kill = ODBCTestUtils::ToSqlTStr("KILL " + spid);
+        EXPECT_SQL_OK(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(kill.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt);
+        SQLFreeStmt(stmt, SQL_CLOSE);
+        const std::string remaining_sql =
+            "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = " + spid +
+            " AND CONVERT(varchar(30), connect_time, 121) = '" + connect_time + "'";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::string remaining;
+        while ((remaining = Scalar(stmt, remaining_sql)) != "0" &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        SQLDisconnect(admin);
+        SQLFreeHandle(SQL_HANDLE_DBC, admin);
+        ASSERT_EQ("0", remaining) << "the killed session's connection is still open";
+
+        // Without this the next statement can race the server's reset and fail
+        // 08S01 instead of recovering.
+        SQLUINTEGER dead = SQL_CD_FALSE;
+        while (std::chrono::steady_clock::now() < deadline) {
+            ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, SQL_COPT_SS_CONNECTION_DEAD, &dead,
+                                            sizeof(dead), nullptr),
+                          SQL_HANDLE_DBC, dbc_);
+            if (dead == SQL_CD_TRUE) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ASSERT_EQ(static_cast<SQLUINTEGER>(SQL_CD_TRUE), dead);
+    }
 };
 
 // Benefits-from-mock-tds: a TLS mock could verify the handshake and login packets;
@@ -56,6 +120,39 @@ TEST_F(SmallStackConnectTest, ConnectAndQueryOnSmallStack) {
         EXPECT_EQ(static_cast<SQLLEN>(sizeof(value)), length);
         EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
     });
+}
+
+// Transparent recovery reconnects inside the next statement, so its TLS
+// handshake and login run beneath that statement's frames, on a stack nothing
+// else has warmed. Mirrors msodbcsql's ConnResiliency "Recovery while changing
+// database" (recovery.cpp:50), which also checks the restored session state.
+TEST_F(SmallStackConnectTest, RecoverKilledSessionOnSmallStack) {
+    ASSERT_TRUE(ODBCTestConfig::Instance().HasConnection())
+        << "Set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
+    const std::string kSessionSql =
+        "SELECT CONCAT(DB_NAME(), '|', s.date_format, '|', "
+        "CONVERT(varchar(30), c.connect_time, 121)) "
+        "FROM sys.dm_exec_sessions s JOIN sys.dm_exec_connections c "
+        "ON c.session_id = s.session_id WHERE s.session_id = @@SPID";
+    const std::string kRestored = "tempdb|dmy|";
+
+    std::string spid;
+    std::string before;
+    RunOnSmallStack([&] {
+        ASSERT_NO_FATAL_FAILURE(Connect());
+        ASSERT_NO_FATAL_FAILURE(ExecDirect("USE tempdb"));
+        ASSERT_NO_FATAL_FAILURE(ExecDirect("SET DATEFORMAT dmy"));
+        spid = Scalar(stmt_, "SELECT @@SPID");
+        before = Scalar(stmt_, kSessionSql);
+    });
+    ASSERT_EQ(kRestored, before.substr(0, kRestored.size())) << before;
+    ASSERT_NO_FATAL_FAILURE(
+        KillFromSecondConnection(spid, before.substr(kRestored.size())));
+
+    std::string after;
+    RunOnSmallStack([&] { after = Scalar(stmt_, kSessionSql); });
+    EXPECT_EQ(kRestored, after.substr(0, kRestored.size())) << after;
+    EXPECT_NE(before, after) << "expected a fresh login (later connect_time)";
 }
 
 // A rejected login runs TLS and LOGIN7, then turns the server's error into
