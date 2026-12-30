@@ -1839,6 +1839,90 @@ asyncio.run(run())
     assert_eq!(Arc::strong_count(&transport), 1);
 }
 
+fn opened(client: mssql_tds::connection::tds_client::TdsClient) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec().expected_auth().clone(),
+            expiry: TokenExpiry::NonToken,
+        },
+    )
+}
+
+#[test]
+fn pooled_access_retires_dead_or_refused_recovery_but_direct_access_does_not() {
+    use crate::async_session::ClaimError;
+    use mssql_tds::error::Error;
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    runtime.block_on(async {
+        for (pooled, case) in [
+            (true, "dead"),
+            (true, "refused"),
+            (true, "other"),
+            (false, "dead"),
+            (false, "refused"),
+        ] {
+            let manager = manager();
+            let (client, _) = tds_client_from_tokens_capturing(vec![
+                done_no_more(),
+                env_change_reset_connection(),
+                done_no_more(),
+            ]);
+            let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let factory = Factory {
+                clients: Mutex::new(VecDeque::from([opened(client), opened(replacement)])),
+                calls: AtomicUsize::new(0),
+            };
+            let logical = Arc::new(if pooled {
+                let lease = acquire(&manager, &factory).await;
+                LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            } else {
+                LogicalConnection::new(tds_client_from_tokens_capturing(vec![]).0)
+            });
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                match case {
+                    "dead" => access.mark_connection_dead(),
+                    "refused" => access.observe_error(&Error::ConnectionClosed(
+                        "session state does not allow recovery".into(),
+                    )),
+                    _ => access.observe_error(&Error::OperationCancelledError(
+                        "attention acknowledged".into(),
+                    )),
+                }
+            }
+            let retired = pooled && case != "other";
+            assert_eq!(logical.state.is_broken(), retired, "{pooled} {case}");
+            assert_eq!(logical.state.must_discard(), retired, "{pooled} {case}");
+            if retired {
+                assert!(matches!(
+                    logical.lock_operation(claim.operation_id).await,
+                    Err(ClaimError::Broken)
+                ));
+            }
+            logical.state.release_operation(claim.operation_id);
+            LogicalConnection::wait_closed(logical.start_close(
+                CloseMode::Rollback,
+                CLOSE_TIMEOUT,
+                None,
+            ))
+            .await
+            .unwrap();
+            if pooled {
+                // max_size=1: a retired session is destroyed and its slot reopened.
+                drop(acquire(&manager, &factory).await);
+                assert_eq!(
+                    factory.calls.load(Ordering::SeqCst),
+                    if retired { 2 } else { 1 }
+                );
+            }
+            manager.shutdown().await.unwrap();
+        }
+    });
+}
+
 #[test]
 fn national_cloud_hosts_resolve_their_own_sql_resource() {
     for host in [
