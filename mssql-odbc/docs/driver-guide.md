@@ -465,9 +465,11 @@ msodbcsql shortens it when the buffer is too small:
   6-byte buffer is `12.34`, length 5).
 - Otherwise the value is truncated with `01004` and the full length reported.
   A `decimal` prefix never ends in a decimal point; `money` may (`12.`).
-- If the integer digits cannot fit, the conversion fails with `22003` and
-  neither the buffer nor the length is written (msodbcsql writes the digits
-  that fit and a length of 0; see [parity deviation 58](parity-deviations.md)).
+- If the integer digits cannot fit, the conversion fails with `22003` and the
+  buffer is not written (msodbcsql writes the digits that fit). Bound columns
+  and `SQLGetData` also leave the length untouched, where msodbcsql writes 0;
+  a procedure output parameter's length is set to 0, as in msodbcsql (see
+  [parity deviation 58](parity-deviations.md)).
   For a `decimal`, that is when no fractional digit
   remains to cut; for `money`, when the digits before the point do not fit.
   A buffer of one character or less is always `22003`.
