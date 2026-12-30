@@ -77,7 +77,7 @@ const DEFAULT_INSTANCE_NAME: &str = "MSSQLServer";
 /// (`small_stack_connect_test` holds it to 128 KiB), so the connect path
 /// builds its large futures here.
 #[inline(never)]
-fn boxed<'a, F: Future + Send + 'a>(
+pub(crate) fn boxed<'a, F: Future + Send + 'a>(
     make: impl FnOnce() -> F,
 ) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
     Box::pin(make())
@@ -424,8 +424,9 @@ impl TdsConnectionProvider {
                 // instance isn't cancelled after the default 15s.
                 let timeout_duration =
                     deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-                let connect_future =
-                    Self::connect_with_transport_context(context, &sm_transport, None, diagnosis);
+                let connect_future = boxed(|| {
+                    Self::connect_with_transport_context(context, &sm_transport, None, diagnosis)
+                });
                 let sm_result = match timeout_duration.as_ref() {
                     Some(duration) => match timeout(*duration, connect_future).await {
                         Ok(result) => result,
@@ -437,7 +438,7 @@ impl TdsConnectionProvider {
                 };
                 // A route received over shared memory is followed over TCP like
                 // any other, instead of surfacing as a permanent failure below.
-                match Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
+                match boxed(|| Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis)).await {
                     Ok((transport, negotiated_settings, execution_context, info_messages, session_state_tokens)) => {
                         debug!("Shared Memory connection succeeded, skipping SSRP");
                         let mut client = TdsClient::new(
@@ -967,26 +968,26 @@ impl TdsConnectionProvider {
             )
             .await);
         };
-        let not_opened =
-            match Self::before(deadline, Self::open_transport(context, default, diagnosis)).await {
-                Ok(opened) => {
-                    let login = Self::before(
-                        deadline,
-                        Self::start_session(context, default, opened, None, diagnosis),
-                    )
-                    .await;
-                    return Ok(Self::logged_in(
-                        context,
-                        login,
-                        deadline,
-                        redirect_count,
-                        diagnosis,
-                    )
-                    .await);
-                }
-                Err(error) if error.is_transient_connect_error() => error,
-                Err(error) => return Ok(Err(error)),
-            };
+        let not_opened = match Self::before(
+            deadline,
+            boxed(|| Self::open_transport(context, default, diagnosis)),
+        )
+        .await
+        {
+            Ok(opened) => {
+                let login = Self::before(
+                    deadline,
+                    boxed(|| Self::start_session(context, default, opened, None, diagnosis)),
+                )
+                .await;
+                return Ok(boxed(|| {
+                    Self::logged_in(context, login, deadline, redirect_count, diagnosis)
+                })
+                .await);
+            }
+            Err(error) if error.is_transient_connect_error() => error,
+            Err(error) => return Ok(Err(error)),
+        };
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(Err(not_opened));
         }
