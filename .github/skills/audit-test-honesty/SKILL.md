@@ -92,7 +92,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
    times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
    is double-gated behind both a random draw and a periodic step condition so one arm never runs.
-   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a seeded stress loop,
+   That includes a read-until-error loop (`while next()?.is_some() {}`) that expects a failure:
+   it accepts the failure on the first call just as on the intended one, so a skipped
+   precondition read passes.
+   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a read-until-error
+   loop, assert each preceding read returns its value, then require the failure on the exact
+   call; for a seeded stress loop,
    schedule periodic transitions outside the random draw and assert non-zero (or exact) execution
    counts for every arm. *Falsify:* re-gate or skip one arm and confirm the execution-count
    assertion fails.

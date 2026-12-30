@@ -817,8 +817,9 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                             .begin_execute_prepared_batch(&mut statement, rows, &mut None, ())
                             .await
                             .unwrap_or_else(|error| panic!("{case}: begin failed: {error:?}"));
-                        while client.next_row().await?.is_some() {}
-                        Ok(())
+                        let first = client.next_row().await;
+                        assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
+                        client.next_row().await.map(|_| ())
                     }
                 }
             })
