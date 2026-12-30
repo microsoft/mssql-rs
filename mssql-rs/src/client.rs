@@ -944,7 +944,7 @@ mod tests {
         }
     }
 
-    mod savepoints {
+    mod transactions {
         use super::*;
         use mssql_tds::error::Error as TdsError;
         use mssql_tds::test_client_support::{
