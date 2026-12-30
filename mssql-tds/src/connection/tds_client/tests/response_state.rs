@@ -335,7 +335,7 @@ async fn consume_done_token_rejects_either_error_flag_without_an_error_token() {
     }
 }
 
-/// ROW and RETURNSTATUS Debug output carries application values, so a token a
+/// ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values, so a token a
 /// response consumer does not expect is named by variant in its error and logs.
 #[tokio::test]
 async fn unexpected_token_diagnostics_omit_the_token_payload() {
@@ -360,6 +360,16 @@ async fn unexpected_token_diagnostics_omit_the_token_payload() {
             return_status(),
             Some("Unexpected token while executing bulk load: ReturnStatus"),
             Some("Unexpected token during bulk load token=\"ReturnStatus\""),
+        ),
+        (
+            Site::BulkLoad,
+            Tokens::ReturnValue(ae_return_value_token(
+                "@out",
+                ColumnValues::Int(0x1234_5678),
+                None,
+            )),
+            Some("Unexpected token while executing bulk load: ReturnValue"),
+            Some("Unexpected token during bulk load token=\"ReturnValue\""),
         ),
         (
             Site::NextRow,
