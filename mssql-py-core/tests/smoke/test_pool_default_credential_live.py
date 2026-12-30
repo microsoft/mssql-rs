@@ -84,11 +84,12 @@ def test_live_default_credential_keys_by_exact_token_and_closes_each_credential(
     )
 
     async def physical_connection_id(connection):
-        # The current request is visible without performance-state permissions.
+        # Azure SQL Database always exposes the current connection's request without
+        # performance-state permissions; CURRENT_REQUEST_ID() isn't documented there.
         connection_id = await scalar(
             connection,
             "SELECT CONVERT(varchar(36), connection_id) FROM sys.dm_exec_requests "
-            "WHERE session_id = @@SPID AND request_id = CURRENT_REQUEST_ID()",
+            "WHERE session_id = @@SPID",
         )
         assert connection_id is not None
         return connection_id
