@@ -621,7 +621,10 @@ async fn consume_done_token_settled_cancellation_keeps_the_connection() {
             diagnostics.errors[0].number, 50001,
             "{case}: the follow-up did not read its own reply"
         );
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+            .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
     }
 }
 

@@ -454,7 +454,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   falsify each arm's abort on its own. Bound every awaited client call and every
   peer-task join in these tests with a timeout whose message names the regression, so a reader
   that runs past the response end, or a client that neither writes nor closes, fails instead of
-  hanging. When a gate changes, rewrite the comment that explains
+  hanging. A test adapted from a template whose peer never ends (it parks on a pending future)
+  gains a join without the bound, so before pushing, grep the diff for a spawned task's handle
+  awaited outside a timeout (`.await.unwrap()` on a `JoinHandle`) and falsify each new bound
+  with a peer that never finishes. When a gate changes, rewrite the comment that explains
   it as one rule rather than appending a clause that contradicts the old one.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
