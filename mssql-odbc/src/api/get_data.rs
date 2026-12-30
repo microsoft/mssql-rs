@@ -548,8 +548,13 @@ fn sql_get_data_operation(
             for value in row.values.iter_mut().take(row.consumed) {
                 *value = None;
             }
+            // A fetch parks the next row only after capturing every column, and
+            // the wire cursor is then on that next row.
+            debug_assert!(
+                !row.next_row_parked,
+                "deferred slot in a parked-row capture"
+            );
             row.wire_deferred = true;
-            row.next_row_parked = false;
         }
         try_complete_buffered_plp = target_type == SQL_C_WCHAR
             && !strlen_or_ind_ptr.is_null()
@@ -1070,8 +1075,7 @@ fn finish_get_data(
     // The fetch's own release peek already parked the next row, and a buffered
     // row is read without the wire, so peeking again would only re-park it.
     // Every path that could touch the wire in between (fetch, close, cancel,
-    // SQLMoreResults) drops the buffered row, and a deferred column's wire read
-    // clears the flag.
+    // SQLMoreResults) drops the buffered row, and the flag with it.
     if next_row_parked {
         return rc;
     }
@@ -8002,31 +8006,6 @@ mod tests {
         assert!(row.wire_deferred);
         assert!(row.values.iter().all(Option::is_none));
         assert_eq!(row.consumed, 1);
-    }
-
-    /// A read that reaches the wire invalidates the fetch's parked-row claim:
-    /// the cursor has moved, so the last column must take the real release.
-    #[test]
-    fn deferred_wire_read_drops_the_parked_row_shortcut() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_buffered_prefix_and_deferred_client(&h);
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        stmt.inner
-            .lock()
-            .unwrap()
-            .buffered_get_data_row
-            .as_mut()
-            .unwrap()
-            .next_row_parked = true;
-        let before = leases_issued(&h);
-
-        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 10));
-        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 20));
-
-        assert_eq!(leases_issued(&h), before + 1);
-        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
     }
 
     #[test]

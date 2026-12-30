@@ -5288,7 +5288,7 @@ mod tests {
             variant_bases: vec![Some(TdsDataType::Int4)],
             consumed: 1,
             wire_deferred: true,
-            next_row_parked: false,
+            next_row_parked: true,
         });
         let mut row = BufferedGetDataRow::empty(&mut reusable, 24);
         let decimal = DecimalParts::new(true, 18, 4, 1_234_500);
@@ -5376,6 +5376,7 @@ mod tests {
         assert_eq!(row.variant_bases[1], Some(TdsDataType::Int4));
         assert_eq!(row.consumed, 0);
         assert!(!row.wire_deferred);
+        assert!(!row.next_row_parked);
     }
 
     #[test]

@@ -24,6 +24,7 @@
 #include "odbc_concurrent_test.h"
 
 #include <string>
+#include <vector>
 
 // Benefits-from-mock-tds: cancel.rs pins cursor reset and drain errors; this
 // checks connection reuse and the Driver Manager's suppression of 01S05.
@@ -753,6 +754,75 @@ TEST_F(ConnectionBusyLiveTest, GetDataThroughLastColumnReleasesConnectionForOthe
     EXPECT_TRUE(SQL_SUCCEEDED(Run(b, "SELECT 2")))
         << "B must not see the connection as busy once A's last column is read via SQLGetData: "
         << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, b);
+}
+
+// Row-wise SQLGetData over several rows: reading a row's last column finds the
+// next row, which keeps the connection busy; only the last row's last column
+// finds the result's end.
+ODBC_TEST_F(ConnectionBusyLiveTest, RowWiseGetDataKeepsConnectionBusyUntilLastRow) {
+    const int base = 1000 + Worker() * 100 + Iteration();
+    SQLHSTMT b = AllocStmt();
+    ASSERT_SQL_OK(Run(stmt_, "SELECT " + std::to_string(base) +
+                                 " + n, n FROM (VALUES (1), (2), (3)) AS v(n) ORDER BY n"),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (int row = 1; row <= 3; ++row) {
+        SCOPED_TRACE(::testing::Message() << "row=" << row);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER value = 0, n = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_SLONG, &n, sizeof(n), nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(base + row, value);
+        EXPECT_EQ(row, n);
+        if (row < 3) {
+            EXPECT_EQ(SQL_ERROR, Run(b, "SELECT 2"));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, b, "HY000");
+        }
+    }
+    EXPECT_SQL_OK(Run(b, "SELECT 2"), SQL_HANDLE_STMT, b);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+}
+
+// A trailing nvarchar(max) too long to capture during SQLFetch stays on the
+// wire, so the connection stays busy after the fetch and is released only by
+// the SQLGetData that reads it. A short value before it is captured whole.
+ODBC_TEST_F(ConnectionBusyLiveTest, GetDataOfLongTrailingLobReleasesConnectionAtLastRow) {
+    const int base = 1000 + Worker() * 100 + Iteration();
+    SQLHSTMT b = AllocStmt();
+    ASSERT_SQL_OK(Run(stmt_, "SELECT " + std::to_string(base) +
+                                 " + n, CASE n WHEN 1 THEN N'hi' ELSE "
+                                 "REPLICATE(CAST(N'A' AS nvarchar(max)), 2000) END "
+                                 "FROM (VALUES (1), (2)) AS v(n) ORDER BY n"),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (int row = 1; row <= 2; ++row) {
+        SCOPED_TRACE(::testing::Message() << "row=" << row);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER value = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(base + row, value);
+        EXPECT_EQ(SQL_ERROR, Run(b, "SELECT 2"));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, b, "HY000");
+
+        std::vector<SQLWCHAR> text(2001, 0);
+        SQLLEN indicator = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_WCHAR, text.data(),
+                                 static_cast<SQLLEN>(text.size() * sizeof(SQLWCHAR)),
+                                 &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        const size_t chars = row == 1 ? 2 : 2000;
+        EXPECT_EQ(static_cast<SQLLEN>(chars * sizeof(SQLWCHAR)), indicator);
+        EXPECT_EQ(row == 1 ? SQLWCHAR{'h'} : SQLWCHAR{'A'}, text[0]);
+        EXPECT_EQ(SQLWCHAR{0}, text[chars]);
+        if (row == 1) {
+            EXPECT_EQ(SQL_ERROR, Run(b, "SELECT 2"));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, b, "HY000");
+        }
+    }
+    EXPECT_SQL_OK(Run(b, "SELECT 2"), SQL_HANDLE_STMT, b);
 }
 
 // Row 3: closing A's already-exhausted-but-open cursor (SQLCloseCursor) while
