@@ -520,6 +520,25 @@ Thus "provider called only on physical open" applies to the **native factory**,
 not to all Python work before pool lookup. Exact-token keying and guaranteed
 zero token acquisition on every hit cannot both be promised.
 
+Pooled `ActiveDirectoryDefault` is an exact-token source. `DefaultAzureCredential`
+can resolve to a different identity over time and has no verified stable binding
+contract, so the key is the exact token it resolves, never a principal. Because
+lookup precedes login, the caller supplies the trusted concrete Azure Public
+tenant (`entra_tenant`) and the driver requests that tenant; the server's
+FEDAUTHINFO cannot choose it.
+
+The driver creates one `DefaultAzureCredential` per logical connect so idle
+sessions hold no credential, which also discards any token cache that lives only
+in that instance. Reuse therefore needs Default to return the identical token.
+Sources with an instance-only in-memory cache (environment service principal,
+workload identity) are expected to return a new token per connect, so every
+connect logs in again and retires the previous token's idle sessions, with no
+error or warning. Managed identity and the developer CLI sources are expected to
+keep reuse only while the managed identity endpoint or the tool returns its own
+cached token. The per-source detail is in `mssql-py-core/src/pool/README.md`;
+callers that need reuse pass a long-lived caller-owned credential as
+`token_provider`.
+
 Known expiry uses Doc 1's margin policy. Unknown raw-token expiry is explicit:
 the driver cannot promise proactive expiry refresh; it may reuse an authenticated
 session under the exact-token key and let the server decide a new login. No
@@ -669,15 +688,19 @@ No recovery path may switch principal or silently acquire a new token under an
 old exact-token key.
 
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
-seam. Native pooled admission permits SQL password, user-assigned and
-system-assigned managed identity with a trusted tenant supplied through the
-private `managed_identity_tenant` seam (system-assigned also requires its trusted
-ARM principal ID), client-secret service principal with a trusted tenant, and a
-caller-owned `token_provider` (section 8.4). This is the private slice only:
-each of those modes still needs its relevant live/platform evidence before any
-public support claim. Trusted, raw-token and default-chain pooling stay gated
-until their preparation, caller binding contract, AQE operation activation and
-that evidence exist. Existing direct async authentication behavior is
+seam. Native pooled admission permits SQL password, system- or user-assigned
+managed identity and client-secret service principal with a trusted tenant
+supplied through the private `entra_tenant` seam (section 8.4), plus two
+exact-token sources: a caller-owned `token_provider` and `ActiveDirectoryDefault`.
+For Default the driver owns one `DefaultAzureCredential` per token attempt on the
+caller's loop and closes it exactly once after that attempt settles, before the
+token is published; `pool.aclose()` joins pending closes within its shutdown
+budget, and idle clients keep no credential reference. Trusted, raw-token and
+certificate pooling stay gated until their preparation, caller binding contract,
+AQE operation activation and relevant live/platform evidence exist. The enabled
+modes are the private slice only; each still needs its relevant live/platform
+evidence before any public support claim. Existing direct async authentication
+behavior is
 unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
@@ -716,6 +739,7 @@ does not imply a clean protocol state or permission to retry.
 | SQL server errors | Existing DB-API classification, preserving SQLSTATE/native error number |
 | Auth/provider failure | `OperationalError` with a controlled sanitized chained cause; no arbitrary provider diagnostics in the exception chain or telemetry |
 | Identity mismatch/expired known token | `OperationalError`; fail closed, no direct fallback |
+| Token resolved after cancellation or acquisition timeout | Discarded before keying and never sent; capacity restored; driver-owned credential still closed once |
 
 A busy same-connection operation keeps AQE's documented single-owner behavior;
 pooling does not turn multiple cursors into parallel MARS sessions. Error taxonomy
@@ -835,14 +859,18 @@ and subsequent commit/rollback on direct, fresh pooled and reused connections.
 Pooled options go through Rust's private key/spec preparation, not a Python key.
 SQL password, user-assigned managed identity, system-assigned managed identity
 (with its trusted ARM principal ID), client-secret service principal (with a
-trusted tenant) and a caller-owned async `token_provider` (keyed by its exact
-token, section 5.3) are the enabled pooled modes in this private slice. Enabled
-here does not mean live or platform qualified; those gates stay separate
-(section 6.6). Unsupported fields, trusted/raw-token authentication, other Entra
-modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled. A pooled `token_provider` combined with another
-authentication source, or aimed at a national cloud server, is rejected before
-the provider is called.
+trusted tenant), a caller-owned async `token_provider` and `ActiveDirectoryDefault`
+(both keyed by their exact token, section 5.3) are the enabled pooled modes in
+this private slice. Enabled here does not mean live or platform qualified; those
+gates stay separate (section 6.6). Unsupported fields, trusted/raw-token
+authentication, other Entra modes, MARS, and Always Encrypted are rejected before
+network I/O, including when a manager is disabled. A pooled `token_provider`
+combined with another authentication source is rejected before the provider is
+called. Pooled Default requires a concrete `entra_tenant` (multi-tenant aliases
+are rejected) and rejects UID, PWD, raw tokens, a `token_provider` and managed
+identity arguments before any credential is constructed. Both request the fixed
+Azure Public scope, so either aimed at a national cloud server is rejected
+before the provider is called or a credential is constructed.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in
@@ -862,7 +890,8 @@ unsuccessful wait leaves cleanup tracked for a subsequent `aclose()`.
 Pooled SQL password connections accept the effective recovery settings
 (AB#50757): count 0-255 and interval 1-60 seconds, defaulting to the
 connection-string values (1 and 10) when omitted; zero disables recovery. Pooled
-Entra and `token_provider` connections are not recovered: their omitted count is
+Entra (including `ActiveDirectoryDefault`) and `token_provider` connections are
+not recovered: their omitted count is
 0 and a nonzero count is rejected before any I/O. As on a direct connection, the
 same values also govern connect retry when a pooled physical connection opens.
 Both values partition the key. The private `_ASYNC_POOL_RECOVERY_VERSION` module
