@@ -200,13 +200,19 @@ impl AsyncPythonEntraIdTokenFactory {
             .map_err(TokenAcquisitionError::into_login_error)
     }
 
-    /// Resolves once for exact-token keying and captures expiry when the provider supplies it.
+    /// Resolves once for exact-token keying. A caller-owned provider may omit
+    /// expiry; a driver-owned credential must report it so the pool can honor
+    /// the refresh margin.
     pub(crate) async fn acquire_exact_token(
         &self,
         spn: &str,
         sts_url: &str,
     ) -> PyResult<ResolvedAccessToken> {
-        self.acquire_token(spn, sts_url, ExpiryPolicy::Optional)
+        let expiry_policy = match self.provider {
+            TokenProvider::Custom(_) => ExpiryPolicy::Optional,
+            TokenProvider::BuiltIn(_) => ExpiryPolicy::Require,
+        };
+        self.acquire_token(spn, sts_url, expiry_policy)
             .await
             .and_then(AcquiredToken::into_resolved)
             .map_err(TokenAcquisitionError::into_login_error)
