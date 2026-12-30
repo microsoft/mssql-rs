@@ -4245,7 +4245,19 @@ async fn close_and_abort_retire_smp_connection_only_when_request_may_be_active()
             } else {
                 transport.close_transport().await.unwrap();
             }
+            assert!(transport.stream.is_none(), "abort={abort}, {state}");
+            assert!(
+                transport.extractable_stream_handle.is_none(),
+                "abort={abort}, {state}"
+            );
             assert!(transport.connection_known_dead());
+            assert!(
+                matches!(
+                    transport.send(&tabular_packet(b"after-close", true)).await,
+                    Err(crate::error::Error::ConnectionClosed(_))
+                ),
+                "abort={abort}, {state}: closed SMP transport must reject later sends"
+            );
             assert_eq!(mux.is_dead(), state == "active", "abort={abort}, {state}");
             let next = read_peer_frame(&mut server).await;
             if state == "active" {
@@ -9001,23 +9013,40 @@ async fn tds_client_fatal_error_and_server_error_done_retire_shared_smp_connecti
         ]
     };
 
-    for (label, severity, done_flags, expect_retired) in [
+    for (label, tokens_payload, expect_retired) in [
         (
             "class-20 ERROR + DONE_ERROR (after EOM)",
-            20u8,
-            0x0002u16,
+            [&error_bytes(20)[..], &done_token(0x0002)].concat(),
             true,
         ),
         (
             "class-16 ERROR + DONE_SRVERROR (after EOM)",
-            16u8,
-            0x0100u16,
+            [&error_bytes(16)[..], &done_token(0x0100)].concat(),
+            true,
+        ),
+        (
+            "class-16 ERROR + DONEINPROC(ERROR) + DONEPROC(ERROR | SRVERROR) (after EOM)",
+            [
+                &error_bytes(16)[..],
+                &done_of(TokenType::DoneInProc, 0x0002),
+                &done_of(TokenType::DoneProc, 0x0102),
+            ]
+            .concat(),
             true,
         ),
         (
             "control: class-16 ERROR + DONE_ERROR",
-            16u8,
-            0x0002u16,
+            [&error_bytes(16)[..], &done_token(0x0002)].concat(),
+            false,
+        ),
+        (
+            "control: class-16 ERROR + DONEINPROC(ERROR) + DONEPROC(FINAL) drains cleanly",
+            [
+                &error_bytes(16)[..],
+                &done_of(TokenType::DoneInProc, 0x0002),
+                &done_of(TokenType::DoneProc, 0x0000),
+            ]
+            .concat(),
             false,
         ),
     ] {
@@ -9042,10 +9071,7 @@ async fn tds_client_fatal_error_and_server_error_done_retire_shared_smp_connecti
             Vec::new(),
         );
 
-        let reply = tabular_packet(
-            &[&error_bytes(severity)[..], &done_token(done_flags)].concat(),
-            true,
-        );
+        let reply = tabular_packet(&tokens_payload, true);
         let server_task = tokio::spawn(async move {
             let (req_hdr, _) = read_peer_frame(&mut server).await.unwrap();
             assert_eq!((req_hdr.flags, req_hdr.sid), (SmpFlags::Data, 0));
@@ -9081,6 +9107,11 @@ async fn tds_client_fatal_error_and_server_error_done_retire_shared_smp_connecti
                 "{label}: sibling send must fail immediately"
             );
         } else {
+            assert_eq!(
+                client.transport.as_network().unwrap().smp_settlement(),
+                SmpSettlement::Clean,
+                "{label}: non-fatal statement error must drain to ending DONE and leave SMP Clean"
+            );
             let ping = tabular_packet(b"sib", true);
             sibling.send(&ping).await.expect(label);
             loop {
