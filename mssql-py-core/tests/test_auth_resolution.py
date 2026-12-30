@@ -545,6 +545,26 @@ class TestAccessTokenClashes:
         _expect_validation_error(ctx, "Access Token")
 
 
+@pytest.mark.parametrize(
+    "token",
+    [b"fake-jwt-must-stay-private", bytearray(b"fake-jwt-must-stay-private"), 5],
+    ids=["bytes", "bytearray", "int"],
+)
+def test_non_string_access_token_is_rejected_not_dropped(token):
+    """A dropped token would fall through to the SQL credentials beside it."""
+    ctx = {
+        "server": "127.0.0.1,1",
+        "encryption": "Optional",
+        "connect_timeout": 1,
+        "user_name": "user",
+        "password": "dummy-password",
+        "access_token": token,
+    }
+    with pytest.raises(mssql_py_core.InterfaceError, match="access_token") as caught:
+        mssql_py_core.PyCoreConnection(ctx)
+    assert "fake-jwt-must-stay-private" not in str(caught.value)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # §2.5 — SqlPassword → Password Collapse
 # ═══════════════════════════════════════════════════════════════════════════
