@@ -367,9 +367,10 @@ impl TdsClient {
                     continue;
                 }
                 _ => {
-                    info!("Unexpected token during bulk load: {:?}", token);
+                    let kind = Self::token_variant_name(&token);
+                    info!(token = kind, "Unexpected token during bulk load");
                     let error = UsageError(format!(
-                        "Unexpected token while executing bulk load: {token:?}"
+                        "Unexpected token while executing bulk load: {kind}"
                     ));
                     return Err(self.retire_failed_bulk_drain(error, &mut collected_errors));
                 }
@@ -394,7 +395,7 @@ impl TdsClient {
         error: crate::error::Error,
         collected_errors: &mut Vec<SqlErrorInfo>,
     ) -> crate::error::Error {
-        self.retire_after_failed_drain(&error);
+        self.retire_after_failed_read(&error);
         if collected_errors.is_empty() {
             return error;
         }

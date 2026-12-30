@@ -164,6 +164,16 @@ impl TdsClient {
         }
     }
 
+    /// [`Self::retire_after_failed_drain`] for a reader that gave up on an
+    /// error raised under it. An unacknowledged reset is skipped: its observer
+    /// already dropped the stream and leaves session recovery as it was,
+    /// because the server never reset the session.
+    pub(super) fn retire_after_failed_read(&mut self, error: &crate::error::Error) {
+        if !matches!(error, crate::error::Error::ConnectionResetNotAcknowledged) {
+            self.retire_after_failed_drain(error);
+        }
+    }
+
     /// Consumes the settlement evidence produced by the failing drain itself.
     ///
     /// A successful ATTENTION still returns the original timeout or cancellation,

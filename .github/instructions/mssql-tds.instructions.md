@@ -299,7 +299,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `next_response_token` and `receive_token` loop, not by name: a reader called something other
   than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
   ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the
-  batch open for a later retiring drain. *Audit question:* what does the caller see, and is the connection reusable,
+  batch open for a later retiring drain. A failure whose own site already dropped the stream
+  under that site's recovery policy (an unacknowledged RESETCONNECTION, which keeps recovery as it
+  was) is passed through unchanged, not re-retired by a generic drain path that would disarm it;
+  cover that error under every drain that can observe it. *Audit question:* what does the caller see, and is the connection reusable,
   when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
   *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
   (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,

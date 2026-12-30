@@ -257,7 +257,7 @@ impl TdsClient {
                 "Discarding batched RPC errors collected before the drain failed"
             );
         }
-        self.retire_after_failed_drain(&error);
+        self.retire_after_failed_read(&error);
         error
     }
 

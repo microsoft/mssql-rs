@@ -153,11 +153,6 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       bytes already buffered client-side and fails on them with an error that has the same
       side effect (a protocol error that also retires or disarms), so the closed-stream path never
       runs; add a leg that withholds those bytes and assert the closed-stream error itself;
-    - a cancellation or interruption fired on a timer or on the peer's write lands before the
-      client has parsed what was sent, so an earlier site takes it (a pre-cancelled read takes the
-      ATTENTION path with tokens still buffered); fire it from a client-side stream wrapper when the
-      read blocks after the whole prefix was delivered, and show a site mutant survives a premature
-      trigger but not the real one;
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
       a rollback, a write error ahead of an end of stream, a later check rejecting the same input,
       or a multi-guard test reusing an already-exhausted fixture — such as a session with zero
@@ -199,12 +194,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       step the case names before the failing one (a "row path" leg reads a row first), and
       send a reuse control's reply only after its request arrives, carrying a token only that
       reply has (a distinctive INFO) that the test asserts was received.
-    - a fault trigger (a cancel, timeout or injected error) fires on a timer instead of after the
-      steps before the target succeed, and those steps propagate errors with `?`, so the
-      expected error can come from an earlier step and the target is never reached. *Audit
-      question:* could the asserted error be raised before the step the case names? *Required
-      test shape:* unwrap or assert every step before the target, then arm the trigger from the
-      test (a oneshot or `Notify`) once they have succeeded, so only the target can fail.
+    - a fault trigger (a cancel, timeout or injected error) fires on a timer or on the peer's
+      write before the steps ahead of the target have run, so the expected error comes from an
+      earlier step or site (steps that propagate with `?`, or a pre-cancelled read that takes the
+      ATTENTION path with tokens still buffered) and the target is never reached. *Audit
+      question:* could the asserted error be raised before the step or site the case names?
+      *Required test shape:* when the test itself drives each earlier step, unwrap or assert
+      each one, then arm the trigger from the test (a oneshot or `Notify`); when the target sits
+      inside a single call, fire it from a client-side stream wrapper once the read blocks after
+      the whole prefix was delivered (or from a paused-time sleep that only advances while the
+      client is blocked). Either way, show a site mutant survives a premature trigger but not
+      the real one.
 
     **Audit question:** could the configuration or branch fail while the host-dependent outcome
     still satisfies the assertion? **Required test shape:** pin the selector independently of
