@@ -792,10 +792,26 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             "Batched RPC results ended without a final DONE",
         ),
     ];
+    // Withholding the trailing DONEPROC leaves nothing buffered after the
+    // rejection, so a row-read leg's `close_query` meets the dropped stream
+    // instead of failing on the buffered token with its own protocol error.
+    let followups = [
+        (Next::Save, true),
+        (Next::DtcAddress, true),
+        (Next::Save, false),
+        (Next::DtcAddress, false),
+    ];
     for (read, sets, response, expected) in cases {
-        for next_request in [Next::Save, Next::DtcAddress] {
-            let case = format!("{read:?} sets={sets} {expected:?} {next_request:?}");
-            let tokens = [response.clone(), done_proc(DoneStatus::empty())].concat();
+        for (next_request, trailer) in followups {
+            if !trailer && !matches!(read, Read::BeginThenRows) {
+                continue;
+            }
+            let case =
+                format!("{read:?} sets={sets} {expected:?} {next_request:?} trailer={trailer}");
+            let mut tokens = response.clone();
+            if trailer {
+                tokens.extend(done_proc(DoneStatus::empty()));
+            }
             let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
             let statement_id = client.register_prepared_handle_for_test(42);
             let rows: Vec<_> = (0..sets).map(|set| Ok((set, Vec::new()))).collect();
@@ -855,7 +871,14 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
                 let closed = tokio::time::timeout(Duration::from_secs(5), client.close_query())
                     .await
                     .unwrap_or_else(|_| panic!("{case}: close_query hung"));
-                assert!(closed.is_err(), "{case}");
+                if trailer {
+                    assert!(closed.is_err(), "{case}");
+                } else {
+                    assert!(
+                        matches!(closed, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: close_query did not meet the dropped stream: {closed:?}"
+                    );
+                }
                 assert!(client.is_connection_dead(), "{case}");
                 assert!(
                     !client.recovery_context.session_recovery_negotiated,

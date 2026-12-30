@@ -436,7 +436,7 @@ async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
                     assert!(matches!(result, StatementResult::Rows), "{case}");
                     let first = client.next_row().await;
                     assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
-                    while client.next_row().await?.is_some() {}
+                    client.next_row().await?;
                 } else {
                     result?;
                 }
