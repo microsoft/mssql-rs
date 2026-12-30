@@ -387,6 +387,115 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
     }
 }
 
+/// A bulk-load response read that fails before its final DONE, on a decode
+/// error, a rejected ENVCHANGE or an unexpected token, leaves the rest of the
+/// response unread. The stream must be dropped even when a fatal ERROR already
+/// marked the connection dead, and that ERROR stays the reported outcome.
+#[tokio::test]
+async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
+    use crate::token::parsers::common::test_utils::MockReader;
+    use tokio::io::AsyncReadExt;
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let b_varchar = |value: &str| {
+        let utf16 = MockReader::encode_utf16(value);
+        [vec![(utf16.len() / 2) as u8], utf16].concat()
+    };
+    // ENVCHANGE type 4, packet size (MS-TDS 2.2.7.9), is a login-time change.
+    let packet_size_change = |new_value: &str| {
+        let body = [vec![4u8], b_varchar(new_value), b_varchar("4096")].concat();
+        [
+            vec![TokenType::EnvChange as u8],
+            (body.len() as u16).to_le_bytes().to_vec(),
+            body,
+        ]
+        .concat()
+    };
+    let return_status = [
+        vec![TokenType::ReturnStatus as u8],
+        0i32.to_le_bytes().to_vec(),
+    ]
+    .concat();
+    type Expected = fn(&crate::error::Error) -> bool;
+    let failures: [(&str, Vec<u8>, Expected); 3] = [
+        (
+            "decode",
+            packet_size_change("x"),
+            |error| matches!(error, crate::error::Error::ProtocolError(m) if m == "Invalid new packet size"),
+        ),
+        (
+            "side effect",
+            packet_size_change("8192"),
+            |error| matches!(error, crate::error::Error::ProtocolError(m) if m == "packet_size change unexpected"),
+        ),
+        (
+            "unexpected token",
+            return_status,
+            |error| matches!(error, UsageError(m) if m.starts_with("Unexpected token while executing bulk load")),
+        ),
+    ];
+    // Severity 20 marks the connection dead before the read gives up.
+    let mut fatal_error = error_token_bytes(4060, 20, "fatal");
+    fatal_error[8] = 20;
+    for (failure, bytes, expected) in &failures {
+        for fatal in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{failure} fatal={fatal} {next_request:?}");
+                let mut tokens = Vec::new();
+                if fatal {
+                    tokens.extend_from_slice(&fatal_error);
+                }
+                tokens.extend_from_slice(bytes);
+                tokens.extend(tail_done_bytes(TokenType::Done, DoneStatus::empty()));
+                let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+
+                let result =
+                    tokio::time::timeout(Duration::from_secs(5), client.consume_done_token())
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: the failed read hung"));
+                match &result {
+                    Err(crate::error::Error::SqlServerError { diagnostics }) if fatal => {
+                        assert_eq!(diagnostics.errors.len(), 1, "{case}");
+                        assert_eq!(diagnostics.errors[0].number, 4060, "{case}");
+                    }
+                    Err(error) if !fatal => assert!(expected(error), "{case}: {error:?}"),
+                    other => panic!("{case}: {other:?}"),
+                }
+                assert!(client.is_connection_dead(), "{case}");
+                let eof = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    peer.read_to_end(&mut Vec::new()),
+                )
+                .await;
+                assert!(
+                    matches!(eof, Ok(Ok(_))),
+                    "{case}: the failed read left the stream open"
+                );
+                assert!(
+                    !client.recovery_context.session_recovery_negotiated,
+                    "{case}: the desync left session recovery armed"
+                );
+
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the failed bulk load's final DONE: {next:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A drain that gives up on a token it cannot decode leaves the rest of the
 /// response unread. `retire_after_failed_drain` must drop the stream, not only
 /// flag it dead, or a follow-up that skips the liveness check reads the
