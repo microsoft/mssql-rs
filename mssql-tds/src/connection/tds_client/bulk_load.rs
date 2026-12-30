@@ -303,12 +303,20 @@ impl TdsClient {
 
         loop {
             let token = self.next_response_token(&parser_context).await?;
+            let ends_response = Self::ends_response(&token);
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!("Done token: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
+                        if !ends_response {
+                            // The rest of the response is unread. Drop the stream,
+                            // not just the dead flag: `get_dtc_address` sends
+                            // without checking it and would read those tokens as
+                            // its own reply.
+                            self.transport.abort_transport();
+                        }
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
@@ -322,8 +330,7 @@ impl TdsClient {
                         rows_affected = done.row_count;
                     }
 
-                    // Stop when we receive a DONE token without the MORE flag
-                    if !done.has_more() {
+                    if ends_response {
                         break;
                     }
                 }

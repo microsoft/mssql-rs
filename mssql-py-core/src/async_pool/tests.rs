@@ -1839,6 +1839,165 @@ asyncio.run(run())
     assert_eq!(Arc::strong_count(&transport), 1);
 }
 
+fn opened(client: mssql_tds::connection::tds_client::TdsClient) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec().expected_auth().clone(),
+            expiry: TokenExpiry::NonToken,
+        },
+    )
+}
+
+#[test]
+fn pooled_access_retires_dead_or_refused_recovery_but_direct_access_does_not() {
+    use crate::async_session::ClaimError;
+    use mssql_tds::error::Error;
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    runtime.block_on(async {
+        for (pooled, case) in [
+            (true, "dead"),
+            (true, "refused"),
+            (true, "other"),
+            (false, "dead"),
+            (false, "refused"),
+        ] {
+            let manager = manager();
+            let (client, _) = tds_client_from_tokens_capturing(vec![
+                done_no_more(),
+                env_change_reset_connection(),
+                done_no_more(),
+            ]);
+            let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let factory = Factory {
+                clients: Mutex::new(VecDeque::from([opened(client), opened(replacement)])),
+                calls: AtomicUsize::new(0),
+            };
+            let logical = Arc::new(if pooled {
+                let lease = acquire(&manager, &factory).await;
+                LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            } else {
+                LogicalConnection::new(tds_client_from_tokens_capturing(vec![]).0)
+            });
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                match case {
+                    "dead" => access.mark_connection_dead(),
+                    "refused" => access.observe_error(&Error::ConnectionClosed(
+                        "session state does not allow recovery".into(),
+                    )),
+                    _ => access.observe_error(&Error::OperationCancelledError(
+                        "attention acknowledged".into(),
+                    )),
+                }
+            }
+            let retired = pooled && case != "other";
+            assert_eq!(logical.state.is_broken(), retired, "{pooled} {case}");
+            assert_eq!(logical.state.must_discard(), retired, "{pooled} {case}");
+            if retired {
+                assert!(matches!(
+                    logical.lock_operation(claim.operation_id).await,
+                    Err(ClaimError::Broken)
+                ));
+            }
+            logical.state.release_operation(claim.operation_id);
+            LogicalConnection::wait_closed(logical.start_close(
+                CloseMode::Rollback,
+                CLOSE_TIMEOUT,
+                None,
+            ))
+            .await
+            .unwrap();
+            if pooled {
+                // max_size=1: a retired session is destroyed and its slot reopened.
+                drop(acquire(&manager, &factory).await);
+                assert_eq!(
+                    factory.calls.load(Ordering::SeqCst),
+                    if retired { 2 } else { 1 }
+                );
+            }
+            manager.shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn raw_access_token_is_the_only_source_and_never_reported() {
+    use crate::async_connection::validate_access_token_context;
+
+    Python::attach(|py| {
+        let token = "raw-access-token-must-stay-private";
+        let options = || {
+            let options = PyDict::new(py);
+            options.set_item("server", "tcp:localhost,1433").unwrap(); // DevSkim: ignore DS162092 -- Validation only; no transport is opened.
+            options.set_item("access_token", token).unwrap();
+            options
+        };
+        assert_eq!(
+            validate_access_token_context(&options())
+                .unwrap()
+                .as_deref(),
+            Some(token)
+        );
+        let absent = options();
+        absent.del_item("access_token").unwrap();
+        assert!(validate_access_token_context(&absent).unwrap().is_none());
+        absent.set_item("access_token", py.None()).unwrap();
+        assert!(validate_access_token_context(&absent).unwrap().is_none());
+        let explicit_no = options();
+        explicit_no.set_item("trusted_connection", "No").unwrap();
+        explicit_no.set_item("authentication", "").unwrap();
+        assert!(validate_access_token_context(&explicit_no).is_ok());
+
+        let rejected = |field: &str, value: Bound<'_, PyAny>| {
+            let input = options();
+            input.set_item(field, value).unwrap();
+            let error = validate_access_token_context(&input).err().unwrap();
+            assert!(error.is_instance_of::<InterfaceError>(py), "{field}");
+            assert!(!error.to_string().contains(token), "{field}");
+        };
+        for (field, value) in [
+            ("authentication", "ActiveDirectoryMSI"),
+            ("user_name", "user"),
+            ("password", "dummy-password"),
+            ("trusted_connection", "Yes"),
+            ("trusted_connection", "maybe"),
+            ("access_token", ""),
+        ] {
+            rejected(field, value.into_bound_py_any(py).unwrap());
+        }
+        rejected("access_token", 5.into_bound_py_any(py).unwrap());
+        rejected(
+            "entra_id_token_factory",
+            py.eval(c"lambda *args: b''", None, None).unwrap(),
+        );
+    });
+}
+
+#[test]
+fn default_credential_sts_url_requests_exactly_the_trusted_tenant() {
+    Python::attach(|py| {
+        for tenant in [
+            "tenant.example",
+            "11111111-2222-3333-4444-555555555555",
+            "contoso.onmicrosoft.com",
+        ] {
+            let sts_url = default_credential_sts_url(tenant);
+            assert_eq!(
+                crate::async_entra_credentials::validate_public_target(
+                    py,
+                    "https://database.windows.net/.default",
+                    &sts_url,
+                )
+                .unwrap(),
+                tenant
+            );
+        }
+    });
+}
+
 #[test]
 fn national_cloud_hosts_resolve_their_own_sql_resource() {
     for host in [

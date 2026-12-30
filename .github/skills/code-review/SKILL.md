@@ -217,7 +217,9 @@ Check these in addition to the general areas above.
 - **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
   If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
-  `cargo btest` pass. Flag a checked box that the CI run contradicts.
+  `cargo btest` pass. Flag a checked box that the CI run contradicts. `cargo bfmt` skips
+  files reached only through `include!`; run `rustfmt --edition 2024 --check` on any such
+  file the PR changes.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
   redundant validation or duplicated logic.
 
@@ -345,6 +347,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
   Is the documented state guarantee limited to errors before dispatch? Contrast a prior
   statement's unread error with the server's rejection of a request sent in invalid state.
+- **Scripted edits and merge resolutions can drop the blank line between items.** `rustfmt`
+  neither adds nor removes blank lines between items, so `cargo fmt --check` passes when a splice
+  glues a closing `}` to the next item's doc comment or attribute. In the diff's hunks around
+  conflict resolutions and generated replacements, does each item keep its separating blank line?
+  The same applies to Markdown lists: an insertion anchored on a line inside a multi-line bullet
+  splits it, and the trailing lines then belong to the new bullet. Check the full extent of the
+  bullet the anchor sits in.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
   draining retire the connection without dispatching? Hold the previous response open and check
   the peer for unexpected requests as well as checking client health.
@@ -395,9 +404,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
   DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
   fixture for each DONE kind.
-- **Does a DONE-family failure check see `DONE_SRVERROR`?** `has_error()` reads only
-  `DONE_ERROR`, so a severe-error DONE with no ERROR token completes as success. Require both
-  flags, a no-ERROR-token fixture for each (also after `DONE_MORE`), and an ERROR-only mutant.
+- **Does a DONE-family failure check see `DONE_SRVERROR`?** A check on `DoneStatus::ERROR`
+  alone completes a severe-error DONE with no ERROR token as success; use `has_error()`, which
+  covers both. A helper that swallows the DONE and returns only "ended" hides both flags, so
+  enumerate every DONE-consuming site, not just `has_error()` callers, in every read mode (a checker
+  that runs only in one mode leaves the other modes' DONE arms unchecked). Require a no-ERROR-token
+  fixture for each flag (also after `DONE_MORE`, on the DONE ending a drained row set, and on each
+  standalone DONE kind per mode), and an
+  ERROR-only mutant. Then ask whether the connection outlives it: `DONE_SRVERROR` breaks the session
+  (SqlClient `TryProcessDone`; it skips its attention and reader-close drains, which we retire on
+  too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
+  caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
+  When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
+  and a real-transport follow-up send that skips the liveness check.
 - **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
   RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
   returned error (a prefix match accepts an appended value) and a log capture that omits a
@@ -691,19 +710,61 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A test server must be a strict oracle by default in both directions, and every
   caller and exit must enforce it.** For each rule the spec puts on the peer (including
   message grammar), check that the mock validates it without silent fallbacks
-  (`unwrap_or(default)`) or answer-only error arms, records violations in one place, and
-  applies the spec-named reaction (close or reject); a rule whose reaction is unverified
-  is recorded and answered as before. Check
-  that every normal emitting site — timers and background tasks
-  included — stays conformant (e.g., negotiated packet size, response ordering) in every
-  state and under holds, stalls, and delays unless an explicit per-test or
+  (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
+  pairwise payload non-overlap, unreferenced gaps/trailing bytes, unknown tokens, option-header
+  status bits, or per-option lengths and client value domains, or multi-packet reassemblers that
+  silently clear an unfinished request on a packet-type change) or answer-only error arms,
+  preserves unread buffered bytes across protocol-phase handoffs (including during delayed
+  handshakes so mid-delay readers do not misparse next-phase framing), enforces configured
+  protocol versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths,
+  publishes per-frame telemetry via `O(1)` incremental deltas rather than cloning full histories,
+  records violations in one place, separates spec-valid unimplemented features (`UnsupportedByMock`,
+  validating trailing wire structure and recording zero client violations) from actual malformed
+  tails (`Protocol`), and applies the spec-named reaction (close or reject); a rule whose reaction
+  is unverified is recorded and answered as before. Check that every normal emitting site — timers
+  and background tasks included — stays conformant (e.g., negotiated packet size, response ordering)
+  in every state and under holds, stalls, and delays unless an explicit per-test or
   fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,
   smoke runs, and benchmarks reading mock telemetry) must assert zero recorded
-  violations, and bindings exposing telemetry must expose the violation list. When
-  `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or
-  exposes a carved knob, audit every connection loop, delayed exit, packet-type arm, and
-  handler against
+  violations after waiting (with a timeout) for every detached connection handler to
+  report transport closure, and bindings exposing telemetry must expose the violation
+  list. When a binding or FFI wrapper registers mock fixtures, check that it validates
+  wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs,
+  reserved column-count sentinels like `0xFFFF`) before mutating state so execution
+  cannot panic later. When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits
+  responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
+  and handler against
   [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
+  Could a malformed next-phase header alias a cancellation type? Require a wrong-length case
+  alongside real cancellation. Does a rejection target ignored padding rather than a defined
+  flag? Check both values of the defined flag with padding set on every sibling request.
+  Could the mock emit the right error number with the wrong class? Check both against measured
+  refusals, including after any leading informational token.
+  Does an optional argument imply opt-in behavior? Require server evidence for omission,
+  `DEFAULT`, `NULL`, zero and explicit values. Check metadata, rows, diagnostics and handles
+  separately, including output flags and names and a sibling using the same slot for user data.
+  Does a wire-width check actually enforce numeric range? Compare a small value at every
+  padded width with both signs at and just beyond the precision limit, directly and nested.
+  Does a doc or comment say the mock answers one request "like" another, or extend a measured
+  outcome by analogy? Ask for a server measurement of each sibling request type and argument
+  form, or for the unmeasured ones to be listed as not modelled.
+  If an incremental delta publisher updates a multi-map store while a connection is active, what
+  happens after `clear()` before disconnect — and does a contended fallback eagerly clone
+  accumulated history before acquiring the lock even when `clear()` wasn't called? Require
+  borrowing histories across the lock `.await`, a contended-without-`clear()` regression proving no
+  eager snapshot crosses the lock wait, and a post-clear live-request test checking every joined
+  view while keeping normal frames `O(1)`.
+  When a test checks a withheld trailing packet or frame, does it time the whole response from
+  request submission? Require reading the non-terminal prefix first, proving the trailing packet is
+  withheld, and measuring the hold after prefix delivery.
+  Does a flag validator borrow a bit mask from a sibling token (such as `COLMETADATA` `fEncrypted`
+  applied to `TVP_COLMETADATA`'s ignored `usReserved`), or mutate handle/transaction state before
+  checking required arity, parameter direction, and injected error keys? Verify each bit against
+  its own section's flag table, resolve injected errors inside the state transition, and test that
+  incomplete-arity and injected-error calls leave live handles and transaction names intact.
+- **Line budgets can miss exports after test declarations.** Does the tally stop at the first
+  test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
+  reconcile the category totals with the full diff.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
@@ -880,6 +941,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
   acknowledgment, and regressions for every case including real loopback `TcpStream` on a
   `current_thread` runtime with both idle and already-runnable drivers.
+- **Per-site build argv tests miss new unguarded release paths and Cargo/RUSTFLAGS overriding
+  profile flags.** When a crate relies on an explicit `cargo rustc` flag convention to keep a
+  release profile option active (for example, `lto = true` on a mixed `cdylib`+`rlib` manifest),
+  ask whether a small dialect-agnostic fail-closed static scanner parses YAML (including `${{ if
+  }}` env/variable arms), universally scans every `cargo` invocation (including `$(...)` and
+  multiline `-c` strings, checking pre-`--` `--crate-type`, allowlist counts, and publish paths),
+  and fails closed on any non-full LTO setting without emulating shell grammar, whether a PR-run
+  CI job captures exact OS-level `rustc` argv via `RUSTC_WORKSPACE_WRAPPER` (failing closed if a
+  wrapper is already set, forcing a non-`Fresh` compile, and walking tokens left-to-right for
+  effective last-flag full LTO and exclusive crate-type output), and whether sibling build READMEs
+  (such as test-harness guides) were updated alongside the crate README.
 
 ## Reviewing Alongside Other Reviewers
 

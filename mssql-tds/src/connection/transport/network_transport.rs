@@ -5,6 +5,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
+use crate::connection::tds_client::TdsServerSpid;
 use crate::connection::transport::buffers::TdsReadBuffer;
 use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
@@ -1490,6 +1491,8 @@ pub(crate) struct NetworkTransport {
     ssl_handler: SslHandler,
     encryption_setting: EncryptionSetting,
     tds_read_buffer: TdsReadBuffer,
+    server_spid: u16,
+    shared_server_spid: Option<TdsServerSpid>,
     use_tds74_tls_wrapping: bool,
     /// Handle to extract the underlying stream when disabling TLS.
     /// This is set during enable_ssl and used during disable_ssl for "Login Only" mode.
@@ -1612,6 +1615,21 @@ impl NetworkWriter for NetworkTransport {
     }
 }
 
+/// Aborts the transport on drop unless `closed` was set, so a failed or
+/// dropped graceful close still releases every owner of the shared stream.
+struct AbortTransportUnlessClosed<'a> {
+    transport: &'a mut NetworkTransport,
+    closed: bool,
+}
+
+impl Drop for AbortTransportUnlessClosed<'_> {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.transport.abort_transport();
+        }
+    }
+}
+
 impl NetworkTransport {
     pub fn new(
         stream: Box<dyn Stream>,
@@ -1627,6 +1645,8 @@ impl NetworkTransport {
             packet_size,
             encryption_setting,
             tds_read_buffer: TdsReadBuffer::new(packet_size as usize),
+            server_spid: 0,
+            shared_server_spid: None,
             use_tds74_tls_wrapping,
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
@@ -1758,16 +1778,23 @@ impl NetworkTransport {
         Ok(())
     }
 
+    /// Shuts the stream down gracefully, then drops it. If the shutdown fails or
+    /// this future is dropped first, the stream is aborted instead: callers mark
+    /// the connection dead and close it after an incomplete request, and some
+    /// requests send without checking that flag, so no outcome may leave a
+    /// stream to write to.
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
-        if let Some(stream) = self.stream.as_mut() {
+        self.known_dead = true;
+        let mut guard = AbortTransportUnlessClosed {
+            transport: self,
+            closed: false,
+        };
+        if let Some(stream) = guard.transport.stream.as_mut() {
             stream.shutdown().await?;
         }
-        // Drop the stream and record the closed state. `connection_known_dead()`
-        // surfaces this to connection pools so they don't reuse a closed
-        // connection; the live `is_connection_dead()` poll also reports dead
-        // once the stream is gone.
-        self.stream = None;
-        self.known_dead = true;
+        guard.transport.stream = None;
+        guard.transport.extractable_stream_handle = None;
+        guard.closed = true;
         Ok(())
     }
 
@@ -2120,6 +2147,11 @@ impl NetworkTransport {
         Ok(bytes_available)
     }
 
+    pub(crate) fn publish_session_spid(&mut self, spid: &TdsServerSpid) {
+        spid.update(self.server_spid);
+        self.shared_server_spid = Some(spid.clone());
+    }
+
     /// Finalizes the packet at `base_offset` once `bytes_available` covers the full size
     /// declared by its length header.
     ///
@@ -2175,6 +2207,17 @@ impl NetworkTransport {
             ));
         }
         self.set_end_of_message(is_end_of_message);
+
+        // [MS-TDS] 2.2.3.1.4: SPID is the big-endian server session ID.
+        let spid = BigEndian::read_u16(
+            &self.tds_read_buffer.working_buffer[base_offset + 4..base_offset + 6],
+        );
+        if self.server_spid != spid {
+            self.server_spid = spid;
+            if let Some(shared_spid) = &self.shared_server_spid {
+                shared_spid.update(spid);
+            }
+        }
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -3989,16 +4032,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     async fn close_transport(&mut self) -> TdsResult<()> {
-        if let Some(stream) = self.stream.as_mut() {
-            stream.shutdown().await?;
-        }
-        // Drop the stream and record the closed state. `connection_known_dead()`
-        // surfaces this to connection pools so they don't reuse a closed
-        // connection; the live `is_connection_dead()` poll also reports dead
-        // once the stream is gone.
-        self.stream = None;
-        self.known_dead = true;
-        Ok(())
+        NetworkTransport::close_transport(self).await
     }
 
     fn abort_transport(&mut self) {
@@ -4765,16 +4799,76 @@ pub(crate) mod tests {
         transport.extractable_stream_handle = Some(handle);
         TdsTransport::abort_transport(&mut transport);
         transport.close_transport().await.unwrap();
-        let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
-            .await
-            .expect("abort must release all stream owners")
-            .unwrap();
-        assert!(received.is_empty());
+        crate::test_packet_support::assert_peer_released_without_bytes(&mut peer, "abort").await;
         assert_eq!(*events.lock().unwrap(), [false, false, false, false, true]);
         assert!(transport.stream.is_none());
         assert!(transport.extractable_stream_handle.is_none());
         assert!(transport.connection_known_dead());
+    }
+
+    #[tokio::test]
+    async fn close_transport_releases_the_stream_when_shutdown_fails() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+        use crate::test_packet_support::{FailingShutdownStream, build_transport_over};
+
+        for (through_trait, with_extraction_handle) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let case = format!("trait={through_trait} handle={with_extraction_handle}");
+            let (inner, mut peer) = duplex(64);
+            let stream = FailingShutdownStream::new(inner);
+            let aborted = Arc::clone(&stream.aborted);
+            let mut transport = if with_extraction_handle {
+                let (handle, wrapper) =
+                    extractable_stream::ExtractableStreamHandle::new(Box::new(stream));
+                let mut transport = build_transport_over(Box::new(wrapper));
+                transport.extractable_stream_handle = Some(handle);
+                transport
+            } else {
+                build_transport_over(Box::new(stream))
+            };
+
+            let closed = if through_trait {
+                TdsTransport::close_transport(&mut transport).await
+            } else {
+                NetworkTransport::close_transport(&mut transport).await
+            };
+
+            assert!(closed.is_err(), "{case}");
+            assert!(transport.stream.is_none(), "{case}");
+            assert!(transport.extractable_stream_handle.is_none(), "{case}");
+            assert!(transport.connection_known_dead(), "{case}");
+            assert!(aborted.load(std::sync::atomic::Ordering::SeqCst), "{case}");
+            assert!(
+                matches!(
+                    transport.send(&[0; 8]).await,
+                    Err(crate::error::Error::ConnectionClosed(_))
+                ),
+                "{case}"
+            );
+            crate::test_packet_support::assert_peer_released_without_bytes(&mut peer, &case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn close_transport_releases_every_stream_owner_when_shutdown_succeeds() {
+        use crate::test_packet_support::build_transport_over;
+        use tokio::io::AsyncWriteExt;
+
+        let (inner, mut peer) = duplex(64);
+        let (handle, wrapper) = extractable_stream::ExtractableStreamHandle::new(Box::new(inner));
+        let mut transport = build_transport_over(Box::new(wrapper));
+        transport.extractable_stream_handle = Some(handle);
+
+        transport.close_transport().await.unwrap();
+
+        assert!(transport.stream.is_none());
+        assert!(transport.extractable_stream_handle.is_none());
+        assert_eq!(
+            peer.write_all(&[1]).await.unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "a clean close must drop the base stream, not leave it owned by the extraction handle"
+        );
     }
 
     impl AsyncRead for HookTrackingStream {
@@ -5373,6 +5467,35 @@ pub(crate) mod tests {
         BigEndian::write_u16(&mut packet[2..4], u16::try_from(packet_len).unwrap());
         packet[PacketWriter::PACKET_HEADER_SIZE..].copy_from_slice(payload);
         packet
+    }
+
+    #[tokio::test]
+    async fn server_spid_is_updated_only_when_the_packet_is_complete() {
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        let shared_spid = TdsServerSpid::default();
+
+        let mut first = tabular_packet(b"first", false);
+        first[4..6].copy_from_slice(&0xABCD_u16.to_be_bytes());
+        server.write_all(&first).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(shared_spid.get(), 0);
+        transport.publish_session_spid(&shared_spid);
+        assert_eq!(shared_spid.get(), 0xABCD);
+
+        let mut second = tabular_packet(b"second", true);
+        second[4..6].copy_from_slice(&0x1234_u16.to_be_bytes());
+        let (header, payload) = second.split_at(PacketWriter::PACKET_HEADER_SIZE);
+        server.write_all(header).await.unwrap();
+        assert!(!transport.try_read_tds_packet().unwrap());
+        assert_eq!(shared_spid.get(), 0xABCD);
+
+        server.write_all(payload).await.unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert_eq!(shared_spid.get(), 0x1234);
     }
 
     #[tokio::test]

@@ -388,6 +388,221 @@ async fn advance_error_aborts_pending_prepare_capture() {
     assert!(client.pending_capture.is_none());
 }
 
+/// A drain ending on a DONE that reports a failure leaves no handle to
+/// capture, whichever error flag it carries: DONE_SRVERROR stands in for
+/// DONE_ERROR on a severe error (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn drain_ending_on_either_error_flag_aborts_pending_prepare_capture() {
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for tokens in [vec![done(flag)], vec![int_col_metadata(1), done(flag)]] {
+            let mut client = create_test_client_with_tokens(tokens);
+            client.pending_capture = Some(sid(1));
+
+            assert!(client.drain_stream().await.unwrap().is_empty(), "{flag:?}");
+            assert!(client.pending_capture.is_none(), "{flag:?}");
+        }
+    }
+}
+
+/// Request-level drains decide success from the collected ERROR tokens, so an
+/// error-flagged DONE with none must fail the request, whichever flag it
+/// carries and wherever it sits (MS-TDS 2.2.7.6).
+#[tokio::test]
+async fn request_drain_rejects_either_error_flag_without_an_error_token() {
+    use crate::connection::cursor_ops::CursorClient;
+
+    let done = |status| {
+        Tokens::Done(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let expected = "Server reported error in DONE token without preceding ERROR token";
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let severe = flag == DoneStatus::SERVER_ERROR;
+        for tokens in [
+            vec![done(flag)],
+            vec![done(DoneStatus::MORE | flag), done(DoneStatus::empty())],
+            vec![int_col_metadata(1), done(flag)],
+        ] {
+            let mut client = create_test_client_with_tokens(tokens);
+            client.execution_context.set_has_open_batch(true);
+
+            let error = client.drain_stream_or_retire().await.unwrap_err();
+
+            assert!(
+                matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+                "{flag:?}: {error:?}"
+            );
+            assert!(!client.execution_context.has_open_batch(), "{flag:?}");
+            assert_eq!(client.transport.connection_known_dead(), severe, "{flag:?}");
+        }
+
+        let mut client = create_test_client_with_tokens(vec![done(flag)]);
+        client.prepared_handles.insert(sid(1), 7);
+        let error = client
+            .execute_sp_unprepare(sid(1), false, ())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+            "unprepare {flag:?}: {error:?}"
+        );
+
+        let mut client = create_test_client_with_tokens(vec![done(flag)]);
+        let error = client.cursor_close(1, None, None).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::error::Error::ProtocolError(m) if m == expected),
+            "cursor_close {flag:?}: {error:?}"
+        );
+    }
+}
+
+/// A DONE that does not end the response (a DONEINPROC, or RPC_IN_BATCH,
+/// MS-TDS 2.2.7.7-2.2.7.8) may carry the unexplained error flag. The drain
+/// rejects the request only after reading the final DONEPROC, so a follow-up
+/// that skips the liveness check reads its own reply, not that DONEPROC.
+/// DONE_SRVERROR still retires the connection.
+#[tokio::test]
+async fn request_drain_rejection_leaves_no_token_for_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let unfinished: [(fn() -> TokenType, DoneStatus); 3] = [
+        (|| TokenType::DoneInProc, DoneStatus::empty()),
+        (|| TokenType::Done, DoneStatus::RPC_IN_BATCH),
+        (|| TokenType::DoneProc, DoneStatus::RPC_IN_BATCH),
+    ];
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for (kind, status) in unfinished {
+            for row_set in [false, true] {
+                for next_request in [Next::Save, Next::DtcAddress] {
+                    let case = format!(
+                        "{:?} {status:?} {flag:?} row_set={row_set} {next_request:?}",
+                        kind()
+                    );
+                    let mut tokens = Vec::new();
+                    if row_set {
+                        tokens.extend(colmetadata_single_int_bytes("a"));
+                        tokens.extend(row_int_bytes(1));
+                    }
+                    tokens.extend(tail_done_bytes(kind(), status | flag));
+                    tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                    let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+                    client.execution_context.set_has_open_batch(true);
+
+                    assert!(
+                        matches!(
+                            client.drain_stream_or_retire().await,
+                            Err(crate::error::Error::ProtocolError(_))
+                        ),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        client.is_connection_dead(),
+                        flag == DoneStatus::SERVER_ERROR,
+                        "{case}"
+                    );
+
+                    let mut followup = error_token_bytes(50001, 16, "follow-up reply");
+                    followup.extend(done_bytes(DONE_ERROR_FINAL));
+                    let packet = TestPacketBuilder::new(PacketType::TabularResult)
+                        .append_bytes(&followup)
+                        .build();
+                    tokio::io::AsyncWriteExt::write_all(&mut peer, &packet)
+                        .await
+                        .unwrap();
+                    let next = tokio::time::timeout(Duration::from_secs(5), async {
+                        match next_request {
+                            Next::Save => client.save_transaction("point".into()).await,
+                            Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                    let error = next.expect_err(&format!(
+                        "{case}: the follow-up read the rejected drain's final DONEPROC"
+                    ));
+                    if flag == DoneStatus::SERVER_ERROR && matches!(next_request, Next::Save) {
+                        // The retired connection refuses a transaction request.
+                        assert!(
+                            matches!(error, crate::error::Error::ConnectionClosed(_)),
+                            "{case}: {error:?}"
+                        );
+                    } else {
+                        assert_eq!(expect_sql_error(error).errors[0].number, 50001, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live SQL Server 2025 order for an `sp_prepexec` whose prepare succeeds but
+/// whose statement fails at run time (divide by zero): ERROR,
+/// DONEINPROC(MORE | ERROR), RETURNVALUE(@handle), DONEPROC, with COLMETADATA
+/// and ROW first when the failure lands inside a row set. The handle is valid,
+/// so an error-flagged DONE with MORE must not disarm the capture before it
+/// arrives, in either the top-level or the row-set arm of the drain.
+#[tokio::test]
+async fn drain_keeps_a_handle_returned_after_a_failed_statement() {
+    use crate::token::tokens::ErrorToken;
+
+    let tail = || {
+        vec![
+            Tokens::Error(ErrorToken {
+                number: 8134,
+                state: 1,
+                severity: 16,
+                message: "Divide by zero error encountered.".to_string(),
+                server_name: String::new(),
+                proc_name: String::new(),
+                line_number: 1,
+            }),
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::MORE | DoneStatus::ERROR,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            }),
+            Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
+            Tokens::DoneProc(DoneToken {
+                status: DoneStatus::empty(),
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            }),
+        ]
+    };
+    for (arm, row_set) in [("top-level", false), ("row-set", true)] {
+        let mut tokens = Vec::new();
+        if row_set {
+            tokens.push(int_col_metadata(1));
+        }
+        tokens.extend(tail());
+        let mut client = create_test_client_with_tokens(tokens);
+        client.pending_capture = Some(sid(1));
+
+        let errors = client.drain_stream().await.unwrap();
+
+        assert_eq!(errors.len(), 1, "{arm}");
+        assert_eq!(errors[0].number, 8134, "{arm}");
+        assert_eq!(
+            client.prepared_handles.get(&sid(1)).copied(),
+            Some(9),
+            "{arm}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn next_row_error_aborts_pending_prepare_capture() {
     let mut client = create_test_client();

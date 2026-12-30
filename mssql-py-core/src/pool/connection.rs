@@ -52,7 +52,7 @@ impl PoolKey {
         Ok(key)
     }
 
-    pub(super) fn exact_token_family(&self) -> Option<&[u8]> {
+    pub(crate) fn exact_token_family(&self) -> Option<&[u8]> {
         self.exact_token_family.as_deref()
     }
 }
@@ -397,6 +397,10 @@ impl OpenedConnection {
     /// Transfers the client and authentication metadata to their next owner.
     pub(crate) fn into_parts(self) -> (TdsClient, AuthMetadata) {
         (self.client, self.auth)
+    }
+
+    pub(crate) fn client(&self) -> &TdsClient {
+        &self.client
     }
 
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {

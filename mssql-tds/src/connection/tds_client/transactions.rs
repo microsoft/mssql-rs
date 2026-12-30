@@ -94,6 +94,10 @@ impl TdsClient {
     /// The savepoint `name` can later be passed to
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
     /// The name must be nonempty and at most 32 UTF-16 code units.
+    ///
+    /// Like commit and rollback, a savepoint is rejected on a known-dead
+    /// connection rather than reconnecting, because a new session has no
+    /// transaction to save into.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
         if self.command_is_busy() {
@@ -101,17 +105,8 @@ impl TdsClient {
                 "Cannot save transaction while another batch is executing.".to_string(),
             ));
         }
-        let params = TransactionManagementType::Save(name);
-        params.payload_lengths()?;
-        self.begin_command();
-        let transaction = TransactionManagementRequest::new(params, &self.execution_context);
-        let mut packet_writer =
-            transaction.create_packet_writer(self.transport.as_writer(), None, None);
-        transaction.serialize(&mut packet_writer).await?;
-
-        self.consume_transaction_response().await?;
-
-        Ok(())
+        self.execute_transaction_request(TransactionManagementType::Save(name), ().into(), None)
+            .await
     }
 
     /// Commit the current transaction.
@@ -358,9 +353,9 @@ impl TdsClient {
             return;
         }
         warn!("A transaction-manager response was abandoned mid-read; retiring the connection");
-        // Drop the stream, not just mark it dead: `save_transaction` and
-        // `get_dtc_address` send without consulting the dead flag, and the
-        // abandoned response's tokens are still in the socket.
+        // Drop the stream, not just mark it dead: `get_dtc_address` sends
+        // without consulting the dead flag, and the abandoned response's
+        // tokens are still in the socket.
         self.transport.abort_transport();
         self.recovery_context.session_recovery_negotiated = false;
     }
@@ -382,12 +377,7 @@ impl TdsClient {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
                     info!("done while consume_transaction_response: {:?}", done);
 
-                    // MS-TDS 2.2.7.6: DONE_SRVERROR is sent in place of DONE_ERROR
-                    // for a severe error, so either flag means the request failed.
-                    let failed = done
-                        .status
-                        .intersects(DoneStatus::ERROR | DoneStatus::SERVER_ERROR);
-                    if failed && collected_errors.is_empty() {
+                    if done.has_error() && collected_errors.is_empty() {
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),

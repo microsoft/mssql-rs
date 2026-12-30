@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
+use crate::async_connection::optional_context_string;
 use crate::odbc_auth::odbc_authentication_transformer::transform_auth;
 use crate::odbc_auth::odbc_authentication_validator::validate_auth;
 use crate::python_logger_adapter::scoped_tracing_bridge;
@@ -379,9 +380,9 @@ impl PyCoreConnection {
         // Extract raw JWT access token (if provided by Python at bulk copy time).
         // This is a fresh token acquired by mssql-python's Azure Identity SDK,
         // NOT the ODBC struct format — just the plain JWT string.
-        let access_token: Option<String> = dict
-            .get_item("access_token")?
-            .and_then(|v| v.extract::<String>().ok());
+        // A non-string token is rejected rather than dropped, so the login
+        // cannot fall through to another authentication source.
+        let access_token = optional_context_string(dict, "access_token")?;
 
         // Authentication keyword (e.g., "ActiveDirectoryPassword", "SqlPassword")
         let authentication: Option<String> = dict
@@ -785,6 +786,48 @@ mod tests {
                 };
                 assert!(error.is_instance_of::<PyTypeError>(py));
             }
+        });
+    }
+
+    #[test]
+    fn sync_path_rejects_a_non_string_access_token() {
+        use crate::async_errors::InterfaceError;
+        use pyo3::IntoPyObjectExt;
+        use pyo3::types::{PyByteArray, PyBytes};
+
+        Python::attach(|py| {
+            let token = "raw-access-token-must-stay-private";
+            let dict = PyDict::new(py);
+            dict.set_item("server", "127.0.0.1,1").unwrap(); // DevSkim: ignore DS162092 -- Validation only; no transport is opened.
+            // Valid SQL credentials alongside: a dropped token would fall through to them.
+            dict.set_item("user_name", "user").unwrap();
+            dict.set_item("password", "dummy-password").unwrap();
+            for value in [
+                PyBytes::new(py, token.as_bytes()).into_any(),
+                PyByteArray::new(py, token.as_bytes()).into_any(),
+                5_i64.into_bound_py_any(py).unwrap(),
+            ] {
+                dict.set_item("access_token", &value).unwrap();
+                let errors = [
+                    PyCoreConnection::dict_to_client_context(&dict).err(),
+                    py.get_type::<PyCoreConnection>().call1((&dict,)).err(),
+                ];
+                for error in errors {
+                    let error = error.expect("a non-string access_token must be rejected");
+                    assert!(error.is_instance_of::<InterfaceError>(py), "{value}");
+                    assert!(error.to_string().contains("access_token"), "{value}");
+                    assert!(!error.to_string().contains(token), "{value}");
+                }
+            }
+
+            dict.del_item("user_name").unwrap();
+            dict.del_item("password").unwrap();
+            dict.set_item("access_token", py.None()).unwrap();
+            let context = PyCoreConnection::dict_to_client_context(&dict).unwrap();
+            assert_eq!(context.access_token, None);
+            dict.set_item("access_token", token).unwrap();
+            let context = PyCoreConnection::dict_to_client_context(&dict).unwrap();
+            assert_eq!(context.access_token.as_deref(), Some(token));
         });
     }
 }

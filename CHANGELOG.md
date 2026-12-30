@@ -36,6 +36,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   would reuse a statement's live handle through `sp_execute` rather than
   re-declare it after a reconnect or connection reset (AB#50911).
 
+- `mssql-mock-tds`: server-side `[MC-SMP]` (MARS) multiplexing engine,
+  `SmpMockConfig` fault injection, `SmpConnectionDetails` telemetry,
+  `LoginDetails::recovery_database` (`LoginDetails` is `#[non_exhaustive]`),
+  prepared-statement handle dispatch (`sp_prepexec`, `sp_execute`,
+  `sp_unprepare`), Python mock binding MARS telemetry/helpers
+  (`mssql-mock-tds-py`), and a raw-peer SMP receive-rule matrix, now run in PR
+  CI.
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name
@@ -326,6 +334,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
+  unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
+  `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
+  `sp_prepare` and `sp_prepexec` answers echo the request's name.
+- `mssql-mock-tds`: `protocol::build_commit_without_transaction_tokens` now
+  emits `ERROR 3902` with state `3` (was `1`) and `DONE` `CurCmd` `0xFD` (was
+  `0xC1`), matching SQL Server 2025 LocalDB.
+- `mssql-mock-tds`: `protocol::parse_prelogin_mars_requested` now validates
+  the client `PRELOGIN` option directory against `[MS-TDS] 2.2.6.5` and returns
+  `Result<bool, ProtocolError>` instead of `bool`, so malformed `PRELOGIN`
+  bodies fail explicitly rather than silently returning `false`. Callers should
+  propagate the error (`?`) or map it explicitly (e.g. `.unwrap_or(false)`);
+  this is a breaking public API change for `mssql-mock-tds`.
 - `mssql-tds`: `TransactionManagementType::Propagate` now holds the DTC
   propagation cookie as `Vec<u8>` and sends it unchanged with its 16-bit byte
   count, as MS-TDS 2.2.6.9 defines (`US_VARBYTE`). Before, it took a `String`,
@@ -473,6 +494,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   federated-auth flows.
 
 ### Fixed
+
+- `mssql-tds`: a request whose session recovery finishes as its `CancelHandle`
+  is cancelled now returns `OperationCancelledError` without being sent. Before,
+  a reconnect completing in the same poll that observed cancellation still
+  wrote the request, which the server could run before the cancellation's
+  ATTENTION arrived. The recovered session is kept (AB#50757).
+- `mssql-tds`: a DONE, DONEPROC or DONEINPROC carrying `DONE_SRVERROR`, which
+  SQL Server sends in place of `DONE_ERROR` for a severe error (MS-TDS
+  2.2.7.6), now fails the request like `DONE_ERROR` does. Before, with no
+  ERROR token, bulk loads, prepared batches, statement results, RPC tails,
+  cursor RPCs and `sp_unprepare` completed as success, and a `DONE_ERROR`
+  with no ERROR token did the same on the cursor and `sp_unprepare` paths.
+  `DoneToken::has_error()` now reports either flag, and
+  a `DONE_SRVERROR` also marks the connection dead on every read path (SqlClient
+  does so except on its attention and reader-close drains), so the
+  broken session is not reused even when a non-fatal ERROR preceded it
+  (#1205, AB#52373).
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can
