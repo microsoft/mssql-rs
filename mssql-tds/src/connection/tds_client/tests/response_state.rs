@@ -277,6 +277,39 @@ async fn consume_done_token_ignores_uncounted_dones() {
     assert_eq!(rows_affected, 3000);
 }
 
+#[tokio::test]
+async fn consume_done_token_reads_past_dones_that_do_not_end_the_response() {
+    // MS-TDS 2.2.7.7-2.2.7.8: MORE clear does not end the response on a
+    // DONEINPROC or a DONEPROC with DONE_RPCINBATCH; the terminal DONE's count
+    // wins.
+    for (kind, status) in [
+        ("DONEINPROC", DoneStatus::COUNT),
+        (
+            "RPC_IN_BATCH DONEPROC",
+            DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH,
+        ),
+    ] {
+        let unfinished = DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count: 7,
+        };
+        let unfinished = if kind == "DONEINPROC" {
+            Tokens::DoneInProc(unfinished)
+        } else {
+            Tokens::DoneProc(unfinished)
+        };
+        let mut client = create_test_client_with_tokens(vec![
+            unfinished,
+            done_count(CurrentCommand::Insert, 3000, false),
+        ]);
+
+        let rows_affected = client.consume_done_token().await.unwrap();
+
+        assert_eq!(rows_affected, 3000, "{kind}");
+    }
+}
+
 /// A severe error flags its DONE with DONE_SRVERROR in place of DONE_ERROR
 /// (MS-TDS 2.2.7.6); with no ERROR token to explain it, the bulk load fails.
 #[tokio::test]

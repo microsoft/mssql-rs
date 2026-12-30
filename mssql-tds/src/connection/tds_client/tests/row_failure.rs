@@ -1471,6 +1471,46 @@ async fn sync_tail_leaves_other_tokens_to_async() {
     assert!(client.has_open_batch());
 }
 
+/// MS-TDS 2.2.7.6-2.2.7.8: neither a DONEINPROC nor a DONE_RPCINBATCH
+/// DONEPROC ends the response with MORE clear, so the buffered readers must
+/// not close the batch at one and leave the final DONEPROC unread (#1220).
+#[tokio::test]
+async fn sync_tail_readers_keep_the_batch_open_past_dones_that_do_not_end_the_response() {
+    let final_proc = tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL);
+
+    let mut in_proc = vec![0xff];
+    in_proc.extend(tail_done_bytes(TokenType::DoneInProc, DoneStatus::COUNT));
+    in_proc.extend(&final_proc);
+    let mut client = client_after_last_row(&[tail_packet(&in_proc, true)]).await;
+    assert_eq!(
+        client.try_peek_past_current_row().unwrap(),
+        CursorPoll::Ready(false)
+    );
+    assert!(client.has_open_batch());
+    assert!(client.complete_current_result().await.unwrap());
+
+    let mut in_batch = vec![0xff];
+    in_batch.extend(tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE));
+    in_batch.extend(tail_done_bytes(
+        TokenType::DoneProc,
+        DoneStatus::RPC_IN_BATCH,
+    ));
+    in_batch.extend(&final_proc);
+    let mut client = client_after_last_row(&[tail_packet(&in_batch, true)]).await;
+    assert_eq!(
+        client.try_peek_past_current_row().unwrap(),
+        CursorPoll::Ready(false)
+    );
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert!(!client.complete_current_result().await.unwrap());
+    assert!(client.has_open_batch());
+    assert_eq!(client.advance().await.unwrap(), StatementResult::End);
+    assert!(!client.has_open_batch());
+}
+
 /// A parameter-array row set ends through `observe_prepared_batch_done`, which
 /// closes its parameter set. The buffered row-end path must not skip it.
 #[tokio::test]

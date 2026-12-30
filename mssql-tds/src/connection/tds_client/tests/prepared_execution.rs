@@ -490,12 +490,13 @@ async fn request_drain_rejects_either_error_flag_without_an_error_token() {
     }
 }
 
-/// The drain stops at the first DONE with MORE clear, which a DONEINPROC or an
-/// RPC_IN_BATCH token can be mid-response (MS-TDS 2.2.7.6-2.2.7.8). Rejecting
-/// there must drop the stream, or a follow-up that skips the liveness check
-/// reads the abandoned DONEPROC as its own reply.
+/// A DONE that does not end the response (a DONEINPROC, or RPC_IN_BATCH,
+/// MS-TDS 2.2.7.7-2.2.7.8) may carry the unexplained error flag. The drain
+/// rejects the request only after reading the final DONEPROC, so a follow-up
+/// that skips the liveness check reads its own reply, not that DONEPROC.
+/// DONE_SRVERROR still retires the connection.
 #[tokio::test]
-async fn request_drain_rejection_drops_the_stream_before_a_followup_send() {
+async fn request_drain_rejection_leaves_no_token_for_a_followup_send() {
     #[derive(Debug, Clone, Copy)]
     enum Next {
         Save,
@@ -521,7 +522,7 @@ async fn request_drain_rejection_drops_the_stream_before_a_followup_send() {
                     }
                     tokens.extend(tail_done_bytes(kind(), status | flag));
                     tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
-                    let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                    let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
                     client.execution_context.set_has_open_batch(true);
 
                     assert!(
@@ -531,7 +532,20 @@ async fn request_drain_rejection_drops_the_stream_before_a_followup_send() {
                         ),
                         "{case}"
                     );
+                    assert_eq!(
+                        client.is_connection_dead(),
+                        flag == DoneStatus::SERVER_ERROR,
+                        "{case}"
+                    );
 
+                    let mut followup = error_token_bytes(50001, 16, "follow-up reply");
+                    followup.extend(done_bytes(DONE_ERROR_FINAL));
+                    let packet = TestPacketBuilder::new(PacketType::TabularResult)
+                        .append_bytes(&followup)
+                        .build();
+                    tokio::io::AsyncWriteExt::write_all(&mut peer, &packet)
+                        .await
+                        .unwrap();
                     let next = tokio::time::timeout(Duration::from_secs(5), async {
                         match next_request {
                             Next::Save => client.save_transaction("point".into()).await,
@@ -540,10 +554,18 @@ async fn request_drain_rejection_drops_the_stream_before_a_followup_send() {
                     })
                     .await
                     .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
-                    assert!(
-                        matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
-                        "{case}: the follow-up read the rejected drain's final DONEPROC: {next:?}"
-                    );
+                    let error = next.expect_err(&format!(
+                        "{case}: the follow-up read the rejected drain's final DONEPROC"
+                    ));
+                    if flag == DoneStatus::SERVER_ERROR && matches!(next_request, Next::Save) {
+                        // The retired connection refuses a transaction request.
+                        assert!(
+                            matches!(error, crate::error::Error::ConnectionClosed(_)),
+                            "{case}: {error:?}"
+                        );
+                    } else {
+                        assert_eq!(expect_sql_error(error).errors[0].number, 50001, "{case}");
+                    }
                 }
             }
         }

@@ -353,6 +353,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
   Is the documented state guarantee limited to errors before dispatch? Contrast a prior
   statement's unread error with the server's rejection of a request sent in invalid state.
+- **Scripted edits and merge resolutions can drop the blank line between items.** `rustfmt`
+  neither adds nor removes blank lines between items, so `cargo fmt --check` passes when a splice
+  glues a closing `}` to the next item's doc comment or attribute. In the diff's hunks around
+  conflict resolutions and generated replacements, does each item keep its separating blank line?
+  The same applies to Markdown lists: an insertion anchored on a line inside a multi-line bullet
+  splits it, and the trailing lines then belong to the new bullet. Check the full extent of the
+  bullet the anchor sits in.
 - **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
   draining retire the connection without dispatching? Hold the previous response open and check
   the peer for unexpected requests as well as checking client health.

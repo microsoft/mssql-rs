@@ -108,7 +108,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   so an external future drop leaves every state field and transport hook accurate even without a
   caller-side detach step. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
-  with the next request's entry. Test the release with an exit-kind matrix — success, a server
+  with the next request's entry. A public request API that sends without its family's shared
+  entry helper skips that reset and inherits the finished request's cancel handle and remaining
+  timeout. *Audit question:* does every sibling API in the request family go through the shared
+  entry? *Required test shape:* leave an already-cancelled cancel handle and a zero remaining
+  timeout from a completed request, then assert each sibling succeeds, clears both, and that every
+  response read received the sibling's own budget rather than the stale one (record the budget
+  the transport's read was given; an in-memory transport never expires a zero budget, so a
+  cleared field alone cannot fail). When a change routes an API through the shared entry, grep
+  comments that name it as a bypass (`git grep -n '<api>'`), including ones that arrive by merge
+  from a concurrent PR, and update them. Test the
+  release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
   For post-`.await` commit reconciliation, test external future drop (poll to `Pending`, then drop
@@ -292,6 +302,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
   final DONE, then verify both a direct-send transaction request and DTC-address request fail
   instead of accepting that DONE.
+- Until #982 lands, transaction-manager requests send without checking the dead flag, so retiring
+  after an incomplete request must leave no stream behind (the rule still holds after #982).
+  `NetworkTransport::close_transport` aborts the stream when its graceful shutdown fails or its
+  future is dropped. Keep that release in the transport rather than relying on callers that log or
+  `?` the close error. *Audit question:* if this shutdown fails or is cancelled, can a later
+  `get_dtc_address` write onto the old stream? *Required test shape:* run the close over a real
+  `NetworkTransport` whose stream's `poll_shutdown` fails (and one where it stays `Pending`, with
+  the close future dropped). Then assert `get_dtc_address` returns `Error::ConnectionClosed(_)` and
+  the peer receives zero bytes. Falsify by skipping the abort.
+- Releasing a transport stream must drop every owner of the base socket, on success as well as
+  failure: the TLS extraction handle shares it, so clearing only `stream` leaves the socket open
+  (CLOSE_WAIT) until the transport itself drops. *Audit question:* when a path sets the stream to
+  `None`, does it also clear every handle sharing that stream? *Required test shape:* close or
+  abort a transport whose stream sits behind an extraction handle, then assert a peer write fails
+  with `BrokenPipe` (stream dropped, not merely shut down). Falsify by leaving the handle set.
 - A new cached dead-state input (a pending-response flag, a retirement marker) must feed every
   public liveness reader, not only `is_connection_dead`: forced probes and pre-send checks that
   read `connection_known_dead()` directly bypass it, and a socket peek sees the abandoned bytes as
@@ -300,13 +325,24 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* in the state's regression, assert each public reader (cached check and
   forced probe) reports dead over a healthy live peer, and falsify by reverting each reader to the
   transport flag.
-- A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE and DONEPROC
-  (clear of both `DONE_MORE` and `DONE_RPCINBATCH`, MS-TDS 2.2.7.6/2.2.7.8) and never ends on a
-  DONEINPROC (2.2.7.7), matching the shared parser's response-end bookkeeping, not `!has_more()`
-  alone. *Audit question:* does every DONE-family arm agree with `ends_response` on which token
-  ends the response? *Required test shape:* for each DONE kind, put a non-`MORE` intermediate
-  (DONEINPROC, DONE/DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
-  assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant.
+- A response consumer decides "final DONE" with `DoneToken::ends_response()` for DONE (clear of
+  `DONE_MORE`, MS-TDS 2.2.7.6) and DONEPROC (clear of both `DONE_MORE` and `DONE_RPCINBATCH`,
+  2.2.7.8) and never ends on a DONEINPROC (2.2.7.7), matching the shared parser's response-end
+  bookkeeping, not `!has_more()` alone. A code comment that claims which flags SQL Server actually
+  sets must come from a live capture, not from the spec text. *Audit question:* does every
+  DONE-family arm agree with `ends_response` on which token ends the response? *Required test
+  shape:* for each DONE kind, put a non-`MORE` intermediate
+  (DONEINPROC, or DONEPROC with `DONE_RPCINBATCH`) before a trailing ENVCHANGE and a final DONE,
+  assert the ENVCHANGE applied, and falsify with a `!has_more()` mutant. Where a consumer also
+  treats `DONE_MORE` as a statement boundary inside one RPC, add the combined
+  `DONE_MORE | DONE_RPCINBATCH` status, both ending a row set and at the top level, assert that the
+  next RPC is accounted separately, and falsify by deleting the `DONE_RPCINBATCH` check.
+- Routing a token that a special-case path used to consume (such as a row set's ending DONE)
+  back through the shared token arms gives it every side effect of those arms: row counts, error
+  rejection, message filing. *Audit question:* which effects of the shared arms did the special
+  path skip, and are they listed as behavior changes? *Required test shape:* per DONE kind the
+  path can see, one case per newly applied effect (for counts, a counted DML token and an
+  uncounted SELECT control), falsified by restoring the special-case skip.
 - A response consumer treats a DONE-family token as failed when it carries `DONE_ERROR` **or**
   `DONE_SRVERROR` (MS-TDS 2.2.7.6: SRVERROR is sent in place of ERROR for a severe error).
   `DoneToken::has_error()` covers both; never test `DoneStatus::ERROR` alone. A helper that
@@ -339,7 +375,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
   any rejection after it needs the same check. *Required test shape:* over a real duplex
   transport, leave a trailing DONE after the rejection, then assert a follow-up send that skips
-  the liveness check fails with `ConnectionClosed`; cover a leading DONE with MORE, a DONEINPROC
+  the liveness check fails with `ConnectionClosed` (or, where the consumer reads to the response
+  end before rejecting, reads its own reply); cover a leading DONE with MORE, a DONEINPROC
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,

@@ -381,3 +381,89 @@ async fn assert_transaction_response_retires(tokens: Vec<u8>, expected: &str) {
         Err(Error::ConnectionClosed(_))
     ));
 }
+
+#[derive(Debug, Clone, Copy)]
+enum TransactionFollowUpRequest {
+    Save,
+    Commit,
+    Rollback,
+}
+
+impl TransactionFollowUpRequest {
+    const ALL: [Self; 3] = [Self::Save, Self::Commit, Self::Rollback];
+
+    async fn send(self, client: &mut TdsClient) -> TdsResult<()> {
+        match self {
+            Self::Save => client.save_transaction("point".into()).await,
+            Self::Commit => client.commit_transaction(None, None).await,
+            Self::Rollback => {
+                client
+                    .rollback_transaction(Some("point".into()), None)
+                    .await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn follow_up_requests_reject_known_dead_connection_before_sending() {
+    for request in TransactionFollowUpRequest::ALL {
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        request.send(&mut client).await.unwrap();
+        assert_eq!(
+            sent.lock().unwrap().first(),
+            Some(&(PacketType::TransactionManager as u8)),
+            "{request:?}"
+        );
+
+        let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+        client.mark_connection_dead();
+        let result = request.send(&mut client).await;
+        assert!(
+            matches!(result, Err(Error::ConnectionClosed(_))),
+            "{request:?}: {result:?}"
+        );
+        assert!(sent.lock().unwrap().is_empty(), "{request:?}");
+    }
+}
+
+// A batch read to its end leaves its cancel handle and remaining timeout set;
+// a transaction request must not read its response under them.
+#[tokio::test]
+async fn follow_up_requests_ignore_a_finished_batch_cancel_and_timeout() {
+    for request in TransactionFollowUpRequest::ALL {
+        let (mut client, _) = create_capturing_client(vec![done_no_more()]);
+        let cancellation = CancelHandle::new();
+        client.cancel_handle = Some(cancellation.child_handle());
+        cancellation.cancel();
+        let result = request.send(&mut client).await;
+        assert!(result.is_ok(), "{request:?} with stale cancel: {result:?}");
+        assert!(client.cancel_handle.is_none(), "{request:?}");
+
+        // The in-memory transport never expires a zero budget, so assert the
+        // budget the response read received, not only the cleared field.
+        let (mut client, observed) = create_timeout_observing_client(vec![done_no_more()]);
+        client.remaining_request_timeout = Some(Duration::ZERO);
+        let result = request.send(&mut client).await;
+        assert!(result.is_ok(), "{request:?} with stale timeout: {result:?}");
+        assert_eq!(*observed.lock().unwrap(), vec![None], "{request:?}");
+        assert!(client.remaining_request_timeout.is_none(), "{request:?}");
+    }
+}
+
+#[tokio::test]
+async fn follow_up_request_send_failure_retires_transport() {
+    for request in TransactionFollowUpRequest::ALL {
+        let (mut client, fail) = create_failing_capturing_client(vec![done_no_more()]);
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = request.send(&mut client).await;
+        assert!(
+            matches!(&result, Err(Error::ConnectionClosed(message)) if message == "injected send failure"),
+            "{request:?}: {result:?}"
+        );
+        assert!(client.is_connection_dead(), "{request:?}");
+        // An interrupted packet write is retired without another write.
+        assert!(client.transport.is_connection_dead(), "{request:?}");
+    }
+}
