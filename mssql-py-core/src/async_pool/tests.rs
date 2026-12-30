@@ -1924,6 +1924,28 @@ fn pooled_access_retires_dead_or_refused_recovery_but_direct_access_does_not() {
 }
 
 #[test]
+fn default_credential_sts_url_requests_exactly_the_trusted_tenant() {
+    Python::attach(|py| {
+        for tenant in [
+            "tenant.example",
+            "11111111-2222-3333-4444-555555555555",
+            "contoso.onmicrosoft.com",
+        ] {
+            let sts_url = default_credential_sts_url(tenant);
+            assert_eq!(
+                crate::async_entra_credentials::validate_public_target(
+                    py,
+                    "https://database.windows.net/.default",
+                    &sts_url,
+                )
+                .unwrap(),
+                tenant
+            );
+        }
+    });
+}
+
+#[test]
 fn national_cloud_hosts_resolve_their_own_sql_resource() {
     for host in [
         "x.database.chinacloudapi.cn",
