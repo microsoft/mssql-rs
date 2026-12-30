@@ -146,9 +146,13 @@ impl TdsClient {
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
     /// The stream is dropped without I/O (`abort_transport`), not just flagged
-    /// dead: the drain stopped with tokens unread, and `get_dtc_address` sends
-    /// without consulting the dead flag, so it would read those tokens as its
-    /// own reply. `close_transport` is the wrong remedy: it writes a TLS
+    /// dead: a failed drain may have stopped with tokens unread, and
+    /// `get_dtc_address` sends without consulting the dead flag, so it would
+    /// read those tokens as its own reply. A caller whose drain rejected the
+    /// DONE that ended the response (such as `consume_transaction_response`)
+    /// still calls this, which keeps that site's existing retire-and-disarm
+    /// policy; nothing on the wire is lost by dropping a stream that is in
+    /// sync. `close_transport` is the wrong remedy: it writes a TLS
     /// close_notify on a socket we just failed to read from. A caller reusing
     /// this `TdsClient` is stopped by the known-dead gate in
     /// [`Self::check_and_reconnect`]: after a desync it returns

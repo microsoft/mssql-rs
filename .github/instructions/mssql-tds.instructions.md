@@ -295,7 +295,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   would reach the caller only inside a successful result (a prepared-batch drain's per-set
   results, which retires before returning; `close_query` and the `Continue` walk via
   `abandon_failed_statement`, whose caller retires from the returned error type) returns the
-  drain failure and logs the discarded ERRORs. Find the consumers by listing every production
+  drain failure and logs the discarded ERRORs, counting every one the failure discards (those
+  already filed under completed parameter sets as well as the failing set's); test the count
+  with ERRORs in a completed set, in the failing set, in both and in neither. Find the consumers by listing every production
   `next_response_token` and `receive_token` loop, not by name: a reader called something other
   than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
   ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the
@@ -461,10 +463,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   it as one rule rather than appending a clause that contradicts the old one.
 - Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
   `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
-  *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
-  *Required test shape:* drive the path with a distinctive token value, capture warn logs and the
-  returned error, assert the returned error's full message (exact equality, not a prefix match)
-  and that the log names the variant without the value.
+  *Audit question:* can a `ProtocolError`, `info!` or `warn!` built from a token format its
+  payload or a field of it? *Required test shape:* drive the path with a distinctive nonzero
+  token value, capture the returned error and logs at every level the site logs at (a WARN
+  filter hides an INFO event), assert the returned error's full message (exact equality, not a
+  prefix match), require each event to name the variant, and assert the value appears in no
+  captured line.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

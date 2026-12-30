@@ -415,9 +415,11 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
         ]
         .concat()
     };
+    // A distinctive value, so a log that formats the token or its value is caught.
+    const STATUS_VALUE: i32 = 735_918_264;
     let return_status = [
         vec![TokenType::ReturnStatus as u8],
-        0i32.to_le_bytes().to_vec(),
+        STATUS_VALUE.to_le_bytes().to_vec(),
     ]
     .concat();
     type Expected = fn(&crate::error::Error) -> bool;
@@ -455,7 +457,7 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
 
                 let logs = tempfile::NamedTempFile::new().unwrap();
                 let subscriber = tracing_subscriber::fmt()
-                    .with_env_filter("off,mssql_tds=warn")
+                    .with_env_filter("off,mssql_tds=info")
                     .without_time()
                     .with_ansi(false)
                     .with_writer(logs.reopen().unwrap())
@@ -466,18 +468,39 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
                         .await
                         .unwrap_or_else(|_| panic!("{case}: the failed read hung"));
                 let logs = std::fs::read_to_string(logs.path()).unwrap();
+                // Logs name the token kind, never the token or its value.
+                assert!(
+                    !logs.contains(&STATUS_VALUE.to_string())
+                        && !logs.contains("ReturnStatusToken"),
+                    "{case}: {logs}"
+                );
+                if *failure == "unexpected token" {
+                    assert!(
+                        logs.lines().any(|line| line.contains("INFO")
+                            && line.contains("Unexpected token during bulk load")
+                            && line.contains("ReturnStatus")),
+                        "{case}: {logs}"
+                    );
+                }
                 match &result {
                     Err(crate::error::Error::SqlServerError { diagnostics }) if fatal => {
                         assert_eq!(diagnostics.errors.len(), 1, "{case}");
                         assert_eq!(diagnostics.errors[0].number, 4060, "{case}");
-                        // The drain failure is logged, never the token payload.
-                        assert!(
-                            logs.lines().any(|line| line.contains(
+                        let warning = logs
+                            .lines()
+                            .find(|line| line.contains(
                                 "Bulk load response drain failed after server errors connection_retired=true"
-                            )),
-                            "{case}: {logs}"
-                        );
-                        assert!(!logs.contains("ReturnStatusToken"), "{case}: {logs}");
+                            ))
+                            .unwrap_or_else(|| panic!("{case}: {logs}"));
+                        assert!(warning.contains("WARN"), "{case}: {warning}");
+                        if *failure == "unexpected token" {
+                            assert!(
+                                warning.contains(
+                                    "Unexpected token while executing bulk load: ReturnStatus"
+                                ),
+                                "{case}: {warning}"
+                            );
+                        }
                     }
                     Err(error) if !fatal => assert!(expected(error), "{case}: {error:?}"),
                     other => panic!("{case}: {other:?}"),

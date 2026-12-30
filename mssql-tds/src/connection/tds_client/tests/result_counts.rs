@@ -1076,6 +1076,92 @@ async fn prepared_batch_drain_failure_drops_the_stream_before_a_followup_send() 
     }
 }
 
+/// ERRORs filed under parameter sets that already completed are discarded
+/// with the batch too, so the drain-failure warning counts them along with
+/// the failing set's own.
+#[tokio::test]
+async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
+    use crate::token::parsers::common::test_utils::MockReader;
+    use tracing::instrument::WithSubscriber;
+    let b_varchar = |value: &str| {
+        let utf16 = MockReader::encode_utf16(value);
+        [vec![(utf16.len() / 2) as u8], utf16].concat()
+    };
+    let malformed_packet_size = {
+        let body = [vec![4u8], b_varchar("x"), b_varchar("4096")].concat();
+        [
+            vec![TokenType::EnvChange as u8],
+            (body.len() as u16).to_le_bytes().to_vec(),
+            body,
+        ]
+        .concat()
+    };
+    for (completed_error, current_error, expected) in [
+        (true, false, Some(1)),
+        (true, true, Some(2)),
+        (false, true, Some(1)),
+        (false, false, None),
+    ] {
+        let case = format!("completed_error={completed_error} current_error={current_error}");
+        let mut tokens = Vec::new();
+        if completed_error {
+            tokens.extend(error_token_bytes(50001, 16, "first set"));
+        }
+        let first_status = if completed_error {
+            DoneStatus::ERROR | DoneStatus::RPC_IN_BATCH
+        } else {
+            DoneStatus::RPC_IN_BATCH
+        };
+        tokens.extend(tail_done_bytes(TokenType::DoneProc, first_status));
+        if current_error {
+            tokens.extend(error_token_bytes(50002, 16, "second set"));
+        }
+        tokens.extend_from_slice(&malformed_packet_size);
+        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+        let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+        let statement_id = client.register_prepared_handle_for_test(42);
+
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("off,mssql_tds=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.reopen().unwrap())
+            .finish();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.execute_sp_execute_batch_for_test(
+                statement_id,
+                vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+            ),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the failed drain hung"));
+        assert!(
+            matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == "Invalid new packet size"),
+            "{case}: {failed:?}"
+        );
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        let warnings: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("Discarding batched RPC errors"))
+            .collect();
+        match expected {
+            Some(count) => {
+                assert_eq!(warnings.len(), 1, "{case}: {logs}");
+                assert!(
+                    warnings[0].contains(&format!(
+                        "Discarding batched RPC errors collected before the drain failed count={count} "
+                    )),
+                    "{case}: {logs}"
+                );
+            }
+            None => assert!(warnings.is_empty(), "{case}: {logs}"),
+        }
+    }
+}
+
 /// The other side of the drain's retire: a cancellation whose ATTENTION the
 /// server acknowledged leaves the wire in sync, so the drain returns the
 /// cancellation and the connection stays usable with recovery armed.
