@@ -959,11 +959,11 @@ ODBC_TEST_F(ClientCodePageTest, MalformedServerBytesDecodeWithoutError) {
 // byte. CP949 A2 E8 is the pair glibc bug 35016 consumes before rejecting it;
 // skipping after it lost the closing quote and made the value invalid JSON.
 // glibc defines every byte of CP437, CP850 and CP1256, so they have no case.
-// Darwin's system iconv can discard an invalid byte without reporting it, and
-// these bytes are unmeasured there, so macOS is skipped as in the unit tests.
+// Only Windows and glibc are measured: Darwin's system iconv can discard an
+// invalid byte without reporting it, and musl's tables are unmeasured.
 ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte) {
-#if defined(__APPLE__)
-    GTEST_SKIP() << "undefined-byte recovery is unmeasured with Darwin iconv";
+#if !defined(_WIN32) && !defined(__GLIBC__)
+    GTEST_SKIP() << "undefined-byte recovery is measured only on Windows and glibc";
 #endif
     struct UndefinedBytes {
         unsigned code_page;

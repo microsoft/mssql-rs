@@ -243,7 +243,7 @@ mod tests {
     /// following mark could combine with. msodbcsql's `EncodingConverter::Convert`
     /// writes the default character before its end-of-loop flush emits that
     /// character, so the replacement comes first; this driver keeps the order.
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_held_back_base_character_follows_the_replacement() {
         for (code_page, input, expected) in [
