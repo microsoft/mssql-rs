@@ -1225,6 +1225,7 @@ mod tests {
             Oversized,
         }
         let keyword = "AttachDBFileName=C:\\kw.mdf;";
+        let mut connection_ids = Vec::new();
         for (setup, keyword, sent) in [
             (Setup::Unset, "", None),
             (Setup::Unset, keyword, Some("C:\\kw.mdf")),
@@ -1285,6 +1286,7 @@ mod tests {
             };
             assert!(matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
             let (id, login) = latest_login();
+            connection_ids.push(id);
             assert_eq!(login.attach_db_file.as_deref(), sent, "setup={setup:?}");
             let expected_units = sent.unwrap_or_default().encode_utf16().count() as u16;
             assert_eq!(login.attach_db_file_units, Some(expected_units));
@@ -1325,6 +1327,7 @@ mod tests {
                 }
                 let (recovered_id, recovered) = latest_login();
                 assert_ne!(id, recovered_id, "session recovery must open a new socket");
+                connection_ids.push(recovered_id);
                 assert_eq!(recovered.attach_db_file.as_deref(), sent);
                 assert_eq!(recovered.attach_db_file_units, Some(expected_units));
             }
@@ -1347,6 +1350,35 @@ mod tests {
         }
         shutdown.send(()).unwrap();
         runtime.block_on(server_task).unwrap().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let all_closed = {
+                        let store = connections.lock().await;
+                        connection_ids
+                            .iter()
+                            .all(|id| store.is_transport_closed(*id))
+                    };
+                    if all_closed {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("all original and recovery transports must close");
+            let store = connections.lock().await;
+            for id in &connection_ids {
+                let details = store
+                    .smp_details(*id)
+                    .expect("every connection must publish mock telemetry");
+                assert!(
+                    details.protocol_violations.is_empty(),
+                    "connection {id} protocol violations: {:?}",
+                    details.protocol_violations
+                );
+            }
+        });
     }
 
     #[test]

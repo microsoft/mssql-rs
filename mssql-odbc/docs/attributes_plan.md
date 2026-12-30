@@ -99,8 +99,11 @@ states, and `HY011` for a valid-length connected set.
 On Unix, unixODBC can replay wide pre-connect attributes through the
 unsuffixed `SQLSetConnectAttr` entry point. For `SQL_COPT_SS_ATTACHDBFILENAME`,
 an explicit byte length that includes a NUL selects wide replay, as in
-msodbcsql (`sqlcmisc.cpp`, the `memchr` check in `SQLSetConnectAttr`). ANSI
-callers should use `SQL_NTS` or a byte count that excludes the terminator.
+msodbcsql (`sqlcmisc.cpp`, the `memchr` check in `SQLSetConnectAttr`). A
+NUL-free explicit length and `SQL_NTS` are ANSI and decode with the DBC's
+client encoding before entering the shared wide setter. Wide callers should
+include the terminating NUL in the explicit byte length; ANSI callers should
+use `SQL_NTS` or a byte count that excludes the terminator.
 
 `SERVER_SPN` and `APPLICATION_INTENT` retain a pre-existing Unix divergence:
 explicit-length UTF-8 with only trailing NUL padding is treated as ANSI.
@@ -478,8 +481,9 @@ Two details worth calling out because they are not derivable from the ODBC spec:
   overwrites `conninfo.DataBase` while parsing keywords.
 - **Unix pre-connect replay:** unixODBC caches wide character attributes as
   ANSI before a DSN-less connection identifies the driver, then prefers the
-  unsuffixed `SQLSetConnectAttr` symbol when replaying them. The Unix shim
-  decodes that UTF-8 value and routes it through the shared wide implementation.
+  unsuffixed `SQLSetConnectAttr` symbol when replaying them. For this catalog
+  attribute, the Unix shim decodes the UTF-8 value and routes it through the
+  shared wide implementation.
 - **Set post-connect:** emits `USE [<db>]` with `]` doubled for quoting
   (`sqlcfunc.cpp:1933-1972` always bracket-quotes). A transaction stays open
   across the switch; an **open cursor is rejected with `24000`** rather than

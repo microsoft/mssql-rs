@@ -173,7 +173,30 @@ unsafe fn sql_set_connect_attr_impl(
     // SAFETY: an explicit length requires that many readable bytes, and an
     // SQL_NTS string has `byte_len` bytes before its terminator.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(value_ptr.cast(), byte_len) };
-    let mut wide: Vec<SqlWChar> = if let Some(allow_ansi_nul_padding) = vendor_padding
+    let mut wide: Vec<SqlWChar> = if attribute == SQL_COPT_SS_ATTACHDBFILENAME
+        && !(string_length >= 0 && bytes.contains(&0))
+    {
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(connection_handle) };
+        let client_encoding = match dbc.inner.lock() {
+            Ok(state) => state.client_encoding,
+            Err(_) => {
+                error!("SQLSetConnectAttr: dbc mutex poisoned");
+                return SQL_ERROR;
+            }
+        };
+        match client_encoding.decode_lossy(bytes) {
+            Ok(text) => text.encode_utf16().take(limit + 1).collect(),
+            Err(error) => {
+                let Ok(mut state) = dbc.inner.lock() else {
+                    error!("SQLSetConnectAttr: dbc mutex poisoned");
+                    return SQL_ERROR;
+                };
+                free_errors(&mut state);
+                post_sql_error(&mut state, SQLSTATE_HY000, 0, format!("{error:?}"));
+                return SQL_ERROR;
+            }
+        }
+    } else if let Some(allow_ansi_nul_padding) = vendor_padding
         && string_length >= 0
     {
         decode_vendor_string_replay(bytes, limit, allow_ansi_nul_padding)
@@ -2601,7 +2624,7 @@ mod tests {
             ),
             (
                 SQL_COPT_SS_ATTACHDBFILENAME,
-                wide_bytes("/\u{4f60}\u{597d}"),
+                [wide_bytes("/\u{4f60}\u{597d}"), vec![0, 0]].concat(),
                 "/\u{4f60}\u{597d}",
             ),
             (
@@ -2628,6 +2651,45 @@ mod tests {
                 _ => &state.vendor_overrides.application_intent,
             };
             assert_eq!(actual.as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn attach_file_ansi_replay_uses_the_connection_client_encoding() {
+        use crate::api::odbc_types::{SQL_COPT_SS_ATTACHDBFILENAME, SQL_NTS};
+        use crate::conversion::client_encoding::ClientEncoding;
+
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner.lock().unwrap().client_encoding = ClientEncoding::for_code_page(1252).unwrap();
+
+        let ansi_nts = b"/data/caf\xe9.mdf\0".to_vec();
+        let ansi_explicit = b"/data/caf\xe9.mdf".to_vec();
+        for (bytes, length) in [
+            (ansi_nts.as_slice(), SqlInteger::from(SQL_NTS)),
+            (ansi_explicit.as_slice(), ansi_explicit.len() as SqlInteger),
+        ] {
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr(
+                        h.dbc,
+                        SQL_COPT_SS_ATTACHDBFILENAME,
+                        bytes.as_ptr().cast_mut().cast(),
+                        length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .vendor_overrides
+                    .attach_db_file
+                    .as_deref(),
+                Some("/data/caf\u{e9}.mdf")
+            );
         }
     }
 
