@@ -7935,6 +7935,99 @@ async fn peer_fin_and_post_detach_reconcile_pending_refused_reset_before_sibling
         );
     }
 
+    // 2c. Graceful teardown (`poll_teardown_cmds` in `SmpDriver`): a dropped
+    //     queued RESETCONNECTION start enqueued behind `shutdown(true)` is
+    //     drained unstamped by `poll_teardown_cmds` *while graceful teardown is
+    //     still parked on a backpressured FIN* (before `drain_remaining_cmds`
+    //     runs), marking it refused without writing any DATA bytes to the wire.
+    {
+        // Duplex fits one 16-byte FIN header so the second session's FIN parks
+        // `SmpDriver` in `in_graceful_teardown` (`WriteState::Writing`).
+        let (client_side, mut server) = duplex(SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        server.read_exact(&mut syn).await.unwrap();
+
+        let busy = vec![0xBC; 4 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+
+        // Queue `Shutdown { graceful: true }` while SmpDriver is blocked in `Writing`.
+        let shutdown_fut = mux.shutdown(true);
+        tokio::pin!(shutdown_fut);
+        assert!(
+            futures::poll!(&mut shutdown_fut).is_pending(),
+            "graceful shutdown queued behind sibling write"
+        );
+
+        // Queue a dropped RESETCONNECTION start behind graceful shutdown.
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"behind-graceful").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            assert!(
+                futures::poll!(&mut finalize).is_pending(),
+                "reset start queued behind graceful shutdown"
+            );
+        }
+        assert_eq!(
+            NetworkWriter::take_settled_reset_dispatched(&mut transport),
+            None,
+            "still Pending while driver blocked on sibling"
+        );
+
+        // Drain ONLY sibling's blocked write; SmpDriver now pops Shutdown, writes
+        // FIN #1 into the 16-byte duplex, parks on FIN #2 (`in_graceful_teardown`),
+        // and runs `poll_teardown_cmds` on our queued reset start while teardown
+        // is still active (`mux.read_cell().is_some()`).
+        let mut drain = vec![0u8; busy.len()];
+        server.read_exact(&mut drain).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while transport.reset_stamp_track.as_ref().is_some_and(
+                crate::connection::transport::smp::shared::TrackedSendHandle::is_pending,
+            ) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("poll_teardown_cmds settled queued reset while teardown still parked");
+        assert!(
+            mux.read_cell().is_some(),
+            "driver must still be in graceful teardown (drain_remaining_cmds has not run)"
+        );
+        assert!(
+            futures::poll!(&mut shutdown_fut).is_pending(),
+            "graceful shutdown still parked on backpressured FIN"
+        );
+        assert_eq!(
+            NetworkWriter::take_settled_reset_dispatched(&mut transport),
+            Some(false),
+            "poll_teardown_cmds must mark unstamped reset refused"
+        );
+
+        // Now drain the FINs so graceful shutdown completes cleanly with zero DATA for `sid`.
+        let (shutdown_res, ()) = tokio::join!(shutdown_fut, async {
+            while let Some((header, payload)) = read_peer_frame(&mut server).await {
+                assert!(
+                    header.sid != sid || header.flags != SmpFlags::Data,
+                    "gracefully drained reset start must never write DATA: {payload:?}"
+                );
+            }
+        });
+        shutdown_res.unwrap();
+    }
+
     // 3. Stamped-then-FIN positive control: queued reset frame IS stamped and written
     //    before peer FIN arrives -> `take_reset_dispatched()` MUST stay `true`.
     for action in ["abort", "close", "settle", "direct_take"] {
@@ -8369,9 +8462,17 @@ async fn tds_client_reentry_while_queued_reset_is_pending_preserves_arm_until_se
             None,
             "observe_response_token must not consume Pending tracking handle"
         );
-        assert!(!TdsTransport::connection_known_dead(
-            client.transport.as_network().expect("SMP")
-        ));
+        let net = client.transport.as_network().expect("SMP");
+        assert!(
+            net.smp_response_owed(),
+            "stale EOM read while outbound send is still queued must preserve response_owed"
+        );
+        assert!(
+            !net.is_smp_clean(),
+            "session with queued outbound send must not report clean after stale EOM"
+        );
+        assert_eq!(net.smp_settlement(), SmpSettlement::Attention);
+        assert!(!TdsTransport::connection_known_dead(net));
     }
 }
 

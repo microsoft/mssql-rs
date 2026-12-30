@@ -340,6 +340,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retry carrying the reset bit and written retry omitting a duplicate reset bit), asserting zero
   spurious wire bytes and exact dispatch state, falsified per reconciliation, linearization, and
   `Pending`-preservation site.
+- Never clear outbound response-owed or response-done bookkeeping from an inbound EOM or terminal
+  token while an outbound frame is still queued unstamped in the background driver, and enforce
+  session-cleanliness checks on every session-cache admission path: an inbound EOM read before a
+  queued frame is stamped cannot answer that queued request, so clearing `response_owed` or
+  marking `response_done` lets the session appear clean and enter the idle cache (scrubbing its
+  per-request state) before the queued request executes on the wire. *Audit question:* can
+  reading and consuming a stale inbound EOM response while a dropped outbound frame sits queued
+  behind a blocked sibling clear `response_owed`/`response_done`, make `is_smp_clean` true, or
+  admit the session into the cache before settlement? *Required test shape:* queue a dropped
+  outbound request (both reset-armed and non-reset) behind a blocked sibling write, dispatch and
+  consume a stale EOM response, attempt cache admission through every cache push entry point
+  before releasing the sibling (asserting rejection, preserved `response_owed`, and intact
+  tracking), then release, settle, and assert clean caching; falsify each pending-outbound and
+  cache-admission guard independently.
 - Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
   millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
   `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past
@@ -496,14 +510,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   paired with `DONE_ERROR` controls asserting liveness and sibling survival; for an incremental
   packet scanner, also pin every header-split offset (`1..8`), non-final sentinel-shaped tails,
   multi-message tail resets, and short/empty-continuation headers.
-- Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
-  protocol capabilities) must flow through its multiplexed session template into both live and
-  parked sibling transports rather than zero-initializing per session. *Audit question:* when a
-  new connection-scoped field is added to the transport struct (or arrives by merge), does the
-  session template capture it and do live and parked transports publish it before their first
-  packet arrives? *Required test shape:* assert round-trip preservation and immediate observation
-  on both live and parked template-built transports before any packet is read, and falsify by
-  zero-initializing the field in the shared constructor.
+- Any connection-scoped metadata field added to a transport or negotiated-settings struct
+  (negotiated settings, server SPID, protocol capabilities, sticky collation flags) must flow
+  through both its multiplexed session template (into live and parked sibling transports) and any
+  shared connection-environment mirror (`from_negotiated`, batch commit, resync, recovery, reset,
+  and copy-into) rather than zero-initializing or dropping sticky state per session. *Audit
+  question:* when a new connection-scoped or sticky field is added to the transport or negotiated
+  settings (or arrives by merge/carve), does every template and shared environment mirror
+  propagate and preserve its stickiness across switches, resets, resyncs, and recovery? *Required
+  test shape:* assert round-trip preservation and immediate observation on live and parked
+  template-built transports, and for sticky environment flags assert propagation on copy-into
+  after switching to and back from the triggering state, across reset, resync, and recovery,
+  falsified by omitting each propagation site.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early

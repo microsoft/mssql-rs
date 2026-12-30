@@ -931,12 +931,23 @@ mod tests {
         assert!(!h2.was_refused());
 
         // A pending tracked send transitions to REFUSED on peer-FIN linearization,
-        // and a subsequent stale finish cannot un-refuse it.
+        // and a subsequent stale finish cannot un-refuse it; older handles must
+        // observe neither the newer generation's pending nor refused status.
         let h3 = entry.begin_tracked_send();
+        assert!(!h1.is_pending());
+        assert!(!h2.is_pending());
         assert!(h3.is_pending());
         assert!(!h3.was_refused());
         entry.refuse_pending_tracked_send();
         assert!(!h3.is_pending());
+        assert!(
+            !h1.was_refused(),
+            "superseded h1 must not observe h3's refusal"
+        );
+        assert!(
+            !h2.was_refused(),
+            "stamped h2 must not observe h3's refusal"
+        );
         assert!(h3.was_refused());
         entry.finish_tracked_send(h3.generation(), false);
         assert!(h3.was_refused());

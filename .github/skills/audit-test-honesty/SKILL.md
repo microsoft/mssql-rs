@@ -84,7 +84,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
    full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
    field independently. Can a wire error keep its number and token order but change severity?
-   Assert the measured class too and mutate it independently of the number.
+   Assert the measured class too and mutate it independently of the number. For a
+   generation-tagged status predicate (such as a handle checking `(generation, status)`), asserting
+   only the active generation lets a mutant ignore the generation tag: assert every older or
+   superseded handle stays `false` while the newer generation enters each pending and terminal
+   status, and falsify by dropping the generation comparison.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
    If an operation also assigns a name, can a successful follow-up ignore it? Use an operation

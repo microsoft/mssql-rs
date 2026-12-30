@@ -830,16 +830,23 @@ impl NetworkTransport {
         self.smp_request.response_done = true;
     }
 
+    pub(super) fn smp_has_pending_outbound_sends(&self) -> bool {
+        self.smp_session()
+            .is_some_and(SmpSession::has_pending_outbound_sends)
+    }
+
     /// A request on this `[MC-SMP]` session may still be running on the server,
     /// which a `FIN` would put in the kill state (`docs/protocols/spec-ambiguities.md`,
     /// `MC-SMP 3.1.4.4`): part of a message is sent, a response is owed whose
     /// final DONE, or an ATTENTION's acknowledgement, was not read, bulk data is
-    /// awaited, or an ATTENTION is unacknowledged.
+    /// awaited, an ATTENTION is unacknowledged, or an outbound `DATA` frame is
+    /// still queued unstamped in `SmpDriver`.
     fn smp_request_may_be_active(&self) -> bool {
         self.smp_request.mid_message
             || (self.smp_request.response_owed && !self.smp_request.response_done)
             || self.smp_request.awaiting_bulk_load
             || self.attention_outstanding()
+            || self.smp_has_pending_outbound_sends()
     }
 
     /// Whether `tds_read_buffer` holds unread bytes of an already-complete

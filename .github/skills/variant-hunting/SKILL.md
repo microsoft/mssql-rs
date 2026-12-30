@@ -201,7 +201,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      paired with stamped-then-close controls. Also cross early client re-entry and stale-token
      reads while a queued tracked start is still `Pending` (before stamping or refusal) against
      both refused-then-retried and written-then-retried outcomes so indeterminate `Pending` state
-     is never collapsed into a destructive boolean.
+     is never collapsed into a destructive boolean, and cross consuming a stale inbound EOM
+     response while a dropped outbound frame (reset-armed and non-reset) is still queued unstamped
+     with session-cache admission before releasing the blocked sibling.
    - **Timer-wheel sub-millisecond boundary:** under paused time, advance to fractional-millisecond
      offsets (such as `+500µs`) and test deadline-bounded async waits on both initial entry with a
      ready inner future and re-poll after `Pending`, asserting timeout with zero post-expiry inner

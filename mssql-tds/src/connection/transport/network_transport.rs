@@ -2439,7 +2439,11 @@ impl NetworkTransport {
         if let Some(budget) = budget {
             if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
                 smp.note_packet_framed(is_end_of_message, budget);
-                if is_end_of_message {
+                // An EOM packet read while an outbound DATA frame is still
+                // queued unstamped in `SmpDriver` cannot be the response to
+                // that queued request; preserve the outstanding obligation so
+                // the session is never reported clean or cached ahead of it.
+                if is_end_of_message && !smp.session.has_pending_outbound_sends() {
                     self.smp_request.response_owed = false;
                     self.smp_request.withdrawal_owed = false;
                 }
@@ -3134,7 +3138,9 @@ impl TdsPacketReader for NetworkTransport {
 
     #[inline]
     fn note_response_done(&mut self) {
-        self.smp_request.response_done = true;
+        if !self.smp_has_pending_outbound_sends() {
+            self.smp_request.response_done = true;
+        }
     }
 
     #[inline(always)]

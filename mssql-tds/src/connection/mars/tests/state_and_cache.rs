@@ -749,10 +749,11 @@ fn env_fields_mark_tracks_only_the_four_connection_env_subtypes() {
 
 #[test]
 fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
+    // CI login collation (`fIgnoreCase` bit 0x01 set), CS batch/resync collations (0x01 clear).
     let login_collation = SqlCollation {
         info: 0x0000_0409,
         lcid_language_id: 0x0409,
-        col_flags: 0xD0,
+        col_flags: 0xD1,
         sort_id: 52,
     };
     let batch_collation = SqlCollation {
@@ -767,11 +768,16 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
         col_flags: 0xD0,
         sort_id: 0,
     };
+    assert!(login_collation.ignore_case());
+    assert!(!batch_collation.ignore_case());
+    assert!(!resync_collation.ignore_case());
+
     let mut ns = create_test_negotiated_settings_internal();
     ns.database = "master".to_string();
     ns.language = "us_english".to_string();
     ns.char_set = Some("iso_1".to_string());
     ns.database_collation = login_collation;
+    ns.case_sensitive_collation_seen = false;
     ns.database_change_count = 10;
 
     let mut env = SharedEnvState::from_negotiated(&ns);
@@ -779,6 +785,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert!(!env.is_known_in_database("tempdb"));
     assert_eq!(env.active_env_mutators(), 0);
     assert!(!env.is_uncertain());
+    assert!(!env.case_sensitive_collation_seen());
     assert_eq!(env.resync_epoch(), Some(10));
 
     let only = |sub_type: EnvChangeTokenSubType| {
@@ -793,6 +800,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     batch.language = "stale_lang".to_string();
     batch.char_set = Some("stale_cs".to_string());
     batch.database_collation = batch_collation;
+    batch.case_sensitive_collation_seen = false;
 
     env.begin_batch_mutation();
     assert_eq!(env.active_env_mutators(), 1);
@@ -802,6 +810,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.language(), "us_english");
     assert_eq!(env.char_set(), Some("iso_1"));
     assert_eq!(env.database_collation(), login_collation);
+    assert!(!env.case_sensitive_collation_seen());
     assert_eq!(env.database_change_count(), 11);
     assert_eq!(env.active_env_mutators(), 0);
     assert!(env.is_known_in_database("tempdb"));
@@ -819,6 +828,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert!(!env.commit_batch_mutation(only(EnvChangeTokenSubType::SqlCollation), &batch, false));
     assert_eq!(env.char_set(), Some("cp850"));
     assert_eq!(env.database_collation(), batch_collation);
+    assert!(env.case_sensitive_collation_seen());
 
     // A raced change publishes its field and marks env_state_uncertain.
     batch.language = "Deutsch".to_string();
@@ -835,8 +845,16 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.database(), "model");
     assert!(env.is_uncertain());
 
-    // apply_resync rejects stale epoch or active mutators, and applies on exact epoch when idle.
+    // apply_resync rejects `None` (probe started during a mutation that since ended),
+    // stale epoch, or active mutators, and applies on exact epoch when idle.
     let current_epoch = env.database_change_count();
+    assert_eq!(
+        env.apply_resync(None, Some("none_epoch".to_string()), None, None),
+        Some(current_epoch)
+    );
+    assert!(env.is_uncertain());
+    assert_eq!(env.database(), "model");
+
     assert_eq!(
         env.apply_resync(
             Some(current_epoch - 1),
@@ -872,14 +890,17 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.database_collation(), resync_collation);
     assert_eq!(env.database_change_count(), current_epoch + 2);
 
-    // copy_into copies all 5 fields into target NegotiatedSettings.
+    // copy_into copies all environment fields and ORs sticky `case_sensitive_collation_seen`.
     let mut synced = create_test_negotiated_settings_internal();
+    synced.database_collation = login_collation;
+    synced.case_sensitive_collation_seen = false;
     let copied_version = env.copy_into(&mut synced);
     assert_eq!(copied_version, env.database_change_count());
     assert_eq!(synced.database, "msdb");
     assert_eq!(synced.language, "Français");
     assert_eq!(synced.char_set.as_deref(), Some("cp850"));
     assert_eq!(synced.database_collation, resync_collation);
+    assert!(synced.case_sensitive_collation_seen);
     assert_eq!(synced.database_change_count, copied_version);
 
     // mark_uncertain marks uncertain and bumps database_change_count.
@@ -891,12 +912,15 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
         before_uncertain.wrapping_add(1)
     );
 
-    // adopt_recovered replaces environment from recovered settings and clears uncertainty.
+    // adopt_recovered replaces environment from recovered settings, resets mutators, and clears uncertainty.
+    env.begin_batch_mutation();
+    assert_eq!(env.active_env_mutators(), 1);
     let mut recovered = create_test_negotiated_settings_internal();
     recovered.database = "recovered_db".to_string();
     recovered.language = "Italian".to_string();
     recovered.char_set = Some("utf8".to_string());
-    recovered.database_collation = batch_collation;
+    recovered.database_collation = login_collation;
+    recovered.case_sensitive_collation_seen = false;
     let before_recover = env.database_change_count();
     env.adopt_recovered(&recovered);
     assert!(!env.is_uncertain());
@@ -904,10 +928,15 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.database(), "recovered_db");
     assert_eq!(env.language(), "Italian");
     assert_eq!(env.char_set(), Some("utf8"));
-    assert_eq!(env.database_collation(), batch_collation);
+    assert_eq!(env.database_collation(), login_collation);
+    assert!(
+        env.case_sensitive_collation_seen(),
+        "sticky flag survives recovery onto a CI database"
+    );
     assert_eq!(env.database_change_count(), before_recover.wrapping_add(1));
 
-    // restore_login_defaults restores all 4 login fields, resets mutator count, and clears uncertainty.
+    // restore_login_defaults restores all 4 login fields, resets mutator count, clears
+    // uncertainty, and preserves sticky `case_sensitive_collation_seen`.
     env.begin_batch_mutation();
     env.mark_uncertain();
     let prev_count = env.database_change_count();
@@ -918,6 +947,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.language(), "us_english");
     assert_eq!(env.char_set(), Some("iso_1"));
     assert_eq!(env.database_collation(), login_collation);
+    assert!(env.case_sensitive_collation_seen());
     assert_eq!(env.database_change_count(), prev_count.wrapping_add(1));
     assert!(env.is_known_in_database("master"));
 
@@ -928,6 +958,121 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     assert_eq!(env.active_env_mutators(), 0);
     assert!(env.is_uncertain());
     assert_eq!(env.database_change_count(), before_abort.wrapping_add(1));
+}
+
+#[test]
+fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
+    let ci_collation = SqlCollation {
+        info: 0x0000_0409,
+        lcid_language_id: 0x0409,
+        col_flags: 0xD1,
+        sort_id: 52,
+    };
+    let cs_collation = SqlCollation {
+        info: 0x0000_0409,
+        lcid_language_id: 0x0409,
+        col_flags: 0xD0,
+        sort_id: 51,
+    };
+    assert!(ci_collation.ignore_case());
+    assert!(!cs_collation.ignore_case());
+
+    let ci_settings = || {
+        let mut s = create_test_negotiated_settings_internal();
+        s.database = "ci_db".to_string();
+        s.database_collation = ci_collation;
+        s.case_sensitive_collation_seen = false;
+        s
+    };
+
+    // 1. Starts false on CI login, stays false on CI copy_into; flips true on CS batch
+    //    (even when batch switches CS -> CI before ending!) and survives switch back to CI,
+    //    restore_login_defaults, adopt_recovered(CI), and apply_resync(CI).
+    let mut env = SharedEnvState::from_negotiated(&ci_settings());
+    assert!(!env.case_sensitive_collation_seen());
+    let mut target = ci_settings();
+    env.copy_into(&mut target);
+    assert!(!target.case_sensitive_collation_seen);
+
+    let mut batch = ci_settings();
+    // Simulate `USE cs_db; USE ci_db;` within one batch: final collation is CI, sticky flag is true.
+    batch.apply_database_collation(cs_collation);
+    batch.apply_database_collation(ci_collation);
+    assert!(batch.database_collation.ignore_case());
+    assert!(batch.case_sensitive_collation_seen);
+
+    let mut fields = EnvFields::default();
+    fields.mark(EnvChangeTokenSubType::SqlCollation);
+    env.begin_batch_mutation();
+    env.commit_batch_mutation(fields, &batch, false);
+    assert!(env.case_sensitive_collation_seen());
+
+    let mut fresh = ci_settings();
+    env.copy_into(&mut fresh);
+    assert!(
+        fresh.case_sensitive_collation_seen,
+        "copy_into must propagate sticky CS flag even when current collation is CI"
+    );
+
+    env.restore_login_defaults();
+    let mut after_reset = ci_settings();
+    env.copy_into(&mut after_reset);
+    assert!(
+        after_reset.case_sensitive_collation_seen,
+        "sticky CS flag must survive restore_login_defaults"
+    );
+
+    env.adopt_recovered(&ci_settings());
+    let mut after_recover = ci_settings();
+    env.copy_into(&mut after_recover);
+    assert!(
+        after_recover.case_sensitive_collation_seen,
+        "sticky CS flag must survive adopt_recovered with CI settings"
+    );
+
+    let epoch = env.resync_epoch();
+    assert_eq!(
+        env.apply_resync(epoch, None, None, Some(ci_collation)),
+        None
+    );
+    let mut after_resync = ci_settings();
+    env.copy_into(&mut after_resync);
+    assert!(after_resync.case_sensitive_collation_seen);
+
+    // 2. Seeding from CS login collation sets sticky flag at creation.
+    let mut cs_login = ci_settings();
+    cs_login.database_collation = cs_collation;
+    let from_cs = SharedEnvState::from_negotiated(&cs_login);
+    assert!(from_cs.case_sensitive_collation_seen());
+
+    // 3. `apply_resync` with CS collation flips a CI SharedEnvState to true.
+    let mut env_resync = SharedEnvState::from_negotiated(&ci_settings());
+    let epoch = env_resync.resync_epoch();
+    assert_eq!(
+        env_resync.apply_resync(epoch, None, None, Some(cs_collation)),
+        None
+    );
+    assert!(env_resync.case_sensitive_collation_seen());
+    let mut out = ci_settings();
+    env_resync.copy_into(&mut out);
+    assert!(out.case_sensitive_collation_seen);
+
+    // 4. `adopt_recovered` with CS collation flips a CI SharedEnvState to true.
+    let mut env_rec = SharedEnvState::from_negotiated(&ci_settings());
+    let mut cs_rec = ci_settings();
+    cs_rec.apply_database_collation(cs_collation);
+    env_rec.adopt_recovered(&cs_rec);
+    assert!(env_rec.case_sensitive_collation_seen());
+    let mut out = ci_settings();
+    env_rec.copy_into(&mut out);
+    assert!(out.case_sensitive_collation_seen);
+
+    // 5. `copy_into` into a target that already saw CS preserves target's true flag.
+    let env_ci = SharedEnvState::from_negotiated(&ci_settings());
+    let mut already_cs = ci_settings();
+    already_cs.case_sensitive_collation_seen = true;
+    env_ci.copy_into(&mut already_cs);
+    assert!(already_cs.case_sensitive_collation_seen);
 }
 
 #[test]
@@ -1247,6 +1392,312 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
             !transport.awaiting_bulk_load(),
             "{label}: cleared pending_bulk_load_preamble must not promote awaiting_bulk_load"
         );
+    }
+}
+
+/// If a dropped outbound request (with or without `RESETCONNECTION`) remains
+/// queued behind a blocked sibling write, reading and consuming a stale EOM
+/// response must NOT clear `response_owed` / `response_done` or report
+/// `is_smp_clean() == true`: both `MarsSessionCache::push` and
+/// `MarsSessionCache::push_clean_client` must reject the session BEFORE the
+/// blocked sibling drains without clearing its tracking handle, and only admit
+/// it once the queued request has been settled via `ATTENTION` + `DONE_ATTN`.
+#[tokio::test(start_paused = true)]
+async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom() {
+    use crate::connection::transport::network_transport::SmpSettlement;
+    use crate::io::token_stream::ParserContext;
+    use crate::token::tokens::{TokenType, Tokens};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn make_done_packet(status: u16) -> Vec<u8> {
+        let mut token = Vec::with_capacity(13);
+        token.push(TokenType::Done as u8);
+        token.extend_from_slice(&status.to_le_bytes());
+        token.extend_from_slice(&0u16.to_le_bytes());
+        token.extend_from_slice(&0u64.to_le_bytes());
+        let len = (8 + token.len()) as u16;
+        let mut pkt = Vec::with_capacity(len as usize);
+        pkt.push(PacketType::TabularResult as u8);
+        pkt.push(PacketStatusFlags::Eom as u8);
+        pkt.extend_from_slice(&len.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 1, 0]);
+        pkt.extend_from_slice(&token);
+        pkt
+    }
+
+    async fn read_frame(server: &mut tokio::io::DuplexStream) -> (SmpHeader, Vec<u8>) {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("frame header in time")
+            .unwrap();
+        let hdr = SmpHeader::decode(&raw).unwrap();
+        let mut payload = vec![0u8; hdr.payload_len()];
+        server.read_exact(&mut payload).await.unwrap();
+        (hdr, payload)
+    }
+
+    for (case, use_client_path, armed_reset) in [
+        ("push_clean_client with reset", true, true),
+        ("push_clean_client without reset", true, false),
+        ("push transport with reset", false, true),
+        ("push transport without reset", false, false),
+    ] {
+        let (client_side, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xAA; 1024];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+
+        let mut cache = MarsSessionCache::new(DEFAULT_MARS_SESSION_CACHE_CAPACITY);
+        let stale = make_done_packet(0x0000);
+        let mut stale_hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, stale.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut stale_hdr);
+
+        if use_client_path {
+            let mut client = build_smp_client(ours);
+            if armed_reset {
+                client.prepare_reset_connection(false);
+            }
+            {
+                let exec = client.execute("SELECT 1".to_string(), ());
+                tokio::pin!(exec);
+                assert!(futures::poll!(&mut exec).is_pending(), "{case}: queued");
+            }
+            server.write_all(&stale_hdr).await.unwrap();
+            server.write_all(&stale).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !client
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .has_queued_recv_bytes()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stale EOM dispatched");
+
+            // Consume stale EOM response while the queued send is still pending.
+            client.execution_context.set_has_open_batch(true);
+            client.current_result_set_has_been_read_till_end = true;
+            client.close_query().await.unwrap();
+            assert!(
+                !client
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .has_queued_recv_bytes(),
+                "{case}: stale EOM consumed"
+            );
+            {
+                let net = client.transport.as_network().unwrap();
+                assert!(
+                    net.smp_response_owed(),
+                    "{case}: response_owed preserved across stale EOM"
+                );
+                assert!(!net.is_smp_clean(), "{case}: not clean while send pending");
+                assert_eq!(net.smp_settlement(), SmpSettlement::Attention, "{case}");
+            }
+
+            // Attempt cache admission BEFORE releasing the blocked sibling: MUST reject
+            // and MUST NOT wipe `reset_stamp_track` / `reset_pending`.
+            let Some(CachedMarsSession::Client(mut client)) = cache.push_clean_client(client)
+            else {
+                panic!("{case}: push_clean_client must reject pending queued send");
+            };
+            assert_eq!(cache.len(), 0, "{case}");
+            if armed_reset {
+                assert!(client.reset_pending(), "{case}: reset arm preserved");
+                assert_eq!(
+                    client.transport.as_writer().take_settled_reset_dispatched(),
+                    None,
+                    "{case}: tracking handle preserved across rejected cache admission"
+                );
+            }
+
+            // Release sibling; because stale EOM was consumed, queued send stamps and runs.
+            let mut drain = vec![0u8; busy.len()];
+            server.read_exact(&mut drain).await.unwrap();
+            let (sync_res, sid_payloads) =
+                tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                    let mut payloads = Vec::new();
+                    loop {
+                        let (hdr, payload) = read_frame(&mut server).await;
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                            assert_eq!(payload, b"sync", "{case}");
+                            break payloads;
+                        }
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                            payloads.push(payload);
+                        }
+                    }
+                });
+            sync_res.unwrap();
+            assert_eq!(sid_payloads.len(), 1, "{case}: queued request ran on wire");
+            let expected_status = if armed_reset { 0x09u8 } else { 0x01u8 };
+            assert_eq!(sid_payloads[0][1], expected_status, "{case}");
+
+            // Settle via ATTENTION + DONE_ATTN, verify settled reset dispatch, then cache.
+            let settle_fut = client
+                .transport
+                .as_network_mut()
+                .unwrap()
+                .settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
+            let server_ack = async {
+                let attn = loop {
+                    let (hdr, payload) = read_frame(&mut server).await;
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        break payload;
+                    }
+                };
+                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+                let ack = make_done_packet(0x0020);
+                let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut ack_hdr);
+                server.write_all(&ack_hdr).await.unwrap();
+                server.write_all(&ack).await.unwrap();
+            };
+            let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
+            settle_res.unwrap();
+            assert!(client.transport.as_network().unwrap().is_smp_clean());
+            if armed_reset {
+                assert_eq!(
+                    client.transport.as_writer().take_settled_reset_dispatched(),
+                    Some(true),
+                    "{case}: stamped-and-written reset reports Some(true)"
+                );
+            }
+            assert!(cache.push_clean_client(client).is_none(), "{case}: cached");
+            assert_eq!(cache.len(), 1, "{case}");
+        } else {
+            let mut transport = NetworkTransport::from_smp_session(ours, &test_template());
+            let mut req = vec![0u8; 16];
+            req[0] = PacketType::SqlBatch as u8;
+            req[1] = PacketStatusFlags::Eom as u8
+                | if armed_reset {
+                    PacketStatusFlags::ResetConnection as u8
+                } else {
+                    0
+                };
+            req[3] = 16;
+            req[6] = 1;
+            {
+                let send = transport.send(&req);
+                tokio::pin!(send);
+                assert!(futures::poll!(&mut send).is_pending(), "{case}: queued");
+            }
+            server.write_all(&stale_hdr).await.unwrap();
+            server.write_all(&stale).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !transport.smp_session_for_test().has_queued_recv_bytes() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stale EOM dispatched");
+
+            // Frame and consume stale EOM via `receive_token` (exercising both
+            // `set_end_of_message` and `note_response_done`).
+            let token = transport
+                .receive_token(&ParserContext::default(), None, None)
+                .await
+                .unwrap();
+            assert!(matches!(token, Tokens::Done(_)), "{case}: {token:?}");
+            assert!(
+                transport.smp_response_owed(),
+                "{case}: response_owed preserved across stale EOM"
+            );
+            assert!(!transport.is_smp_clean(), "{case}");
+            assert_eq!(
+                transport.smp_settlement(),
+                SmpSettlement::Attention,
+                "{case}"
+            );
+
+            let Some(CachedMarsSession::Transport(mut transport)) = cache.push(transport) else {
+                panic!("{case}: push must reject pending queued send");
+            };
+            assert_eq!(cache.len(), 0, "{case}");
+            if armed_reset {
+                assert_eq!(
+                    NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                    None,
+                    "{case}: tracking handle preserved across rejected push"
+                );
+            }
+
+            let mut drain = vec![0u8; busy.len()];
+            server.read_exact(&mut drain).await.unwrap();
+            let (sync_res, sid_payloads) =
+                tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                    let mut payloads = Vec::new();
+                    loop {
+                        let (hdr, payload) = read_frame(&mut server).await;
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                            assert_eq!(payload, b"sync", "{case}");
+                            break payloads;
+                        }
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                            payloads.push(payload);
+                        }
+                    }
+                });
+            sync_res.unwrap();
+            assert_eq!(
+                sid_payloads,
+                vec![req],
+                "{case}: queued request ran on wire"
+            );
+
+            let settle_fut =
+                transport.settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
+            let server_ack = async {
+                let attn = loop {
+                    let (hdr, payload) = read_frame(&mut server).await;
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        break payload;
+                    }
+                };
+                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+                let ack = make_done_packet(0x0020);
+                let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut ack_hdr);
+                server.write_all(&ack_hdr).await.unwrap();
+                server.write_all(&ack).await.unwrap();
+            };
+            let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
+            settle_res.unwrap();
+            assert!(transport.is_smp_clean(), "{case}");
+            if armed_reset {
+                assert_eq!(
+                    NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                    Some(true),
+                    "{case}"
+                );
+            }
+            assert!(cache.push(transport).is_none(), "{case}: cached");
+            assert_eq!(cache.len(), 1, "{case}");
+        }
     }
 }
 

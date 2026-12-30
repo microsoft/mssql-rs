@@ -290,11 +290,13 @@ pub(super) async fn bounded_wait<T>(
 /// connection-scoped transaction `ENVCHANGE`s (`8`/`9`/`10`/`11`/`12`); nested
 /// `TM_BEGIN_XACT`/`TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful
 /// savepoint rollback return bare `DONE`, whereas savepoint rollback with
-/// `fBeginXact` returns error 3978 + rollback `ENVCHANGE` 10 and
+/// `fBeginXact` returns error 3978 + rollback `ENVCHANGE` 10
+/// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.6.9`) and
 /// `TM_COMMIT_XACT`/`TM_SAVE_XACT`/savepoint `TM_ROLLBACK_XACT` beside pending
-/// sibling output return error 3981 + rollback `ENVCHANGE` 10 (see
-/// `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`). On SQL Server
-/// 2025 LocalDB (`17.0.4025.3`) over MARS, batch-owned T-SQL transactions
+/// sibling output return error 3981 + rollback `ENVCHANGE` 10
+/// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`). On SQL Server
+/// 2025 LocalDB (`17.0.4025.3`) over MARS (not yet recorded in
+/// `docs/protocols/spec-ambiguities.md`), batch-owned T-SQL transactions
 /// (opened with `BEGIN TRAN` inside a SQL batch) emit no `ENVCHANGE` `8`/`9`/`10`
 /// and roll back any transaction left open at batch end with error 3997 and
 /// `DONE_ERROR`, whereas T-SQL `COMMIT`/`ROLLBACK` ending a TM-opened
@@ -316,8 +318,10 @@ impl TransactionState {
         self.epoch
     }
 
-    /// Clears any active transaction descriptor on connection reset or reconnect,
-    /// advancing the transaction epoch.
+    /// Clears any active transaction descriptor on a full connection reset
+    /// (`RESETCONNECTION`) or reconnect, advancing the transaction epoch.
+    /// `RESETCONNECTIONSKIPTRAN` preserves the active transaction and must not
+    /// call this.
     pub(crate) fn reset(&mut self) {
         self.descriptor = 0;
         self.epoch = self.epoch.wrapping_add(1);
@@ -431,6 +435,11 @@ pub(crate) struct SharedEnvState {
     language: String,
     char_set: Option<String>,
     database_collation: SqlCollation,
+    /// Sticky connection-wide mirror of
+    /// [`NegotiatedSettings::case_sensitive_collation_seen`]: once any database
+    /// collation on the connection compares case-sensitively (`!ignore_case()`),
+    /// it stays `true` across subsequent switches, resets, and recovery.
+    case_sensitive_collation_seen: bool,
     database_change_count: u64,
     login_database: String,
     login_language: String,
@@ -448,6 +457,8 @@ impl SharedEnvState {
             language: ns.language.clone(),
             char_set: ns.char_set.clone(),
             database_collation: ns.database_collation,
+            case_sensitive_collation_seen: ns.case_sensitive_collation_seen
+                || !ns.database_collation.ignore_case(),
             database_change_count: ns.database_change_count,
             login_database: ns.database.clone(),
             login_language: ns.language.clone(),
@@ -474,6 +485,10 @@ impl SharedEnvState {
         self.database_collation
     }
 
+    pub(crate) fn case_sensitive_collation_seen(&self) -> bool {
+        self.case_sensitive_collation_seen
+    }
+
     pub(crate) fn database_change_count(&self) -> u64 {
         self.database_change_count
     }
@@ -492,13 +507,15 @@ impl SharedEnvState {
         (self.active_env_mutators == 0).then_some(self.database_change_count)
     }
 
-    /// Copies the five connection-default environment fields into `ns`, reusing
-    /// its string buffers, and returns the `database_change_count` copied.
+    /// Copies the connection-default environment fields (and ORs the sticky
+    /// `case_sensitive_collation_seen` flag) into `ns`, reusing its string
+    /// buffers, and returns the `database_change_count` copied.
     pub(super) fn copy_into(&self, ns: &mut NegotiatedSettings) -> u64 {
         ns.database.clone_from(&self.database);
         ns.language.clone_from(&self.language);
         ns.char_set.clone_from(&self.char_set);
         ns.database_collation = self.database_collation;
+        ns.case_sensitive_collation_seen |= self.case_sensitive_collation_seen;
         ns.database_change_count = self.database_change_count;
         self.database_change_count
     }
@@ -519,6 +536,7 @@ impl SharedEnvState {
     ) -> bool {
         self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
         self.database_change_count = self.database_change_count.wrapping_add(1);
+        self.case_sensitive_collation_seen |= batch.case_sensitive_collation_seen;
         if changed.database {
             self.database.clone_from(&batch.database);
         }
@@ -530,6 +548,7 @@ impl SharedEnvState {
         }
         if changed.collation {
             self.database_collation = batch.database_collation;
+            self.case_sensitive_collation_seen |= !batch.database_collation.ignore_case();
         }
         if raced {
             self.env_state_uncertain = true;
@@ -561,12 +580,15 @@ impl SharedEnvState {
     }
 
     /// Adopts the environment reported by a recovered physical connection,
-    /// advancing `database_change_count` and clearing uncertainty.
+    /// advancing `database_change_count`, preserving sticky
+    /// `case_sensitive_collation_seen`, and clearing uncertainty.
     pub(super) fn adopt_recovered(&mut self, ns: &NegotiatedSettings) {
         self.database.clone_from(&ns.database);
         self.language.clone_from(&ns.language);
         self.char_set.clone_from(&ns.char_set);
         self.database_collation = ns.database_collation;
+        self.case_sensitive_collation_seen |=
+            ns.case_sensitive_collation_seen || !ns.database_collation.ignore_case();
         self.database_change_count = self.database_change_count.wrapping_add(1);
         self.active_env_mutators = 0;
         self.env_state_uncertain = false;
@@ -575,6 +597,11 @@ impl SharedEnvState {
     /// Publishes an environment resync probe result if no change occurred since
     /// `expected_epoch` and no batch mutator is active; returns `None` when
     /// applied or `Some(current_change_count)` when discarded as stale.
+    ///
+    /// Callers must have been admitted alone ([`RequestInterval::admitted_alone`]):
+    /// `active_env_mutators == 0` cannot see a concurrent running request that
+    /// has not emitted an `ENVCHANGE` yet and may still copy an older
+    /// environment back to the connection when it ends.
     pub(super) fn apply_resync(
         &mut self,
         expected_epoch: Option<u64>,
@@ -591,6 +618,7 @@ impl SharedEnvState {
             }
             if let Some(collation) = collation {
                 self.database_collation = collation;
+                self.case_sensitive_collation_seen |= !collation.ignore_case();
             }
             self.database_change_count = self.database_change_count.wrapping_add(1);
             self.env_state_uncertain = false;
@@ -797,8 +825,8 @@ impl MarsSessionCache {
     }
 
     /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
-    /// already verified `Clean`, or hands back an unkept one, or the session it
-    /// replaces, for the caller to drop once the lock is released.
+    /// already verified `Clean`, or hands back an unclean or unkept one, or the
+    /// session it replaces, for the caller to drop once the lock is released.
     pub(super) fn push_clean_client(
         &mut self,
         mut client: Box<TdsClient>,
@@ -806,6 +834,9 @@ impl MarsSessionCache {
         let Some(transport) = client.transport.as_network_mut() else {
             return Some(CachedMarsSession::Client(client));
         };
+        if !transport.is_smp_clean() {
+            return Some(CachedMarsSession::Client(client));
+        }
         let admission = self.admission(transport.smp_granted_growth());
         if !matches!(admission, Admission::Reject) {
             prepare_for_session_cache(transport);

@@ -456,6 +456,17 @@ impl SmpSession {
             .has_queued_recv_bytes()
     }
 
+    /// True while at least one outbound `DATA` frame is reserved/queued in
+    /// `SmpDriver` and has not yet been stamped to the wire or refused.
+    pub(crate) fn has_pending_outbound_sends(&self) -> bool {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reserved_sends()
+            > 0
+    }
+
     /// Inspects queued inbound `DATA` payloads when the peer has already closed
     /// this session (`FinReceived`). Returns `None` in every other state.
     pub(crate) fn inspect_fin_recv_queue<R>(
