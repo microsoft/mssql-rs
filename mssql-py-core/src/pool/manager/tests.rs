@@ -698,6 +698,43 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
     assert!(destroyed.contains(&2));
 }
 
+#[tokio::test]
+async fn exact_token_rotation_retires_only_its_own_family() {
+    // Families 1 and 2 model Default tenants A and B and family 3 a token_provider,
+    // all with one shared token; connection_key tests pin that those sources
+    // derive distinct families.
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    for id in 1..=3 {
+        let mut slot = manager
+            .reserve(exact_key_in_family(id, id), control())
+            .await
+            .unwrap()
+            .unwrap();
+        slot.install(Client::new(id.into(), &observations)).unwrap();
+        slot.return_quiescent().unwrap();
+    }
+
+    let mut rotated = manager
+        .reserve(exact_key_in_family(4, 1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    rotated.install(Client::new(4, &observations)).unwrap();
+    rotated.return_quiescent().unwrap();
+    for id in 2..=3 {
+        let mut reused = manager
+            .reserve(exact_key_in_family(id, id), control())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.value_mut().unwrap().id.get(), usize::from(id));
+        reused.return_quiescent().unwrap();
+    }
+    assert_eq!(observations.lock().unwrap().destroyed, [1]);
+    assert_eq!(observations.lock().unwrap().live, 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn exact_token_rotation_beats_wider_sweep_for_young_client() {
     let manager = manager(config(1, None, 10));
