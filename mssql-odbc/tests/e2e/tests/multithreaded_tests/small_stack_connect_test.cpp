@@ -4,6 +4,7 @@
 #include "odbc_test_fixture.h"
 
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <pthread.h>
@@ -54,7 +55,11 @@ protected:
         EXPECT_SQL_OK(SQLGetData(stmt, 1, SQL_C_CHAR, value, sizeof(value), &length),
                       SQL_HANDLE_STMT, stmt);
         SQLFreeStmt(stmt, SQL_CLOSE);
-        return reinterpret_cast<const char*>(value);
+        const char* text_value = reinterpret_cast<const char*>(value);
+        const size_t text_length = strnlen(text_value, sizeof(value));
+        EXPECT_LT(text_length, sizeof(value)) << "driver left the buffer unterminated";
+        EXPECT_EQ(static_cast<SQLLEN>(text_length), length);
+        return std::string(text_value, text_length);
     }
 
     // KILLs session |spid| from a second connection and waits until the server
