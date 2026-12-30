@@ -289,6 +289,26 @@ impl PyAsyncConnection {
     /// `pool` it keys the lookup by its exact fingerprint with unknown expiry
     /// and no refresh promise; it never invokes a provider. It is sent as
     /// supplied, with its own audience, so national cloud hosts are not rejected.
+    /// With `pool`, `ActiveDirectoryDefault` requires the trusted tenant in
+    /// `entra_tenant` and no UID, PWD or other authentication source. A
+    /// driver-owned `DefaultAzureCredential` requests that tenant once per
+    /// logical connect before lookup and is closed once its work settles; the
+    /// exact token keys the lookup because Default can switch identities. It
+    /// requests the same fixed Azure Public scope, so the national cloud check
+    /// above also rejects pooled Default before any credential exists.
+    /// Pooled Default is never recovered, like the other pooled Entra modes: an
+    /// omitted `connect_retry_count` means 0 and a nonzero count fails before
+    /// any credential is created or socket opens.
+    /// Pooled Default reuses a session only when it returns the identical token.
+    /// The credential is created per connect, so a source whose token cache
+    /// lives only in that instance (an environment service principal or
+    /// workload identity) is expected to return a new token on every connect,
+    /// which logs in again and retires the previous token's idle sessions, with
+    /// no error or warning. Managed identity and the Azure CLI, Azure Developer
+    /// CLI and Azure PowerShell sources are expected to keep reuse only while
+    /// the managed identity endpoint or the tool returns its own cached token.
+    /// When reuse matters, omit Authentication and pass a long-lived,
+    /// caller-owned caching credential as `token_provider`.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]

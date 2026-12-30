@@ -442,6 +442,8 @@ ENTRA_MODES = {
         },
         {"entra_tenant": TENANT},
     ),
+    # Driver-owned DefaultAzureCredential, keyed by its exact token.
+    "default": ({"authentication": "ActiveDirectoryDefault"}, {"entra_tenant": TENANT}),
 }
 
 
@@ -521,7 +523,7 @@ def credentials(monkeypatch):
         instances.append(instance)
         return instance
 
-    for name in ("ManagedIdentityCredential", "ClientSecretCredential"):
+    for name in ("ManagedIdentityCredential", "ClientSecretCredential", "DefaultAzureCredential"):
         monkeypatch.setattr(aio, name, create)
     return instances
 
@@ -550,7 +552,8 @@ def test_entra_sessions_are_not_recovered(server, credentials, mode):
                 connection.cursor()
             await connection.close()
         assert recovery_logins(server) == 0
-        assert len(credentials) == 1
+        # Default resolves its token once per logical connect, including hits.
+        assert len(credentials) == (2 if mode == "default" else 1)
 
     asyncio.run(run())
 
