@@ -690,18 +690,18 @@ old exact-token key.
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
 seam. Native pooled admission permits SQL password, system- or user-assigned
 managed identity and client-secret service principal with a trusted tenant
-supplied through the private `entra_tenant` seam (section 8.4), plus two
-exact-token sources: a caller-owned `token_provider` and `ActiveDirectoryDefault`.
+supplied through the private `entra_tenant` seam (section 8.4), plus three
+exact-token sources: a caller-owned `token_provider`, `ActiveDirectoryDefault`
+and raw caller tokens with unknown expiry.
 For Default the driver owns one `DefaultAzureCredential` per token attempt on the
 caller's loop and closes it exactly once after that attempt settles, before the
 token is published; `pool.aclose()` joins pending closes within its shutdown
-budget, and idle clients keep no credential reference. Trusted, raw-token and
+budget, and idle clients keep no credential reference. Trusted and
 certificate pooling stay gated until their preparation, caller binding contract,
 AQE operation activation and relevant live/platform evidence exist. The enabled
 modes are the private slice only; each still needs its relevant live/platform
 evidence before any public support claim. Existing direct async authentication
-behavior is
-unchanged; it does not become proof of pooled recovery support.
+behavior is unchanged; it does not become proof of pooled recovery support.
 
 There is no general automatic async "event loop teardown" callback that the
 design can rely on. Explicit closure is required. A cancelled/timed-out aclose
@@ -859,17 +859,25 @@ and subsequent commit/rollback on direct, fresh pooled and reused connections.
 Pooled options go through Rust's private key/spec preparation, not a Python key.
 SQL password, user-assigned managed identity, system-assigned managed identity
 (with its trusted ARM principal ID), client-secret service principal (with a
-trusted tenant), a caller-owned async `token_provider` and `ActiveDirectoryDefault`
-(both keyed by their exact token, section 5.3) are the enabled pooled modes in
-this private slice. Enabled here does not mean live or platform qualified; those
-gates stay separate (section 6.6). Unsupported fields, trusted/raw-token
+trusted tenant), a caller-owned async `token_provider`, a caller-supplied raw
+access token and `ActiveDirectoryDefault` (the latter three keyed by the exact
+token, section 5.3) are the enabled pooled modes in this private slice.
+Enabled here does not mean live or platform
+qualified; those gates stay separate (section 6.6). Unsupported fields, trusted
 authentication, other Entra modes, MARS, and Always Encrypted are rejected before
-network I/O, including when a manager is disabled. A pooled `token_provider`
-combined with another authentication source is rejected before the provider is
-called. Pooled Default requires a concrete `entra_tenant` (multi-tenant aliases
+network I/O, including when a manager is disabled. A pooled `token_provider` or
+raw access token combined with another authentication source is rejected before
+the provider is called or any socket opens. A pooled `token_provider` aimed at
+a national cloud server is also rejected before the provider is called; a raw
+token is sent as supplied with its own audience, so it is not checked.
+mssql-python decodes `attrs_before[SQL_COPT_SS_ACCESS_TOKEN]` once at its
+boundary into the plain `access_token` string; raw tokens carry unknown expiry
+and no refresh promise, and share the exact-token rotation family of their
+physical options, so admitting a different token retires earlier tokens' idle
+sessions. Pooled Default requires a concrete `entra_tenant` (multi-tenant aliases
 are rejected) and rejects UID, PWD, raw tokens, a `token_provider` and managed
-identity arguments before any credential is constructed. Both request the fixed
-Azure Public scope, so either aimed at a national cloud server is rejected
+identity arguments before any credential is constructed. Default and
+`token_provider` request the fixed Azure Public scope, so either aimed at a national cloud server is rejected
 before the provider is called or a credential is constructed.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
