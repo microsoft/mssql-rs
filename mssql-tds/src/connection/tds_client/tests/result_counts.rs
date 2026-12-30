@@ -1081,11 +1081,65 @@ async fn prepared_batch_drain_failure_drops_the_stream_before_a_followup_send() 
 /// cancellation and the connection stays usable with recovery armed.
 #[tokio::test]
 async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::connection::transport::network_transport::Stream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio_util::sync::CancellationToken;
     #[derive(Debug, Clone, Copy)]
     enum At {
         TopLevel,
         InRowSet,
+    }
+    /// Cancels once the client's read blocks after it has received `partial`
+    /// bytes: the parser has used up the partial response and waits on the
+    /// wire at the site under test. A timer could cancel before the tokens are
+    /// parsed, and a pre-cancelled read takes the ATTENTION path at the top
+    /// level with them still buffered.
+    struct CancelWhenBlocked {
+        inner: tokio::io::DuplexStream,
+        cancel: CancellationToken,
+        partial: usize,
+        delivered: usize,
+    }
+    impl AsyncRead for CancelWhenBlocked {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+            match polled {
+                Poll::Ready(Ok(())) => this.delivered += buf.filled().len() - before,
+                Poll::Pending if this.delivered == this.partial => this.cancel.cancel(),
+                _ => {}
+            }
+            polled
+        }
+    }
+    impl AsyncWrite for CancelWhenBlocked {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+    impl Stream for CancelWhenBlocked {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
     // Complete TDS messages received: packets whose status has EOM.
     let messages = |bytes: &[u8]| {
@@ -1102,19 +1156,29 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
     };
     for at in [At::TopLevel, At::InRowSet] {
         let case = format!("{at:?}");
-        let (client_side, mut peer) = tokio::io::duplex(8192);
-        let transport = crate::test_packet_support::build_duplex_transport(client_side);
-        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
-        client.recovery_context.session_recovery_negotiated = true;
-        let statement_id = client.register_prepared_handle_for_test(42);
-
         // The response stops mid-message: past an INFO at the top level, or
         // inside a row set, so the drain is waiting on the wire when cancelled.
         let partial = match at {
             At::TopLevel => info_token_bytes(50_000, "before"),
             At::InRowSet => [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat(),
         };
-        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let first = TestPacketBuilder::new(PacketType::TabularResult)
+            .continuation()
+            .append_bytes(&partial)
+            .build();
+        let cancel = CancelHandle::new();
+        let (client_side, mut peer) = tokio::io::duplex(8192);
+        let transport =
+            crate::test_packet_support::build_transport_over(Box::new(CancelWhenBlocked {
+                inner: client_side,
+                cancel: cancel.cancel_token.clone(),
+                partial: first.len(),
+                delivered: 0,
+            }));
+        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+        client.recovery_context.session_recovery_negotiated = true;
+        let statement_id = client.register_prepared_handle_for_test(42);
+
         let server = tokio::spawn(async move {
             let mut received = Vec::new();
             let mut buffer = [0u8; 512];
@@ -1127,12 +1191,7 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
                     }
                 };
             read_until(&mut peer, &mut received, 1).await;
-            let first = TestPacketBuilder::new(PacketType::TabularResult)
-                .continuation()
-                .append_bytes(&partial)
-                .build();
             peer.write_all(&first).await.unwrap();
-            waiting_tx.send(()).unwrap();
             // The ATTENTION, then its acknowledgement ends the response.
             read_until(&mut peer, &mut received, 2).await;
             let ack = TestPacketBuilder::new(PacketType::TabularResult)
@@ -1149,22 +1208,15 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
             peer
         });
 
-        let cancel = CancelHandle::new();
-        let (failed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.execute_sp_execute_batch(
-                    statement_id,
-                    vec![Ok((0, Vec::new()))],
-                    ExecuteOptions::new().cancel(&cancel),
-                    false,
-                ),
-                async {
-                    waiting_rx.await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    cancel.cancel();
-                }
-            )
-        })
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.execute_sp_execute_batch(
+                statement_id,
+                vec![Ok((0, Vec::new()))],
+                ExecuteOptions::new().cancel(&cancel),
+                false,
+            ),
+        )
         .await
         .unwrap_or_else(|_| panic!("{case}: the cancelled drain hung"));
         assert!(

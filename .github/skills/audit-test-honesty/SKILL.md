@@ -153,6 +153,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       bytes already buffered client-side and fails on them with an error that has the same
       side effect (a protocol error that also retires or disarms), so the closed-stream path never
       runs; add a leg that withholds those bytes and assert the closed-stream error itself;
+    - a cancellation or interruption fired on a timer or on the peer's write lands before the
+      client has parsed what was sent, so an earlier site takes it (a pre-cancelled read takes the
+      ATTENTION path with tokens still buffered); fire it from a client-side stream wrapper when the
+      read blocks after the whole prefix was delivered, and show a site mutant survives a premature
+      trigger but not the real one;
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
       a rollback, a write error ahead of an end of stream, a later check rejecting the same input,
       or a multi-guard test reusing an already-exhausted fixture — such as a session with zero
