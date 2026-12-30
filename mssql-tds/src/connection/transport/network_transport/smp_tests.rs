@@ -8975,16 +8975,18 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
     }
 
     fn info_token_bytes() -> Vec<u8> {
-        // INFO token (0xAB): length=12, number=0, state=1, class=0,
-        // msg_len=0, srv_len=0, proc_len=0, line_number=1u32.
-        let mut t = vec![TokenType::Info as u8, 12, 0];
-        t.extend_from_slice(&0i32.to_le_bytes()); // number
-        t.push(1); // state
-        t.push(0); // class
-        t.extend_from_slice(&0u16.to_le_bytes()); // msg len
-        t.push(0); // server len
-        t.push(0); // proc len
-        t.extend_from_slice(&1u32.to_le_bytes()); // line
+        // INFO token (0xAB): length=14 (4 + 1 + 1 + 2 + 1 + 1 + 4),
+        // number=0, state=1, class=0, msg_len=0, srv_len=0, proc_len=0,
+        // line_number=1u32.
+        let mut t = vec![TokenType::Info as u8, 14, 0];
+        t.extend_from_slice(&0i32.to_le_bytes()); // number (4)
+        t.push(1); // state (1)
+        t.push(0); // class (1)
+        t.extend_from_slice(&0u16.to_le_bytes()); // msg len (2)
+        t.push(0); // server len (1)
+        t.push(0); // proc len (1)
+        t.extend_from_slice(&1u32.to_le_bytes()); // line (4)
+        debug_assert_eq!(t.len(), 3 + 14);
         t
     }
 
@@ -9537,7 +9539,8 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
     //    continuation EOM packet #2 is still queued behind a sibling, then read
     //    after `send(&p2).await` finishes — MUST acknowledge reset and leave
     //    `is_smp_clean() == true` (pins why tagging at `on_recv_data` would break
-    //    early continuation replies per `smp_tests.rs:6088`).
+    //    early continuation replies per
+    //    `queued_response_data_refuses_neither_a_continuation_nor_an_attention`).
     {
         let case = "early reply dispatched while continuation queued settles cleanly after send";
         let (client_side, mut server) = duplex(256);
@@ -9549,6 +9552,9 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         server.read_exact(&mut syns).await.unwrap();
 
         let mut transport = NetworkTransport::from_smp_session(ours, &template_512());
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("{case}: expected SMP attention sender");
+        };
         let mut p1 = tabular_packet(b"part1", false);
         p1[0] = PacketType::SqlBatch as u8;
         p1[1] |= PacketStatusFlags::ResetConnection as u8;
@@ -9581,13 +9587,20 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
                 &early,
             )
             .await;
-            // Wait for SmpDriver to dispatch the early reply into `recv_queue` while p2 is queued.
+            // Wait until SmpDriver dispatches the early reply into `recv_queue` while p2 is still queued.
             let mut drain = vec![0u8; busy.len()];
             let (send_res, written) = tokio::join!(send2, async {
-                // Give driver a chance to read & dispatch `early` before `busy` finishes.
-                for _ in 0..4 {
-                    tokio::task::yield_now().await;
-                }
+                timeout(Duration::from_secs(5), async {
+                    while !session.has_queued_recv_bytes() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("early reply queued before sibling drain");
+                assert!(
+                    session.has_queued_recv_bytes(),
+                    "{case}: early reply must be in recv_queue before p2 drains"
+                );
                 server.read_exact(&mut drain).await.unwrap();
                 loop {
                     let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
@@ -9619,6 +9632,376 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         let net = client.transport.as_network().unwrap();
         assert!(!net.smp_response_owed(), "{case}");
         assert!(net.is_smp_clean(), "{case}: session clean and cacheable");
+    }
+}
+
+/// Parsed `ATTENTION` drains retain control tokens before
+/// `note_attention_acknowledged()` clears `framed_pre_stamp`, then replay them
+/// through `apply_attention_settlement()`. Each retained token must preserve
+/// its pre-stamp origin so a stale `DONE` neither trips
+/// `ConnectionResetNotAcknowledged` nor kills a healthy session and a stale
+/// `ENVCHANGE 18` does not clear pending reset verification, while real
+/// post-stamp `DONE` / `ENVCHANGE 18` tokens in the same replay path still
+/// enforce verification and acknowledge resets.
+#[tokio::test(start_paused = true)]
+async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
+    use crate::connection::execution_context::ExecutionContext;
+    use crate::connection::tds_client::TdsClient;
+    use crate::connection::transport::any_transport::AnyTransport;
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+
+    fn template_512() -> SmpTransportTemplate {
+        SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            server_spid: 0,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        }
+    }
+
+    fn envchange_reset_bytes() -> Vec<u8> {
+        vec![TokenType::EnvChange as u8, 3, 0, 18, 0, 0]
+    }
+
+    fn info_token_bytes() -> Vec<u8> {
+        // INFO token (0xAB): length=14 (4 + 1 + 1 + 2 + 1 + 1 + 4).
+        let mut t = vec![TokenType::Info as u8, 14, 0];
+        t.extend_from_slice(&0i32.to_le_bytes()); // number (4)
+        t.push(1); // state (1)
+        t.push(0); // class (1)
+        t.extend_from_slice(&0u16.to_le_bytes()); // msg len (2)
+        t.push(0); // server len (1)
+        t.push(0); // proc len (1)
+        t.extend_from_slice(&1u32.to_le_bytes()); // line (4)
+        debug_assert_eq!(t.len(), 3 + 14);
+        t
+    }
+
+    // Helper: set up a multi-packet reset-armed SMP session where `p1` (with
+    // RESETCONNECTION) was already written (optionally advancing `Armed ->
+    // AwaitingAck` through a real post-stamp `INFO` packet), then queue `p2`
+    // (continuation EOM) behind a blocked sibling write, frame `stale_tokens`
+    // as a pre-stamp EOM packet BEFORE releasing `busy`, and run
+    // `send_attention_with_timeout`.
+    async fn run_pre_stamp_attention_case(
+        case: &str,
+        advance_to_awaiting_ack: bool,
+        stale_tokens: &[u8],
+        expect_reset_pending: bool,
+    ) {
+        let (client_side, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let mut transport = NetworkTransport::from_smp_session(ours, &template_512());
+        let mut p1 = tabular_packet(b"part1", false);
+        p1[0] = PacketType::SqlBatch as u8;
+        p1[1] |= PacketStatusFlags::ResetConnection as u8;
+        transport.send(&p1).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let mut next_server_seq = 1u32;
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        client.prepare_reset_connection(false);
+        client.transport.as_writer().note_reset_dispatched();
+        client.execution_context.set_has_open_batch(true);
+
+        if advance_to_awaiting_ack {
+            let info_pkt = tabular_packet(&info_token_bytes(), false);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(sid, info_pkt.len(), next_server_seq, INITIAL_SMP_WINDOW).unwrap(),
+                &info_pkt,
+            )
+            .await;
+            next_server_seq += 1;
+            timeout(Duration::from_secs(5), async {
+                while !client
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .has_queued_recv_bytes()
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("INFO packet queued");
+            client.current_result_set_has_been_read_till_end = true;
+            {
+                let close_info = client.close_query();
+                tokio::pin!(close_info);
+                assert!(
+                    futures::poll!(&mut close_info).is_pending(),
+                    "{case}: consumed INFO and parked waiting for packet #2"
+                );
+            }
+            assert_eq!(client.info_messages().len(), 1, "{case}: INFO consumed");
+            assert!(client.reset_pending(), "{case}: now AwaitingAck");
+            assert!(
+                !client.transport.as_writer().take_reset_dispatched(),
+                "{case}: dispatch record consumed on Armed -> AwaitingAck"
+            );
+        }
+
+        let busy = vec![0xFF; 1024];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sib_hdr).await.unwrap();
+
+        let mut p2 = tabular_packet(b"part2", true);
+        p2[0] = PacketType::SqlBatch as u8;
+        p2[6] = 2;
+        {
+            let net = client.transport.as_network_mut().unwrap();
+            let send2 = net.send(&p2);
+            tokio::pin!(send2);
+            assert!(futures::poll!(&mut send2).is_pending(), "{case}: p2 queued");
+        }
+
+        // Server sends a stale pre-stamp EOM reply while `p2` is still queued.
+        let stale = tabular_packet(stale_tokens, true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(sid, stale.len(), next_server_seq, INITIAL_SMP_WINDOW).unwrap(),
+            &stale,
+        )
+        .await;
+        next_server_seq += 1;
+        timeout(Duration::from_secs(5), async {
+            while !client
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_for_test()
+                .has_queued_recv_bytes()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("stale reply queued");
+
+        // Frame the stale packet while `p2` is still queued (`framed_pre_stamp = true`).
+        {
+            let net = client.transport.as_network_mut().unwrap();
+            net.read_tds_packet().await.unwrap();
+            assert!(
+                net.is_pre_stamp_response(),
+                "{case}: stale packet must be framed pre-stamp"
+            );
+        }
+
+        // Concurrently run `send_attention_with_timeout` while the server
+        // unblocks `busy`, receives `p2` and `ATTENTION`, and replies with real
+        // post-stamp `DONE_ATTN`.
+        let (attn_res, ()) = tokio::join!(
+            client.send_attention_with_timeout(Duration::from_secs(5)),
+            async {
+                let mut drain = vec![0u8; busy.len()];
+                server.read_exact(&mut drain).await.unwrap();
+                let mut saw_p2 = false;
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        if payload == p2 {
+                            saw_p2 = true;
+                        } else if payload[0] == PacketType::Attention as u8 {
+                            assert!(saw_p2, "{case}: p2 must flush before ATTENTION");
+                            break;
+                        }
+                    }
+                }
+                let ack = tabular_packet(&done_token(DoneStatus::ATTN.bits()), true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(sid, ack.len(), next_server_seq, INITIAL_SMP_WINDOW).unwrap(),
+                    &ack,
+                )
+                .await;
+            }
+        );
+
+        assert!(
+            matches!(attn_res, Ok(true)),
+            "{case}: parsed ATTENTION drain must succeed, got {attn_res:?}"
+        );
+        assert!(
+            !client.is_connection_dead(),
+            "{case}: retained pre-stamp token must not kill a healthy session"
+        );
+        assert_eq!(
+            client.reset_pending(),
+            expect_reset_pending,
+            "{case}: reset_pending mismatch after replay"
+        );
+        let net = client.transport.as_network().unwrap();
+        assert!(net.is_smp_clean(), "{case}: session must remain clean");
+    }
+
+    // A. Retained pre-stamp DONE followed by real DONE_ATTN (both from `Armed`
+    //    and from `AwaitingAck`) must NOT fail with ConnectionResetNotAcknowledged.
+    run_pre_stamp_attention_case(
+        "retained pre-stamp DONE + real DONE_ATTN (Armed)",
+        false,
+        &done_token(0x0000),
+        true,
+    )
+    .await;
+    run_pre_stamp_attention_case(
+        "retained pre-stamp DONE + real DONE_ATTN (AwaitingAck)",
+        true,
+        &done_token(0x0000),
+        true,
+    )
+    .await;
+
+    // B. Retained pre-stamp ENVCHANGE 18 + DONE followed by real DONE_ATTN while
+    //    already in `AwaitingAck` must NOT clear pending reset verification or
+    //    kill the session.
+    {
+        let mut stale_tokens = envchange_reset_bytes();
+        stale_tokens.extend_from_slice(&done_token(0x0000));
+        run_pre_stamp_attention_case(
+            "retained pre-stamp ENVCHANGE 18 + DONE + real DONE_ATTN (AwaitingAck)",
+            true,
+            &stale_tokens,
+            true,
+        )
+        .await;
+    }
+
+    // C. Control: a real post-stamp DONE(0x0000) retained before DONE_ATTN MUST
+    //    still fail reset verification and mark the connection dead.
+    {
+        let case = "control: post-stamp DONE before DONE_ATTN still kills connection";
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let sid = transport.smp_session_for_test().sid();
+        let mut req = tabular_packet(b"sql", true);
+        req[0] = PacketType::SqlBatch as u8;
+        req[1] |= PacketStatusFlags::ResetConnection as u8;
+        transport.send(&req).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        client.prepare_reset_connection(false);
+        client.transport.as_writer().note_reset_dispatched();
+        client.execution_context.set_has_open_batch(true);
+
+        let (attn_res, ()) = tokio::join!(
+            client.send_attention_with_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data
+                        && hdr.sid == sid
+                        && payload[0] == PacketType::Attention as u8
+                    {
+                        break;
+                    }
+                }
+                let mut tokens = done_token(0x0000).to_vec();
+                tokens.extend_from_slice(&done_token(DoneStatus::ATTN.bits()));
+                let reply = tabular_packet(&tokens, true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(sid, reply.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+                    &reply,
+                )
+                .await;
+            }
+        );
+
+        assert!(
+            matches!(attn_res, Ok(true)),
+            "{case}: wire ATTENTION ACK still reports Ok(true), got {attn_res:?}"
+        );
+        assert!(
+            client.is_connection_dead(),
+            "{case}: replay of unacked post-stamp DONE must retire session"
+        );
+    }
+
+    // D. Control: a real post-stamp ENVCHANGE 18 + DONE_ATTN MUST acknowledge
+    //    the reset and leave the session alive and clean.
+    {
+        let case = "control: post-stamp ENVCHANGE 18 + DONE_ATTN acknowledges reset";
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let sid = transport.smp_session_for_test().sid();
+        let mut req = tabular_packet(b"sql", true);
+        req[0] = PacketType::SqlBatch as u8;
+        req[1] |= PacketStatusFlags::ResetConnection as u8;
+        transport.send(&req).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        client.prepare_reset_connection(false);
+        client.transport.as_writer().note_reset_dispatched();
+        client.execution_context.set_has_open_batch(true);
+
+        let (attn_res, ()) = tokio::join!(
+            client.send_attention_with_timeout(Duration::from_secs(5)),
+            async {
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data
+                        && hdr.sid == sid
+                        && payload[0] == PacketType::Attention as u8
+                    {
+                        break;
+                    }
+                }
+                let mut tokens = envchange_reset_bytes();
+                tokens.extend_from_slice(&done_token(DoneStatus::ATTN.bits()));
+                let reply = tabular_packet(&tokens, true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(sid, reply.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+                    &reply,
+                )
+                .await;
+            }
+        );
+
+        assert!(
+            matches!(attn_res, Ok(true)),
+            "{case}: post-stamp ENVCHANGE 18 + DONE_ATTN must succeed, got {attn_res:?}"
+        );
+        assert!(!client.is_connection_dead(), "{case}");
+        assert!(!client.reset_pending(), "{case}: reset acknowledged");
+        assert!(
+            client.transport.as_network().unwrap().is_smp_clean(),
+            "{case}"
+        );
     }
 }
 
@@ -11344,6 +11727,7 @@ async fn smp_discard_and_drop_retire_connection_on_unread_fatal_error() {
             transport.attention_settlement = Some(Box::new(AttentionSettlement {
                 tokens,
                 overflowed: false,
+                ..Default::default()
             }));
             assert_eq!(transport.smp_settlement(), SmpSettlement::Discard, "{case}");
 

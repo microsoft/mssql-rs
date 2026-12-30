@@ -205,7 +205,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      response (single-packet, multi-packet across reader resets, coalesced two-packet frames, and
      split across two reads, with stamping triggered between dequeue and framing and between
      framing and token consumption, including `INFO` → pre-stamp `DONE`/`ROW` in `AwaitingAck` and
-     stale `ENVCHANGE 18` while `Armed`) while a dropped outbound frame (reset-armed/non-reset
+     stale `ENVCHANGE 18` while `Armed`, and parsed `ATTENTION`-drain replay of retained pre-stamp
+     tokens followed by real `DONE_ATTN`) while a dropped outbound frame (reset-armed/non-reset
      start and non-start continuation) is queued with session-cache admission and reset-ack
      verification.
    - **Timer-wheel sub-millisecond boundary:** under paused time, advance to fractional-millisecond

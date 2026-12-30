@@ -1312,9 +1312,12 @@ impl TdsClient {
     /// a stale `ResetConnection` ENVCHANGE arriving while still `Armed` (or
     /// pre-stamp) leaves the pending reset arm intact for the next request.
     fn on_reset_connection_ack(&mut self) {
-        if matches!(self.reset_state, ResetAckState::AwaitingAck)
-            && !self.transport.as_writer_ref().is_pre_stamp_response()
-        {
+        let pre_stamp = self.transport.as_writer_ref().is_pre_stamp_response();
+        self.on_reset_connection_ack_with_origin(pre_stamp);
+    }
+
+    fn on_reset_connection_ack_with_origin(&mut self, pre_stamp: bool) {
+        if matches!(self.reset_state, ResetAckState::AwaitingAck) && !pre_stamp {
             self.reset_state = ResetAckState::Idle;
         }
         self.recovery_context.session_state_table.reset();
@@ -1340,11 +1343,23 @@ impl TdsClient {
     /// server diagnostic reaches the caller instead of being masked by this
     /// one; a reset still unacknowledged after it is caught on the next token.
     fn observe_response_token(&mut self, token: &Tokens) -> TdsResult<()> {
+        let pre_stamp = self.transport.as_writer_ref().is_pre_stamp_response();
+        self.observe_response_token_with_origin(token, pre_stamp)
+    }
+
+    /// As [`Self::observe_response_token`], using a pre-captured `pre_stamp`
+    /// origin (used when replaying retained `AttentionSettlement` tokens after
+    /// `note_attention_acknowledged` has already cleared the live transport flag).
+    fn observe_response_token_with_origin(
+        &mut self,
+        token: &Tokens,
+        pre_stamp: bool,
+    ) -> TdsResult<()> {
         // Tokens parsed from a pre-stamp SMP response were dequeued while an
         // outbound frame was still queued unstamped and cannot belong to that
         // request's reply; skip verification in every reset phase (`Armed` and
         // `AwaitingAck`).
-        if self.transport.as_writer_ref().is_pre_stamp_response() {
+        if pre_stamp {
             return Ok(());
         }
 

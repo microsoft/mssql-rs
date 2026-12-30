@@ -89,17 +89,34 @@ const MAX_ATTENTION_SETTLEMENT_TOKENS: usize = 1024;
 pub(crate) struct AttentionSettlement {
     /// Ordered control tokens to replay through `TdsClient` state handling.
     pub(crate) tokens: Vec<Tokens>,
+    /// Parallel per-token origin flag (`true` when read from a pre-stamp
+    /// `[MC-SMP]` response). Kept empty when no retained token is pre-stamp so
+    /// ordinary drains allocate nothing; missing indices default to `false`.
+    pub(crate) pre_stamp: Vec<bool>,
     /// The drain completed, but not all state could be retained safely.
     pub(crate) overflowed: bool,
 }
 
 impl AttentionSettlement {
-    fn push(&mut self, token: Tokens) {
+    fn push(&mut self, token: Tokens, pre_stamp: bool) {
         if self.tokens.len() < MAX_ATTENTION_SETTLEMENT_TOKENS {
+            if pre_stamp && self.pre_stamp.is_empty() {
+                self.pre_stamp.resize(self.tokens.len(), false);
+                self.pre_stamp.push(true);
+            } else if !self.pre_stamp.is_empty() {
+                self.pre_stamp.push(pre_stamp);
+            }
             self.tokens.push(token);
         } else {
             self.overflowed = true;
         }
+    }
+
+    pub(crate) fn into_tokens_with_origin(self) -> impl Iterator<Item = (Tokens, bool)> {
+        let mut pre_stamp = self.pre_stamp.into_iter();
+        self.tokens
+            .into_iter()
+            .map(move |token| (token, pre_stamp.next().unwrap_or(false)))
     }
 
     pub(crate) fn retained_token_count(&self) -> usize {
@@ -2825,6 +2842,7 @@ impl NetworkTransport {
         settlement: &mut AttentionSettlement,
         token: Tokens,
     ) -> bool {
+        let pre_stamp = self.smp_framed_pre_stamp();
         match token {
             Tokens::ColMetadata(metadata) => {
                 context.metadata = Some(metadata);
@@ -2840,7 +2858,7 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::Done(done));
+                settlement.push(Tokens::Done(done), pre_stamp);
                 acknowledged
             }
             Tokens::DoneProc(done) => {
@@ -2849,7 +2867,7 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::DoneProc(done));
+                settlement.push(Tokens::DoneProc(done), pre_stamp);
                 acknowledged
             }
             Tokens::DoneInProc(done) => {
@@ -2858,18 +2876,18 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::DoneInProc(done));
+                settlement.push(Tokens::DoneInProc(done), pre_stamp);
                 acknowledged
             }
             Tokens::Error(err) => {
                 if err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY {
                     self.mark_connection_broken();
                 }
-                settlement.push(Tokens::Error(err));
+                settlement.push(Tokens::Error(err), pre_stamp);
                 false
             }
             token => {
-                settlement.push(token);
+                settlement.push(token, pre_stamp);
                 false
             }
         }
@@ -9043,11 +9061,46 @@ pub(crate) mod tests {
         let mut settlement = AttentionSettlement::default();
 
         for _ in 0..=MAX_ATTENTION_SETTLEMENT_TOKENS {
-            settlement.push(Tokens::TabName);
+            settlement.push(Tokens::TabName, false);
         }
 
         assert_eq!(settlement.tokens.len(), MAX_ATTENTION_SETTLEMENT_TOKENS);
         assert!(settlement.overflowed);
+    }
+
+    #[test]
+    fn attention_settlement_preserves_pre_stamp_origin_at_index_zero_and_later() {
+        let mut all_post = AttentionSettlement::default();
+        all_post.push(Tokens::TabName, false);
+        all_post.push(Tokens::TabName, false);
+        assert!(
+            all_post.pre_stamp.is_empty(),
+            "lazy allocation when all false"
+        );
+        let flags: Vec<bool> = all_post
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![false, false]);
+
+        let mut leading = AttentionSettlement::default();
+        leading.push(Tokens::TabName, true);
+        leading.push(Tokens::TabName, false);
+        let flags: Vec<bool> = leading
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
+
+        let mut middle = AttentionSettlement::default();
+        middle.push(Tokens::TabName, false);
+        middle.push(Tokens::TabName, true);
+        middle.push(Tokens::TabName, false);
+        let flags: Vec<bool> = middle
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
     }
 
     /// The drain discards whatever the server was still sending and stops at

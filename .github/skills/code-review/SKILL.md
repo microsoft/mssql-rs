@@ -823,11 +823,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   armed reset, fails reset-ack verification, or allows session-cache admission before settlement;
   require tests through the real framing writer, pre-drain/post-detach peer-close legs, graceful
   teardown drain, end-to-end early client re-entry and stale-token reads while `Pending`, split
-  and multi-packet stale replies, coalesced two-packet frames, `INFO` → pre-stamp `DONE`/`ROW` and
-  stale `ENVCHANGE 18` sequences, dequeue→stamp→frame and frame→stamp→token-consumption races, and
-  rejected cache admission before releasing the blocked sibling. Also check any shared environment mirror carved across branches against every current
-  connection-scoped and sticky `NegotiatedSettings` field across commit, aborted/cancelled
-  mutation, resync, recovery, reset, and copy-into. When an async wait
+  and multi-packet stale replies, coalesced two-packet frames, `INFO` → pre-stamp `DONE`/`ROW`,
+  stale `ENVCHANGE 18`, parsed `ATTENTION`-drain replay of retained pre-stamp tokens,
+  dequeue→stamp→frame and frame→stamp→token-consumption races, and rejected cache admission before
+  releasing the blocked sibling. Also check any shared environment mirror carved across branches
+  against every current connection-scoped and sticky `NegotiatedSettings` field across commit,
+  aborted/cancelled mutation, resync, recovery, reset, and copy-into. When an async wait
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
   rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
   require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.

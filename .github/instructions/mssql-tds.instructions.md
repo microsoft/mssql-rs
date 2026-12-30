@@ -360,7 +360,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   drains, (2) stamping between dequeue and framing, (3) stamping between framing and token
   consumption, (4) `INFO` → pre-stamp `DONE`/`ROW` in `AwaitingAck` and stale `ENVCHANGE 18` while
   `Armed`, and (5) multi-packet `message_pre_stamp` (across `reset_reader`), coalesced two-packet
-  `extra_bytes` carry, and `ATTENTION` acknowledgement clearing, asserting refused drained starts
+  `extra_bytes` carry, `ATTENTION` acknowledgement clearing, and parsed `ATTENTION`-drain replay
+  preserving per-token pre-stamp origin across retained stale `DONE`/`ENVCHANGE 18` tokens (paired
+  with post-stamp `DONE` and `ENVCHANGE 18` replay controls), asserting refused drained starts
   write zero bytes, `response_owed` and `!is_smp_clean` hold, every cache push entry point rejects
   before settlement without clearing tracking, and reset verification neither clears an armed reset
   nor falsely condemns the connection, falsifying the dequeued-payload epoch and each pre-stamp

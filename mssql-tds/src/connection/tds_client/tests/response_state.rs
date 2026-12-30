@@ -433,6 +433,7 @@ async fn a_server_error_done_retires_the_connection_on_every_read_path() {
         assert!(client.apply_attention_settlement(AttentionSettlement {
             tokens: vec![done(DoneStatus::ATTN | (flag & DoneStatus::SERVER_ERROR))],
             overflowed: false,
+            ..Default::default()
         }));
         assert_eq!(client.is_connection_dead(), fatal, "attention, {flag:?}");
     }
@@ -1006,6 +1007,7 @@ fn attention_settlement_replays_connection_level_side_effects() {
     assert!(client.apply_attention_settlement(AttentionSettlement {
         tokens,
         overflowed: false,
+        ..Default::default()
     }));
 
     assert!(client.transport.connection_known_dead());
@@ -1028,6 +1030,7 @@ fn overflowing_attention_settlement_retires_the_connection() {
     assert!(!client.apply_attention_settlement(AttentionSettlement {
         tokens: Vec::new(),
         overflowed: true,
+        ..Default::default()
     }));
     assert!(client.transport.connection_known_dead());
 }

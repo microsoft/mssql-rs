@@ -755,6 +755,7 @@ fn attention_ack_does_not_disprove_reset_for_an_interrupted_request() {
             row_count: 0,
         })],
         overflowed: false,
+        ..Default::default()
     }));
     assert!(!client.is_connection_dead());
     assert!(client.recovery_context.session_recovery_negotiated);

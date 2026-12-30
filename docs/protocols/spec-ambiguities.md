@@ -817,14 +817,15 @@ transaction `ENVCHANGE` `8`/`9`/`10` — and rolls back with error `3997` if lef
 both SIDs survived every case under the same SPID):
 
 - Outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, and full `TM_ROLLBACK_XACT` (with no pending
-  sibling output; beside pending sibling output, `§2.2.5.3.2` records error `3988`) emitted
-  `ENVCHANGE` `8` (`NEW`), `9` (`OLD`), and `10` (`OLD`) followed by `DONE(0x0000, CurCmd=0xFD,
-  rows=0)`. Chained `TM_COMMIT_XACT` / `TM_ROLLBACK_XACT` with `fBeginXact` (with no pending
-  sibling output) emitted `ENVCHANGE 9`/`10` (`OLD`) → `ENVCHANGE 8` (`NEW`) → `DONE(0x0000,
-  CurCmd=0xFD, rows=0)`.
-- Nested `TM_BEGIN_XACT`, nested `TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful savepoint
-  rollback returned bare `DONE(0x0000, CurCmd=0xFD, rows=0)` with no `ENVCHANGE` (`@@TRANCOUNT`
-  `2`/`1`/`1`/`1`), matching `2.2.7.9`'s `@@trancount`-only rule.
+  sibling output; `2.2.5.3.2` above lists the outcomes beside pending output) emitted `ENVCHANGE`
+  `8` (`NEW`), `9` (`OLD`), and `10` (`OLD`) followed by `DONE(0x0000, CurCmd=0xFD, rows=0)`.
+  Chained `TM_COMMIT_XACT` / `TM_ROLLBACK_XACT` with `fBeginXact` (with no pending sibling output;
+  see `2.2.5.3.2` above beside pending output) emitted `ENVCHANGE 9`/`10` (`OLD`) → `ENVCHANGE 8`
+  (`NEW`) → `DONE(0x0000, CurCmd=0xFD, rows=0)`.
+- Nested `TM_BEGIN_XACT` and nested `TM_COMMIT_XACT` (matching `2.2.7.9`'s `@@trancount`-only
+  rule), plus `TM_SAVE_XACT` and plain successful savepoint rollback (which leave `@@TRANCOUNT`
+  unchanged), returned bare `DONE(0x0000, CurCmd=0xFD, rows=0)` with no `ENVCHANGE` (`@@TRANCOUNT`
+  `2`/`1`/`1`/`1`).
 - Savepoint rollback with `fBeginXact` returned `ERROR 3978` (severity 16, state 1) →
   `ENVCHANGE 10` (`OLD`) → `DONE(0x0002, CurCmd=0xFD, rows=0)` (see also `2.2.6.9` above).
 - Plain savepoint rollback on SID 0 while SID 1 held unsent rows (stalled at 4 receive frames)

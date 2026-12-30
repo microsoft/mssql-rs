@@ -88,7 +88,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    generation-tagged status predicate (such as a handle checking `(generation, status)`), asserting
    only the active generation lets a mutant ignore the generation tag: assert every older or
    superseded handle stays `false` while the newer generation enters each pending and terminal
-   status, and falsify by dropping the generation comparison.
+   status, and falsify by dropping the generation comparison. For hand-assembled length-prefixed
+   wire token fixtures, derive or assert `declared_length == body.len()` so a test cannot silently
+   rely on a parser ignoring a mismatched token length; and in async race tests that depend on an
+   inbound frame being queued before a barrier releases, assert the queue precondition explicitly
+   before releasing the barrier rather than trusting a bare `yield_now()` loop.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
    If an operation also assigns a name, can a successful follow-up ignore it? Use an operation
