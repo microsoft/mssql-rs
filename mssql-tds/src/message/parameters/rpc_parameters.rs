@@ -458,6 +458,14 @@ impl RpcParameter {
         (self.odbc_ordinal != 0).then_some(usize::from(self.odbc_ordinal))
     }
 
+    /// The parameter's name as text, for tests that check how a caller
+    /// labeled its values.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn name_for_test(&self) -> Option<String> {
+        self.name.as_ref().map(ToString::to_string)
+    }
+
     pub(crate) fn tvp_parameter_ref(&self, fallback: TvpParameterRef) -> TvpParameterRef {
         self.odbc_ordinal()
             .map(TvpParameterRef::OdbcOrdinal)

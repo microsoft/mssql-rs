@@ -1361,12 +1361,19 @@ impl ParamArrayHeader {
 /// `{? = call ...}` return status is bound as parameter 1 but travels on the
 /// RETURNSTATUS token, not as an argument.
 ///
+/// `labeled` names each value `@P{n}` after its ODBC ordinal for a caller that
+/// sends it by position anyway (a prepared procedure call): the name never
+/// reaches the wire, but labels the output the server returns unnamed, which
+/// is how [`write_back_output_params`](super::output_params::write_back_output_params)
+/// matches it to its binding.
+///
 /// # Safety
 /// Same as [`build_named_params`].
 pub(super) unsafe fn build_positional_params(
     stmt_state: &mut StmtState,
     marker_count: usize,
     skip: usize,
+    labeled: bool,
     bind_offset: isize,
     op: &str,
 ) -> Result<ParamsWithDae, SqlReturn> {
@@ -1383,7 +1390,7 @@ pub(super) unsafe fn build_positional_params(
             bind_offset,
             crate::api::odbc_types::SQL_BIND_BY_COLUMN,
             0,
-            false,
+            labeled,
         )
     };
     match built {
@@ -1478,7 +1485,7 @@ pub(super) unsafe fn build_named_params_for_row(
         let Some(Some(snapshot)) = bound_params.get(i) else {
             return Err(ParamRowBuildError::Unbound { parameter: i + 1 });
         };
-        let name = named.then(|| parameter_name(i));
+        let name = named.then(|| parameter_name(first_ordinal - 1 + i));
 
         // A table-valued parameter is assembled from the columns captured
         // while it was the parameter focus, not converted from a scalar

@@ -586,7 +586,8 @@ the rest of the Level 2 surface is genuinely present, otherwise leave it out and
 
 ## 10. Out of scope
 
-- `sp_prepexecrpc` optimisation for prepared canonical calls (msodbcsql's `PREP_EXEC_RPC_CALL`).
+- `sp_prepexecrpc` optimisation for prepared canonical calls (msodbcsql's `PREP_EXEC_RPC_CALL`);
+  since implemented by AB#52253, see `parameters_plan.md`.
 - Cursor-attribute interactions with `{call}` (msodbcsql's `CheckCursorOn`); mssql-odbc is
   forward-only / read-only today, so there is nothing to interact with.
 - Batches that mix canonical calls with other RPC-eligible statements beyond the strict single-call

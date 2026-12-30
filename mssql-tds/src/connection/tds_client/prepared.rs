@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// `sp_prepexecrpc`'s procedure-name argument is a bounded `nvarchar(4000)`.
+const PROCEDURE_NAME_MAX_CHARS: usize = 4000;
+
 impl TdsClient {
     /// Whether [`execute_prepared`](Self::execute_prepared) would run
     /// `statement` through `sp_execute`, sending no parameter declaration: the
@@ -41,7 +44,8 @@ impl TdsClient {
     ///    time against the command timeout.
     /// 2. If `statement` holds a handle from the live session, reuse it via
     ///    `sp_execute`.
-    /// 3. Otherwise prepare and execute in one round trip via `sp_prepexec`; the
+    /// 3. Otherwise prepare and execute in one round trip via `sp_prepexec`, or
+    ///    via `sp_prepexecrpc` for a [`PreparedStatement::procedure`] call; the
     ///    new handle is recorded inside the client, keyed by the statement's
     ///    [`StatementId`], when the `@handle` RETURNVALUE lands during the drain
     ///    — no caller step is required.
@@ -69,13 +73,18 @@ impl TdsClient {
         }
 
         RpcParameter::reject_data_at_exec(named_params.iter())?;
+        let opts_in = options.into();
+        if let Some(name) = statement.procedure_name() {
+            self.current_command_ce_setting = opts_in.column_encryption;
+            Self::ensure_procedure_call_supported(self.should_encrypt_parameters(), name)?;
+        }
 
         // Open the command boundary before recovery so a transparent reconnect's
         // login info messages land in this command's buffer; the inner RPC skips
         // its own `begin_command` via `command_started`.
         self.begin_command();
 
-        let mut opts = options.into();
+        let mut opts = opts_in;
         let reconnect_elapsed = self.check_and_reconnect(opts.timeout, opts.cancel).await?;
         let budget = Self::deduct_timeout(opts.timeout, reconnect_elapsed);
         opts.timeout = budget.into_timeout()?.seconds();
@@ -87,7 +96,12 @@ impl TdsClient {
             .filter(|id| self.prepared_handles.contains_key(id))
         {
             Some(statement_id) => {
-                let binding = statement.value_binding(&named_params);
+                // A procedure's arguments bind by position whatever their names.
+                let binding = if statement.procedure.is_some() {
+                    ValueBinding::ByOrdinal
+                } else {
+                    statement.value_binding(&named_params)
+                };
                 self.execute_sp_execute(statement_id, None, Some(named_params), binding, true, opts)
                     .await
             }
@@ -97,16 +111,29 @@ impl TdsClient {
                 // exists and must stay releasable (Ex: prepare passed but execute failed).
                 let declaration = declared_names(&named_params);
                 let mut issued_id = None;
-                let result = self
-                    .execute_sp_prepexec(
-                        statement.sql.clone(),
-                        named_params,
-                        &mut issued_id,
-                        orphaned,
-                        true,
-                        opts,
-                    )
-                    .await;
+                let result = match statement.procedure.as_deref() {
+                    Some(name) => {
+                        self.execute_sp_prepexecrpc(
+                            name,
+                            named_params,
+                            &mut issued_id,
+                            orphaned,
+                            opts,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.execute_sp_prepexec(
+                            statement.sql.clone(),
+                            named_params,
+                            &mut issued_id,
+                            orphaned,
+                            true,
+                            opts,
+                        )
+                        .await
+                    }
+                };
                 if let Some(id) = issued_id {
                     statement.materialize(id, declaration);
                 }
@@ -171,6 +198,12 @@ impl TdsClient {
     {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
+        }
+        if statement.procedure.is_some() {
+            return Err(UsageError(
+                "Batched prepared execution does not support a prepared procedure call."
+                    .to_string(),
+            ));
         }
 
         let mut rows = rows.into_iter().peekable();
@@ -311,6 +344,11 @@ impl TdsClient {
                 .execute_prepared(statement, params.leading, orphaned, opts)
                 .await?;
             return Ok(StreamedParamStatus::Complete(result));
+        }
+        if statement.procedure.is_some() {
+            return Err(UsageError(
+                "Streamed parameter writes do not support a prepared procedure call.".to_string(),
+            ));
         }
         // `execute_prepared` above notes it for the materialized route.
         Self::note_on_error_ignored(opts.on_error);
@@ -693,6 +731,147 @@ impl TdsClient {
         };
         // The handle may still be in flight (it follows the result set), so the id
         // is always reported here.
+        *statement_id = Some(issued_id);
+        Ok(self.apply_result_boundary(boundary))
+    }
+
+    /// Rejects a prepared procedure call this client cannot send, before any
+    /// command state changes.
+    ///
+    /// `sp_prepexecrpc` takes the procedure name as a bounded `nvarchar(4000)`,
+    /// as msodbcsql sends it (`sqlccmd.cpp` `PrepareExecutePrepExecRPC`,
+    /// `SQL_PREC_BIGCHARBINARY`). Always Encrypted would need the procedure's
+    /// parameters described first, which this route does not do.
+    pub(super) fn ensure_procedure_call_supported(encrypt: bool, name: &str) -> TdsResult<()> {
+        if encrypt {
+            return Err(UsageError(
+                "A prepared procedure call is not supported with Always Encrypted.".to_string(),
+            ));
+        }
+        if name.is_empty() || name.encode_utf16().count() > PROCEDURE_NAME_MAX_CHARS {
+            return Err(UsageError(format!(
+                "A prepared procedure name must be 1 to {PROCEDURE_NAME_MAX_CHARS} UTF-16 code units."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Prepares and executes one call of stored procedure `name` in a single
+    /// round trip through `sp_prepexecrpc`.
+    ///
+    /// Sent by its [MS-TDS] 2.2.6.6 procedure id (`Sp_PrepExecRpc = 14`), not
+    /// by name: SQL Server then reports the called procedure's `RETURN` value
+    /// in RETURNSTATUS, which it does not when `sp_prepexecrpc` is called by
+    /// name (see `docs/protocols/spec-ambiguities.md`). The arguments are
+    /// `@handle INT OUTPUT`, the procedure name, then the procedure's own
+    /// arguments by position, as msodbcsql sends them. The server returns
+    /// `@handle` as RETURNVALUE ordinal 0 (NULL when no plan was created) and
+    /// each output argument unnamed at its RPC ordinal, two past its position.
+    ///
+    /// `statement_id`, `orphan` and the handle capture behave exactly as in
+    /// [`execute_sp_prepexec`](Self::execute_sp_prepexec): the orphan's handle
+    /// rides in `@handle`, and the server drops it whether or not the call
+    /// then succeeds.
+    #[instrument(skip(self, named_params, options), level = "info")]
+    pub(super) async fn execute_sp_prepexecrpc<'a>(
+        &mut self,
+        name: &str,
+        named_params: Vec<RpcParameter>,
+        statement_id: &mut Option<StatementId>,
+        orphan: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
+        let ExecuteOptions {
+            timeout: timeout_sec,
+            cancel: cancel_handle,
+            column_encryption,
+            on_error,
+        } = options.into();
+        Self::note_on_error_ignored(on_error);
+        self.current_command_ce_setting = column_encryption;
+
+        let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
+        let resolved = budget.into_timeout()?;
+        let timeout_sec = resolved.seconds();
+        self.remaining_request_timeout = resolved.duration();
+        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+
+        self.transport.reset_reader();
+
+        self.pending_prepared_param_encryption = None;
+        self.pending_capture = None;
+        self.ensure_parameter_features_supported(named_params.iter())?;
+        Self::ensure_procedure_call_supported(self.should_encrypt_parameters(), name)?;
+
+        let database_collation = self.negotiated_settings.database_collation;
+
+        if orphan.is_some_and(|id| !self.prepared_handles.contains_key(&id)) {
+            *orphan = None;
+        }
+        let drop_handle = orphan.and_then(|id| self.prepared_handles.get(&id).copied());
+        let handle_parameter =
+            RpcParameter::new(None, StatusFlags::BY_REF_VALUE, SqlType::Int(drop_handle));
+        let name_parameter = RpcParameter::new(
+            None,
+            StatusFlags::NONE,
+            SqlType::NVarchar(
+                Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
+                    name.to_string(),
+                )),
+                PROCEDURE_NAME_MAX_CHARS as u16,
+            ),
+        );
+
+        let rpc = SqlRpc::new(
+            RpcType::ProcId(RpcProcs::PrepExecRpc),
+            Some(vec![handle_parameter, name_parameter]),
+            Some(named_params),
+            &database_collation,
+            &self.execution_context,
+        )
+        .with_value_binding(ValueBinding::ByOrdinal);
+        self.output_names_by_ordinal = rpc.output_names_by_ordinal(std::iter::empty());
+
+        let issued_id = self.issue_statement_id();
+        self.pending_capture = Some(issued_id);
+
+        // Taken before serializing, as in `execute_sp_prepexec`.
+        let released = orphan.take().map(|id| {
+            (
+                id,
+                self.prepared_handles.remove(&id),
+                self.prepared_param_encryption.remove(&id),
+            )
+        });
+        let mut packet_writer =
+            rpc.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
+        let serialize_result = rpc.serialize(&mut packet_writer).await;
+        let message = packet_writer.suspend();
+        drop(rpc);
+        if !message.send_attempted()
+            && let Some((orphan_id, handle, encryption)) = released
+        {
+            *orphan = Some(orphan_id);
+            if let Some(handle) = handle {
+                self.prepared_handles.insert(orphan_id, handle);
+            }
+            if let Some(encryption) = encryption {
+                self.prepared_param_encryption.insert(orphan_id, encryption);
+            }
+        }
+        if let Err(e) = self.finish_send(serialize_result, message).await {
+            self.report_issued_id(issued_id, statement_id);
+            return Err(e);
+        }
+
+        let boundary = match self.advance_to_result_boundary().await {
+            Ok(boundary) => boundary,
+            Err(e) => {
+                self.abort_pending_prepare_capture();
+                self.report_issued_id(issued_id, statement_id);
+                return Err(e);
+            }
+        };
         *statement_id = Some(issued_id);
         Ok(self.apply_result_boundary(boundary))
     }

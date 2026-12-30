@@ -2126,6 +2126,9 @@ pub struct PreparedStatement {
     /// Parameter names of the live plan's `@params` declaration, in order;
     /// `None` when unknown.
     declaration: Option<Box<[ParameterName]>>,
+    /// Set when the statement is one stored-procedure call prepared as an RPC
+    /// (`sp_prepexecrpc`) rather than as `sql` text.
+    procedure: Option<String>,
 }
 
 impl PreparedStatement {
@@ -2136,7 +2139,34 @@ impl PreparedStatement {
             sql: sql.into(),
             id: None,
             declaration: None,
+            procedure: None,
         }
+    }
+
+    /// Creates an unmaterialized prepared call of stored procedure `name`, whose
+    /// parameters are the procedure's arguments in order.
+    ///
+    /// The first execute prepares and runs the call in one round trip through
+    /// `sp_prepexecrpc`; later executes reuse its handle through `sp_execute`.
+    /// The server runs the procedure directly instead of a prepared batch that
+    /// calls it, and reports the procedure's own return status, as it does for
+    /// msodbcsql's prepared `{call}` (`sqlccmd.cpp` `PrepareExecutePrepExecRPC`).
+    /// `sql` is the equivalent `EXEC` text, kept for callers that describe the
+    /// statement; it is never sent.
+    ///
+    /// Values are sent by position, so their names only label returned output
+    /// parameters. Data-at-execution, parameter arrays and Always Encrypted are
+    /// not supported on this route.
+    pub fn procedure(name: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self {
+            procedure: Some(name.into()),
+            ..Self::new(sql)
+        }
+    }
+
+    /// The procedure a [`procedure`](Self::procedure) statement calls.
+    pub fn procedure_name(&self) -> Option<&str> {
+        self.procedure.as_deref()
     }
 
     /// The client-issued identity, once the statement has been materialized by
@@ -2205,7 +2235,15 @@ impl PreparedStatement {
             sql: sql.into(),
             id: Some(id),
             declaration: None,
+            procedure: None,
         }
+    }
+
+    /// Gives this statement an identity in place, keeping its text and route,
+    /// for tests that model a completed first execute.
+    #[doc(hidden)]
+    pub fn materialize_for_test(&mut self, id: StatementId) {
+        self.id = Some(id);
     }
 }
 
