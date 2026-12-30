@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -64,6 +65,23 @@ const DEFAULT_DAC_PORT: u16 = 1434;
 /// The name SNI asks SQL Server Browser's DAC request for a default
 /// instance's dedicated administrator connection port with (open.cpp).
 const DEFAULT_INSTANCE_NAME: &str = "MSSQLServer";
+
+/// Builds `make`'s future in this frame and boxes it behind `dyn`, so the
+/// caller awaits only a pointer and polls it through a vtable.
+///
+/// An async fn that builds a callee future keeps a stack slot of the
+/// callee's full size in its poll frame, and that frame stays live while
+/// everything beneath it is polled. LTO also inlines a concretely typed
+/// callee's poll, merging its frame into the caller's; the opaque vtable
+/// returned from here stops that. ODBC connects on the application's thread
+/// (`small_stack_connect_test` holds it to 128 KiB), so the connect path
+/// builds its large futures here.
+#[inline(never)]
+pub(crate) fn boxed<'a, F: Future + Send + 'a>(
+    make: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
+    Box::pin(make())
+}
 
 async fn finish_failed_login(
     transport: &mut network_transport::NetworkTransport,
@@ -366,7 +384,7 @@ impl TdsConnectionProvider {
         // Box the body before the cancellation wrapper so an outlined wrapper
         // poll cannot copy the in-flight transport/TLS/login state through a
         // stack temporary; this must not depend on LTO inlining decisions.
-        CancelHandle::run_until_cancelled(cancel_handle, Box::pin(async move {
+        CancelHandle::run_until_cancelled(cancel_handle, boxed(move || async move {
             // Resolve SSRP (SQL Browser) if the action chain requires it.
             // Check the instance cache first to avoid a redundant UDP round-trip.
             let mut exec_context = ExecutionContext::new();
@@ -406,8 +424,9 @@ impl TdsConnectionProvider {
                 // instance isn't cancelled after the default 15s.
                 let timeout_duration =
                     deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-                let connect_future =
-                    Self::connect_with_transport_context(context, &sm_transport, None, diagnosis);
+                let connect_future = boxed(|| {
+                    Self::connect_with_transport_context(context, &sm_transport, None, diagnosis)
+                });
                 let sm_result = match timeout_duration.as_ref() {
                     Some(duration) => match timeout(*duration, connect_future).await {
                         Ok(result) => result,
@@ -419,7 +438,7 @@ impl TdsConnectionProvider {
                 };
                 // A route received over shared memory is followed over TCP like
                 // any other, instead of surfacing as a permanent failure below.
-                match Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis).await {
+                match boxed(|| Self::follow_redirects(context, sm_result, deadline, &mut redirect_count, diagnosis)).await {
                     Ok((transport, negotiated_settings, execution_context, info_messages, session_state_tokens)) => {
                         debug!("Shared Memory connection succeeded, skipping SSRP");
                         let mut client = TdsClient::new(
@@ -482,11 +501,11 @@ impl TdsConnectionProvider {
                         });
                     } else {
                         debug!(server, instance, "SSRP cache miss");
-                        Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                        boxed(|| Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some())).await?;
                         cache_key = Some((server.to_string(), instance.to_string()));
                     }
                 } else {
-                    Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some()).await?;
+                    boxed(|| Self::resolve_ssrp(&action_chain, &mut exec_context, ssrp::SSRP_PORT, context.ssrp_timeout_ms, diagnosis.is_some())).await?;
                 }
             }
 
@@ -600,9 +619,9 @@ impl TdsConnectionProvider {
                     }
 
                     let attempted = if default_instance_dac {
-                        Self::connect_default_instance_dac(&context, transport_ctx, ssrp::SSRP_PORT, deadline, &mut redirect_count, diagnosis).await?
+                        boxed(|| Self::connect_default_instance_dac(&context, transport_ctx, ssrp::SSRP_PORT, deadline, &mut redirect_count, diagnosis)).await?
                     } else {
-                        Self::connect_and_login(&context, transport_ctx, deadline, &mut redirect_count, diagnosis).await
+                        boxed(|| Self::connect_and_login(&context, transport_ctx, deadline, &mut redirect_count, diagnosis)).await
                     };
 
                     match attempted {
@@ -949,37 +968,39 @@ impl TdsConnectionProvider {
             )
             .await);
         };
-        let not_opened =
-            match Self::before(deadline, Self::open_transport(context, default, diagnosis)).await {
-                Ok(opened) => {
-                    let login = Self::before(
-                        deadline,
-                        Self::start_session(context, default, opened, None, diagnosis),
-                    )
-                    .await;
-                    return Ok(Self::logged_in(
-                        context,
-                        login,
-                        deadline,
-                        redirect_count,
-                        diagnosis,
-                    )
-                    .await);
-                }
-                Err(error) if error.is_transient_connect_error() => error,
-                Err(error) => return Ok(Err(error)),
-            };
+        let not_opened = match Self::before(
+            deadline,
+            boxed(|| Self::open_transport(context, default, diagnosis)),
+        )
+        .await
+        {
+            Ok(opened) => {
+                let login = Self::before(
+                    deadline,
+                    boxed(|| Self::start_session(context, default, opened, None, diagnosis)),
+                )
+                .await;
+                return Ok(boxed(|| {
+                    Self::logged_in(context, login, deadline, redirect_count, diagnosis)
+                })
+                .await);
+            }
+            Err(error) if error.is_transient_connect_error() => error,
+            Err(error) => return Ok(Err(error)),
+        };
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(Err(not_opened));
         }
         debug!(host = %host, error = %not_opened, "DAC port 1434 did not open; asking SQL Server Browser");
-        let port = Self::look_up_dac_port(
-            host,
-            DEFAULT_INSTANCE_NAME,
-            ssrp_port,
-            Self::ssrp_timeout(context.ssrp_timeout_ms),
-            diagnosis.is_some(),
-        )
+        let port = boxed(|| {
+            Self::look_up_dac_port(
+                host,
+                DEFAULT_INSTANCE_NAME,
+                ssrp_port,
+                Self::ssrp_timeout(context.ssrp_timeout_ms),
+                diagnosis.is_some(),
+            )
+        })
         .await?;
         let port = Self::default_instance_dac_port(port, &not_opened)?;
         let given = TransportContext::Tcp {
@@ -1014,10 +1035,10 @@ impl TdsConnectionProvider {
     ) -> TdsResult<TdsClient> {
         let login = Self::before(
             deadline,
-            Self::connect_with_transport_context(context, transport_ctx, None, diagnosis),
+            boxed(|| Self::connect_with_transport_context(context, transport_ctx, None, diagnosis)),
         )
         .await;
-        Self::logged_in(context, login, deadline, redirect_count, diagnosis).await
+        boxed(|| Self::logged_in(context, login, deadline, redirect_count, diagnosis)).await
     }
 
     /// The client of a `login`, once its routing redirects are followed.
@@ -1100,12 +1121,14 @@ impl TdsConnectionProvider {
                 routed.database = database;
                 routed
             });
-            let redirect_future = Self::connect_with_transport_context(
-                routed_context.as_deref().unwrap_or(context),
-                &tcp_transport_context,
-                None,
-                diagnosis,
-            );
+            let redirect_future = boxed(|| {
+                Self::connect_with_transport_context(
+                    routed_context.as_deref().unwrap_or(context),
+                    &tcp_transport_context,
+                    None,
+                    diagnosis,
+                )
+            });
             // Recompute remaining time budget for redirected connect
             let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
             result = match remaining {
@@ -1417,6 +1440,49 @@ mod tests {
             size <= MAX,
             "execute_action_chain future is {size} B, expected <= {MAX} B"
         );
+    }
+
+    // Each bound sits below the unboxed size (5-8 KiB on x64), so dropping a
+    // `boxed` call inside these bodies fails here rather than only in the
+    // 128 KiB release small_stack_connect_test.
+    #[test]
+    fn connect_futures_hold_boxed_children() {
+        let context = ClientContext::default();
+        let transport = &context.transport_context;
+        let mut redirects = 0;
+        let failed = || Err(Error::ProtocolError("unused".to_string()));
+        let r = &mut redirects;
+        let dac = std::mem::size_of_val(&TdsConnectionProvider::connect_default_instance_dac(
+            &context, transport, 1434, None, r, None,
+        ));
+        let login = std::mem::size_of_val(&TdsConnectionProvider::connect_and_login(
+            &context, transport, None, r, None,
+        ));
+        let logged_in = std::mem::size_of_val(&TdsConnectionProvider::logged_in(
+            &context,
+            failed(),
+            None,
+            r,
+            None,
+        ));
+        let redirect = std::mem::size_of_val(&TdsConnectionProvider::follow_redirects(
+            &context,
+            failed(),
+            None,
+            r,
+            None,
+        ));
+        let oversized: Vec<String> = [
+            ("connect_and_login", 1024, login),
+            ("connect_default_instance_dac", 1024, dac),
+            ("logged_in", 4096, logged_in),
+            ("follow_redirects", 3072, redirect),
+        ]
+        .into_iter()
+        .filter(|&(_, max, size)| size > max)
+        .map(|(name, max, size)| format!("{name} future is {size} B, expected <= {max} B"))
+        .collect();
+        assert!(oversized.is_empty(), "{oversized:#?}");
     }
 
     #[tokio::test]
