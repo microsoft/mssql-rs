@@ -35,12 +35,18 @@ async fn non_unicode_multibyte_parameters_roundtrip_in_utf8_database() {
                 .query("SELECT @P1 AS value", &[&value])
                 .await?
                 .into_first_result();
-            let direct = rows.first().and_then(|row| row.get::<String, _>("value"));
+            let direct = match rows.first() {
+                Some(row) => row.try_get::<String, _>("value")?,
+                None => None,
+            };
             let rows = statement
                 .query(&mut client, &[&value])
                 .await?
                 .into_first_result();
-            let prepared = rows.first().and_then(|row| row.get::<String, _>("value"));
+            let prepared = match rows.first() {
+                Some(row) => row.try_get::<String, _>("value")?,
+                None => None,
+            };
             results.push((value, direct, prepared));
         }
         statement.close(&mut client).await?;

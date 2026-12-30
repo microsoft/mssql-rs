@@ -732,12 +732,15 @@ async fn live_savepoint_names_follow_a_case_sensitive_database_collation() {
         client.begin_transaction().await?;
         client.save_transaction("sp").await?;
         let mismatched = client.rollback_to_savepoint("SP").await;
-        let trancount = client
+        let trancount = match client
             .simple_query("SELECT @@TRANCOUNT")
             .await?
             .into_first_result()
             .first()
-            .and_then(|row| row.get::<i32, _>(0usize));
+        {
+            Some(row) => row.try_get::<i32, _>(0usize)?,
+            None => None,
+        };
         let exact = client.rollback_to_savepoint("sp").await;
         client.rollback_transaction().await?;
         Ok::<_, Error>((mismatched, trancount, exact))
