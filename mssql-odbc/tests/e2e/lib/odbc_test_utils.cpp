@@ -3,6 +3,7 @@
 
 #include "odbc_test_fixture.h"
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -291,6 +292,63 @@ SqlTString ODBCTestUtils::BuildConnectionString(bool include_database) {
 
 SqlTString ODBCTestUtils::ToSqlTStr(const std::string& s) {
     return SqlTString(s.begin(), s.end());
+}
+
+std::u16string ODBCTestUtils::ToSqlWStr(const SqlTString& s) {
+    if (s.empty()) {
+        return {};
+    }
+#if defined(UNICODE) || defined(_UNICODE)
+    std::u16string result;
+    for (const auto value : s) {
+        const auto code_point = static_cast<std::uint32_t>(value);
+        if (code_point <= 0xFFFF) {
+            result.push_back(static_cast<char16_t>(code_point));
+        } else if (code_point <= 0x10FFFF) {
+            const auto supplementary = code_point - 0x10000;
+            result.push_back(static_cast<char16_t>(0xD800 + (supplementary >> 10)));
+            result.push_back(static_cast<char16_t>(0xDC00 + (supplementary & 0x3FF)));
+        } else {
+            throw std::runtime_error("wide test string contains an invalid Unicode code point");
+        }
+    }
+    return result;
+#else
+    const std::string client_bytes(s.begin(), s.end());
+    const auto utf8 = ClientBytesToUtf8(client_bytes);
+#ifdef _WIN32
+    if (utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::length_error("connection string exceeds Windows conversion limit");
+    }
+    const int input_size = static_cast<int>(utf8.size());
+    const int wide_size =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_size, nullptr, 0);
+    if (wide_size == 0) {
+        throw std::runtime_error("MultiByteToWideChar sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::wstring wide(wide_size, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_size, wide.data(),
+                            wide_size) != wide_size) {
+        throw std::runtime_error("MultiByteToWideChar conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    return std::u16string(wide.begin(), wide.end());
+#else
+    const auto utf16le = ConvertNativeTestText(utf8, "UTF-16LE", false, nullptr);
+    if (utf16le.size() % 2 != 0) {
+        throw std::runtime_error("UTF-16 conversion returned an odd byte count");
+    }
+    std::u16string result;
+    result.reserve(utf16le.size() / 2);
+    for (size_t i = 0; i < utf16le.size(); i += 2) {
+        result.push_back(static_cast<char16_t>(
+            static_cast<unsigned char>(utf16le[i]) |
+            (static_cast<unsigned char>(utf16le[i + 1]) << 8)));
+    }
+    return result;
+#endif
+#endif
 }
 
 std::string ODBCTestUtils::ToNarrow(const SqlTString& s) {

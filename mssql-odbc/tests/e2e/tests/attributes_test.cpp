@@ -221,6 +221,26 @@ SQLRETURN ExecAccessModeSql(SQLHSTMT stmt, const std::string& sql) {
     return SQLExecDirect(stmt, text.data(), SQL_NTS);
 }
 
+TEST(AttachDbFileConnectionStringTest, ConvertsNonAsciiCredentialsToUtf16) {
+    EXPECT_TRUE(ODBCTestUtils::ToSqlWStr({}).empty());
+    SqlTString client_text;
+#if defined(UNICODE) || defined(_UNICODE)
+    for (const auto unit : std::u16string(u"Uid=caf\u00e9;Pwd=pa\u00f1o;")) {
+        client_text.push_back(static_cast<SQLTCHAR>(unit));
+    }
+#else
+    const std::string utf8 = "Uid=caf\xC3\xA9;Pwd=pa\xC3\xB1o;";
+    bool used_default = false;
+    const auto client_bytes = ODBCTestUtils::Utf8ToNativeClient(utf8, &used_default);
+    if (used_default) {
+        GTEST_SKIP() << "The native client encoding cannot represent the test credentials";
+    }
+    client_text.assign(client_bytes.begin(), client_bytes.end());
+#endif
+    EXPECT_EQ(std::u16string(u"Uid=caf\u00e9;Pwd=pa\u00f1o;"),
+              ODBCTestUtils::ToSqlWStr(client_text));
+}
+
 struct AccessModeConnection {
     SQLHDBC dbc = SQL_NULL_HDBC;
     SQLHSTMT stmt = SQL_NULL_HSTMT;
@@ -2400,7 +2420,8 @@ SQLRETURN SetAttachFile(SQLHDBC dbc, const AttachPath& path) {
 SQLRETURN ConnectWithAttachFile(SQLHDBC dbc, const AttachPath* keyword_path,
                                 const std::string& database = {}) {
     const auto base = ODBCTestUtils::BuildConnectionString(false);
-    AttachPath conn(base.begin(), base.end());
+    const auto wide_base = ODBCTestUtils::ToSqlWStr(base);
+    AttachPath conn(wide_base.begin(), wide_base.end());
     if (!database.empty()) {
         const auto segment = "Database=" + database + ";";
         conn.append(segment.begin(), segment.end());

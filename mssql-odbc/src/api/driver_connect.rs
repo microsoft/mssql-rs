@@ -1301,6 +1301,18 @@ mod tests {
                     );
                     assert_eq!(unsafe { SQLCloseCursor(stmt) }, SQL_SUCCESS);
                     if sql == DROP_SOCKET {
+                        runtime.block_on(async {
+                            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                loop {
+                                    if connections.lock().await.is_transport_closed(id) {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                            })
+                            .await
+                            .expect("mock server must close the transport before recovery");
+                        });
                         unsafe { handle_from_raw::<DbcHandle>(handles.dbc) }
                             .inner
                             .lock()
