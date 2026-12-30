@@ -877,6 +877,25 @@ mod tests {
         out
     }
 
+    /// `SQL_DESC_CASE_SENSITIVE` read from the IRD, which answers it as a
+    /// four-byte `SQLINTEGER` (AB#52302).
+    fn ird_case_sensitive(h: &TestHandles, col: SqlUSmallInt) -> SqlLen {
+        let mut out: crate::api::odbc_types::SqlInteger = -1;
+        let mut length: crate::api::odbc_types::SqlInteger = -1;
+        let rc = unsafe {
+            crate::api::exports::SQLGetDescFieldW(
+                h.ird(),
+                SqlSmallInt::try_from(col).unwrap(),
+                SqlSmallInt::try_from(SQL_DESC_CASE_SENSITIVE).unwrap(),
+                (&raw mut out).cast(),
+                0,
+                &mut length,
+            )
+        };
+        assert_eq!((rc, length), (SQL_SUCCESS, 4), "column {col}");
+        SqlLen::try_from(out).unwrap()
+    }
+
     /// Reads a string attribute, asserting the call succeeded.
     fn text(h: &TestHandles, col: SqlUSmallInt, field: SqlUSmallInt) -> String {
         let mut buf = [0u16; 512];
@@ -1829,11 +1848,19 @@ mod tests {
                 SQL_SUCCESS
             )
         };
+        // The IRD is built from the same captured metadata, so it must agree at
+        // every step (AB#52302).
         let case_sensitive = || {
-            (
+            let attributes = (
                 numeric(&h, 1, SQL_DESC_CASE_SENSITIVE),
                 numeric(&h, 2, SQL_DESC_CASE_SENSITIVE),
-            )
+            );
+            assert_eq!(
+                (ird_case_sensitive(&h, 1), ird_case_sensitive(&h, 2)),
+                attributes,
+                "SQLGetDescField(IRD) agrees with SQLColAttribute"
+            );
+            attributes
         };
 
         let case_sensitive_collation =
@@ -1942,5 +1969,6 @@ mod tests {
             stmt.inner.lock().unwrap().diag_records
         );
         assert_eq!(numeric(&h, 1, SQL_DESC_CASE_SENSITIVE), 1);
+        assert_eq!(ird_case_sensitive(&h, 1), 1);
     }
 }

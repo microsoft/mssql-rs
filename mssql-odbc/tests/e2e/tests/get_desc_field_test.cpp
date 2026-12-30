@@ -16,6 +16,7 @@
 //  10. ImpRowDescCaseSensitiveMatchesColAttribute - IRD SQL_DESC_CASE_SENSITIVE
 //      is a four-byte SQLINTEGER agreeing with SQLColAttribute per column
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
 
 #include <cstring>
@@ -147,15 +148,20 @@ TEST_F(GetDescFieldLiveTest, ImpRowDescRecordPastCountReturnsNoData) {
     EXPECT_EQ(SQL_NO_DATA, SQLGetDescFieldW(hdesc, 1, SQL_DESC_TYPE, nullptr, 0, nullptr));
 }
 
-TEST_F(GetDescFieldLiveTest, ImpRowDescCaseSensitiveMatchesColAttribute) {
+// The varchar column is case-sensitive by its own collation, but msodbcsql
+// reports char and varchar columns from the connection's case-sensitivity flag
+// (AB#49812), so only its agreement with SQLColAttribute is asserted: the IRD
+// must carry that override, not the column's bit.
+ODBC_TEST_F(GetDescFieldLiveTest, ImpRowDescCaseSensitiveMatchesColAttribute) {
     SqlTString sql = ODBCTestUtils::ToSqlTStr(
         "SELECT CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CS_AS AS cs, "
-        "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS AS ci, 1 AS n");
+        "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS AS ci, 1 AS n, "
+        "CAST('a' AS varchar(10)) COLLATE Latin1_General_CS_AS AS v");
     ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
                   SQL_HANDLE_STMT, stmt_);
     SQLHDESC hdesc = ImpRowDesc();
-    const SQLLEN expected[] = {SQL_TRUE, SQL_FALSE, SQL_FALSE};
-    for (SQLSMALLINT column = 1; column <= 3; ++column) {
+    const SQLLEN expected[] = {SQL_TRUE, SQL_FALSE, SQL_FALSE, -1};
+    for (SQLSMALLINT column = 1; column <= 4; ++column) {
         SQLLEN fromColAttribute = -99;
         ASSERT_SQL_OK(SQLColAttributeW(stmt_, column, SQL_DESC_CASE_SENSITIVE, nullptr, 0,
                                        nullptr, &fromColAttribute),
@@ -165,8 +171,10 @@ TEST_F(GetDescFieldLiveTest, ImpRowDescCaseSensitiveMatchesColAttribute) {
         ASSERT_SQL_OK(SQLGetDescFieldW(hdesc, column, SQL_DESC_CASE_SENSITIVE, &fromIrd, 0,
                                        &length),
                       SQL_HANDLE_DESC, hdesc);
-        EXPECT_EQ(expected[column - 1], fromColAttribute) << "column " << column;
-        EXPECT_EQ(expected[column - 1], fromIrd) << "column " << column;
+        if (expected[column - 1] != -1) {
+            EXPECT_EQ(expected[column - 1], fromColAttribute) << "column " << column;
+        }
+        EXPECT_EQ(fromColAttribute, fromIrd) << "column " << column;
         EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(fromIrd)), length) << "column " << column;
     }
 }
