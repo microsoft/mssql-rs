@@ -129,6 +129,17 @@ impl SmpHeader {
         LittleEndian::write_u32(&mut out[12..16], self.wndw);
     }
 
+    /// Encodes this header followed by `payload` into one owned SMP frame buffer.
+    #[cfg(test)]
+    pub(crate) fn encode_with_payload(&self, payload: &[u8]) -> Vec<u8> {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        self.encode(&mut raw);
+        let mut out = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        out.extend_from_slice(&raw);
+        out.extend_from_slice(payload);
+        out
+    }
+
     /// Decodes and validates a 16-byte SMP header before any payload allocation
     /// (`MC-SMP 2.2.1–2.2.5`, `3.1.7`).
     pub(crate) fn decode(bytes: &[u8; SMP_HEADER_SIZE]) -> TdsResult<Self> {

@@ -85,7 +85,7 @@ const SYNTHETIC_POSITIONAL_PARAM_PREFIX: &str = "ce_pos_";
 /// broken and must not be reused. Mirrors msodbcsql's `MINFATALERR`: a token
 /// with `severity >= 20` marks the transport dead so a pool checkout discards
 /// it, even if the socket is still readable.
-const FATAL_ERROR_SEVERITY: u8 = 20;
+pub(crate) const FATAL_ERROR_SEVERITY: u8 = 20;
 
 /// Most ERROR tokens kept for one failed statement under
 /// [`BatchErrorMode::Continue`] before its DONE. A real statement sends a few;
@@ -1506,7 +1506,7 @@ impl TdsClient {
                 number = error_token.number,
                 "Fatal server error token received; marking connection dead"
             );
-            self.transport.mark_known_dead();
+            self.transport.mark_connection_broken();
         }
         let mut error = SqlErrorInfo::from(error_token);
         error.diagnostic_ordinal = self.next_diagnostic_ordinal;
@@ -1536,7 +1536,7 @@ impl TdsClient {
                 token = Self::token_variant_name(token),
                 "DONE_SRVERROR received; marking connection dead"
             );
-            self.transport.mark_known_dead();
+            self.transport.mark_connection_broken();
         }
     }
 
