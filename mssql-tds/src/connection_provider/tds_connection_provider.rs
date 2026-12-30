@@ -992,13 +992,15 @@ impl TdsConnectionProvider {
             return Ok(Err(not_opened));
         }
         debug!(host = %host, error = %not_opened, "DAC port 1434 did not open; asking SQL Server Browser");
-        let port = Self::look_up_dac_port(
-            host,
-            DEFAULT_INSTANCE_NAME,
-            ssrp_port,
-            Self::ssrp_timeout(context.ssrp_timeout_ms),
-            diagnosis.is_some(),
-        )
+        let port = boxed(|| {
+            Self::look_up_dac_port(
+                host,
+                DEFAULT_INSTANCE_NAME,
+                ssrp_port,
+                Self::ssrp_timeout(context.ssrp_timeout_ms),
+                diagnosis.is_some(),
+            )
+        })
         .await?;
         let port = Self::default_instance_dac_port(port, &not_opened)?;
         let given = TransportContext::Tcp {
@@ -1472,7 +1474,7 @@ mod tests {
         ));
         let oversized: Vec<String> = [
             ("connect_and_login", 1024, login),
-            ("connect_default_instance_dac", 4096, dac),
+            ("connect_default_instance_dac", 1024, dac),
             ("logged_in", 4096, logged_in),
             ("follow_redirects", 3072, redirect),
         ]
