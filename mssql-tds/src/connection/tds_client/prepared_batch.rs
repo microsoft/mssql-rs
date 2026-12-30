@@ -242,8 +242,21 @@ impl TdsClient {
     /// response unread, and the caller closes the batch on any error, so no
     /// later drain consumes it: drop the stream as `drain_stream_or_retire`
     /// does. The DONE rejections retire through their own sites instead,
-    /// because a terminal one keeps session recovery as it was.
-    fn retire_failed_batch_drain(&mut self, error: crate::error::Error) -> crate::error::Error {
+    /// because a terminal one keeps session recovery as it was. The failure,
+    /// not a collected server ERROR, is what the caller sees: those ERRORs
+    /// belong to a parameter set's result, which is never returned.
+    fn retire_failed_batch_drain(
+        &mut self,
+        error: crate::error::Error,
+        discarded_errors: usize,
+    ) -> crate::error::Error {
+        if discarded_errors > 0 {
+            warn!(
+                count = discarded_errors,
+                error = ?error,
+                "Discarding batched RPC errors collected before the drain failed"
+            );
+        }
         self.retire_after_failed_drain(&error);
         error
     }
@@ -273,7 +286,7 @@ impl TdsClient {
                 None => self
                     .next_response_token(&parser_context)
                     .await
-                    .map_err(|error| self.retire_failed_batch_drain(error))?,
+                    .map_err(|error| self.retire_failed_batch_drain(error, errors.len()))?,
             };
             match token {
                 Tokens::ColMetadata(metadata) => {
@@ -286,7 +299,7 @@ impl TdsClient {
                     let done = self
                         .drain_result_set_rows(metadata, &mut errors)
                         .await
-                        .map_err(|error| self.retire_failed_batch_drain(error))?;
+                        .map_err(|error| self.retire_failed_batch_drain(error, errors.len()))?;
                     if let Tokens::Done(statement) | Tokens::DoneProc(statement) = &done
                         && statement.has_more()
                         && !statement.status.contains(DoneStatus::RPC_IN_BATCH)
@@ -357,7 +370,7 @@ impl TdsClient {
                 }
                 other => self
                     .apply_drain_side_effect(other, &mut errors)
-                    .map_err(|error| self.retire_failed_batch_drain(error))?,
+                    .map_err(|error| self.retire_failed_batch_drain(error, errors.len()))?,
             }
         }
 

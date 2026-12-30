@@ -287,20 +287,24 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   route every read, decode, unexpected-token or token side-effect failure (an ENVCHANGE or
   SESSIONSTATE it rejects) through `retire_after_failed_drain` (which
   exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead` or a bare `?`
-  whose caller only closes the batch. Precedence of
-  server ERRORs collected before that failure depends on where retirement is decided: a consumer
-  that retires *before* returning (the Abort-mode drain after a statement error in
-  `advance_to_result_boundary`, `consume_transaction_response`) returns the ERRORs as the primary
-  error; one whose caller decides retirement from the returned error type (`close_query`, the
-  `Continue` walk via `abandon_failed_statement`) must return the drain failure and log the
-  discarded ERRORs. *Audit question:* what does the caller see, and is the connection reusable,
+  whose caller only closes the batch. Which error the caller sees is decided separately from where
+  retirement happens. A consumer whose collected server ERRORs are the request's outcome (the
+  Abort-mode drain after a statement error in `advance_to_result_boundary`,
+  `consume_transaction_response`) returns them as the primary error. A consumer whose ERRORs
+  would reach the caller only inside a successful result (a prepared-batch drain's per-set
+  results, which retires before returning; `close_query` and the `Continue` walk via
+  `abandon_failed_statement`, whose caller retires from the returned error type) returns the
+  drain failure and logs the discarded ERRORs. *Audit question:* what does the caller see, and is the connection reusable,
   when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
   *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
   (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
   recovery disarmed, and the error variant the site's precedence requires), plus a decode failure
   and a rejected side effect at the top level and inside a row set, with and without a preceding
-  fatal ERROR that has already marked the connection dead; falsify by removing
-  the retire call at each site and by flipping the precedence. Every read after a non-final DONE is a new
+  fatal ERROR that has already marked the connection dead, and for each site newly routed through
+  `retire_after_failed_drain` a cancellation whose ATTENTION the peer acknowledges (the original
+  cancellation returned, the connection live, recovery armed, and a follow-up reading its own
+  reply); falsify by removing the retire call at each site, by replacing it with an unconditional
+  `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
   external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through

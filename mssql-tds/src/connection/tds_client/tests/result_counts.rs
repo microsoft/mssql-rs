@@ -1076,6 +1076,125 @@ async fn prepared_batch_drain_failure_drops_the_stream_before_a_followup_send() 
     }
 }
 
+/// The other side of the drain's retire: a cancellation whose ATTENTION the
+/// server acknowledged leaves the wire in sync, so the drain returns the
+/// cancellation and the connection stays usable with recovery armed.
+#[tokio::test]
+async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Debug, Clone, Copy)]
+    enum At {
+        TopLevel,
+        InRowSet,
+    }
+    // Complete TDS messages received: packets whose status has EOM.
+    let messages = |bytes: &[u8]| {
+        let (mut count, mut at) = (0, 0);
+        while at + 8 <= bytes.len() {
+            let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+            if length < 8 || at + length > bytes.len() {
+                break;
+            }
+            count += usize::from(bytes[at + 1] & 0x01 == 0x01);
+            at += length;
+        }
+        count
+    };
+    for at in [At::TopLevel, At::InRowSet] {
+        let case = format!("{at:?}");
+        let (client_side, mut peer) = tokio::io::duplex(8192);
+        let transport = crate::test_packet_support::build_duplex_transport(client_side);
+        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+        client.recovery_context.session_recovery_negotiated = true;
+        let statement_id = client.register_prepared_handle_for_test(42);
+
+        // The response stops mid-message: past an INFO at the top level, or
+        // inside a row set, so the drain is waiting on the wire when cancelled.
+        let partial = match at {
+            At::TopLevel => info_token_bytes(50_000, "before"),
+            At::InRowSet => [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat(),
+        };
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 512];
+            let mut read_until =
+                async |peer: &mut tokio::io::DuplexStream, received: &mut Vec<u8>, count: usize| {
+                    while messages(received) < count {
+                        let read = peer.read(&mut buffer).await.unwrap();
+                        assert_ne!(read, 0);
+                        received.extend_from_slice(&buffer[..read]);
+                    }
+                };
+            read_until(&mut peer, &mut received, 1).await;
+            let first = TestPacketBuilder::new(PacketType::TabularResult)
+                .continuation()
+                .append_bytes(&partial)
+                .build();
+            peer.write_all(&first).await.unwrap();
+            waiting_tx.send(()).unwrap();
+            // The ATTENTION, then its acknowledgement ends the response.
+            read_until(&mut peer, &mut received, 2).await;
+            let ack = TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tail_done_bytes(TokenType::Done, DoneStatus::ATTN))
+                .build();
+            peer.write_all(&ack).await.unwrap();
+            // The follow-up gets a reply only it can claim.
+            read_until(&mut peer, &mut received, 3).await;
+            let reply = TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&info_token_bytes(50_001, "follow-up reply"))
+                .append_bytes(&tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()))
+                .build();
+            peer.write_all(&reply).await.unwrap();
+            peer
+        });
+
+        let cancel = CancelHandle::new();
+        let (failed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.execute_sp_execute_batch(
+                    statement_id,
+                    vec![Ok((0, Vec::new()))],
+                    ExecuteOptions::new().cancel(&cancel),
+                    false,
+                ),
+                async {
+                    waiting_rx.await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    cancel.cancel();
+                }
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the cancelled drain hung"));
+        assert!(
+            matches!(failed, Err(crate::error::Error::OperationCancelledError(_))),
+            "{case}: {failed:?}"
+        );
+        assert!(!client.is_connection_dead(), "{case}");
+        assert!(
+            client.recovery_context.session_recovery_negotiated,
+            "{case}: a settled cancellation disarmed session recovery"
+        );
+
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.save_transaction("point".into()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+        assert!(next.is_ok(), "{case}: {next:?}");
+        assert!(
+            client.info_messages().iter().any(|m| m.number == 50_001),
+            "{case}: the follow-up did not read its own reply"
+        );
+        let _peer = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+            .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
+    }
+}
+
 #[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
