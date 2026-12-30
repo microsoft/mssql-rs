@@ -318,6 +318,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sql_xml_decode_into_appends_literal_utf16le() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[], ""),
+            (&[0x61, 0x00, 0x3C, 0x00, 0x2F, 0x00, 0x3E, 0x00], "a</>"),
+            (&[0xE9, 0x00], "é"),
+            (&[0x3D, 0xD8, 0x00, 0xDE], "😀"),
+        ];
+        for (bytes, expected) in cases {
+            let xml = SqlXml {
+                bytes: bytes.to_vec(),
+            };
+            let mut out = String::from("pre:");
+            xml.decode_into(&mut out);
+            assert_eq!(out, format!("pre:{expected}"));
+            assert_eq!(xml.as_string(), expected);
+        }
+    }
+
+    #[test]
     fn test_sql_xml_from_string() {
         let xml_str = "<root><item>test</item></root>".to_string();
         let xml = SqlXml::from(xml_str.clone());

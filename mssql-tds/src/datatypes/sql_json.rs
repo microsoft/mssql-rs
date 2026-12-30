@@ -46,6 +46,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sql_json_decode_into_appends_literal_utf8() {
+        let cases: [(&[u8], &str); 4] = [
+            (b"", ""),
+            (br#"{"k":1}"#, r#"{"k":1}"#),
+            (&[b'"', 0xC3, 0xA9, b'"'], "\"é\""),
+            (
+                &[b'[', b'"', 0xF0, 0x9F, 0x98, 0x80, b'"', b']'],
+                "[\"😀\"]",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let json = SqlJson::new(bytes.to_vec());
+            let mut out = String::from("pre:");
+            json.decode_into(&mut out);
+            assert_eq!(out, format!("pre:{expected}"));
+            assert_eq!(json.as_string(), expected);
+        }
+    }
+
+    #[test]
     fn test_sql_json_new() {
         let json_bytes = br#"{"key": "value"}"#.to_vec();
         let json = SqlJson::new(json_bytes.clone());

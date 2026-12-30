@@ -68,6 +68,24 @@ fn bench_row_build(c: &mut Criterion) {
         });
     });
 
+    #[cfg(feature = "serde")]
+    group.bench_function("serde_int_only", |b| {
+        #[derive(serde::Deserialize)]
+        struct IntOnly {
+            e: i32,
+        }
+        let mut builder = RowBuilder::new();
+        b.iter(|| {
+            let mut rows = Vec::with_capacity(ROWS as usize);
+            for i in 0..ROWS {
+                let row = builder.build_row(i);
+                black_box(row.deserialize_borrowed::<IntOnly>().map(|r| r.e).ok());
+                rows.push(row);
+            }
+            black_box(rows);
+        });
+    });
+
     group.finish();
 }
 

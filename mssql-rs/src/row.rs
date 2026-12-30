@@ -105,12 +105,12 @@ impl DecodedText {
 ///
 /// Text values (UTF-8, code-page and Unicode strings, XML, JSON) are kept as
 /// received from the wire and decoded to UTF-8 on the first read of any
-/// string-like column of the row via `&str`, `cells()` or serde, which decodes
-/// every string-like column of that row into a cache (a shared buffer plus a
-/// range table). Owned `String`/`serde_json::Value` reads decode only their
-/// own column. Rows whose text is never read, and native reads of non-text
-/// columns, never build the cache; `try_get_compat` converts the whole row and
-/// does.
+/// string-like column of the row via `&str` or a serde string field, which
+/// decodes every string-like column of that row into a cache (a shared buffer
+/// plus a range table). Owned `String`/`serde_json::Value` reads decode only
+/// their own column. Rows whose text is never read, and native reads of
+/// non-text columns, never build the cache; `cells()` and `try_get_compat`
+/// convert the whole row to owned compat values without building it.
 #[derive(Debug, Clone)]
 pub struct Row {
     schema: Arc<RowSchema>,
@@ -157,12 +157,11 @@ impl Row {
                         .columns
                         .get(index)
                         .map_or(crate::ColumnType::Null, Column::column_type);
-                    crate::compat::conversion::column_data_ref(
-                        value,
-                        self.str_at(index),
-                        column_type,
-                    )
-                    .into_owned()
+                    // Reuse the text cache only if a `&str` read already built
+                    // it; otherwise decode straight into the owned value.
+                    let decoded = self.decoded_strings.get().and_then(|text| text.get(index));
+                    crate::compat::conversion::column_data_ref(value, decoded, column_type)
+                        .into_owned()
                 })
                 .collect()
         })
@@ -437,11 +436,11 @@ impl ColumnIndex for &str {
 
 /// Trait for extracting a Rust type from a `ColumnValues` cell.
 pub trait FromSql<'a>: Sized {
-    /// Whether `from_sql_with_str` reads the row's decoded-text cache. Targets
-    /// that decode from the wire bytes themselves leave it `false` so reading
-    /// them never builds the cache.
+    /// Whether `from_sql_with_str` may read the row's decoded-text cache.
+    /// Defaults to `true` so custom impls that borrow the decoded text keep
+    /// working; built-in targets that do not need it set `false`.
     #[doc(hidden)]
-    const USES_DECODED_TEXT: bool = false;
+    const USES_DECODED_TEXT: bool = true;
 
     fn from_sql(val: &'a ColumnValues) -> Option<Self>;
 
@@ -472,6 +471,8 @@ impl<'a, T: FromSql<'a>> FromSql<'a> for Option<T> {
 }
 
 impl<'a> FromSql<'a> for bool {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Bit(b) => Some(*b),
@@ -481,6 +482,8 @@ impl<'a> FromSql<'a> for bool {
 }
 
 impl<'a> FromSql<'a> for u8 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::TinyInt(v) => Some(*v),
@@ -490,6 +493,8 @@ impl<'a> FromSql<'a> for u8 {
 }
 
 impl<'a> FromSql<'a> for i16 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::SmallInt(v) => Some(*v),
@@ -500,6 +505,8 @@ impl<'a> FromSql<'a> for i16 {
 }
 
 impl<'a> FromSql<'a> for i32 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Int(v) => Some(*v),
@@ -511,6 +518,8 @@ impl<'a> FromSql<'a> for i32 {
 }
 
 impl<'a> FromSql<'a> for i64 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::BigInt(v) => Some(*v),
@@ -523,6 +532,8 @@ impl<'a> FromSql<'a> for i64 {
 }
 
 impl<'a> FromSql<'a> for f32 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Real(v) => Some(*v),
@@ -532,6 +543,8 @@ impl<'a> FromSql<'a> for f32 {
 }
 
 impl<'a> FromSql<'a> for f64 {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Float(v) => Some(*v),
@@ -542,6 +555,8 @@ impl<'a> FromSql<'a> for f64 {
 }
 
 impl<'a> FromSql<'a> for String {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::String(s) => Some(s.to_utf8_string()),
@@ -553,6 +568,8 @@ impl<'a> FromSql<'a> for String {
 }
 
 impl<'a> FromSql<'a> for serde_json::Value {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Json(j) => serde_json::from_str(&j.as_string()).ok(),
@@ -563,8 +580,6 @@ impl<'a> FromSql<'a> for serde_json::Value {
 }
 
 impl<'a> FromSql<'a> for &'a str {
-    const USES_DECODED_TEXT: bool = true;
-
     fn from_sql(_val: &'a ColumnValues) -> Option<Self> {
         // Can't borrow from ColumnValues directly (UTF-16 internal).
         // Use from_sql_with_str path via Row::get() instead.
@@ -577,6 +592,8 @@ impl<'a> FromSql<'a> for &'a str {
 }
 
 impl<'a> FromSql<'a> for uuid::Uuid {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Uuid(u) => Some(*u),
@@ -588,6 +605,8 @@ impl<'a> FromSql<'a> for uuid::Uuid {
 /// Reads binary and spatial values as owned bytes. Spatial bytes retain SQL
 /// Server's native serialization, including the SRID.
 impl<'a> FromSql<'a> for Vec<u8> {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Bytes(b) => Some(b.clone()),
@@ -598,6 +617,8 @@ impl<'a> FromSql<'a> for Vec<u8> {
 
 /// Borrows binary and spatial bytes without copying.
 impl<'a> FromSql<'a> for &'a [u8] {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Bytes(b) => Some(b.as_slice()),
@@ -611,6 +632,8 @@ impl<'a> FromSql<'a> for &'a [u8] {
 // ---------------------------------------------------------------------------
 
 impl<'a> FromSql<'a> for chrono::NaiveDate {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Date(d) => {
@@ -630,6 +653,8 @@ impl<'a> FromSql<'a> for chrono::NaiveDate {
 }
 
 impl<'a> FromSql<'a> for chrono::NaiveTime {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Time(t) => {
@@ -645,6 +670,8 @@ impl<'a> FromSql<'a> for chrono::NaiveTime {
 }
 
 impl<'a> FromSql<'a> for chrono::NaiveDateTime {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::DateTime2(dt) => {
@@ -679,6 +706,8 @@ impl<'a> FromSql<'a> for chrono::NaiveDateTime {
 }
 
 impl<'a> FromSql<'a> for chrono::DateTime<chrono::FixedOffset> {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::DateTimeOffset(dto) => {
@@ -833,6 +862,8 @@ mod jiff_from_sql {
 // ---------------------------------------------------------------------------
 
 impl<'a> FromSql<'a> for rust_decimal::Decimal {
+    const USES_DECODED_TEXT: bool = false;
+
     fn from_sql(val: &'a ColumnValues) -> Option<Self> {
         match val {
             ColumnValues::Decimal(d) | ColumnValues::Numeric(d) => {
@@ -1823,5 +1854,57 @@ mod tests {
         assert_eq!(ints.get::<i32, _>("a"), Some(1));
         assert_eq!(ints.cells().count(), 1);
         assert!(ints.decoded_strings.get().is_none());
+    }
+
+    struct Wrapper<'a>(&'a str);
+
+    impl<'a> FromSql<'a> for Wrapper<'a> {
+        fn from_sql(_val: &'a ColumnValues) -> Option<Self> {
+            None
+        }
+
+        fn from_sql_with_str(_val: &'a ColumnValues, decoded: Option<&'a str>) -> Option<Self> {
+            decoded.map(Wrapper)
+        }
+    }
+
+    #[test]
+    fn custom_borrowing_from_sql_receives_decoded_text() {
+        let row = make_row(
+            &["s", "n"],
+            vec![
+                ColumnValues::String(SqlString::from_utf8_string("héllo".into())),
+                ColumnValues::Null,
+            ],
+        );
+        assert_eq!(row.get::<Wrapper, _>("s").map(|w| w.0), Some("héllo"));
+        assert_eq!(
+            row.get::<Option<Wrapper>, _>("s").map(|w| w.map(|w| w.0)),
+            Some(Some("héllo"))
+        );
+        assert!(
+            row.get::<Option<Wrapper>, _>("n")
+                .is_some_and(|w| w.is_none())
+        );
+    }
+
+    #[test]
+    fn compat_reads_do_not_build_text_cache() {
+        let row = make_typed_row(
+            &[
+                ("n", crate::column::ColumnType::Int4),
+                ("s", crate::column::ColumnType::NVarchar),
+            ],
+            vec![
+                ColumnValues::Int(5),
+                ColumnValues::String(SqlString::from_utf8_string("héllo".into())),
+            ],
+        );
+        assert_eq!(row.try_get_compat::<i32, _>("n").ok().flatten(), Some(5));
+        assert_eq!(
+            row.try_get_compat::<&str, _>("s").ok().flatten(),
+            Some("héllo")
+        );
+        assert!(row.decoded_strings.get().is_none());
     }
 }
