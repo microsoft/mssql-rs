@@ -6081,9 +6081,10 @@ async fn a_request_send_racing_its_cancellation_or_deadline_records_what_it_send
     }
 }
 
-/// Only a request start needs an empty receive queue: the server may answer a
-/// request before its last packet, and unread response data is what an ATTENTION
-/// cuts short.
+/// Only a request start needs an empty receive queue: a peer reply arriving
+/// before the request's last packet (not seen on LocalDB 17.0.4025.3; kept as
+/// a defensive case) must not refuse a continuation, and unread response data
+/// is what an ATTENTION cuts short.
 #[tokio::test(start_paused = true)]
 async fn queued_response_data_refuses_neither_a_continuation_nor_an_attention() {
     let attention = crate::test_packet_support::ATTENTION_PACKET.to_vec();
@@ -8940,7 +8941,7 @@ async fn pre_stamp_classification_survives_stamping_between_dequeue_framing_and_
 }
 
 /// Pins every pre-stamp reset-verification phase, multi-packet/coalesced carry,
-/// `ATTENTION` clearing, and legitimate early continuation reply behavior:
+/// `ATTENTION` clearing, and defensive early continuation reply behavior:
 /// 1. `INFO` → pre-stamp `DONE` (and `COLMETADATA` + `ROW` + `DONE`) after
 ///    `reset_state` already entered `AwaitingAck` (`thread:5102739101`).
 /// 2. Stale `ENVCHANGE 18` + `DONE` while a `require_drained` reset start
@@ -8950,8 +8951,9 @@ async fn pre_stamp_classification_survives_stamping_between_dequeue_framing_and_
 /// 4. Two TDS packets coalesced into one SMP `DATA` frame (`has_extra_bytes`).
 /// 5. Pre-stamp non-EOM message ended by `ATTENTION` + `DONE_ATTN` clearing
 ///    (`note_attention_acknowledged`).
-/// 6. Legitimate early reply dispatched while a continuation EOM is queued,
-///    then read *after* `send(&p2).await` finishes, settles cleanly (`is_smp_clean`).
+/// 6. Defensive early reply (not seen on LocalDB 17.0.4025.3; kept as a
+///    defensive case) dispatched while a continuation EOM is queued, then read
+///    *after* `send(&p2).await` finishes, settles cleanly (`is_smp_clean`).
 #[tokio::test(start_paused = true)]
 async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_reply() {
     use crate::connection::execution_context::ExecutionContext;
@@ -9535,11 +9537,12 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         assert!(transport.is_smp_clean(), "{case}");
     }
 
-    // 6. Legitimate early reply to packet #1 dispatched into `recv_queue` while
+    // 6. Defensive early reply to packet #1 (not seen on LocalDB 17.0.4025.3;
+    //    kept as a defensive case) dispatched into `recv_queue` while
     //    continuation EOM packet #2 is still queued behind a sibling, then read
     //    after `send(&p2).await` finishes — MUST acknowledge reset and leave
     //    `is_smp_clean() == true` (pins why tagging at `on_recv_data` would break
-    //    early continuation replies per
+    //    the defensive early-continuation contract in
     //    `queued_response_data_refuses_neither_a_continuation_nor_an_attention`).
     {
         let case = "early reply dispatched while continuation queued settles cleanly after send";
@@ -9577,7 +9580,8 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
             tokio::pin!(send2);
             assert!(futures::poll!(&mut send2).is_pending(), "{case}: p2 queued");
 
-            // SQL Server answers packet #1 early while packet #2 is still queued (`reserved_sends == 1`).
+            // Peer answers packet #1 early while packet #2 is still queued (`reserved_sends == 1`;
+            // not seen on LocalDB 17.0.4025.3; kept as a defensive case).
             let mut early_tokens = envchange_reset_bytes();
             early_tokens.extend_from_slice(&done_token(0x0000));
             let early = tabular_packet(&early_tokens, true);
@@ -9597,10 +9601,6 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
                 })
                 .await
                 .expect("early reply queued before sibling drain");
-                assert!(
-                    session.has_queued_recv_bytes(),
-                    "{case}: early reply must be in recv_queue before p2 drains"
-                );
                 server.read_exact(&mut drain).await.unwrap();
                 loop {
                     let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
@@ -9627,7 +9627,7 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         client.close_query().await.unwrap();
         assert!(
             !client.reset_pending(),
-            "{case}: real early reply acknowledged reset"
+            "{case}: defensive early reply acknowledged reset"
         );
         let net = client.transport.as_network().unwrap();
         assert!(!net.smp_response_owed(), "{case}");

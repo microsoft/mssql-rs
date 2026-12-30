@@ -804,7 +804,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
   predicates share the closing and terminal lifecycle guards of their paired actions, whether
   downstream consumers read the exact old-value/new-value side the real token parser emits for
-  every variant (tested through the real parser rather than hand-assembled tuples), and whether
+  every variant (tested through the real parser rather than hand-assembled tuples), whether every
+  `reset*`/`clear*`/`restore*`/`adopt*` method (and every nested cleanup helper it delegates to) on
+  a reused struct enforces compile-time field exhaustiveness via `*self = Self::new()`, full
+  struct-literal replacement, or `let Self { ... } = self;` without `..`, and whether
   every helper, closing-state bookkeeping update, and adaptive derived-limit update has
   mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **Layered post-commit hooks can wipe refusal tracking, pre-drain peer close or detach can race

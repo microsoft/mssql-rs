@@ -119,11 +119,60 @@ impl SmpTransportIo {
     /// and preserves `working_pre_stamp` when unframed `pending_bytes` remain
     /// in `tds_read_buffer`.
     pub(super) fn clear_pre_stamp_on_reset(&mut self, has_pending_bytes: bool) {
-        self.framed_pre_stamp = false;
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp,
+            working_pre_stamp,
+            message_pre_stamp: _,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *framed_pre_stamp = false;
         if !has_pending_bytes {
-            self.working_pre_stamp = false;
-            self.last_read_pre_stamp = false;
+            *working_pre_stamp = false;
+            *last_read_pre_stamp = false;
         }
+    }
+
+    /// Clears message- and framed-level pre-stamp flags once an `ATTENTION`
+    /// acknowledgement ends the cancelled message.
+    pub(super) fn clear_pre_stamp_on_attention_ack(&mut self) {
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp: _,
+            working_pre_stamp: _,
+            message_pre_stamp,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *message_pre_stamp = false;
+        *framed_pre_stamp = false;
+    }
+
+    /// Clears framed-level pre-stamp classification when discarding the unread
+    /// tail of an already-complete response.
+    pub(super) fn clear_pre_stamp_on_discard_unread(&mut self) {
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp: _,
+            working_pre_stamp: _,
+            message_pre_stamp: _,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *framed_pre_stamp = false;
     }
 
     /// Copies received payload bytes into `dst`, which is not empty, keeping
@@ -885,8 +934,7 @@ impl NetworkTransport {
             session.set_attention_outstanding(false);
         }
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.message_pre_stamp = false;
-            smp.framed_pre_stamp = false;
+            smp.clear_pre_stamp_on_attention_ack();
         }
         self.smp_request.awaiting_bulk_load = false;
         self.smp_request.response_done = true;
@@ -1306,7 +1354,7 @@ impl NetworkTransport {
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.framed_pre_stamp = false;
+            smp.clear_pre_stamp_on_discard_unread();
         }
         if fatal {
             self.mark_connection_broken();

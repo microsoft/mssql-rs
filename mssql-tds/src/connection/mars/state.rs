@@ -324,8 +324,10 @@ impl TransactionState {
     /// `RESETCONNECTIONSKIPTRAN` preserves the active transaction and must not
     /// call this.
     pub(crate) fn reset(&mut self) {
-        self.descriptor = 0;
-        self.epoch = self.epoch.wrapping_add(1);
+        *self = Self {
+            descriptor: 0,
+            epoch: self.epoch.wrapping_add(1),
+        };
     }
 
     /// Applies a transaction `ENVCHANGE` (`MS-TDS 2.2.7.9`) with CAS descriptor
@@ -512,13 +514,27 @@ impl SharedEnvState {
     /// `case_sensitive_collation_seen` flag) into `ns`, reusing its string
     /// buffers, and returns the `database_change_count` copied.
     pub(super) fn copy_into(&self, ns: &mut NegotiatedSettings) -> u64 {
-        ns.database.clone_from(&self.database);
-        ns.language.clone_from(&self.language);
-        ns.char_set.clone_from(&self.char_set);
-        ns.database_collation = self.database_collation;
-        ns.case_sensitive_collation_seen |= self.case_sensitive_collation_seen;
-        ns.database_change_count = self.database_change_count;
-        self.database_change_count
+        let Self {
+            database,
+            language,
+            char_set,
+            database_collation,
+            case_sensitive_collation_seen,
+            database_change_count,
+            login_database: _,
+            login_language: _,
+            login_char_set: _,
+            login_database_collation: _,
+            active_env_mutators: _,
+            env_state_uncertain: _,
+        } = self;
+        ns.database.clone_from(database);
+        ns.language.clone_from(language);
+        ns.char_set.clone_from(char_set);
+        ns.database_collation = *database_collation;
+        ns.case_sensitive_collation_seen |= *case_sensitive_collation_seen;
+        ns.database_change_count = *database_change_count;
+        *database_change_count
     }
 
     pub(crate) fn begin_batch_mutation(&mut self) {
@@ -575,28 +591,56 @@ impl SharedEnvState {
     }
 
     pub(crate) fn restore_login_defaults(&mut self) {
-        self.database = self.login_database.clone();
-        self.language = self.login_language.clone();
-        self.char_set = self.login_char_set.clone();
-        self.database_collation = self.login_database_collation;
-        self.database_change_count = self.database_change_count.wrapping_add(1);
-        self.active_env_mutators = 0;
-        self.env_state_uncertain = false;
+        let Self {
+            database,
+            language,
+            char_set,
+            database_collation,
+            case_sensitive_collation_seen: _,
+            database_change_count,
+            login_database,
+            login_language,
+            login_char_set,
+            login_database_collation,
+            active_env_mutators,
+            env_state_uncertain,
+        } = self;
+        database.clone_from(login_database);
+        language.clone_from(login_language);
+        char_set.clone_from(login_char_set);
+        *database_collation = *login_database_collation;
+        *database_change_count = database_change_count.wrapping_add(1);
+        *active_env_mutators = 0;
+        *env_state_uncertain = false;
     }
 
     /// Adopts the environment reported by a recovered physical connection,
     /// advancing `database_change_count`, preserving sticky
     /// `case_sensitive_collation_seen`, and clearing uncertainty.
     pub(super) fn adopt_recovered(&mut self, ns: &NegotiatedSettings) {
-        self.database.clone_from(&ns.database);
-        self.language.clone_from(&ns.language);
-        self.char_set.clone_from(&ns.char_set);
-        self.database_collation = ns.database_collation;
-        self.case_sensitive_collation_seen |=
+        let Self {
+            database,
+            language,
+            char_set,
+            database_collation,
+            case_sensitive_collation_seen,
+            database_change_count,
+            login_database: _,
+            login_language: _,
+            login_char_set: _,
+            login_database_collation: _,
+            active_env_mutators,
+            env_state_uncertain,
+        } = self;
+        database.clone_from(&ns.database);
+        language.clone_from(&ns.language);
+        char_set.clone_from(&ns.char_set);
+        *database_collation = ns.database_collation;
+        *case_sensitive_collation_seen |=
             ns.case_sensitive_collation_seen || !ns.database_collation.ignore_case();
-        self.database_change_count = self.database_change_count.wrapping_add(1);
-        self.active_env_mutators = 0;
-        self.env_state_uncertain = false;
+        *database_change_count = database_change_count.wrapping_add(1);
+        *active_env_mutators = 0;
+        *env_state_uncertain = false;
     }
 
     /// Publishes an environment resync probe result if no change occurred since
@@ -851,7 +895,11 @@ impl MarsSessionCache {
 
     /// Empties the cache, handing the sessions back to be dropped unlocked.
     pub(super) fn clear(&mut self) -> Vec<CachedMarsSession> {
-        std::mem::take(&mut self.sessions)
+        let Self {
+            sessions,
+            capacity: _,
+        } = self;
+        std::mem::take(sessions)
     }
 
     pub(super) fn len(&self) -> usize {

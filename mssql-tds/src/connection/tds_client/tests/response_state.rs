@@ -940,7 +940,7 @@ fn attention_settlement_discards_encrypted_return_value_without_finalizing() {
     );
 
     client
-        .apply_attention_side_effect(Tokens::ReturnValue(token))
+        .apply_attention_side_effect_with_origin(Tokens::ReturnValue(token), false)
         .unwrap();
 
     assert!(client.return_values.is_empty());
@@ -958,7 +958,7 @@ fn attention_settlement_captures_plain_prepexec_handle() {
     let token = ae_return_value_token("@handle", ColumnValues::Int(27), None);
 
     client
-        .apply_attention_side_effect(Tokens::ReturnValue(token))
+        .apply_attention_side_effect_with_origin(Tokens::ReturnValue(token), false)
         .unwrap();
     client.normalize_after_attention();
 

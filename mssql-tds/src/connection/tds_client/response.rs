@@ -465,12 +465,6 @@ impl TdsClient {
     /// fail and retire a stream that already reached DONE_ATTN. The managed
     /// `sp_prepexec` handle is the exception: it is a plain integer needed to
     /// release the server-side prepared statement later.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn apply_attention_side_effect(&mut self, token: Tokens) -> TdsResult<()> {
-        let pre_stamp = self.transport.as_writer_ref().is_pre_stamp_response();
-        self.apply_attention_side_effect_with_origin(token, pre_stamp)
-    }
-
     pub(super) fn apply_attention_side_effect_with_origin(
         &mut self,
         token: Tokens,
