@@ -1007,6 +1007,14 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     env.commit_batch_mutation(fields, &batch, false);
     assert!(env.case_sensitive_collation_seen());
 
+    // A subsequent pure-CI batch commit must not clear the sticky CS flag (`|=`, not `=`).
+    env.begin_batch_mutation();
+    env.commit_batch_mutation(fields, &ci_settings(), false);
+    assert!(
+        env.case_sensitive_collation_seen(),
+        "commit_batch_mutation with CI batch must keep sticky CS flag true"
+    );
+
     let mut fresh = ci_settings();
     env.copy_into(&mut fresh);
     assert!(
@@ -1039,11 +1047,20 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     env.copy_into(&mut after_resync);
     assert!(after_resync.case_sensitive_collation_seen);
 
-    // 2. Seeding from CS login collation sets sticky flag at creation.
+    // 2. Seeding from either a CS login collation or a CI login carrying the
+    //    sticky flag sets `case_sensitive_collation_seen` at creation.
     let mut cs_login = ci_settings();
     cs_login.database_collation = cs_collation;
     let from_cs = SharedEnvState::from_negotiated(&cs_login);
     assert!(from_cs.case_sensitive_collation_seen());
+
+    let mut ci_sticky_login = ci_settings();
+    ci_sticky_login.case_sensitive_collation_seen = true;
+    let from_ci_sticky = SharedEnvState::from_negotiated(&ci_sticky_login);
+    assert!(
+        from_ci_sticky.case_sensitive_collation_seen(),
+        "from_negotiated must preserve pre-existing sticky flag on a CI collation"
+    );
 
     // 3. `apply_resync` with CS collation flips a CI SharedEnvState to true.
     let mut env_resync = SharedEnvState::from_negotiated(&ci_settings());
@@ -1057,14 +1074,31 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     env_resync.copy_into(&mut out);
     assert!(out.case_sensitive_collation_seen);
 
-    // 4. `adopt_recovered` with CS collation flips a CI SharedEnvState to true.
-    let mut env_rec = SharedEnvState::from_negotiated(&ci_settings());
-    let mut cs_rec = ci_settings();
-    cs_rec.apply_database_collation(cs_collation);
-    env_rec.adopt_recovered(&cs_rec);
-    assert!(env_rec.case_sensitive_collation_seen());
+    // 4. `adopt_recovered` flips a CI SharedEnvState to true via EITHER the
+    //    sticky flag alone (CI collation) OR a CS collation alone (flag false).
+    let mut env_rec_flag = SharedEnvState::from_negotiated(&ci_settings());
+    let mut flag_only_rec = ci_settings();
+    flag_only_rec.case_sensitive_collation_seen = true;
+    env_rec_flag.adopt_recovered(&flag_only_rec);
+    assert!(
+        env_rec_flag.case_sensitive_collation_seen(),
+        "adopt_recovered must honor sticky flag even with CI collation"
+    );
     let mut out = ci_settings();
-    env_rec.copy_into(&mut out);
+    env_rec_flag.copy_into(&mut out);
+    assert!(out.case_sensitive_collation_seen);
+
+    let mut env_rec_col = SharedEnvState::from_negotiated(&ci_settings());
+    let mut col_only_rec = ci_settings();
+    col_only_rec.database_collation = cs_collation;
+    assert!(!col_only_rec.case_sensitive_collation_seen);
+    env_rec_col.adopt_recovered(&col_only_rec);
+    assert!(
+        env_rec_col.case_sensitive_collation_seen(),
+        "adopt_recovered must honor CS collation even when sticky flag is false"
+    );
+    let mut out = ci_settings();
+    env_rec_col.copy_into(&mut out);
     assert!(out.case_sensitive_collation_seen);
 
     // 5. `copy_into` into a target that already saw CS preserves target's true flag.
@@ -1074,8 +1108,9 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     env_ci.copy_into(&mut already_cs);
     assert!(already_cs.case_sensitive_collation_seen);
 
-    // 6. `abort_batch_mutation` preserves false on CI abort and flips sticky true
-    //    when a cancelled/aborted batch observed a CS collation before failing.
+    // 6. `abort_batch_mutation` preserves false on CI abort, flips sticky true
+    //    when a cancelled/aborted batch observed a CS collation before failing,
+    //    and keeps true across a later CI abort (`|=`, not `=`).
     let mut env_abort = SharedEnvState::from_negotiated(&ci_settings());
     env_abort.begin_batch_mutation();
     env_abort.abort_batch_mutation(false);
@@ -1083,6 +1118,12 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     env_abort.begin_batch_mutation();
     env_abort.abort_batch_mutation(true);
     assert!(env_abort.case_sensitive_collation_seen());
+    env_abort.begin_batch_mutation();
+    env_abort.abort_batch_mutation(false);
+    assert!(
+        env_abort.case_sensitive_collation_seen(),
+        "abort_batch_mutation(false) must not clear sticky CS flag"
+    );
     let mut after_abort = ci_settings();
     env_abort.copy_into(&mut after_abort);
     assert!(after_abort.case_sensitive_collation_seen);

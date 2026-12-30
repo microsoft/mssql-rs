@@ -9038,11 +9038,13 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
     }
 
     // 1. `INFO` advances `Armed -> AwaitingAck`, then a continuation is queued and
-    //    pre-stamp `DONE` (or `COLMETADATA + ROW + DONE`) arrives — must NOT trigger
-    //    `ConnectionResetNotAcknowledged` in `AwaitingAck`!
-    for (case, include_row) in [
-        ("INFO -> pre-stamp DONE in AwaitingAck", false),
-        ("INFO -> pre-stamp ROW+DONE in AwaitingAck", true),
+    //    pre-stamp `DONE`, `COLMETADATA + ROW + DONE`, or `ENVCHANGE 18 + DONE`
+    //    arrives — must NOT trigger `ConnectionResetNotAcknowledged` or clear
+    //    `AwaitingAck`!
+    for (case, leading_kind) in [
+        ("INFO -> pre-stamp DONE in AwaitingAck", 0u8),
+        ("INFO -> pre-stamp ROW+DONE in AwaitingAck", 1u8),
+        ("INFO -> pre-stamp ENVCHANGE18+DONE in AwaitingAck", 2u8),
     ] {
         let (client_side, mut server) = duplex(256);
         let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
@@ -9127,11 +9129,12 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
             assert!(futures::poll!(&mut send2).is_pending(), "{case}: p2 queued");
         }
 
-        // Deliver pre-stamp packet #2 (`DONE` or `COLMETADATA + ROW + DONE`, EOM).
-        let mut p2_tokens = if include_row {
-            colmetadata_and_int_row_bytes()
-        } else {
-            Vec::new()
+        // Deliver pre-stamp packet #2 (`DONE`, `COLMETADATA + ROW + DONE`, or
+        // `ENVCHANGE 18 + DONE`, EOM).
+        let mut p2_tokens = match leading_kind {
+            1 => colmetadata_and_int_row_bytes(),
+            2 => envchange_reset_bytes(),
+            _ => Vec::new(),
         };
         p2_tokens.extend_from_slice(&done_token(0x0000));
         let stale_p2 = tabular_packet(&p2_tokens, true);
@@ -9389,9 +9392,10 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         assert!(!transport.is_smp_clean(), "{case}");
     }
 
-    // 4. Two TDS packets coalesced into ONE SMP DATA frame (`has_extra_bytes` carry pin).
-    {
-        let case = "two coalesced TDS packets in one SMP DATA frame";
+    // 4. Two TDS packets coalesced into ONE SMP DATA frame (`has_extra_bytes`
+    //    and `clear_pre_stamp_on_reset(has_pending_bytes)` carry pins).
+    for clear_kind in ["discard_unread", "reset_reader"] {
+        let case = format!("two coalesced TDS packets in one SMP DATA frame ({clear_kind})");
         let (client_side, mut server) = duplex(256);
         let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
         let sibling_session = mux.open_session().unwrap();
@@ -9440,10 +9444,14 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         // `working_pre_stamp = last_read_pre_stamp == true` for packet #2!).
         transport.read_tds_packet().await.unwrap();
         assert_eq!(transport.tds_read_buffer.pending_bytes, 21, "{case}");
-        transport.discard_unread();
+        if clear_kind == "discard_unread" {
+            transport.discard_unread();
+        } else {
+            TdsPacketReader::reset_reader(&mut transport);
+        }
 
         // Drain sibling so p2 stamps & writes (`reserved_sends == 0`).
-        let written = drain_sibling(&mut server, &sibling_session, sid, &busy, case).await;
+        let written = drain_sibling(&mut server, &sibling_session, sid, &busy, &case).await;
         assert_eq!(written, vec![p2], "{case}");
 
         // Frame packet #2 purely from `pending_bytes` (no second poll_read):
@@ -9461,8 +9469,11 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         assert!(!transport.is_smp_clean(), "{case}");
     }
 
-    // 5. Pre-stamp non-EOM message ended by `ATTENTION` + `DONE_ATTN`
-    //    (`note_attention_acknowledged` clearing pin at `smp_io.rs:892`).
+    // 5. Pre-stamp non-EOM message ended by `ATTENTION` + `DONE_ATTN`:
+    //    (a) EOM `DONE_ATTN` via `settle_smp_session`, and
+    //    (b) non-EOM `DONE_ATTN` followed by an empty final EOM packet via
+    //        `send_attention_with_timeout` (pins `clear_pre_stamp_on_attention_ack`
+    //        clearing `message_pre_stamp` before `drain_unparsed(AckTail)`).
     {
         let case = "pre-stamp non-EOM message settled by ATTENTION ack";
         let (client_side, mut server) = duplex(256);
@@ -9535,6 +9546,97 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         assert!(!transport.smp_response_owed(), "{case}");
         assert!(!transport.smp_framed_pre_stamp(), "{case}");
         assert!(transport.is_smp_clean(), "{case}");
+    }
+    {
+        let case = "pre-stamp non-EOM message ended by non-EOM DONE_ATTN + empty EOM";
+        let (client_side, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let mut transport = NetworkTransport::from_smp_session(ours, &template_512());
+        let mut p1 = tabular_packet(b"part1", false);
+        p1[0] = PacketType::SqlBatch as u8;
+        transport.send(&p1).await.unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+
+        let busy = vec![0xEF; 1024];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sib_hdr).await.unwrap();
+
+        let mut p2 = tabular_packet(b"part2", true);
+        p2[0] = PacketType::SqlBatch as u8;
+        p2[6] = 2;
+        {
+            let send2 = transport.send(&p2);
+            tokio::pin!(send2);
+            assert!(futures::poll!(&mut send2).is_pending(), "{case}: p2 queued");
+        }
+
+        let pkt1 = tabular_packet(&info_token_bytes(), false);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(sid, pkt1.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+            &pkt1,
+        )
+        .await;
+        transport.read_tds_packet().await.unwrap();
+        assert!(transport.smp_framed_pre_stamp(), "{case}");
+
+        let written = drain_sibling(&mut server, &sibling_session, sid, &busy, case).await;
+        assert_eq!(written, vec![p2], "{case}");
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        client.execution_context.set_has_open_batch(true);
+
+        let (attn_res, ()) = tokio::join!(
+            client.send_attention_with_timeout(Duration::from_secs(5)),
+            async {
+                let attn = loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        break payload;
+                    }
+                };
+                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+                // Non-EOM DONE_ATTN leaves `end_of_message = false` when
+                // `note_attention_acknowledged` runs; the trailing empty EOM
+                // packet then clears `response_owed` only if `message_pre_stamp`
+                // was cleared by `clear_pre_stamp_on_attention_ack`.
+                let ack_non_eom = tabular_packet(&done_token(DoneStatus::ATTN.bits()), false);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(sid, ack_non_eom.len(), 2, INITIAL_SMP_WINDOW).unwrap(),
+                    &ack_non_eom,
+                )
+                .await;
+                let empty_eom = tabular_packet(b"", true);
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(sid, empty_eom.len(), 3, INITIAL_SMP_WINDOW).unwrap(),
+                    &empty_eom,
+                )
+                .await;
+            }
+        );
+        assert!(matches!(attn_res, Ok(true)), "{case}: got {attn_res:?}");
+        let net = client.transport.as_network().unwrap();
+        assert!(!net.smp_response_owed(), "{case}");
+        assert!(!net.smp_framed_pre_stamp(), "{case}");
+        assert!(net.is_smp_clean(), "{case}");
     }
 
     // 6. Defensive early reply to packet #1 (not seen on LocalDB 17.0.4025.3;
@@ -9690,6 +9792,7 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
         case: &str,
         advance_to_awaiting_ack: bool,
         stale_tokens: &[u8],
+        ack_tokens: &[u8],
         expect_reset_pending: bool,
     ) {
         let (client_side, mut server) = duplex(256);
@@ -9829,7 +9932,7 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
                         }
                     }
                 }
-                let ack = tabular_packet(&done_token(DoneStatus::ATTN.bits()), true);
+                let ack = tabular_packet(ack_tokens, true);
                 write_smp_frame(
                     &mut server,
                     SmpHeader::data(sid, ack.len(), next_server_seq, INITIAL_SMP_WINDOW).unwrap(),
@@ -9858,10 +9961,12 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
 
     // A. Retained pre-stamp DONE followed by real DONE_ATTN (both from `Armed`
     //    and from `AwaitingAck`) must NOT fail with ConnectionResetNotAcknowledged.
+    let bare_attn = done_token(DoneStatus::ATTN.bits());
     run_pre_stamp_attention_case(
         "retained pre-stamp DONE + real DONE_ATTN (Armed)",
         false,
         &done_token(0x0000),
+        &bare_attn,
         true,
     )
     .await;
@@ -9869,9 +9974,28 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
         "retained pre-stamp DONE + real DONE_ATTN (AwaitingAck)",
         true,
         &done_token(0x0000),
+        &bare_attn,
         true,
     )
     .await;
+
+    // A2. Retained pre-stamp EOM DONE followed by real post-stamp ENVCHANGE 18
+    //     + DONE_ATTN MUST acknowledge the reset (pins `note_packet_framed`
+    //     clearing both `message_pre_stamp` at EOM and `working_pre_stamp` when
+    //     `!has_extra_bytes` so stale classification cannot leak into the next
+    //     message).
+    {
+        let mut ack_with_reset = envchange_reset_bytes();
+        ack_with_reset.extend_from_slice(&bare_attn);
+        run_pre_stamp_attention_case(
+            "retained pre-stamp DONE + real ENVCHANGE 18 + DONE_ATTN (AwaitingAck)",
+            true,
+            &done_token(0x0000),
+            &ack_with_reset,
+            false,
+        )
+        .await;
+    }
 
     // B. Retained pre-stamp ENVCHANGE 18 + DONE followed by real DONE_ATTN while
     //    already in `AwaitingAck` must NOT clear pending reset verification or
@@ -9883,6 +10007,7 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
             "retained pre-stamp ENVCHANGE 18 + DONE + real DONE_ATTN (AwaitingAck)",
             true,
             &stale_tokens,
+            &bare_attn,
             true,
         )
         .await;
@@ -10003,6 +10128,103 @@ async fn parsed_attention_drain_preserves_pre_stamp_origin_on_replay() {
             "{case}"
         );
     }
+}
+
+/// Consuming a zero-byte SMP `DATA` frame while a `require_drained: true`
+/// request start is queued behind a blocked sibling must NOT advance
+/// `recv_payload_epoch` or refuse that start.
+#[tokio::test(start_paused = true)]
+async fn empty_data_frame_dequeued_while_start_is_queued_does_not_refuse_start() {
+    let (client_side, mut server) = duplex(256);
+    let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+    let sibling_session = mux.open_session().unwrap();
+    let ours = mux.open_session().unwrap();
+    let sid = ours.sid();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 512,
+        server_spid: 0,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+    let mut transport = NetworkTransport::from_smp_session(ours, &template);
+    let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+        panic!("expected SMP attention sender");
+    };
+
+    let busy = vec![0xAA; 1024];
+    sibling_session
+        .send_data_with_hook(&busy, None, None, false, false, || {})
+        .await
+        .unwrap();
+    let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut sib_hdr).await.unwrap();
+
+    let mut req = tabular_packet(b"select 1", true);
+    req[0] = PacketType::SqlBatch as u8;
+    let send_req = transport.send(&req);
+    tokio::pin!(send_req);
+    assert!(
+        futures::poll!(&mut send_req).is_pending(),
+        "request start must queue behind blocked sibling"
+    );
+
+    // Send an empty DATA frame on `ours` followed by a 1-byte fence on
+    // `sibling_session` so we know SmpDriver has queued the empty frame.
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(sid, 0, 1, INITIAL_SMP_WINDOW).unwrap(),
+        &[],
+    )
+    .await;
+    write_smp_frame(
+        &mut server,
+        SmpHeader::data(sibling_session.sid(), 1, 1, INITIAL_SMP_WINDOW).unwrap(),
+        b"x",
+    )
+    .await;
+    assert_eq!(
+        sibling_session.recv_data().await.unwrap().as_deref(),
+        Some(b"x".as_slice())
+    );
+
+    // Dequeue the zero-byte DATA frame via `consume_recv_packet`; `recv_data`
+    // consumes it and returns Pending waiting for non-empty payload bytes.
+    {
+        let recv = session.recv_data();
+        tokio::pin!(recv);
+        assert!(futures::poll!(&mut recv).is_pending());
+    }
+
+    // Drain sibling: the queued start MUST stamp and write cleanly.
+    let mut drain = vec![0u8; busy.len()];
+    let (send_res, written) = tokio::join!(send_req, async {
+        server.read_exact(&mut drain).await.unwrap();
+        let (sync_res, payloads) =
+            tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                let mut out = Vec::new();
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                        assert_eq!(payload, b"sync");
+                        break out;
+                    }
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        out.push(payload);
+                    }
+                }
+            });
+        sync_res.unwrap();
+        payloads
+    });
+    send_res.expect("empty DATA frame must not bump recv_payload_epoch or refuse queued start");
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0], req);
 }
 
 /// A send failing after the server closed only this SMP session with `FIN`
