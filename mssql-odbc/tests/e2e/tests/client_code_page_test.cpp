@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iterator>
 #include <random>
@@ -977,10 +978,31 @@ ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte
         GTEST_SKIP() << "no undefined byte listed for code page " << client_code_page_;
     }
 
-    const SQLRETURN probe = ExecOn(stmt_, "DECLARE @probe json");
-    SQLFreeStmt(stmt_, SQL_CLOSE);
-    if (!SQL_SUCCEEDED(probe)) {
-        GTEST_SKIP() << "the server has no json data type";
+    if (!SQL_SUCCEEDED(ExecOn(stmt_, "DECLARE @probe json"))) {
+        SQLCHAR state[6] = {};
+        SQLCHAR message[SQL_MAX_MESSAGE_LENGTH] = {};
+        SQLINTEGER native = 0;
+        SQLGetDiagRecA(SQL_HANDLE_STMT, stmt_, 1, state, &native, message,
+                       SQL_MAX_MESSAGE_LENGTH, nullptr);
+        if (std::string(reinterpret_cast<char*>(state)) == "42000" &&
+            (native == 2715 || native == 243)) {
+            GTEST_SKIP() << "the server has no json data type: " << message;
+        }
+        FAIL() << "JSON capability probe failed: " << native << " " << message;
+    }
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (target && std::strcmp(target, "msodbcsql") == 0) {
+        ASSERT_SQL_OK(ExecOn(stmt_, "SELECT CAST(NULL AS json) AS j"), SQL_HANDLE_STMT, stmt_);
+        SQLSMALLINT described = 0;
+        ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &described, nullptr,
+                                     nullptr, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        if (described != SQL_SS_JSON) {
+            GTEST_SKIP() << "reference driver exposes JSON as SQL type " << described
+                         << "; JSON TVP parity needs a JSON-enabled reference build (ADO 50723)";
+        }
     }
     std::random_device device;
     char suffix[17] = {};
