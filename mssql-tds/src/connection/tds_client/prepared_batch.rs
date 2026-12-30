@@ -256,40 +256,29 @@ impl TdsClient {
         let mut has_result_set = false;
         let mut info_count = self.info_messages.len();
 
+        let mut row_set_done = None;
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = match row_set_done.take() {
+                Some(done) => done,
+                None => self.next_response_token(&parser_context).await?,
+            };
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    let (done, ended) = self.drain_result_set_rows(metadata, &mut errors).await?;
-                    self.reject_unexplained_batch_error(&done, ended, &errors)?;
-                    if !done.has_more() {
-                        self.file_under_parameter_set(&mut errors, info_count, current_index);
-                        results.push(PreparedBatchRowResult {
-                            row_index: current_index,
-                            rows_affected,
-                            errors,
-                            has_result_set,
-                            has_info: self.info_messages.len() != info_count,
-                        });
-                        // The DONE that ended this result set carried no MORE.
-                        // A short reply is safe to return only when that DONE
-                        // also ended the response (MS-TDS 2.2.7.6): nothing is
-                        // left unread, so it is reported as incomplete, as the
-                        // DONE arm below does. Any other DONE (a DONEINPROC, or
-                        // one carrying RPC_IN_BATCH) leaves tokens unread, so
-                        // with sets still outstanding drop the stream: a request
-                        // that skips the liveness check would read them. That
-                        // includes RPC_IN_BATCH with MORE clear, which the DONE
-                        // arm below would treat as a separator; no server has
-                        // been observed sending it.
-                        if !ended && row_indices.next().is_some() {
-                            return Err(self.reject_prepared_batch(
-                                "Batched RPC result set ended before every set reported",
-                            ));
-                        }
-                        break;
+                    // The DONE ending the row set is accounted for like any
+                    // other when it can end the RPC: a DONEINPROC ends only the
+                    // statement, and DONE_RPCINBATCH, not MORE, says another
+                    // set follows. A DONE or DONEPROC with MORE alone stays a
+                    // statement boundary inside the RPC.
+                    let done = self.drain_result_set_rows(metadata, &mut errors).await?;
+                    if let Tokens::Done(statement) | Tokens::DoneProc(statement) = &done
+                        && statement.has_more()
+                        && !statement.status.contains(DoneStatus::RPC_IN_BATCH)
+                    {
+                        self.reject_unexplained_batch_error(statement, false, &errors)?;
+                        continue;
                     }
+                    row_set_done = Some(done);
                 }
                 Tokens::DoneInProc(done) => {
                     self.reject_unexplained_batch_error(&done, false, &errors)?;
