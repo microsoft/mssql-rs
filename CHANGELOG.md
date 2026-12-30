@@ -343,6 +343,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   overrides the keyword; it returns `HY011` once connected, and the getter
   reports the effective path. `mssql-mock-tds`: `LoginDetails::attach_db_file`
   exposes the received value (AB#52144).
+- `mssql-odbc` (Unix): the ANSI `SQLSetConnectAttr` entry point now decodes
+  pre-connect string attributes (`SQL_ATTR_CURRENT_CATALOG`, Server SPN,
+  application intent, vector type support, and attach file) with the locale's
+  client code page instead of UTF-8, matching msodbcsql.
 - `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
   unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
   `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's

@@ -107,12 +107,12 @@ Wide callers should include the terminating NUL in the explicit byte length;
 ANSI callers should use `SQL_NTS` or a byte count that excludes the terminator.
 
 `SERVER_SPN` and `APPLICATION_INTENT` retain a pre-existing Unix divergence:
-explicit-length UTF-8 with only trailing NUL padding is treated as ANSI.
-Native applies the NUL-based wide replay rule to both as well. A follow-up
-should align that padding behavior and measure its impact on applications
-passing padded ANSI buffers. For ANSI values, use `SQL_NTS` or a byte count
-that excludes the terminator; connection-string keywords also avoid the replay
-ambiguity.
+explicit-length text in the client encoding with only trailing NUL padding is
+treated as ANSI. Native applies the NUL-based wide replay rule to both as well.
+A follow-up should align that padding behavior and measure its impact on
+applications passing padded ANSI buffers. For ANSI values, use `SQL_NTS` or a
+byte count that excludes the terminator; connection-string keywords also avoid
+the replay ambiguity.
 
 As in msodbcsql, the unsuffixed entry point returns `HY090` before checking
 connection state or decoding when a string's byte length is negative (except

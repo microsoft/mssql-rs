@@ -257,10 +257,8 @@ fn decode_vendor_string_replay(
     // existing ANSI padding exception, a divergence from native.
     if padding.is_empty() || (allow_ansi_nul_padding && padding.iter().all(|&b| b == 0)) {
         match client_encoding.decode(text) {
-            Ok(_) => {
-                return client_encoding
-                    .decode_lossy(text)
-                    .map(|ansi| ansi.encode_utf16().take(limit + 1).collect());
+            Ok(ansi) => {
+                return Ok(ansi.encode_utf16().take(limit + 1).collect());
             }
             Err(crate::conversion::error::ConvError::InvalidCharacterValue) => {}
             Err(error) => return Err(error),
