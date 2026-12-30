@@ -123,7 +123,10 @@ Cancellation is terminal for the current recovery operation, regardless of the
 remaining connection retry count. Recovery returns `Error::OperationCancelledError`
 or `Error::TokenAcquisitionCancelled` unchanged rather than retrying or wrapping
 it in `Error::SessionRecoveryFailed`. The request waiting for recovery is not
-submitted.
+submitted. This also holds when a reconnect completes in the same poll that
+observes cancellation: the recovered session is kept and stays usable, and the
+request returns `Error::OperationCancelledError` without being sent or counted
+by `requests_admitted`.
 
 An `EntraIdTokenFactory` whose provider cancels token acquisition independently of
 the request's `CancelHandle` should return `Error::TokenAcquisitionCancelled`.
@@ -294,6 +297,10 @@ instead of reconnecting, and the connection is marked dead. The next request on
 it recovers if the session is still recoverable, so set an interval only when
 the caller keeps using a connection after such a failure instead of discarding
 it. A session already known to be dead is always recovered or rejected.
+
+Call `TdsClient::probe_connection_dead` to check immediately, even inside the
+interval. If the probe finds the connection dead, the next request can recover
+before sending if the session is still recoverable.
 
 The dead local transport is synchronously aborted before opening a replacement.
 Failed recovery logins also abort their replacement transport without awaiting

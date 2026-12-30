@@ -180,7 +180,7 @@ collation code pages (437, 850, 874, 932, 936, 949, 950, 1250-1258, and 65001)
 for collation transcoding, narrow `SQLGetData` chunking, UTF-16 surrogate
 streaming, and PLP/bound-column lengths. `run_e2e.ps1`, `run_e2e.sh`,
 and `build_e2e.sh` build the driver with the private
-`e2e-test-client-code-page` feature; release driver builds do not enable it.
+`e2e-test-client-code-page` feature; shipped release driver builds do not enable it.
 CTest sets `MSSQL_ODBC_TEST_CLIENT_CODE_PAGE` before each process starts. An
 invalid value fails `SQLAllocHandle(SQL_HANDLE_DBC)` with `HY000`, and the
 override does not change the default system-locale path when the variable is
@@ -269,7 +269,7 @@ Setup DML must account for zero affected rows: deleting from an empty table retu
 
 Both runners abort — locally and in CI — when:
 
-- `cargo build` or either `cmake` invocation exits non-zero.
+- the Rust driver build (`cargo build` / `cargo rustc`) or either `cmake` invocation exits non-zero.
 - A ctest leg executes zero tests. ctest exits `0` and prints
   `No tests were found!!!` in that case, which previously turned a broken CMake
   configure into a passing run reporting `0 parity`.
@@ -408,7 +408,7 @@ suite with `-Coverage`, publishes the report as `CoberturaCoverageOdbcE2E_Window
 and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 Both scripts:
-1. Build the Rust cdylib (`cargo build` from `mssql-odbc/`)
+1. Build the Rust cdylib from `mssql-odbc/` (`cargo build --features e2e-test-client-code-page` for debug, or `cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page` for release with full LTO)
 2. Register the driver with the platform's ODBC Driver Manager
 3. Configure and build the gtest executables via CMake
 4. Run all tests via CTest
@@ -492,7 +492,7 @@ Register the driver first (see [Driver Registration](#driver-registration)),
 then:
 
 ```bash
-cd mssql-odbc && cargo build
+cd mssql-odbc && cargo build --features e2e-test-client-code-page
 cd tests/e2e
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j$(nproc)
@@ -505,12 +505,18 @@ Register the driver first (see [Driver Registration](#driver-registration)),
 then:
 
 ```cmd
-cd mssql-odbc && cargo build
+cd mssql-odbc && cargo build --features e2e-test-client-code-page
 cd tests\e2e
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DODBC_E2E_FORCE_UNICODE=ON
 cmake --build build --config Debug
 cd build && ctest --output-on-failure -C Debug
 ```
+
+For a manual e2e release driver build with full LTO, replace
+`cargo build --features e2e-test-client-code-page` above with
+`cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page`
+(shipped release builds omit `--features e2e-test-client-code-page`) and, on
+Linux/macOS, configure CMake with `-DODBC_E2E_RELEASE_DRIVER=ON`.
 
 ## Running Connected Tests
 

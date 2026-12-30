@@ -678,7 +678,7 @@ fn close_interleaved_buffered_param(
     data: Option<&[u8]>,
 ) -> SqlReturn {
     let converted = crate::conversion::param_convert::buffered_dae_to_rpc_encoded(
-        super::exec_common::parameter_name(param.bound_index),
+        Some(super::exec_common::parameter_name(param.bound_index)),
         &param.binding,
         param.udt_names.as_deref(),
         data.unwrap_or_default(),

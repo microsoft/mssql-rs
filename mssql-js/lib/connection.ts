@@ -56,7 +56,8 @@ export class SqlJsConnection {
   }
 
   /**
-   * Rolls back the current transaction or to a savepoint if a name is provided.
+   * Rolls back to a named savepoint, or rolls back the full transaction if the name is omitted.
+   * An empty name rejects without rolling back the transaction.
    */
   async rollbackTransaction(name?: string): Promise<void> {
     return this.internal_connection.rollbackTransaction(name);

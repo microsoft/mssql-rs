@@ -13,9 +13,8 @@ impl TdsClient {
     /// ends, after this call is still recovered, and the statement then
     /// re-declares.
     ///
-    /// `false` while a command is busy, which `execute_prepared` refuses
-    /// anyway: the liveness poll may consume a byte, so it runs only on an idle
-    /// connection, as in the pre-send check.
+    /// `false` while a command is busy, since `execute_prepared` refuses to
+    /// start another command in that state.
     pub fn reuses_prepared(&self, statement: &PreparedStatement) -> bool {
         !self.command_is_busy()
             && statement
@@ -188,8 +187,11 @@ impl TdsClient {
                 complete: true,
             });
         };
-        let declaration_params = first_params.clone();
+        let mut declaration_params = first_params.clone();
         RpcParameter::reject_data_at_exec(declaration_params.iter())?;
+        for (index, parameter) in declaration_params.iter_mut().enumerate() {
+            parameter.name = Some(ParameterName::numbered(index + 1)?);
+        }
         let mut opts = options.into();
         // Do not start cleanup for an already-cancelled batch.
         if opts
@@ -226,15 +228,6 @@ impl TdsClient {
                     opts.timeout = budget.into_timeout()?.seconds();
                 }
 
-                let declaration_params: Vec<RpcParameter> = declaration_params
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, mut parameter)| {
-                        parameter.name = Some(format!("@P{}", index + 1));
-                        parameter
-                    })
-                    .collect();
                 let declaration = declared_names(&declaration_params);
                 let statement_id = self
                     .execute_sp_prepare(
@@ -895,10 +888,12 @@ impl TdsClient {
         statement_id
     }
 
+    /// Applies `collation` as a database-collation `ENVCHANGE` would,
+    /// including the sticky case-sensitivity flag.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn set_database_collation_for_test(&mut self, collation: SqlCollation) {
-        self.negotiated_settings.database_collation = collation;
+        self.negotiated_settings.apply_database_collation(collation);
     }
 
     #[cfg(any(test, feature = "test-util"))]

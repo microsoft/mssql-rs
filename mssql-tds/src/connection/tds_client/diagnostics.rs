@@ -40,6 +40,13 @@ impl TdsClient {
             self.statement_error_completion_pending = false;
         }
         if done.has_error() && !completes_returned_error {
+            if is_done_in_proc || !done.ends_response() {
+                // The rest of the response is unread: a DONEINPROC never ends it,
+                // nor do MORE or RPC_IN_BATCH (MS-TDS 2.2.7.6-2.2.7.8). Drop the
+                // stream, not just the dead flag: `get_dtc_address` sends without
+                // checking it and would read the abandoned tokens as its own reply.
+                self.transport.abort_transport();
+            }
             return Err(crate::error::Error::ProtocolError(
                 "Server reported error in DONE token without preceding ERROR token".to_string(),
             ));
@@ -410,6 +417,7 @@ impl TdsClient {
     pub(super) fn begin_command(&mut self) {
         self.prepared_batch = None;
         self.settle_abandoned_reset_verification();
+        self.settle_abandoned_transaction_response();
         self.interrupted_read_settled = false;
         self.info_messages.clear();
         self.next_diagnostic_ordinal = 0;

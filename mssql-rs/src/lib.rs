@@ -104,7 +104,7 @@ pub use batch::{BatchItem, BatchStream};
 pub use bulk::{
     BulkInsert, BulkLoadRequest, BulkLoadRow, ColumnMapping, ColumnMappingSource, IntoRow, TokenRow,
 };
-pub use client::Client;
+pub use client::{Client, IsolationLevel};
 pub use column::{Collation, Column, ColumnType, MultiPartName};
 pub use compat::{
     ColumnData, FromSqlOwned, IntoSql, Query, QueryItem, QueryStream, ResultMetadata,

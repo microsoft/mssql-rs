@@ -31,7 +31,7 @@ if [ "$LIBC" = "musl" ]; then
 fi
 
 cd "$WORKSPACE_DIR/mssql-odbc"
-cargo build --release
+cargo rustc --release --lib --crate-type cdylib
 DRIVER="$(bash scripts/finalize-artifact.sh release)"
 
 mkdir -p "$DROP_DIR/build"

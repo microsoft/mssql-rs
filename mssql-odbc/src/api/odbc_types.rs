@@ -65,8 +65,22 @@ pub const SQL_COPT_SS_ACCESS_TOKEN: SqlInteger = 1256;
 pub const SQL_COPT_SS_INTEGRATED_SECURITY: SqlInteger = 1203;
 pub const SQL_COPT_SS_ENCRYPT: SqlInteger = 1223;
 pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
+pub const SQL_COPT_SS_SERVER_SPN: SqlInteger = 1229;
+pub const SQL_COPT_SS_APPLICATION_INTENT: SqlInteger = 1247;
 pub const SQL_COPT_SS_MULTISUBNET_FAILOVER: SqlInteger = 1248;
 pub const SQL_COPT_SS_TNIR: SqlInteger = 1249;
+pub const SQL_COPT_SS_AUTHENTICATION: SqlInteger = 1255;
+
+pub const SQL_AU_NONE: u32 = 0;
+pub const SQL_AU_PASSWORD: u32 = 1;
+pub const SQL_AU_AD_INTEGRATED: u32 = 2;
+pub const SQL_AU_AD_PASSWORD: u32 = 3;
+pub const SQL_AU_AD_INTERACTIVE: u32 = 4;
+pub const SQL_AU_RESET: u32 = 5;
+pub const SQL_AU_AD_MSI: u32 = 6;
+pub const SQL_AU_AD_SPA: u32 = 7;
+
+pub(crate) const MAX_SPN: usize = 260;
 
 /// `SQL_COPT_SS_USER_DATA` (`SQL_COPT_SS_BASE + 5`): an opaque application
 /// pointer stored on the connection. See
@@ -75,6 +89,9 @@ pub const SQL_COPT_SS_USER_DATA: SqlInteger = 1205;
 
 /// Physical client connection GUID string. Get-only; requires a connection.
 pub const SQL_COPT_SS_CLIENT_CONNECTION_ID: SqlInteger = 1233;
+
+/// Server session ID from the TDS packet header. Get-only; requires a connection.
+pub const SQL_COPT_SS_SPID: SqlInteger = 1401;
 
 /// `SQL_COPT_SS_WARN_ON_CP_ERROR` (`SQL_COPT_SS_BASE_EX + 3`). Takes
 /// [`SQL_WARN_NO`] / [`SQL_WARN_YES`]; see
@@ -99,6 +116,11 @@ pub const SQL_XL_ON: usize = 1;
 pub const SQL_WARN_NO: u64 = 0;
 /// See [`SQL_WARN_NO`].
 pub const SQL_WARN_YES: u64 = 1;
+
+// Read-only, post-connect views of the ConnectRetryCount / ConnectRetryInterval
+// keywords (msodbcsql.h: SQL_COPT_SS_BASE+34 / +35).
+pub const SQL_COPT_SS_CONNECT_RETRY_COUNT: SqlInteger = 1234;
+pub const SQL_COPT_SS_CONNECT_RETRY_INTERVAL: SqlInteger = 1235;
 
 // SQL_COPT_SS_ENCRYPT values. 0/1 are the historical off/on pair; 2 selects the
 // TDS 8.0 "strict" mode Driver 18 added. Measured: any other value is treated
@@ -126,6 +148,11 @@ pub const SQL_ATTR_ANSI_APP: SqlInteger = 115;
 // out.
 pub const SQL_ATTR_RESET_CONNECTION: SqlInteger = 116;
 pub const SQL_ATTR_CONNECTION_DEAD: SqlInteger = 1209;
+// msodbcsql's forced liveness probe: unlike `SQL_ATTR_CONNECTION_DEAD`, it
+// polls the socket regardless of the liveness window when a probe-capable
+// client is parked. A dead verdict may be cached, and `SQL_CD_FALSE` can mean
+// the connection could not be checked. Same `SQL_CD_*` values.
+pub const SQL_COPT_SS_CONNECTION_DEAD: SqlInteger = 1244;
 // Callers reaching us through the Windows Driver Manager must use the msodbcsql
 // spelling: the DM reserves SQL_ATTR_RESET_CONNECTION for its own pooling
 // protocol and rejects it from applications. Callers that load this driver
@@ -481,6 +508,7 @@ pub const SQL_CN_ANY: u16 = 2;
 pub const SQL_DI_CREATE_INDEX: u32 = 0x0000_0001;
 pub const SQL_DI_DROP_INDEX: u32 = 0x0000_0002;
 pub const SQL_GB_GROUP_BY_CONTAINS_SELECT: u16 = 2;
+pub const SQL_IC_SENSITIVE: u16 = 3;
 pub const SQL_IC_MIXED: u16 = 4;
 pub const SQL_CU_DML_STATEMENTS: u32 = 0x0000_0001;
 pub const SQL_CU_PROCEDURE_INVOCATION: u32 = 0x0000_0002;

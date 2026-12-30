@@ -287,7 +287,7 @@ async fn prepared_batch_serializes_two_rpc_commands_in_one_message() {
         Ok((
             3,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(10)),
             )],
@@ -295,7 +295,7 @@ async fn prepared_batch_serializes_two_rpc_commands_in_one_message() {
         Ok((
             7,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(20)),
             )],
@@ -356,7 +356,7 @@ async fn prepared_batch_skips_a_row_that_fails_to_build() {
         Ok((
             index,
             vec![RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(value)),
             )],
@@ -518,6 +518,113 @@ async fn prepared_batch_preserves_an_early_batch_aborting_error() {
 }
 
 #[tokio::test]
+async fn prepared_batch_rejects_either_error_flag_without_an_error_token() {
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        let failed = |status| {
+            Tokens::DoneProc(DoneToken {
+                status,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            })
+        };
+        let in_proc = |status| {
+            Tokens::DoneInProc(DoneToken {
+                status: DoneStatus::MORE | status,
+                cur_cmd: CurrentCommand::Select,
+                row_count: 0,
+            })
+        };
+        for tokens in [
+            vec![failed(flag)],
+            vec![batch_done_in_proc(1), failed(flag)],
+            vec![in_proc(flag), batch_done_proc(false, false)],
+            vec![
+                empty_col_metadata(),
+                in_proc(flag),
+                batch_done_proc(false, false),
+            ],
+        ] {
+            let (mut client, _) = create_capturing_client(tokens);
+            let statement_id = client.register_prepared_handle_for_test(42);
+
+            match client
+                .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
+                .await
+            {
+                Err(crate::error::Error::ProtocolError(message)) => assert_eq!(
+                    message,
+                    "Server reported an error for a batched RPC without an ERROR token"
+                ),
+                other => panic!("{flag:?}: expected a protocol error, got {other:?}"),
+            }
+            assert!(client.is_connection_dead(), "{flag:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_batch_rejection_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    for flag in [DoneStatus::ERROR, DoneStatus::SERVER_ERROR] {
+        for streaming in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{flag:?} streaming={streaming} {next_request:?}");
+                let tokens = [
+                    tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE | flag),
+                    tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
+                ]
+                .concat();
+                let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                let statement_id = client.register_prepared_handle_for_test(42);
+
+                let error = if streaming {
+                    let mut statement =
+                        PreparedStatement::materialized_for_test("SELECT @P1", statement_id);
+                    client
+                        .begin_execute_prepared_batch(
+                            &mut statement,
+                            vec![Ok((0, Vec::new()))],
+                            &mut None,
+                            (),
+                        )
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                } else {
+                    client
+                        .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                };
+                assert!(
+                    matches!(&error, crate::error::Error::ProtocolError(m)
+                        if m == "Server reported an error for a batched RPC without an ERROR token"),
+                    "{case}: {error:?}"
+                );
+
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the rejected batch's DONEPROC: {next:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     // Two commands sent, one reported, and the stream ends cleanly with no
     // server error. The shortfall is carried on `complete` so the ODBC
@@ -538,6 +645,30 @@ async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
         !client.is_connection_dead(),
         "the stream ended at a final DONE, so the socket is still usable"
     );
+}
+
+/// A row set ending at the response's final DONEPROC with sets outstanding
+/// is the same short reply as above, not a desynchronized socket.
+#[tokio::test]
+async fn prepared_batch_reports_a_short_reply_ending_in_a_row_set() {
+    let tokens = vec![empty_col_metadata(), batch_done_proc(false, false)];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+    let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
+
+    let result = client
+        .execute_sp_execute_batch_for_test(statement_id, rows)
+        .await
+        .expect("a short batch is reported, not rejected");
+    assert!(!result.complete, "one of two commands reported");
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set))
+        .collect();
+    assert_eq!(sets, [(0, true)]);
+    assert!(!client.is_connection_dead());
+    assert!(!client.has_open_batch());
 }
 
 #[tokio::test]
@@ -563,12 +694,155 @@ async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
     assert!(result.rows[0].has_result_set);
 }
 
+/// A row set ending in a DONEINPROC with MORE clear ends its statement, not
+/// its RPC (MS-TDS 2.2.7.7): the RPC's DONEPROC still decides the set.
+#[tokio::test]
+async fn prepared_batch_drain_reads_past_a_row_set_done_in_proc_without_more() {
+    let statement_done = || {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::empty(),
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 7,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        statement_done(),
+        Tokens::ReturnStatus(crate::token::tokens::ReturnStatusToken { value: 0 }),
+        rpc_done(DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        statement_done(),
+        rpc_done(DoneStatus::COUNT),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, None), (1, true, Some(7))]);
+    assert!(!client.is_connection_dead());
+}
+
+/// DONE_RPCINBATCH, not MORE, says another RPC follows: a DONEPROC carrying
+/// both, whether it ends a row set or arrives on its own, files its parameter
+/// set and moves to the next one rather than reading the next RPC's tokens
+/// into it.
+#[tokio::test]
+async fn prepared_batch_drain_advances_at_a_done_proc_with_more_and_rpc_in_batch() {
+    let rpc_done = |status, row_count| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count,
+        })
+    };
+    let next_rpc = DoneStatus::MORE | DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH;
+    let tokens = vec![
+        empty_col_metadata(),
+        rpc_done(next_rpc, 1),
+        rpc_done(next_rpc, 2),
+        empty_col_metadata(),
+        rpc_done(DoneStatus::COUNT, 3),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![
+                Ok((0, Vec::new())),
+                Ok((1, Vec::new())),
+                Ok((2, Vec::new())),
+            ],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(
+        sets,
+        [(0, true, Some(1)), (1, false, Some(2)), (2, true, Some(3))]
+    );
+    assert!(!client.is_connection_dead());
+}
+
+/// Row-returning DML (`INSERT ... OUTPUT`) ends its row set with a counted
+/// DONEINPROC. The drained batch counts it, as `observe_prepared_batch_done`
+/// does on the row-preserving path, and keeps a SELECT row set uncounted.
+#[tokio::test]
+async fn prepared_batch_drain_counts_a_row_set_done_in_proc_from_dml() {
+    let in_proc = |cur_cmd, row_count| {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::MORE | DoneStatus::COUNT,
+            cur_cmd,
+            row_count,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Insert, 2),
+        rpc_done(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Select, 5),
+        rpc_done(DoneStatus::empty()),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
+        .await
+        .unwrap();
+
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, Some(2)), (1, true, None)]);
+    assert!(!client.is_connection_dead());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_forced_encryption_before_writing() {
     let (mut client, sent) = create_capturing_client(Vec::new());
     let statement_id = client.register_prepared_handle_for_test(42);
     let forced = RpcParameter::new(
-        Some("@P1".to_string()),
+        Some("@P1".into()),
         StatusFlags::NONE,
         SqlType::Int(Some(1)),
     )
@@ -582,13 +856,33 @@ async fn prepared_batch_rejects_forced_encryption_before_writing() {
     assert!(sent.lock().unwrap().is_empty());
 }
 
+/// `@P65536` has no `ParameterName::Numbered`; reject it before writing
+/// anything, including the `sp_unprepare` of a pending orphan, which stays
+/// with the caller.
+#[tokio::test]
+async fn prepared_batch_rejects_out_of_range_numbered_name_before_writing() {
+    let (mut client, sent) = create_capturing_client(vec![done_no_more()]);
+    let orphan_id = client.register_prepared_handle_for_test(77);
+    let mut orphan = Some(orphan_id);
+    let params = vec![RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(1))); 65_536];
+    let mut statement = PreparedStatement::new("SELECT 1".to_string());
+
+    let error = client
+        .execute_prepared_batch(&mut statement, vec![Ok((0, params))], &mut orphan, ())
+        .await
+        .expect_err("@P65536 cannot be named");
+    assert!(matches!(&error, UsageError(message) if message.contains("65536")));
+    assert_eq!(orphan, Some(orphan_id));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn prepared_batch_rejects_float16_without_negotiated_vector_v2() {
     use crate::datatypes::sqldatatypes::VectorBaseType;
 
     let float16 = || {
         RpcParameter::new(
-            Some("@v".to_string()),
+            Some("@v".into()),
             StatusFlags::BY_REF_VALUE,
             SqlType::Vector(None, 2, VectorBaseType::Float16),
         )
@@ -1002,6 +1296,11 @@ async fn prepared_batch_row_doneproc_keeps_completion_available_to_advance() {
 async fn prepared_batch_streaming_rejects_invalid_completion_tokens() {
     for done in [
         batch_done_proc(false, true),
+        Tokens::DoneProc(DoneToken {
+            status: DoneStatus::SERVER_ERROR,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        }),
         batch_done_proc(true, false),
         Tokens::DoneProc(DoneToken {
             status: DoneStatus::MORE,
@@ -1079,7 +1378,7 @@ async fn prepared_batch_deducts_send_time_from_response_budget() {
     let row = Ok((
         0,
         vec![RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         )],
@@ -1155,7 +1454,7 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// exact wire bytes they streamed.
 fn streamed_varbinary(name: &str) -> RpcParameter {
     RpcParameter::data_at_exec(
-        Some(name.to_string()),
+        Some(name.into()),
         StatusFlags::NONE,
         StreamedSqlType::VarBinaryMax,
     )
@@ -1163,7 +1462,7 @@ fn streamed_varbinary(name: &str) -> RpcParameter {
 
 fn streamed_xml(name: &str) -> RpcParameter {
     RpcParameter::data_at_exec(
-        Some(name.to_string()),
+        Some(name.into()),
         StatusFlags::NONE,
         StreamedSqlType::Xml,
     )
@@ -1174,7 +1473,7 @@ fn streamed_udt_metadata_is_validated_before_the_rpc_opens() {
     use crate::datatypes::sql_udt::UdtTypeName;
 
     let param = RpcParameter::data_at_exec(
-        Some("@v".to_string()),
+        Some("@v".into()),
         StatusFlags::NONE,
         StreamedSqlType::Udt(UdtTypeName::new(None, None, "x".repeat(256))),
     );

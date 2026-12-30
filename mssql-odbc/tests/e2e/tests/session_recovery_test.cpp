@@ -10,6 +10,14 @@
 //
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
+//
+// SpidGetterIsConnectionLocal: each live connection reports its own @@SPID.
+// StaleHandleAfterReconnectIsInvalidatedAndReprepared: a fresh login updates
+// the cached SPID and the stale prepared handle is replaced.
+// ForcedProbeSeesKilledSessionAndRecoveryClearsIt: the forced attribute sees a
+// killed connection before the cached attribute does; recovery clears the verdict.
+// ForcedProbeWithoutRecoveryLeavesTheFailureToTheNextRequest: the next request
+// reports 08S01 and both attributes then report dead.
 
 #include "multithreaded_tests/lifecycle_support.h"
 #include "multithreaded_tests/tcp_pause_proxy.h"
@@ -21,6 +29,28 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef SQL_ATTR_CONNECTION_DEAD
+#define SQL_ATTR_CONNECTION_DEAD 1209
+#endif
+#ifndef SQL_COPT_SS_CONNECTION_DEAD
+#define SQL_COPT_SS_CONNECTION_DEAD 1244
+#endif
+#ifndef SQL_COPT_SS_SPID
+#define SQL_COPT_SS_SPID 1401
+#endif
+
+// A connection of its own whose session a test kills from stmt_.
+struct Victim {
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    SQLHSTMT stmt = SQL_NULL_HSTMT;
+    bool connected = false;
+    ~Victim() {
+        if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        if (connected) SQLDisconnect(dbc);
+        if (dbc != SQL_NULL_HDBC) SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+};
 
 class SessionRecoveryLiveTest : public ODBCTest {
 protected:
@@ -65,6 +95,81 @@ protected:
         return std::string(reinterpret_cast<const char*>(buf));
     }
 
+    // Connect |victim| with |prefix| ahead of the configured connection string.
+    // A repeated keyword takes its first value, so the prefix wins over the
+    // same keyword in the configured string.
+    void ConnectVictim(Victim& victim, const std::string& prefix) {
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &victim.dbc), SQL_HANDLE_ENV, env_);
+        SqlTString connstr =
+            ODBCTestUtils::ToSqlTStr(prefix) + ODBCTestUtils::BuildConnectionString();
+        SQLTCHAR outStr[1024] = {};
+        SQLSMALLINT outLen = 0;
+        ASSERT_SQL_OK(
+            SQLDriverConnect(victim.dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                             static_cast<SQLSMALLINT>(connstr.size()), outStr,
+                             static_cast<SQLSMALLINT>(sizeof(outStr) / sizeof(SQLTCHAR)),
+                             &outLen, SQL_DRIVER_NOPROMPT),
+            SQL_HANDLE_DBC, victim.dbc);
+        victim.connected = true;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, victim.dbc, &victim.stmt),
+                      SQL_HANDLE_DBC, victim.dbc);
+    }
+
+    // KILL the victim's session from stmt_ and wait until the server has
+    // dropped its physical connection.
+    void KillVictim(const Victim& victim) {
+        const std::string spid = GetStringScalar(victim.stmt, "SELECT @@SPID");
+        ASSERT_FALSE(spid.empty());
+        const std::string connect_time = GetStringScalar(
+            victim.stmt,
+            "SELECT CONVERT(varchar(30), connect_time, 121) "
+            "FROM sys.dm_exec_connections WHERE session_id = @@SPID");
+        ASSERT_FALSE(connect_time.empty());
+
+        ExecDirect("KILL " + spid);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        // KILL returns before the session is gone. SPIDs are reused, so match
+        // the connection by its connect_time too.
+        const std::string remaining_sql =
+            "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = " + spid +
+            " AND CONVERT(varchar(30), connect_time, 121) = '" + connect_time + "'";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        std::string remaining;
+        while ((remaining = GetStringScalar(stmt_, remaining_sql)) != "0" &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ASSERT_EQ("0", remaining) << "the killed session's connection is still open";
+    }
+
+    static SQLUINTEGER GetSpid(SQLHDBC dbc) {
+        SQLUINTEGER value = 0;
+        EXPECT_SQL_OK(SQLGetConnectAttr(dbc, SQL_COPT_SS_SPID, &value, sizeof(value), nullptr),
+                      SQL_HANDLE_DBC, dbc);
+        return value;
+    }
+
+    static SQLUINTEGER DeadAttr(SQLHDBC dbc, SQLINTEGER attribute) {
+        SQLUINTEGER value = 0xFFFFFFFF;
+        SQLINTEGER len = -1;
+        EXPECT_SQL_OK(SQLGetConnectAttr(dbc, attribute, &value, sizeof(value), &len),
+                      SQL_HANDLE_DBC, dbc);
+        EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(value)), len);
+        return value;
+    }
+
+    // Poll SQL_COPT_SS_CONNECTION_DEAD until it reports the dead socket. The
+    // server has closed the connection, but the reset may still be in flight.
+    static SQLUINTEGER ProbeUntilDead(SQLHDBC dbc) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        SQLUINTEGER probed;
+        while ((probed = DeadAttr(dbc, SQL_COPT_SS_CONNECTION_DEAD)) != SQL_CD_TRUE &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return probed;
+    }
+
     // Open an independent connection and KILL |spid|, discarding the target
     // session (and its server-side prepared handles) on the server.
     void KillSpidFromSecondConnection(const std::string& spid) {
@@ -99,6 +204,17 @@ protected:
         SQLFreeHandle(SQL_HANDLE_DBC, killer_dbc);
     }
 };
+
+TEST_F(SessionRecoveryLiveTest, SpidGetterIsConnectionLocal) {
+    Victim second;
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(second, ""));
+
+    const std::string first_spid = GetStringScalar(stmt_, "SELECT @@SPID");
+    const std::string second_spid = GetStringScalar(second.stmt, "SELECT @@SPID");
+    ASSERT_NE(first_spid, second_spid);
+    EXPECT_EQ(first_spid, std::to_string(GetSpid(dbc_)));
+    EXPECT_EQ(second_spid, std::to_string(GetSpid(second.dbc)));
+}
 
 // Prepare + execute (caches a handle), kill the owning session, then execute
 // again: the driver must transparently reconnect, invalidate the stale handle,
@@ -151,6 +267,11 @@ TEST_F(SessionRecoveryLiveTest, StaleHandleAfterReconnectIsInvalidatedAndReprepa
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("7", ReadCurrentCol1());
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    // Read the cache before issuing another query on the recovered connection.
+    // SQL Server can reuse a freed SPID, so compare it to the new session's ID.
+    const auto recovered_spid = GetSpid(dbc_);
+    EXPECT_EQ(GetStringScalar(stmt_, "SELECT @@SPID"), std::to_string(recovered_spid));
 
     // 6. Confirm a real transparent reconnect happened: the recovered session is
     //    a fresh physical login, so its connect_time is later than the original.
@@ -306,55 +427,9 @@ TEST_F(ODBCTest, RecoveryQueryDeadlineReportsOnlyHYT00) {
 // socket and the second finds the connection already known dead. Both are
 // 08S01, as on msodbcsql (AB#50903).
 ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
-    struct Victim {
-        SQLHDBC dbc = SQL_NULL_HDBC;
-        SQLHSTMT stmt = SQL_NULL_HSTMT;
-        bool connected = false;
-        ~Victim() {
-            if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
-            if (connected) SQLDisconnect(dbc);
-            if (dbc != SQL_NULL_HDBC) SQLFreeHandle(SQL_HANDLE_DBC, dbc);
-        }
-    } victim;
-    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &victim.dbc), SQL_HANDLE_ENV, env_);
-    // A repeated keyword takes its first value, so this wins over any
-    // ConnectRetryCount in the configured connection string.
-    SqlTString connstr = ODBCTestUtils::ToSqlTStr("ConnectRetryCount=0;") +
-                         ODBCTestUtils::BuildConnectionString();
-    SQLTCHAR outStr[1024] = {};
-    SQLSMALLINT outLen = 0;
-    ASSERT_SQL_OK(
-        SQLDriverConnect(victim.dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
-                         static_cast<SQLSMALLINT>(connstr.size()), outStr,
-                         static_cast<SQLSMALLINT>(sizeof(outStr) / sizeof(SQLTCHAR)),
-                         &outLen, SQL_DRIVER_NOPROMPT),
-        SQL_HANDLE_DBC, victim.dbc);
-    victim.connected = true;
-    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, victim.dbc, &victim.stmt), SQL_HANDLE_DBC,
-                  victim.dbc);
-
-    const std::string spid = GetStringScalar(victim.stmt, "SELECT @@SPID");
-    ASSERT_FALSE(spid.empty());
-    const std::string connect_time = GetStringScalar(
-        victim.stmt,
-        "SELECT CONVERT(varchar(30), connect_time, 121) "
-        "FROM sys.dm_exec_connections WHERE session_id = @@SPID");
-    ASSERT_FALSE(connect_time.empty());
-
-    ExecDirect("KILL " + spid);
-    SQLFreeStmt(stmt_, SQL_CLOSE);
-    // KILL returns before the session is gone. Wait for the server to drop
-    // this physical connection (SPIDs are reused, so match its connect_time).
-    const std::string remaining_sql =
-        "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = " + spid +
-        " AND CONVERT(varchar(30), connect_time, 121) = '" + connect_time + "'";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    std::string remaining;
-    while ((remaining = GetStringScalar(stmt_, remaining_sql)) != "0" &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    ASSERT_EQ("0", remaining) << "the killed session's connection is still open";
+    Victim victim;
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, "ConnectRetryCount=0;"));
+    ASSERT_NO_FATAL_FAILURE(KillVictim(victim));
 
     const SqlTString select = ODBCTestUtils::ToSqlTStr("SELECT 1");
     for (const char* call : {"first execute", "second execute"}) {
@@ -364,4 +439,42 @@ ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
         EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, victim.stmt));
         SQLFreeStmt(victim.stmt, SQL_CLOSE);
     }
+}
+
+// SQL_COPT_SS_CONNECTION_DEAD probes the socket regardless of the liveness
+// window, so it sees the KILL right away, while SQL_ATTR_CONNECTION_DEAD keeps
+// its cached FALSE. The probe's verdict sends the next request through
+// recovery, which then clears it (AB#52138).
+ODBC_TEST_F(SessionRecoveryLiveTest, ForcedProbeSeesKilledSessionAndRecoveryClearsIt) {
+    Victim victim;
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, "ConnectRetryCount=1;"));
+    EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_COPT_SS_CONNECTION_DEAD));
+    ASSERT_NO_FATAL_FAILURE(KillVictim(victim));
+
+    ASSERT_EQ(SQL_CD_TRUE, ProbeUntilDead(victim.dbc));
+    EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_ATTR_CONNECTION_DEAD));
+
+    EXPECT_EQ("1", GetStringScalar(victim.stmt, "SELECT 1"));
+    EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_COPT_SS_CONNECTION_DEAD));
+    EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_ATTR_CONNECTION_DEAD));
+}
+
+// Without recovery a dead probe does not fail anything by itself: the next
+// request still goes out, fails with 08S01, and only then do both attributes
+// read TRUE.
+ODBC_TEST_F(SessionRecoveryLiveTest, ForcedProbeWithoutRecoveryLeavesTheFailureToTheNextRequest) {
+    Victim victim;
+    ASSERT_NO_FATAL_FAILURE(ConnectVictim(victim, "ConnectRetryCount=0;"));
+    ASSERT_NO_FATAL_FAILURE(KillVictim(victim));
+
+    ASSERT_EQ(SQL_CD_TRUE, ProbeUntilDead(victim.dbc));
+    EXPECT_EQ(SQL_CD_FALSE, DeadAttr(victim.dbc, SQL_ATTR_CONNECTION_DEAD));
+
+    const SqlTString select = ODBCTestUtils::ToSqlTStr("SELECT 1");
+    EXPECT_EQ(SQL_ERROR,
+              SQLExecDirect(victim.stmt, const_cast<SQLTCHAR*>(select.c_str()), SQL_NTS));
+    EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, victim.stmt));
+    SQLFreeStmt(victim.stmt, SQL_CLOSE);
+    EXPECT_EQ(SQL_CD_TRUE, DeadAttr(victim.dbc, SQL_COPT_SS_CONNECTION_DEAD));
+    EXPECT_EQ(SQL_CD_TRUE, DeadAttr(victim.dbc, SQL_ATTR_CONNECTION_DEAD));
 }

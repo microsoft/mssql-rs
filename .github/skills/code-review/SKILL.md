@@ -217,7 +217,9 @@ Check these in addition to the general areas above.
 - **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
   If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
-  `cargo btest` pass. Flag a checked box that the CI run contradicts.
+  `cargo btest` pass. Flag a checked box that the CI run contradicts. `cargo bfmt` skips
+  files reached only through `include!`; run `rustfmt --edition 2024 --check` on any such
+  file the PR changes.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
   redundant validation or duplicated logic.
 
@@ -324,6 +326,61 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A changed shared conversion helper changes every caller.** When a diff changes what a
+  conversion or delivery helper returns, does its stated scope list every API that reaches the
+  helper (for ODBC: bound fetch, cursor fetch, `SQLGetData` and output parameters)? Grep the
+  callers, and check that each one is measured and tested or stated as unchanged.
+- **A parity fix to one arm of a conversion table leaves its sibling arms unchecked.** When a diff
+  changes how some source types convert to one target (for example, which exact numerics get
+  msodbcsql's truncation), does every other source type reaching that target match the reference
+  driver too? Probe each untouched arm with the same boundary inputs against the reference driver,
+  and either fix it, pin it, or track it with a work item.
+
+- **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
+  does each public entry point document its effective deadline and what an external timeout means
+  for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
+- **Success after draining doesn't prove drain errors stop the next request.** Does each entry
+  point return the unread diagnostic without changing server state? Leave a real error unread
+  and assert both outcomes for each operation. In parity docs, distinguish peers that discard
+  unread payloads from those that interpret diagnostics; compare an unread SQL error, not
+  just the successful drain order. A completed drain doesn't guarantee reuse: test a nonfatal
+  and a fatal diagnostic with the socket still open, and check whether the next request is allowed.
+  Is the documented state guarantee limited to errors before dispatch? Contrast a prior
+  statement's unread error with the server's rejection of a request sent in invalid state.
+- **Scripted edits and merge resolutions can drop the blank line between items.** `rustfmt`
+  neither adds nor removes blank lines between items, so `cargo fmt --check` passes when a splice
+  glues a closing `}` to the next item's doc comment or attribute. In the diff's hunks around
+  conflict resolutions and generated replacements, does each item keep its separating blank line?
+  The same applies to Markdown lists: an insertion anchored on a line inside a multi-line bullet
+  splits it, and the trailing lines then belong to the new bullet. Check the full extent of the
+  bullet the anchor sits in.
+- **Cleanup can be interrupted before the new request is sent.** Does dropping the call while
+  draining retire the connection without dispatching? Hold the previous response open and check
+  the peer for unexpected requests as well as checking client health.
+- **A transaction count doesn't prove which writes persisted.** Does completing an inner
+  transaction make its writes durable? Write at both levels, complete the inner one, roll back
+  the outer one, and check the table.
+- **Transaction examples can assume ownership they don't have.** Can a helper commit or undo
+  caller-owned work on a borrowed session? State whether it requires no active transaction and
+  trace the example's success and error branches with one already open.
+- **Which runtime drives a process-wide object's async state?** When a change gives
+  connections their own runtimes, find every cache, credential or client shared across
+  connections and ask whether it keeps pooled connections, spawned tasks or timers that only
+  the creating runtime polls. Ask the same of any teardown queue: can one blocked owner hold
+  back the rest?
+- **Empty input can collide with an omission sentinel.** Does that change which operation is
+  sent, or can a binding normalize the two inputs into one? Test explicit empty input and the
+  omitted control at the wire and through bindings that expose both forms. If the operation can
+  release an active resource, verify its identity survives rejection before releasing it normally.
+  For names assigned by a compound request, can the follow-up ignore the name? Verify it using a
+  name-sensitive operation and a wrong-name control. When a zero-length opaque payload is
+  itself a different server operation in reference drivers (for example, leaving rather than
+  joining), check that the public docs name that meaning and that the empty-case wire test
+  states it.
+- **A length bound can come from the prefix width instead of the receiver.** Does the bound
+  match what the server accepts, and can an allowed count equal an in-band flag that the
+  receiver checks at the same position? Test the server limit and limit + 1 against live SQL
+  Server, and assert that every reserved count is rejected before any byte is sent.
 - **Escaping disjoint pairs can leave an overlapping command prefix.** For
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
@@ -331,6 +388,39 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
   which wrappers survive TLS removal? Check real entry points and verify that transparent
   wrappers preserve both kinds of write-boundary behavior.
+- **A retired connection can still have a writable transport.** After a response-read failure
+  marks a connection dead, do any direct-send request paths skip the dead-state check and consume
+  trailing tokens from the failed response? Require a real-transport fixture with a queued final
+  DONE and a follow-up through each such sender; verify retirement drops the transport.
+- **Does every liveness reader see a new dead-state input?** A flag added to the cached
+  dead check can be missed by a forced probe or pre-send check that reads the transport flag
+  directly, including one that arrives through a merge. Require the state's regression to assert
+  each public reader reports dead over a healthy peer, falsified per reader.
+- **Does an error assertion pin the promised error kind?** When an API promises a specific
+  failure variant, could `is_err()` still pass for a timeout or protocol error? Require an exact
+  variant assertion and falsify it with an alternate-error mutant.
+- **Can a cleanup warning claim an action that was skipped?** Check exemption paths and assert
+  the logged outcome alongside the actual resource state.
+- **Does a DONE-family loop end where the shared parser does?** A `!has_more()` check ends on
+  DONEINPROC or `DONE_RPCINBATCH` too. Require `ends_response()` and a non-`MORE` intermediate
+  fixture for each DONE kind.
+- **Does a DONE-family failure check see `DONE_SRVERROR`?** A check on `DoneStatus::ERROR`
+  alone completes a severe-error DONE with no ERROR token as success; use `has_error()`, which
+  covers both. A helper that swallows the DONE and returns only "ended" hides both flags, so
+  enumerate every DONE-consuming site, not just `has_error()` callers, in every read mode (a checker
+  that runs only in one mode leaves the other modes' DONE arms unchecked). Require a no-ERROR-token
+  fixture for each flag (also after `DONE_MORE`, on the DONE ending a drained row set, and on each
+  standalone DONE kind per mode), and an
+  ERROR-only mutant. Then ask whether the connection outlives it: `DONE_SRVERROR` breaks the session
+  (SqlClient `TryProcessDone`; it skips its attention and reader-close drains, which we retire on
+  too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
+  caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
+  When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
+  and a real-transport follow-up send that skips the liveness check.
+- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
+  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
+  returned error (a prefix match accepts an appended value) and a log capture that omits a
+  distinctive value.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
@@ -367,6 +457,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   attempt-specific artifact terminate correctly if the producer is not retried?
 - **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
   saved identity, and can it distinguish the current job attempt from a stale one?
+- **A diagnostic can be correct but reported on the wrong call.** Which ODBC call reads
+  the tokens that produce it, in each driver? Require an e2e oracle that pins the
+  reporting call per driver, not one that accepts the diagnostic from any call. When a
+  describe call's answer changes, do the other describe calls and the IRD agree?
+- **A per-item warning policy can hide an internal error.** Does a block
+  soften a failed descriptor read as if it were a conversion failure? Cross
+  both failure kinds with single-item, partial, empty and already-exhausted
+  fetches, and pin the return code, diagnostic and buffer.
 - **Normalization can conflate supplied and retained lengths.** When truncation,
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total
@@ -402,6 +500,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call
   site, and falsify it by removing the protection from one caller.
+- **A branch picked before a call's own mode switch keeps the old assumptions.** When a call can
+  flip a process-wide mode itself, such as a first call that installs a sink, ask which code
+  after the switch still runs under the branch chosen before it. Require a test whose call
+  performs the switch, starting from the off state in a fresh process.
+- **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
+  skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
+  ran before the guard tripped and the second half after. If the guard defers the second half,
+  ask what runs in between: a close or release it still forwards can remove the state the
+  deferred half needs. Require a test that holds the first half across the trip at every
+  position of the teardown order, then checks the state the next user of that storage sees.
+- **A teardown guard covers only state its own path registered.** When a guard arms after the
+  first use of a thread-local, ask what else on the thread could have registered that state
+  first, such as std's thread handle read by any `std::thread::current` caller. That state is
+  destroyed with no guard armed, so the thread's first guarded use after teardown still reaches
+  it. Require a test whose first guarded call comes after teardown on a thread where other
+  code used that state, and keep the guarded path off state it does not register itself.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure
@@ -596,19 +710,61 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A test server must be a strict oracle by default in both directions, and every
   caller and exit must enforce it.** For each rule the spec puts on the peer (including
   message grammar), check that the mock validates it without silent fallbacks
-  (`unwrap_or(default)`) or answer-only error arms, records violations in one place, and
-  applies the spec-named reaction (close or reject); a rule whose reaction is unverified
-  is recorded and answered as before. Check
-  that every normal emitting site — timers and background tasks
-  included — stays conformant (e.g., negotiated packet size, response ordering) in every
-  state and under holds, stalls, and delays unless an explicit per-test or
+  (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
+  pairwise payload non-overlap, unreferenced gaps/trailing bytes, unknown tokens, option-header
+  status bits, or per-option lengths and client value domains, or multi-packet reassemblers that
+  silently clear an unfinished request on a packet-type change) or answer-only error arms,
+  preserves unread buffered bytes across protocol-phase handoffs (including during delayed
+  handshakes so mid-delay readers do not misparse next-phase framing), enforces configured
+  protocol versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths,
+  publishes per-frame telemetry via `O(1)` incremental deltas rather than cloning full histories,
+  records violations in one place, separates spec-valid unimplemented features (`UnsupportedByMock`,
+  validating trailing wire structure and recording zero client violations) from actual malformed
+  tails (`Protocol`), and applies the spec-named reaction (close or reject); a rule whose reaction
+  is unverified is recorded and answered as before. Check that every normal emitting site — timers
+  and background tasks included — stays conformant (e.g., negotiated packet size, response ordering)
+  in every state and under holds, stalls, and delays unless an explicit per-test or
   fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,
   smoke runs, and benchmarks reading mock telemetry) must assert zero recorded
-  violations, and bindings exposing telemetry must expose the violation list. When
-  `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or
-  exposes a carved knob, audit every connection loop, delayed exit, packet-type arm, and
-  handler against
+  violations after waiting (with a timeout) for every detached connection handler to
+  report transport closure, and bindings exposing telemetry must expose the violation
+  list. When a binding or FFI wrapper registers mock fixtures, check that it validates
+  wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs,
+  reserved column-count sentinels like `0xFFFF`) before mutating state so execution
+  cannot panic later. When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits
+  responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
+  and handler against
   [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
+  Could a malformed next-phase header alias a cancellation type? Require a wrong-length case
+  alongside real cancellation. Does a rejection target ignored padding rather than a defined
+  flag? Check both values of the defined flag with padding set on every sibling request.
+  Could the mock emit the right error number with the wrong class? Check both against measured
+  refusals, including after any leading informational token.
+  Does an optional argument imply opt-in behavior? Require server evidence for omission,
+  `DEFAULT`, `NULL`, zero and explicit values. Check metadata, rows, diagnostics and handles
+  separately, including output flags and names and a sibling using the same slot for user data.
+  Does a wire-width check actually enforce numeric range? Compare a small value at every
+  padded width with both signs at and just beyond the precision limit, directly and nested.
+  Does a doc or comment say the mock answers one request "like" another, or extend a measured
+  outcome by analogy? Ask for a server measurement of each sibling request type and argument
+  form, or for the unmeasured ones to be listed as not modelled.
+  If an incremental delta publisher updates a multi-map store while a connection is active, what
+  happens after `clear()` before disconnect — and does a contended fallback eagerly clone
+  accumulated history before acquiring the lock even when `clear()` wasn't called? Require
+  borrowing histories across the lock `.await`, a contended-without-`clear()` regression proving no
+  eager snapshot crosses the lock wait, and a post-clear live-request test checking every joined
+  view while keeping normal frames `O(1)`.
+  When a test checks a withheld trailing packet or frame, does it time the whole response from
+  request submission? Require reading the non-terminal prefix first, proving the trailing packet is
+  withheld, and measuring the hold after prefix delivery.
+  Does a flag validator borrow a bit mask from a sibling token (such as `COLMETADATA` `fEncrypted`
+  applied to `TVP_COLMETADATA`'s ignored `usReserved`), or mutate handle/transaction state before
+  checking required arity, parameter direction, and injected error keys? Verify each bit against
+  its own section's flag table, resolve injected errors inside the state transition, and test that
+  incomplete-arity and injected-error calls leave live handles and transaction names intact.
+- **Line budgets can miss exports after test declarations.** Does the tally stop at the first
+  test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
+  reconcile the category totals with the full diff.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
@@ -785,6 +941,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `park_yield` turns the I/O driver, clean-frame-boundary (`rx.is_empty()`) gating on catch-up
   acknowledgment, and regressions for every case including real loopback `TcpStream` on a
   `current_thread` runtime with both idle and already-runnable drivers.
+- **Per-site build argv tests miss new unguarded release paths and Cargo/RUSTFLAGS overriding
+  profile flags.** When a crate relies on an explicit `cargo rustc` flag convention to keep a
+  release profile option active (for example, `lto = true` on a mixed `cdylib`+`rlib` manifest),
+  ask whether a small dialect-agnostic fail-closed static scanner parses YAML (including `${{ if
+  }}` env/variable arms), universally scans every `cargo` invocation (including `$(...)` and
+  multiline `-c` strings, checking pre-`--` `--crate-type`, allowlist counts, and publish paths),
+  and fails closed on any non-full LTO setting without emulating shell grammar, whether a PR-run
+  CI job captures exact OS-level `rustc` argv via `RUSTC_WORKSPACE_WRAPPER` (failing closed if a
+  wrapper is already set, forcing a non-`Fresh` compile, and walking tokens left-to-right for
+  effective last-flag full LTO and exclusive crate-type output), and whether sibling build READMEs
+  (such as test-harness guides) were updated alongside the crate README.
 
 ## Reviewing Alongside Other Reviewers
 

@@ -1825,6 +1825,7 @@ mod tests {
             // A new prepare would first drain the previous unprepare.
             state.pending_unprepare = None;
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT @P1",
                     StatementId::from_raw_for_test(42),
@@ -2259,6 +2260,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT @P1",
                     mssql_tds::connection::tds_client::StatementId::from_raw_for_test(42),
@@ -2323,6 +2325,7 @@ mod tests {
         {
             let mut state = stmt.inner.lock().unwrap();
             state.prepared = Some(PreparedPlan {
+                escape_translation: None,
                 stmt: PreparedStatement::materialized_for_test(
                     "SELECT @P1",
                     mssql_tds::connection::tds_client::StatementId::from_raw_for_test(42),

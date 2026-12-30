@@ -55,7 +55,7 @@ echo "=== Building mssql-odbc driver ($BUILD_TYPE) ==="
 (
     cd "$ODBC_CRATE_DIR"
     if [ "$BUILD_TYPE" = "release" ]; then
-        cargo build --release --features e2e-test-client-code-page
+        cargo rustc --release --lib --crate-type cdylib --features e2e-test-client-code-page
     else
         cargo build --features e2e-test-client-code-page
     fi

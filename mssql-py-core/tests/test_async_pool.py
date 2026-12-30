@@ -107,12 +107,14 @@ def test_shutdown_during_timeout_conversion_reports_closed():
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize("option", [
     {"authentication": "ActiveDirectoryMSI"},
+    # Pooled Default needs a trusted entra_tenant before any credential exists.
+    {"authentication": "ActiveDirectoryDefault"},
     {"trusted_connection": "Yes"},
-    {"access_token": "not-a-token"},
+    {"access_token": b"not-a-string-token"},
+    {"access_token": "token", "user_name": "user"},
     {"column_encryption": "Enabled"},
     {"column_encryption_setting": "Enabled"},
     {"mars_enabled": True},
-    {"connect_retry_count": 1},
     {"packet_size": 1},
     {"packet_size": 32769},
     {"unknown": "secret-must-not-appear"},
@@ -131,7 +133,18 @@ def test_pool_rejects_unsupported_options_without_io(option, disabled):
 
 
 @pytest.mark.parametrize("disabled", [False, True])
-def test_pool_rejects_token_provider_before_invoking_it(disabled):
+@pytest.mark.parametrize("option,arguments", [
+    ({"authentication": "ActiveDirectoryMSI"}, {}),
+    ({"user_name": "user"}, {}),
+    ({"access_token": "not-a-token"}, {}),
+    ({"connect_retry_count": 1}, {}),
+    ({"mars_enabled": True}, {}),
+    ({}, {"entra_tenant": "test-tenant"}),
+    ({}, {"managed_identity_tenant": "test-tenant"}),
+])
+def test_pool_rejects_conflicting_token_provider_before_invoking_it(
+    option, arguments, disabled
+):
     class Provider:
         async def get_token(self, scope):
             pytest.fail("Unsupported pooled authentication invoked the provider")
@@ -140,10 +153,10 @@ def test_pool_rejects_token_provider_before_invoking_it(disabled):
         async with pool() as manager:
             if disabled:
                 manager.disable()
-            with pytest.raises(core.InterfaceError, match="SQL password"):
+            with pytest.raises(core.InterfaceError):
                 await core.PyAsyncConnection.connect(
-                    {"server": "127.0.0.1,1"}, pool=manager,
-                    token_provider=Provider(),
+                    {"server": "127.0.0.1,1", **option}, pool=manager,
+                    token_provider=Provider(), **arguments,
                 )
     asyncio.run(run())
 

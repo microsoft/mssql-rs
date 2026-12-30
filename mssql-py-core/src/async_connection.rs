@@ -37,22 +37,30 @@ use crate::python_logger_adapter::python_logger_dispatch;
 /// One-shot `FutureWarning` per process; silenceable via `warnings.filterwarnings`.
 static PREVIEW_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
-    let optional_string = |key| -> PyResult<Option<String>> {
-        dict.get_item(key)?
-            .filter(|value| !value.is_none())
-            .map(|value| {
-                value
-                    .extract()
-                    .map_err(|_| InterfaceError::new_err(format!("{key} must be a string or None")))
-            })
-            .transpose()
-    };
-    let trusted_connection = optional_string("trusted_connection")?;
+pub(crate) fn optional_context_string(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+) -> PyResult<Option<String>> {
+    dict.get_item(key)?
+        .filter(|value| !value.is_none())
+        .map(|value| {
+            value
+                .extract()
+                .map_err(|_| InterfaceError::new_err(format!("{key} must be a string or None")))
+        })
+        .transpose()
+}
+
+/// Lists every authentication source in the context other than `exclusive`, if any.
+fn auth_conflicts(
+    dict: &Bound<'_, PyDict>,
+    exclusive: Option<&str>,
+) -> PyResult<Vec<&'static str>> {
+    let trusted_connection = optional_context_string(dict, "trusted_connection")?;
     let trusted_connection = match trusted_connection.as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("yes") => Some(true),
-        Some(value) if value.eq_ignore_ascii_case("no") => Some(false),
-        None => None,
+        Some(value) if value.eq_ignore_ascii_case("yes") => true,
+        Some(value) if value.eq_ignore_ascii_case("no") => false,
+        None => false,
         Some(_) => {
             return Err(InterfaceError::new_err(
                 "Trusted_Connection must be 'Yes' or 'No'",
@@ -60,19 +68,24 @@ fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
         }
     };
     let mut conflicts = Vec::new();
-    if trusted_connection == Some(true) {
+    if trusted_connection {
         conflicts.push("trusted_connection");
     }
     for key in ["authentication", "user_name", "password"] {
-        if optional_string(key)?.is_some_and(|value| !value.is_empty()) {
+        if optional_context_string(dict, key)?.is_some_and(|value| !value.is_empty()) {
             conflicts.push(key);
         }
     }
     for key in ["access_token", "entra_id_token_factory"] {
-        if dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
+        if exclusive != Some(key) && dict.get_item(key)?.is_some_and(|value| !value.is_none()) {
             conflicts.push(key);
         }
     }
+    Ok(conflicts)
+}
+
+pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    let conflicts = auth_conflicts(dict, None)?;
     if !conflicts.is_empty() {
         return Err(InterfaceError::new_err(format!(
             "token_provider cannot be combined with: {}",
@@ -80,6 +93,30 @@ fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Returns a caller-supplied raw access token after rejecting every other
+/// authentication source. Errors never include the token.
+pub(crate) fn validate_access_token_context(dict: &Bound<'_, PyDict>) -> PyResult<Option<String>> {
+    let Some(value) = dict
+        .get_item("access_token")?
+        .filter(|value| !value.is_none())
+    else {
+        return Ok(None);
+    };
+    let token = value
+        .extract::<String>()
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| InterfaceError::new_err("access_token must be a non-empty string"))?;
+    let conflicts = auth_conflicts(dict, Some("access_token"))?;
+    if !conflicts.is_empty() {
+        return Err(InterfaceError::new_err(format!(
+            "access_token cannot be combined with: {}",
+            conflicts.join(", ")
+        )));
+    }
+    Ok(Some(token))
 }
 
 fn emit_preview_warning(py: Python<'_>) -> PyResult<()> {
@@ -224,6 +261,54 @@ impl PyAsyncConnection {
     /// identity. System-assigned identity also requires its trusted current ARM
     /// `principalId` in `managed_identity_principal_id`. These values are part of
     /// the pool key; FEDAUTHINFO authorities must match the configured tenant.
+    /// With `pool` and SQL password authentication, the context's
+    /// `connect_retry_count` and `connect_retry_interval` (default 1 and 10
+    /// seconds) govern connect retry on a physical open and transparent session
+    /// recovery of the borrowed connection, as on a direct connection; zero
+    /// disables both. Pooled Entra connections are never recovered: an
+    /// omitted count means 0 and a nonzero count fails before any I/O.
+    /// With `pool`, `token_provider` is awaited exactly once per logical connect,
+    /// on the caller's loop and contextvars, for the Azure Public SQL scope
+    /// before pool lookup, including on hits. The resulting token keys the
+    /// lookup and is reused for any physical miss; no other identity is tried.
+    /// Such a connection is never recovered, as for pooled Entra connections.
+    /// Because that scope is fixed, a server in a national cloud DNS zone (for
+    /// example `*.database.chinacloudapi.cn` or `*.database.usgovcloudapi.net`)
+    /// fails before the provider is awaited or any socket opens, with the same
+    /// `OperationalError` the pooled built-in modes raise for a non-public
+    /// FEDAUTHINFO resource. For sovereign clouds, connect without `pool`, which
+    /// requests the server-advertised resource, until a scope override exists.
+    /// An integer `expires_on` is checked against the pool's refresh margin; a
+    /// missing or `None` value means unknown expiry with no refresh promise.
+    /// Pooled reuse requires the provider to cache and return the identical
+    /// token until it rotates. A provider that returns a fresh token on every
+    /// call logs in on every connect, and each new token retires the idle
+    /// clients of the previous one, with no error or warning.
+    /// A raw `access_token` context string (the plain token, not the ODBC
+    /// structure) must be the only authentication source on both paths. With
+    /// `pool` it keys the lookup by its exact fingerprint with unknown expiry
+    /// and no refresh promise; it never invokes a provider. It is sent as
+    /// supplied, with its own audience, so national cloud hosts are not rejected.
+    /// With `pool`, `ActiveDirectoryDefault` requires the trusted tenant in
+    /// `entra_tenant` and no UID, PWD or other authentication source. A
+    /// driver-owned `DefaultAzureCredential` requests that tenant once per
+    /// logical connect before lookup and is closed once its work settles; the
+    /// exact token keys the lookup because Default can switch identities. It
+    /// requests the same fixed Azure Public scope, so the national cloud check
+    /// above also rejects pooled Default before any credential exists.
+    /// Pooled Default is never recovered, like the other pooled Entra modes: an
+    /// omitted `connect_retry_count` means 0 and a nonzero count fails before
+    /// any credential is created or socket opens.
+    /// Pooled Default reuses a session only when it returns the identical token.
+    /// The credential is created per connect, so a source whose token cache
+    /// lives only in that instance (an environment service principal or
+    /// workload identity) is expected to return a new token on every connect,
+    /// which logs in again and retires the previous token's idle sessions, with
+    /// no error or warning. Managed identity and the Azure CLI, Azure Developer
+    /// CLI and Azure PowerShell sources are expected to keep reuse only while
+    /// the managed identity endpoint or the tool returns its own cached token.
+    /// When reuse matters, omit Authentication and pass a long-lived,
+    /// caller-owned caching credential as `token_provider`.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]
@@ -256,7 +341,7 @@ impl PyAsyncConnection {
                 client_context_dict,
                 acquire_timeout,
                 isolation_level.as_deref(),
-                token_provider.is_some(),
+                token_provider,
                 entra_tenant.as_deref(),
                 managed_identity_tenant.as_deref(),
                 managed_identity_principal_id.as_deref(),
@@ -292,6 +377,8 @@ impl PyAsyncConnection {
         let mut uses_async_auth = token_provider.is_some();
         if uses_async_auth {
             validate_custom_token_context(client_context_dict)?;
+        } else {
+            validate_access_token_context(client_context_dict)?;
         }
         let mut context = PyCoreConnection::dict_to_client_context(client_context_dict)?;
         let mut auth_cancellation_callback = None;

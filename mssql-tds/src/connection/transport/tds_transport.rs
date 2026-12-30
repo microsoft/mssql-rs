@@ -34,7 +34,10 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     fn packet_size(&self) -> u32;
 
     /// Close the transport connection.
-    /// This should cleanly shut down any underlying network connections.
+    /// This should cleanly shut down any underlying network connections and
+    /// release every owner of them. If that shutdown fails, or this future is
+    /// dropped before it finishes, the connection must still be released as by
+    /// [`Self::abort_transport`].
     async fn close_transport(&mut self) -> TdsResult<()>;
 
     /// Drop the connection without a protocol or TLS shutdown.
@@ -79,11 +82,9 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     /// Probe whether the underlying connection is dead via a non-blocking socket
     /// poll. Returns `true` if dead, `false` if alive or unknown.
     ///
-    /// **Internal use only.** This reads from the socket and will consume a byte
-    /// if unsolicited data is present, so it is only safe to call on an idle
-    /// connection with no outstanding request or unread results. It is used by
-    /// the idle-connection-resiliency path, which calls it at a known-idle
-    /// point. Pool/liveness consumers must use [`connection_known_dead`] instead.
+    /// Must not consume bytes or clear readiness that a pending read relies on:
+    /// a forced liveness probe can run while results are still unread.
+    /// Callers that only need the cached state must use [`connection_known_dead`].
     ///
     /// [`connection_known_dead`]: TdsTransport::connection_known_dead
     fn is_connection_dead(&self) -> bool;

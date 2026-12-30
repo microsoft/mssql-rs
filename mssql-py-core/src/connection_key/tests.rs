@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     process::Command,
+    sync::Arc,
 };
 
 use super::*;
@@ -557,6 +558,367 @@ fn process_keys_are_private() {
     assert_ne!(child("1"), child("2"));
 }
 
+fn exact_context() -> ClientContext {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    context.connect_retry_count = 0;
+    context
+}
+
+fn opaque_token(id: u8) -> String {
+    String::from_utf8(vec![b'a' + id; 32]).unwrap()
+}
+
+type ContextMutation = (&'static str, fn(&mut ClientContext));
+
+#[test]
+fn exact_token_preparation_reuses_only_identical_tokens() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(1);
+    let first = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let same = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let different = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(opaque_token(2), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_eq!(first.key, same.key);
+    assert_eq!(first.spec.expected_auth(), same.spec.expected_auth());
+    assert_ne!(first.key, different.key);
+    assert_ne!(first.spec.expected_auth(), different.spec.expected_auth());
+    assert!(
+        first
+            .spec
+            .context()
+            .access_token
+            .as_ref()
+            .is_some_and(|actual| actual.as_bytes() == token.as_bytes())
+    );
+    assert_eq!(format!("{first:?}"), "PreparedSqlConnection([REDACTED])");
+    assert_eq!(
+        format!("{:?}", ResolvedAccessToken::new(token, None).unwrap()),
+        "ResolvedAccessToken([REDACTED])"
+    );
+}
+
+#[test]
+fn exact_token_expiry_knowledge_is_explicit_and_conservative() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(3);
+    let unknown = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let known_expiry = chrono::Utc::now() + chrono::Duration::hours(1);
+    let known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), Some(known_expiry)).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let later_known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token, Some(known_expiry + chrono::Duration::minutes(1))).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_ne!(unknown.key, known.key);
+    assert_eq!(known.key, later_known.key);
+    assert!(matches!(
+        unknown.spec.exact_token_expiry(),
+        Some(TokenExpiry::UnknownRawToken)
+    ));
+    assert!(matches!(
+        known.spec.exact_token_expiry(),
+        Some(TokenExpiry::Known(validity)) if validity.utc == known_expiry
+    ));
+    let expired_token = opaque_token(4);
+    let error = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(
+            expired_token.clone(),
+            Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+        )
+        .unwrap(),
+        margin,
+    )
+    .unwrap_err();
+    Python::attach(|py| {
+        assert!(error.is_instance_of::<crate::async_errors::OperationalError>(py));
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("pool_reason")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "TokenExpired"
+        );
+    });
+    assert!(!error.to_string().contains(&expired_token));
+}
+
+#[test]
+fn exact_token_key_partitions_every_admitted_physical_setting() {
+    let margin = Duration::ZERO;
+    let token = opaque_token(5);
+    let baseline = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let cases: Vec<ContextMutation> = vec![
+        ("data_source", |context| {
+            context.data_source = "tcp:other.example,1433".into()
+        }),
+        ("failover_partner", |context| {
+            context.failover_partner = "tcp:partner.example,1433".into()
+        }),
+        ("database", |context| {
+            context.database = "CaseSensitiveDatabase".into()
+        }),
+        ("application_name", |context| {
+            context.application_name = "CaseSensitiveApplication".into()
+        }),
+        ("application_intent", |context| {
+            context.application_intent = ApplicationIntent::ReadOnly
+        }),
+        ("language", |context| context.language = "British".into()),
+        ("workstation_id", |context| {
+            context.workstation_id = "different-workstation".into()
+        }),
+        ("server_spn", |context| {
+            context.server_spn = Some("MSSQLSvc/other.example:1433".into())
+        }),
+        ("login_server_name", |context| {
+            context.login_server_name = Some("other.example".into())
+        }),
+        ("encryption", |context| {
+            context.encryption_options.mode = EncryptionSetting::PreferOff
+        }),
+        ("trust_server_certificate", |context| {
+            context.encryption_options.trust_server_certificate = true
+        }),
+        ("host_name_in_certificate", |context| {
+            context.encryption_options.host_name_in_cert = Some("other.example".into())
+        }),
+        ("server_certificate", |context| {
+            context.encryption_options.server_certificate = Some("certificate.pem".into())
+        }),
+        ("packet_size", |context| context.packet_size = 4096),
+        ("ip_address_preference", |context| {
+            context.ipaddress_preference = IPAddressPreference::IPv6First
+        }),
+        ("keep_alive", |context| context.keep_alive_in_ms = 31_000),
+        ("keep_alive_interval", |context| {
+            context.keep_alive_interval_in_ms = 2_000
+        }),
+        ("connect_timeout", |context| context.connect_timeout = 16),
+        ("login_timeout", |context| context.login_timeout = Some(17)),
+        ("connect_retry_interval", |context| {
+            context.connect_retry_interval = 11
+        }),
+        ("liveness_check_interval", |context| {
+            context.liveness_check_interval = Duration::from_secs(1)
+        }),
+        ("ssrp_timeout", |context| context.ssrp_timeout_ms = 2_000),
+        ("library_name", |context| {
+            context.library_name = "different-library".into()
+        }),
+        ("driver_version", |context| {
+            context.driver_version =
+                mssql_tds::connection::client_context::DriverVersion::new(9, 8, 7)
+        }),
+        ("user_agent_library", |context| {
+            context.user_agent.library_name = "different-user-agent".into()
+        }),
+        ("user_agent_version", |context| {
+            context.user_agent.driver_version = "9.8.7".into()
+        }),
+        ("user_agent_runtime", |context| {
+            context.user_agent.runtime = "different-runtime".into()
+        }),
+        ("user_agent_application_id", |context| {
+            context.user_agent.application_id = 1
+        }),
+        ("user_agent_driver_properties", |context| {
+            context.user_agent.driver_properties = 1
+        }),
+    ];
+    for (field, mutate) in cases {
+        let mut context = exact_context();
+        mutate(&mut context);
+        let changed = prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            margin,
+        )
+        .unwrap();
+        assert_ne!(baseline.key, changed.key, "{field}");
+    }
+    let mut enabled = exact_context();
+    enabled.multi_subnet_failover = Some(true);
+    let enabled = prepare_exact_token_connection(
+        enabled,
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let mut disabled = exact_context();
+    disabled.multi_subnet_failover = Some(false);
+    let disabled = prepare_exact_token_connection(
+        disabled,
+        ResolvedAccessToken::new(token, None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    assert_ne!(enabled.key, disabled.key, "multi_subnet_failover");
+}
+
+#[test]
+fn exact_token_key_partitions_liveness_check_interval() {
+    let token = opaque_token(5);
+    let prepare = |interval| {
+        let mut context = exact_context();
+        context.liveness_check_interval = interval;
+        prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap()
+    };
+    let probing = prepare(Duration::ZERO);
+    let skipping = prepare(Duration::from_secs(1));
+    assert_ne!(probing.key, skipping.key);
+    assert_eq!(skipping.key, prepare(Duration::from_secs(1)).key);
+    let (_, spec) = skipping.into_parts();
+    assert_eq!(
+        spec.context().liveness_check_interval,
+        Duration::from_secs(1)
+    );
+}
+
+struct NeverSecurityContextProvider;
+
+impl mssql_tds::security::SecurityContextProvider for NeverSecurityContextProvider {
+    fn create_context(
+        &self,
+        _: &mssql_tds::security::IntegratedAuthConfig,
+        _: &str,
+        _: u16,
+    ) -> Result<Box<dyn mssql_tds::security::SecurityContext>, mssql_tds::security::SecurityError>
+    {
+        unreachable!()
+    }
+}
+
+#[derive(Clone)]
+struct NeverTokenFactory;
+
+#[async_trait::async_trait]
+impl mssql_tds::connection::client_context::EntraIdTokenFactory for NeverTokenFactory {
+    async fn create_token(
+        &self,
+        _: String,
+        _: String,
+        _: TdsAuthenticationMethod,
+    ) -> mssql_tds::core::TdsResult<Vec<u8>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn exact_token_preparation_rejects_unfingerprinted_physical_features() {
+    use mssql_tds::connection::client_context::{ColumnEncryptionSetting, VectorVersion};
+    use mssql_tds::token::data_classification::DataClassificationVersion;
+
+    let token = opaque_token(6);
+    let cases: Vec<ContextMutation> = vec![
+        ("access_token", |context| {
+            context.access_token = Some("already-installed".into())
+        }),
+        ("attach_db_file", |context| {
+            context.attach_db_file = "database.mdf".into()
+        }),
+        ("auth_method_map", |context| {
+            context.auth_method_map.insert(
+                TdsAuthenticationMethod::ActiveDirectoryTokenCredential,
+                Box::new(NeverTokenFactory),
+            );
+        }),
+        ("change_password", |context| {
+            context.change_password = "changed".into()
+        }),
+        ("column_encryption", |context| {
+            context.column_encryption_setting = ColumnEncryptionSetting::Enabled
+        }),
+        ("enlist", |context| context.enlist = true),
+        ("integrated_fallback", |context| {
+            context.entra_integrated_sspi_fallback = true
+        }),
+        ("mars", |context| context.mars_enabled = true),
+        ("new_password", |context| {
+            context.new_password = "changed".into()
+        }),
+        ("password", |context| context.password = "changed".into()),
+        ("pooling", |context| context.pooling = true),
+        ("replication", |context| context.replication = true),
+        ("data_classification", |context| {
+            context.requested_data_classification_version =
+                Some(DataClassificationVersion::Version1)
+        }),
+        ("security_context_provider", |context| {
+            context.security_context_provider = Some(Arc::new(NeverSecurityContextProvider))
+        }),
+        ("user_instance", |context| context.user_instance = true),
+        ("user_name", |context| context.user_name = "changed".into()),
+        ("vector_version", |context| {
+            context.vector_version = VectorVersion::V1
+        }),
+    ];
+    for (field, mutate) in cases {
+        let mut context = exact_context();
+        mutate(&mut context);
+        let error = prepare_exact_token_connection(
+            context,
+            ResolvedAccessToken::new(token.clone(), None).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), invalid_options().to_string(), "{field}");
+        assert!(!error.to_string().contains(&token), "{field}");
+    }
+}
+
+#[test]
+fn exact_token_preparation_rejects_transparent_recovery() {
+    let token = opaque_token(7);
+    let error = prepare_exact_token_connection(
+        ClientContext::with_data_source("tcp:localhost,1433"),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), invalid_options().to_string());
+    assert!(!error.to_string().contains(&token));
+}
+
 // Hex letters make the uppercase spelling a real normalization case.
 const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const SYSTEM_PRINCIPAL_ID: &str = "abcdefab-1234-4abc-8def-abcdefabcdef";
@@ -790,6 +1152,70 @@ fn managed_identity_physical_options_still_partition() {
     });
 }
 
+fn provider_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = [
+        ("server", "tcp:localhost,1433"),
+        ("database", "master"),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap();
+    options.set_item("connect_retry_count", 0).unwrap();
+    options
+}
+
+fn provider_key(options: &Bound<'_, PyDict>, token: &str) -> PoolKey {
+    prepare_exact_token_connection(
+        prepare_exact_token_context(options).unwrap(),
+        ResolvedAccessToken::new(token.into(), None).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .key
+}
+
+#[test]
+fn provider_context_admits_only_provider_owned_authentication() {
+    Python::attach(|py| {
+        let context = prepare_exact_token_context(&provider_options(py)).unwrap();
+        assert_eq!(
+            context.tds_authentication_method,
+            TdsAuthenticationMethod::Password
+        );
+        assert!(context.access_token.is_none());
+        assert!(context.user_name.is_empty() && context.password.is_empty());
+
+        let explicit_no = provider_options(py);
+        explicit_no.set_item("trusted_connection", "No").unwrap();
+        assert!(prepare_exact_token_context(&explicit_no).is_ok());
+
+        for (field, value) in [
+            ("authentication", "ActiveDirectoryMSI"),
+            ("authentication", "ActiveDirectoryDefault"),
+            ("authentication", "SqlPassword"),
+            ("user_name", "user"),
+            ("password", "dummy-password"),
+            ("trusted_connection", "Yes"),
+            ("encryption", "bogus"),
+            ("server", ""),
+            ("unsupported", "value"),
+        ] {
+            let input = provider_options(py);
+            input.set_item(field, value).unwrap();
+            let error = prepare_exact_token_context(&input).err().unwrap();
+            assert!(
+                error.is_instance_of::<PyValueError>(py),
+                "{field}={value}: {error}"
+            );
+        }
+        for (field, value) in [("connect_retry_count", 1), ("connect_retry_interval", 0)] {
+            let input = provider_options(py);
+            input.set_item(field, value).unwrap();
+            assert!(prepare_exact_token_context(&input).is_err(), "{field}");
+        }
+    });
+}
+
 const SERVICE_PRINCIPAL_ID: &str = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 fn service_principal_options(py: Python<'_>) -> Bound<'_, PyDict> {
@@ -927,6 +1353,24 @@ fn service_principal_requires_prepared_client_secret_configuration() {
 }
 
 #[test]
+fn provider_context_keys_match_equivalent_options_and_partition_tokens() {
+    Python::attach(|py| {
+        let token = opaque_token(7);
+        let first = provider_key(&provider_options(py), &token);
+        let reordered = [("multi_subnet_failover", "No"), ("database", "master")]
+            .into_py_dict(py)
+            .unwrap();
+        reordered.set_item("connect_retry_count", 0).unwrap();
+        reordered.set_item("server", "tcp:localhost,1433").unwrap();
+        assert_eq!(first, provider_key(&reordered, &token));
+        assert_ne!(first, provider_key(&provider_options(py), &opaque_token(8)));
+        let database = provider_options(py);
+        database.set_item("database", "other").unwrap();
+        assert_ne!(first, provider_key(&database, &token));
+    });
+}
+
+#[test]
 fn service_principal_secret_is_redacted_from_diagnostics() {
     Python::attach(|py| {
         let input = service_principal_options(py);
@@ -946,5 +1390,228 @@ fn service_principal_secret_is_redacted_from_diagnostics() {
         for diagnostic in [error.to_string(), format!("{error:?}")] {
             assert!(!diagnostic.contains("unique-service-credential"));
         }
+    });
+}
+
+const DEFAULT_TENANT: &str = "tenant.example";
+
+fn default_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = [
+        ("server", "tcp:localhost,1433"),
+        ("database", "master"),
+        ("authentication", "ActiveDirectoryDefault"),
+        ("multi_subnet_failover", "No"),
+    ]
+    .into_py_dict(py)
+    .unwrap();
+    options.set_item("connect_retry_count", 0).unwrap();
+    options
+}
+
+fn default_context(options: &Bound<'_, PyDict>, tenant: &str) -> ExactTokenContext {
+    prepare_default_credential_context(options, Some(tenant), None, None)
+        .unwrap()
+        .unwrap()
+}
+
+fn default_prepared(
+    options: &Bound<'_, PyDict>,
+    tenant: &str,
+    token: &str,
+) -> PreparedSqlConnection {
+    let expires_on = chrono::Utc::now() + chrono::Duration::hours(1);
+    prepare_exact_token_connection(
+        default_context(options, tenant),
+        ResolvedAccessToken::new(token.into(), Some(expires_on)).unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap()
+}
+
+#[test]
+fn default_credential_context_selects_only_default_with_a_trusted_tenant() {
+    Python::attach(|py| {
+        let context = default_context(&default_options(py), "Tenant.Example");
+        assert_eq!(context.default_credential_tenant(), Some(DEFAULT_TENANT));
+        assert_eq!(
+            context.context.tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryDefault
+        );
+        assert!(context.context.access_token.is_none());
+        assert_eq!(format!("{context:?}"), "ExactTokenContext([REDACTED])");
+
+        // Other modes keep their existing preparation path.
+        for other in [options(py), identity_options(py), provider_options(py)] {
+            assert!(
+                prepare_default_credential_context(&other, None, None, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Without the private pool path, Default never reaches stable keying.
+        assert!(
+            prepare_connection(&default_options(py), Some(DEFAULT_TENANT), None, None).is_err()
+        );
+    });
+}
+
+#[test]
+fn default_credential_context_rejects_untrusted_tenants_and_other_sources() {
+    Python::attach(|py| {
+        let rejected = |options: &Bound<'_, PyDict>,
+                        tenant: Option<&str>,
+                        mi_tenant: Option<&str>,
+                        principal: Option<&str>| {
+            let error = prepare_default_credential_context(options, tenant, mi_tenant, principal)
+                .err()
+                .unwrap();
+            assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+        };
+        for tenant in [
+            None,
+            Some(""),
+            Some("common"),
+            Some("Organizations"),
+            Some("CONSUMERS"),
+            Some("a/b"),
+            Some("tenant?x"),
+            Some("tenant example"),
+        ] {
+            rejected(&default_options(py), tenant, None, None);
+        }
+        rejected(&default_options(py), None, Some(DEFAULT_TENANT), None);
+        rejected(
+            &default_options(py),
+            Some(DEFAULT_TENANT),
+            Some(DEFAULT_TENANT),
+            None,
+        );
+        rejected(
+            &default_options(py),
+            Some(DEFAULT_TENANT),
+            None,
+            Some(SYSTEM_PRINCIPAL_ID),
+        );
+        for (field, value) in [
+            ("user_name", "11111111-2222-3333-4444-555555555555"),
+            ("password", "default-credential-password"),
+            ("access_token", "raw-token"),
+            ("unsupported", "value"),
+            ("encryption", "bogus"),
+        ] {
+            let input = default_options(py);
+            input.set_item(field, value).unwrap();
+            rejected(&input, Some(DEFAULT_TENANT), None, None);
+        }
+        for (field, value) in [("connect_retry_count", 1), ("connect_retry_interval", 0)] {
+            let input = default_options(py);
+            input.set_item(field, value).unwrap();
+            rejected(&input, Some(DEFAULT_TENANT), None, None);
+        }
+        let omitted_retry = default_options(py);
+        omitted_retry.del_item("connect_retry_count").unwrap();
+        rejected(&omitted_retry, Some(DEFAULT_TENANT), None, None);
+    });
+}
+
+#[test]
+fn default_credential_keys_follow_the_exact_token_never_a_stable_principal() {
+    Python::attach(|py| {
+        let first_token = opaque_token(10);
+        let first = default_prepared(&default_options(py), DEFAULT_TENANT, &first_token);
+        let same = default_prepared(&default_options(py), "TENANT.EXAMPLE", &first_token);
+        assert_eq!(first.key, same.key);
+        assert_eq!(first.spec.expected_auth(), same.spec.expected_auth());
+        assert!(
+            first
+                .spec
+                .context()
+                .access_token
+                .as_ref()
+                .is_some_and(|actual| actual.as_bytes() == first_token.as_bytes())
+        );
+        assert_eq!(
+            first.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::AccessToken
+        );
+        assert!(first.spec.entra_tenant().is_none());
+        assert!(matches!(
+            first.spec.exact_token_expiry(),
+            Some(TokenExpiry::Known(_))
+        ));
+
+        // The same configuration and tenant can resolve another identity.
+        let rotated = default_prepared(&default_options(py), DEFAULT_TENANT, &opaque_token(11));
+        assert_ne!(first.key, rotated.key);
+        assert_ne!(first.spec.expected_auth(), rotated.spec.expected_auth());
+
+        // Source and tenant separate families but never merge identities.
+        let other_tenant = default_prepared(&default_options(py), "other.example", &first_token);
+        assert_ne!(first.key, other_tenant.key);
+        let provider = prepare_exact_token_connection(
+            prepare_exact_token_context(&provider_options(py)).unwrap(),
+            ResolvedAccessToken::new(
+                first_token.clone(),
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            )
+            .unwrap(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_ne!(first.key, provider.key);
+
+        // Rotation retires only within a family, so compare families directly:
+        // whole-key inequality also holds when only the token binding differs.
+        let family = |key: &PoolKey| key.exact_token_family().unwrap().to_vec();
+        assert_eq!(family(&first.key), family(&same.key));
+        assert_eq!(family(&first.key), family(&rotated.key));
+        let other_rotated =
+            default_prepared(&default_options(py), "other.example", &opaque_token(11));
+        assert_eq!(family(&other_tenant.key), family(&other_rotated.key));
+        assert_ne!(family(&first.key), family(&other_tenant.key));
+        assert_ne!(family(&first.key), family(&provider.key));
+        assert_ne!(family(&other_tenant.key), family(&provider.key));
+
+        let database = default_options(py);
+        database.set_item("database", "other").unwrap();
+        assert_ne!(
+            first.key,
+            default_prepared(&database, DEFAULT_TENANT, &first_token).key
+        );
+        for diagnostic in [
+            format!("{first:?}"),
+            format!("{:?}", first.key),
+            format!("{:?}", first.spec.expected_auth()),
+        ] {
+            assert!(!diagnostic.contains(&first_token));
+            assert!(!diagnostic.contains(DEFAULT_TENANT));
+        }
+    });
+}
+
+#[test]
+fn default_credential_token_inside_the_refresh_margin_fails_closed() {
+    Python::attach(|py| {
+        let token = opaque_token(12);
+        let error = prepare_exact_token_connection(
+            default_context(&default_options(py), DEFAULT_TENANT),
+            ResolvedAccessToken::new(
+                token.clone(),
+                Some(chrono::Utc::now() + chrono::Duration::seconds(10)),
+            )
+            .unwrap(),
+            Duration::from_secs(300),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("pool_reason")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "TokenExpired"
+        );
+        assert!(!error.to_string().contains(&token));
     });
 }

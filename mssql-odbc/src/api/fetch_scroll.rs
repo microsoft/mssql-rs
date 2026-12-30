@@ -69,6 +69,7 @@ use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
     TextOutput, date_parts, datetime2_parts, datetimeoffset_parts, is_typed_c_target, time_parts,
 };
+use crate::conversion::numeric_text::{ExactNumeric, TextFit, fit_text};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::OdbcVersion;
 use crate::handles::stmt::{
@@ -77,6 +78,7 @@ use crate::handles::stmt::{
 };
 use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{DescHandle, HandleType, StmtHandle, handle_from_raw};
+use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 
 #[derive(Clone, Copy)]
 struct PlpColumnInfo {
@@ -450,8 +452,8 @@ struct BoundRowWriter<'a> {
 }
 
 // The ODBC call owns the bound buffers for the duration of the synchronous
-// fetch. Moving its decode future between runtime workers cannot make the
-// pointers concurrently accessible.
+// fetch. Moving its decode future between threads cannot make the pointers
+// concurrently accessible.
 unsafe impl Send for BoundRowWriter<'_> {}
 
 impl<'a> BoundRowWriter<'a> {
@@ -506,6 +508,27 @@ impl<'a> BoundRowWriter<'a> {
                 &value,
                 self.text_output,
             )
+        };
+        self.outcome = self.outcome.merge(delivered);
+    }
+
+    /// Delivers a number through [`deliver_number`] without first passing
+    /// `deliver_bound`'s checks for other value kinds, which cost about 70
+    /// instructions per decimal cell (Linux callgrind, bound rowset fetch).
+    fn write_number(&mut self, col: usize, value: ColumnValues) {
+        let Some(binding) = self.take_binding(col) else {
+            return;
+        };
+        let (row_index, bind_offset, text_output) =
+            (self.row_index, self.bind_offset, self.text_output);
+        let delivered = unsafe {
+            ExactNumeric::from_value(&value)
+                .and_then(|number| {
+                    deliver_number(binding, row_index, bind_offset, number, text_output)
+                })
+                .unwrap_or_else(|| {
+                    deliver_bound(binding, row_index, bind_offset, &value, text_output)
+                })
         };
         self.outcome = self.outcome.merge(delivered);
     }
@@ -635,19 +658,34 @@ impl RowWriter for BoundRowWriter<'_> {
         self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Materializes binary data for the established conversion path.
+    /// Copies `SQL_C_BINARY` targets straight from the borrowed bytes; other
+    /// targets take the established conversion path.
     fn write_bytes(&mut self, col: usize, bytes: Cow<'_, [u8]>) {
-        self.write_value(col, ColumnValues::Bytes(bytes.into_owned()));
+        let Some(binding) = self.take_binding(col) else {
+            return;
+        };
+        let delivered = if binding.target_type == SQL_C_BINARY {
+            unsafe { deliver_binary(binding, self.row_index, self.bind_offset, &bytes) }
+        } else {
+            unsafe {
+                deliver_bound(
+                    binding,
+                    self.row_index,
+                    self.bind_offset,
+                    &ColumnValues::Bytes(bytes.into_owned()),
+                    self.text_output,
+                )
+            }
+        };
+        self.outcome = self.outcome.merge(delivered);
     }
 
-    /// Delivers a decoded `decimal` through the established conversion path.
     fn write_decimal(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Decimal(val));
+        self.write_number(col, ColumnValues::Decimal(val));
     }
 
-    /// Delivers a decoded `numeric` through the established conversion path.
     fn write_numeric(&mut self, col: usize, val: DecimalParts) {
-        self.write_value(col, ColumnValues::Numeric(val));
+        self.write_number(col, ColumnValues::Numeric(val));
     }
 
     /// Writes a `date` directly into `SQL_DATE_STRUCT` when requested.
@@ -731,14 +769,12 @@ impl RowWriter for BoundRowWriter<'_> {
         );
     }
 
-    /// Delivers `money` through the established numeric conversion path.
     fn write_money(&mut self, col: usize, val: SqlMoney) {
-        self.write_value(col, ColumnValues::Money(val));
+        self.write_number(col, ColumnValues::Money(val));
     }
 
-    /// Delivers `smallmoney` through the established numeric conversion path.
     fn write_smallmoney(&mut self, col: usize, val: SqlSmallMoney) {
-        self.write_value(col, ColumnValues::SmallMoney(val));
+        self.write_number(col, ColumnValues::SmallMoney(val));
     }
 
     /// Writes a GUID directly in the ODBC `SQLGUID` field layout when requested.
@@ -1016,11 +1052,14 @@ fn fetch_scroll_operation(
         release_fetch_claim(stmt, Some("Internal error reading column bindings"));
         return SQL_ERROR;
     };
-    let default_columns: Vec<SqlUSmallInt> = bindings
-        .iter()
-        .filter(|binding| binding.target_type == SQL_C_DEFAULT)
-        .map(|binding| binding.column_number)
-        .collect();
+    let mut default_columns: Vec<SqlUSmallInt> = Vec::new();
+    let mut has_vector_target = false;
+    for binding in bindings.iter() {
+        if binding.target_type == SQL_C_DEFAULT {
+            default_columns.push(binding.column_number);
+        }
+        has_vector_target |= binding.target_type == SQL_C_SS_VECTOR;
+    }
     if !default_columns.is_empty() {
         let Ok(stmt_state) = stmt.inner.lock() else {
             // Clearing the fetch flag or posting a diagnostic requires this poisoned lock.
@@ -1051,6 +1090,7 @@ fn fetch_scroll_operation(
         stmt,
         &bindings,
         &default_columns,
+        has_vector_target,
         row_array_size,
         column_count,
         rows_fetched_ptr,
@@ -1072,12 +1112,50 @@ fn fetch_scroll_operation(
     rc
 }
 
+/// The binding checks msodbcsql runs before reading a row (`sqlccurs.cpp:1453`,
+/// `:1643-1653`): JSON 07006, vector 07006 and 22027. `Ok(Some(column))` is the
+/// first undersized vector column.
+///
+/// Neither check can fail unless the result has a JSON or vector column or a
+/// binding targets `SQL_C_SS_VECTOR` (07006 on any other column type), so
+/// both are skipped otherwise.
+fn check_restricted_bindings(
+    stmt_state: &StmtState,
+    bindings: &[ColumnBinding],
+    default_columns: &[SqlUSmallInt],
+    has_vector_target: bool,
+) -> Result<Option<usize>, DiagMsg> {
+    debug_assert_eq!(
+        stmt_state.result_has_json_or_vector,
+        crate::handles::stmt::has_json_or_vector(&stmt_state.column_metadata),
+        "column_metadata replaced without refresh_metadata_caches"
+    );
+    if !stmt_state.result_has_json_or_vector && !has_vector_target {
+        return Ok(None);
+    }
+    if bindings.iter().any(|binding| {
+        !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+            && stmt_state
+                .column_metadata
+                .get(usize::from(binding.column_number).saturating_sub(1))
+                .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    }) {
+        return Err(ERR_RESTRICTED_DATA_TYPE);
+    }
+    crate::conversion::vector::first_undersized_column(
+        &stmt_state.column_metadata,
+        bindings,
+        default_columns,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rowset(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
     bindings: &[ColumnBinding],
     default_columns: &[SqlUSmallInt],
+    has_vector_target: bool,
     row_array_size: SqlULen,
     column_count: usize,
     rows_fetched_ptr: *mut SqlULen,
@@ -1110,20 +1188,11 @@ fn fill_rowset(
             debug!("SQLFetchScroll: SQL_ATTR_MAX_ROWS reached; returning SQL_NO_DATA");
             return SQL_NO_DATA;
         }
-        if bindings.iter().any(|binding| {
-            !matches!(binding.target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
-                && stmt_state
-                    .column_metadata
-                    .get(usize::from(binding.column_number).saturating_sub(1))
-                    .is_some_and(|meta| meta.data_type == TdsDataType::Json)
-        }) {
-            post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
-            return SQL_ERROR;
-        }
-        let first_undersized_vector = match crate::conversion::vector::first_undersized_column(
-            &stmt_state.column_metadata,
+        let first_undersized_vector = match check_restricted_bindings(
+            &stmt_state,
             bindings,
             default_columns,
+            has_vector_target,
         ) {
             Ok(column) => column,
             Err(diagnostic) => {
@@ -1551,6 +1620,7 @@ fn fill_rowset(
     // re-derive which branch was taken or assume the helper's closure ran:
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
+    let mut output_rc = Ok(SQL_SUCCESS);
     let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
         if fetch_error.is_some() {
             let lease_return = if batch_continues {
@@ -1583,6 +1653,19 @@ fn fill_rowset(
             else {
                 return SQL_ERROR;
             };
+            // msodbcsql reads past a full rowset only once its bound columns are
+            // read; unbound rows, like a row left for SQLGetData, leave the
+            // outputs to the next fetch (measured on 18.07.0001). A binding
+            // past this result's last column is skipped by the fill loop and
+            // counts as unbound here too (measured with a column 2 binding left
+            // from a wider result).
+            let read_the_done = rows_filled < row_budget
+                || bindings.iter().any(|binding| {
+                    (1..=column_count).contains(&usize::from(binding.column_number))
+                });
+            if delivery != RowDelivery::Buffered && read_the_done && !outcome.2 {
+                output_rc = super::output_params::deliver_pending_output_params(stmt);
+            }
             outcome
         } else {
             if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
@@ -1658,7 +1741,11 @@ fn fill_rowset(
         debug!("SQLFetchScroll: end of rowset");
         // A parameter set that completed with an error and no status array to
         // carry it fails the fetch that read its DONE, as msodbcsql's OnDone does.
-        return if array_failed { SQL_ERROR } else { SQL_NO_DATA };
+        return if array_failed || matches!(output_rc, Ok(SQL_ERROR) | Err(())) {
+            SQL_ERROR
+        } else {
+            SQL_NO_DATA
+        };
     }
 
     // Mixed SQLGetData access is only well defined when the rowset holds a
@@ -1688,8 +1775,15 @@ fn fill_rowset(
     // failed: a block fetch demotes a row error to SQL_SUCCESS_WITH_INFO and
     // leaves the detail in the row status array, while a single-row fetch lets
     // the error stand (`sqlccurs.cpp`, gated on dwRowSize > 1).
-    if worst.issue().is_some() {
-        if row_array_size == 1 && matches!(worst, RowOutcome::Error(_)) {
+    // An output conversion follows the same rule as a row issue: msodbcsql
+    // returns `22018` as SQL_ERROR from a single-row fetch and demotes it on a
+    // block fetch (measured on 18.07.0001).
+    let Ok(output_rc) = output_rc else {
+        return SQL_ERROR;
+    };
+    if worst.issue().is_some() || output_rc != SQL_SUCCESS {
+        if row_array_size == 1 && (matches!(worst, RowOutcome::Error(_)) || output_rc == SQL_ERROR)
+        {
             return SQL_ERROR;
         }
         return SQL_SUCCESS_WITH_INFO;
@@ -1844,6 +1938,16 @@ fn finish_exhausted_fetch(
             SQL_NO_DATA
         };
         (rc, deferred_array_update)
+    };
+    // Outputs a buffered row left parked are read with the set's DONE here.
+    let rc = if rc == SQL_NO_DATA
+        && matches!(
+            super::output_params::deliver_pending_output_params(stmt),
+            Ok(SQL_ERROR) | Err(())
+        ) {
+        SQL_ERROR
+    } else {
+        rc
     };
     // msodbcsql reads the set's DONE on this fetch when the previous call left
     // it unread (an unbound row on the wire, or an ERROR token after the row).
@@ -2932,10 +3036,10 @@ unsafe fn deliver_bound(
     // `SQLBindCol` writes the same pointer to both (`ColumnBinding::write_to_record`),
     // so this is the same location as `indicator` for the common case. Every
     // delivery function in this file (`deliver_fixed_bound`,
-    // `deliver_encoded_string`, `deliver_bound_plp` and this one) resolves and
-    // writes both fields the same way, so a descriptor-field bind that points
-    // them at different buffers delivers to both correctly on every path,
-    // never just this one.
+    // `deliver_encoded_string`, `deliver_bound_plp`, `deliver_binary` and this
+    // one) resolves and writes both fields the same way, so a descriptor-field
+    // bind that points them at different buffers delivers to both correctly on
+    // every path, never just this one.
     let octet_length =
         unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
 
@@ -2990,26 +3094,21 @@ unsafe fn deliver_bound(
         return typed_conv_outcome(converted);
     }
     if binding.target_type == SQL_C_BINARY {
-        // Binary is not a string: no terminator, and the untruncated byte count
-        // goes to `octet_length` exactly as the character targets do.
         let Some(bytes) = column_value_to_bytes(value) else {
             return RowOutcome::Error(RowIssue::Unsupported);
         };
-        unsafe { clear_stale_null_indicator(indicator, octet_length) };
-        unsafe { write_if_some(octet_length, bytes.len() as SqlLen) };
-        let take = bytes.len().min(stride);
-        if take > 0 {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot, take) };
-        }
-        return if take < bytes.len() {
-            RowOutcome::Info(RowIssue::StringTruncated)
-        } else {
-            RowOutcome::Success
-        };
+        return unsafe { deliver_binary(binding, row_index, bind_offset, bytes) };
     }
 
     if binding.target_type != SQL_C_CHAR && binding.target_type != SQL_C_WCHAR {
         return RowOutcome::Error(RowIssue::Unsupported);
+    }
+
+    if let Some(number) = ExactNumeric::from_value(value)
+        && let Some(delivered) =
+            unsafe { deliver_number(binding, row_index, bind_offset, number, text_output) }
+    {
+        return delivered;
     }
 
     let cp1252 = binding.target_type == SQL_C_WCHAR
@@ -3052,6 +3151,7 @@ unsafe fn deliver_bound(
         Err(TextError::Malformed) => return RowOutcome::Error(RowIssue::InvalidCharacter),
         Err(TextError::Unsupported) => return RowOutcome::Error(RowIssue::Unsupported),
     };
+
     unsafe { clear_stale_null_indicator(indicator, octet_length) };
 
     let buf_elements = char_buf_elements(binding.target_type, stride);
@@ -3100,6 +3200,140 @@ unsafe fn deliver_bound(
         }
     }
     RowOutcome::Success
+}
+
+/// Renders `number` on the stack and delivers it to a `SQL_C_CHAR` or
+/// `SQL_C_WCHAR` binding, truncated as msodbcsql truncates it. `None` for any
+/// other target, and for a narrow client whose text is not ASCII: msodbcsql has
+/// no such client encoding to compare with, so the plain path keeps it.
+///
+/// # Safety
+/// Same contract as [`deliver_bound`].
+unsafe fn deliver_number(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
+    number: ExactNumeric,
+    text_output: TextOutput,
+) -> Option<RowOutcome> {
+    let wide = match binding.target_type {
+        SQL_C_WCHAR => true,
+        SQL_C_CHAR => false,
+        _ => return None,
+    };
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let text = number.render(&mut buf);
+    if !wide && !text_output.can_copy_utf8(text) {
+        return None;
+    }
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
+    let slot = if binding.target_value_ptr.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) }
+    };
+    let capacity = char_buf_elements(binding.target_type, stride);
+    Some(unsafe {
+        deliver_number_text(
+            slot,
+            capacity,
+            wide,
+            indicator,
+            octet_length,
+            text,
+            number.is_money(),
+        )
+    })
+}
+
+/// Delivers a number's ASCII text, as [`ExactNumeric::render`] produces it,
+/// into one `SQL_C_CHAR` or `SQL_C_WCHAR` slot of `capacity` elements, widening
+/// each byte to one UTF-16 unit for the wide target and truncating as
+/// [`fit_text`] describes.
+///
+/// A `22003` writes nothing, as the other fetch conversions' range errors do;
+/// msodbcsql writes a prefix and a zero length, which ODBC leaves undefined
+/// after `SQL_ERROR`.
+///
+/// # Safety
+/// `slot` is null or writable for `capacity` target elements; `indicator` and
+/// `octet_length` follow [`clear_stale_null_indicator`]'s contract.
+unsafe fn deliver_number_text(
+    slot: *mut u8,
+    capacity: usize,
+    wide: bool,
+    indicator: *mut SqlLen,
+    octet_length: *mut SqlLen,
+    text: &[u8],
+    money: bool,
+) -> RowOutcome {
+    debug_assert!(text.is_ascii());
+    // With nowhere to write, every character goes undelivered.
+    let (shown, length, truncated) = if slot.is_null() {
+        (&text[..0], text.len(), !text.is_empty())
+    } else {
+        match fit_text(text, money, capacity) {
+            TextFit::Fits(shown) => (shown, shown.len(), false),
+            TextFit::Truncated(shown) => (shown, text.len(), true),
+            TextFit::OutOfRange => return RowOutcome::Error(RowIssue::OutOfRange),
+        }
+    };
+    unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    let unit = if wide {
+        std::mem::size_of::<SqlWChar>()
+    } else {
+        1
+    };
+    unsafe { write_if_some(octet_length, (length * unit) as SqlLen) };
+    // SAFETY: `fit_text` leaves room for the terminator within `capacity`.
+    // CP1252 maps ASCII to the same code points.
+    unsafe {
+        if wide {
+            copy_cp1252_with_nul(slot.cast(), capacity, shown);
+        } else {
+            copy_with_nul(slot, capacity, shown);
+        }
+    }
+    if truncated {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
+}
+
+/// Copies binary data into one bound `SQL_C_BINARY` slot.
+///
+/// Binary is not a string: no terminator, and the untruncated byte count goes
+/// to `octet_length` exactly as the character targets do.
+///
+/// # Safety
+/// Same contract as [`deliver_bound`]; the target slot must not overlap `bytes`.
+unsafe fn deliver_binary(
+    binding: &ColumnBinding,
+    row_index: usize,
+    bind_offset: usize,
+    bytes: &[u8],
+) -> RowOutcome {
+    let stride = element_stride(binding.target_type, binding.buffer_length);
+    let indicator = unsafe { displaced_len_ptr(binding.strlen_or_ind_ptr, bind_offset, row_index) };
+    let octet_length =
+        unsafe { displaced_len_ptr(binding.octet_length_ptr, bind_offset, row_index) };
+    unsafe { clear_stale_null_indicator(indicator, octet_length) };
+    unsafe { write_if_some(octet_length, bytes.len() as SqlLen) };
+    let take = bytes.len().min(stride);
+    if take > 0 {
+        let slot =
+            unsafe { (binding.target_value_ptr as *mut u8).add(bind_offset + row_index * stride) };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot, take) };
+    }
+    if take < bytes.len() {
+        RowOutcome::Info(RowIssue::StringTruncated)
+    } else {
+        RowOutcome::Success
+    }
 }
 
 fn typed_conv_outcome(converted: Result<ConvOk, ConvError>) -> RowOutcome {
@@ -3181,9 +3415,11 @@ mod tests {
     use crate::api::sqlstate::{
         ERR_CONNECTION_BUSY, SQLSTATE_08S01, SQLSTATE_24000, SQLSTATE_HY000,
     };
+    use crate::conversion::numeric_text::reference_text;
     use crate::handles::dbc::DbcHandle;
     use crate::handles::stmt::STMT_STATE_CURSOR_OPEN;
     use crate::test_support::TestHandles;
+    use crate::test_support::allocations_during;
     use crate::test_support::assert_last_diag;
     use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
     use mssql_tds::test_client_support::{
@@ -3328,6 +3564,50 @@ mod tests {
             assert_eq!(headers[0].base_type, subtype);
             assert_eq!(headers[2].dimensions, 2);
         }
+    }
+
+    /// FLOAT16 is 2 bytes per element on the wire but a 4-byte float in the
+    /// client buffer. The pre-row check uses the wire size, as msodbcsql's
+    /// `VerifyUserVectorBufferSize` does (`sqlcfunc.cpp:4005-4012`), so a buffer
+    /// between the two passes it and delivery reports 22027 without writing.
+    #[test]
+    fn bound_float16_buffer_between_wire_and_client_size_fails_in_delivery() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::{VectorError, buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let wire_sized = (size_of::<SqlSsVectorLayout>() + 3 * 2) as SqlLen;
+        assert!(wire_sized < buffer_size(3) as SqlLen);
+        let mut elements = [99.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut length: SqlLen = -99;
+        let binding = binding(
+            1,
+            SQL_C_SS_VECTOR,
+            (&raw mut header).cast(),
+            wire_sized,
+            &raw mut length,
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.begin_result_set(vec![vector_column(3, VectorBaseType::Float16)]);
+            assert_eq!(
+                check_restricted_bindings(&state, std::slice::from_ref(&binding), &[], true),
+                Ok(None)
+            );
+        }
+        let value = ColumnValues::Vector(SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap());
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &value, client_output(1252, false)) },
+            RowOutcome::Error(RowIssue::Vector(VectorError::BufferSize))
+        );
+        assert_eq!((header.dimensions, length, elements), (-1, -99, [99.0; 3]));
     }
 
     #[test]
@@ -5118,6 +5398,201 @@ mod tests {
     fn null_handle_returns_invalid_handle() {
         let rc = unsafe { sql_fetch_scroll(ptr::null_mut(), SQL_FETCH_NEXT, 0) };
         assert_eq!(rc, SQL_INVALID_HANDLE);
+    }
+
+    // ---- JSON and vector binding checks ------------------------------------
+
+    /// Opens a cursor on `columns` through `begin_result_set`, the path that
+    /// derives `result_has_json_or_vector`, with `rows` of ints on the wire.
+    fn stmt_on_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        rows: Vec<Vec<i32>>,
+    ) {
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(columns);
+        }
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_int_rows(rows);
+        dbc.runtime
+            .block_on(client.execute("SELECT rows".to_string(), ()))
+            .unwrap();
+        let mut state = dbc.inner.lock().unwrap();
+        state.wire.put_client_for_test(client);
+        state.wire.set_owner_for_test(Some(h.stmt));
+    }
+
+    #[test]
+    fn json_column_bound_to_a_typed_target_fails_the_fetch_with_07006() {
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+        let h = TestHandles::with_env_dbc_stmt();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::Json;
+        columns[0].type_info = TypeInfo::partial_len(TdsDataType::Json, 0, None).unwrap();
+        stmt_on_columns(&h, columns, vec![vec![7]]);
+        let mut value = -1_i32;
+        let mut indicator: SqlLen = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&raw mut value).cast(),
+                    0,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        assert_eq!((value, indicator), (-1, -7));
+    }
+
+    /// The result has no vector column, so only the binding can reveal this
+    /// 07006 before the row is read: a check gated on result metadata alone
+    /// would consume the row and fail it during delivery instead.
+    #[test]
+    fn vector_target_on_a_non_vector_column_fails_the_fetch_with_07006() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_on_columns(&h, int_columns(1), vec![vec![7]]);
+        let mut elements = [99.0f32; 3];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    (&raw mut header).cast(),
+                    buffer_size(3) as SqlLen,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        assert_eq!((header.dimensions, indicator), (-1, -7));
+
+        // Rejected before the row was read, so it is still there to fetch.
+        let mut value = 0_i32;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&raw mut value).cast(),
+                    0,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_SUCCESS
+        );
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn undersized_vector_binding_fails_the_row_with_22027() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::api::sqlstate::ERR_VECTOR_BUFFER_SIZE;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_on_columns(
+            &h,
+            vec![vector_column(3, VectorBaseType::Float32)],
+            vec![vec![7]],
+        );
+        let mut elements = [99.0f32; 2];
+        let mut header = SqlSsVectorLayout {
+            dimensions: -1,
+            base_type: -1,
+            data: elements.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = -7;
+        let mut status = SQL_ROW_NOROW;
+        set_row_status_ptr(&h, &raw mut status);
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    (&raw mut header).cast(),
+                    buffer_size(2) as SqlLen,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+        assert_eq!(status, SQL_ROW_ERROR);
+        assert_eq!(
+            (header.dimensions, indicator, elements),
+            (-1, -7, [99.0; 2])
+        );
+    }
+
+    #[test]
+    fn result_json_or_vector_flag_follows_every_metadata_transition() {
+        use crate::conversion::vector::vector_column;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut state = stmt.inner.lock().unwrap();
+        let mut mixed = int_columns(1);
+        mixed.push(vector_column(2, VectorBaseType::Float16));
+        state.begin_batch(mixed);
+        assert!(state.result_has_json_or_vector);
+        state.begin_result_set(int_columns(2));
+        assert!(!state.result_has_json_or_vector);
+        state.begin_result_set(vec![vector_column(2, VectorBaseType::Float32)]);
+        assert!(state.result_has_json_or_vector);
+        state.clear_result_metadata();
+        assert!(!state.result_has_json_or_vector);
     }
 
     // ---- SQL_ATTR_MAX_ROWS ------------------------------------------------
@@ -7128,6 +7603,181 @@ mod tests {
     }
 
     #[test]
+    fn unbound_fetch_reports_output_conversion_failure_after_rowset() {
+        for row_count in 0..=2 {
+            for poison_ipd in [false, true] {
+                for stale_binding in [false, true] {
+                    for returned in [true, false] {
+                        assert_unbound_fetch_output_failure(
+                            row_count,
+                            poison_ipd,
+                            stale_binding,
+                            returned,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `stale_binding` binds column 2 of this one-column result, as left over
+    /// from a wider one: the fill loop skips it, so the rowset is still unbound.
+    /// Without a `returned` value the batch has nothing to write, so even an
+    /// unreadable IPD leaves the fetch clean.
+    fn assert_unbound_fetch_output_failure(
+        row_count: usize,
+        poison_ipd: bool,
+        stale_binding: bool,
+        returned: bool,
+    ) {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{SQL_PARAM_OUTPUT, SQL_VARCHAR};
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            done_in_proc_more, done_proc_no_more, return_value,
+            tds_client_from_int_rows_with_trailing_tokens,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let has_rows = row_count != 0;
+        if has_rows {
+            set_row_array_size(&h, 2);
+        }
+        let mut stale = [-7_i32; 2];
+        let mut stale_lengths: [SqlLen; 2] = [-7; 2];
+        if stale_binding {
+            bind_ok(
+                h.stmt,
+                2,
+                SQL_C_SLONG,
+                stale.as_mut_ptr().cast(),
+                4,
+                &mut stale_lengths[0],
+            );
+        }
+        let mut value = -1_i32;
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_OUTPUT,
+                    SQL_C_SLONG,
+                    SQL_VARCHAR,
+                    8,
+                    0,
+                    std::ptr::from_mut(&mut value).cast(),
+                    4,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.column_metadata = int_columns(1);
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut tail = vec![
+            done_in_proc_more(),
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: "@P1".to_owned(),
+                value: ColumnValues::String(SqlString::new(
+                    b"invalid".to_vec(),
+                    EncodingType::Utf8,
+                )),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_proc_no_more(),
+        ];
+        if !returned {
+            tail.remove(1);
+        }
+        let mut client = if has_rows {
+            tds_client_from_int_rows_with_trailing_tokens(vec![vec![1]; row_count], tail)
+        } else {
+            tds_client_from_tokens(std::iter::once(col_metadata_empty()).chain(tail).collect())
+        };
+        dbc.runtime
+            .block_on(client.execute("SELECT 1 WHERE 1=0;".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        if row_count == 2 {
+            assert_eq!(
+                unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.rows_returned, 2);
+            assert!(state.result_set_exhausted);
+            assert_eq!(state.pending_output_params.is_some(), returned);
+            assert!(state.diag_records.is_empty());
+        }
+        let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(stmt.ipd) };
+        if poison_ipd {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = ipd.inner.lock().unwrap();
+                    panic!("poison the IPD lock");
+                }))
+                .is_err()
+            );
+        }
+        let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+        if poison_ipd {
+            ipd.inner.clear_poison();
+        }
+        if !returned {
+            assert_eq!(
+                rc,
+                if row_count == 1 {
+                    SQL_SUCCESS
+                } else {
+                    SQL_NO_DATA
+                }
+            );
+            assert_eq!((value, indicator), (-1, -1));
+            let state = stmt.inner.lock().unwrap();
+            assert!(state.diag_records.is_empty());
+            assert!(state.pending_output_params.is_none());
+            return;
+        }
+        assert_eq!(
+            rc,
+            if row_count == 1 && !poison_ipd {
+                SQL_SUCCESS_WITH_INFO
+            } else {
+                SQL_ERROR
+            },
+            "row_count={row_count}, poison_ipd={poison_ipd}"
+        );
+        assert_eq!((value, indicator), (-1, if poison_ipd { -1 } else { 0 }));
+        assert_eq!((stale, stale_lengths), ([-7; 2], [-7; 2]));
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            if poison_ipd { *b"HY000" } else { *b"22018" }
+        );
+        assert!(state.pending_output_params.is_none());
+    }
+
+    #[test]
     fn zero_row_fetch_surfaces_terminal_info_once_on_no_data() {
         use mssql_tds::test_client_support::info;
 
@@ -7264,7 +7914,7 @@ mod tests {
         h.mark_dbc_connected();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         // 1234567 cannot fit a 4-byte character target, so the row reports
-        // 01004 while a terminal INFO still waits unread on the wire.
+        // 22003 while a terminal INFO still waits unread on the wire.
         let mut client = tds_client_from_int_rows_with_trailing_tokens(
             vec![vec![1234567]],
             vec![
@@ -7283,15 +7933,15 @@ mod tests {
 
         assert_eq!(
             unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
-            SQL_SUCCESS_WITH_INFO
+            SQL_ERROR
         );
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let s = stmt.inner.lock().unwrap();
         let states: Vec<[u8; 5]> = s.diag_records.iter().map(|d| d.sql_state).collect();
         assert_eq!(
             states,
-            [*b"01004", *b"01003"],
-            "the truncated row was read before the terminal INFO token, so it \
+            [*b"22003", *b"01003"],
+            "the failed row was read before the terminal INFO token, so it \
              must be reported first"
         );
     }
@@ -8099,7 +8749,7 @@ mod tests {
         let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
 
         writer.write_i32(0, 10);
-        writer.write_i32(1, 20);
+        writer.write_decimal(1, DecimalParts::new(true, 18, 4, 123_400));
         writer.write_i32(2, 30);
 
         assert_eq!(first[0], 10);
@@ -8396,6 +9046,101 @@ mod tests {
         }
     }
 
+    /// Fit, truncation, empty and length-probe cases through split length pointers.
+    #[test]
+    fn bound_binary_writes_borrowed_bytes_with_lengths_and_truncation() {
+        let truncated = RowOutcome::Info(RowIssue::StringTruncated);
+        for (value, buffer_length, expected_slot, outcome) in [
+            (
+                &[1u8, 2, 3][..],
+                4,
+                &[1u8, 2, 3, 0xA5][..],
+                RowOutcome::Success,
+            ),
+            (&[1, 2, 3, 4, 5, 6][..], 4, &[1, 2, 3, 4][..], truncated),
+            (&[][..], 4, &[0xA5; 4][..], RowOutcome::Success),
+            (&[9, 9][..], 0, &[][..], truncated),
+        ] {
+            let stride = buffer_length as usize;
+            let mut data = [0xA5_u8; 16];
+            let mut indicators = [SQL_NULL_DATA; 2];
+            let mut octet_lengths: [SqlLen; 2] = [-7; 2];
+            let bindings = [ColumnBinding {
+                column_number: 1,
+                target_type: SQL_C_BINARY,
+                target_value_ptr: data.as_mut_ptr().cast(),
+                buffer_length,
+                strlen_or_ind_ptr: indicators.as_mut_ptr(),
+                octet_length_ptr: octet_lengths.as_mut_ptr(),
+            }];
+            let mut writer = BoundRowWriter::new(&bindings, 1, 0, TextOutput::UTF8);
+            writer.write_bytes(0, Cow::Borrowed(value));
+
+            assert_eq!(writer.outcome, outcome, "{value:?} into {buffer_length}");
+            assert_eq!(writer.last_column_read, 1);
+            assert_eq!(&data[stride..stride + expected_slot.len()], expected_slot);
+            assert!(
+                data[..stride]
+                    .iter()
+                    .chain(&data[2 * stride..])
+                    .all(|b| *b == 0xA5),
+                "only row 1's slot may change"
+            );
+            assert_eq!(indicators, [SQL_NULL_DATA, 0]);
+            assert_eq!(octet_lengths, [-7, value.len() as SqlLen]);
+        }
+
+        let mut text = [0xA5_u8; 16];
+        let mut indicator: SqlLen = 0;
+        let bindings = [binding(
+            1,
+            SQL_C_CHAR,
+            text.as_mut_ptr().cast(),
+            16,
+            &mut indicator,
+        )];
+        let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+        writer.write_bytes(0, Cow::Borrowed(&[0x01, 0xAB]));
+        assert_eq!(writer.outcome, RowOutcome::Success);
+        assert_eq!(&text[..5], b"01AB\0");
+        assert_eq!(indicator, 4);
+    }
+
+    /// `SQL_ATTR_ROW_BIND_OFFSET_PTR` displaces the data, indicator and
+    /// octet-length pointers by the same byte count.
+    #[test]
+    fn bound_binary_honors_the_row_bind_offset() {
+        let offset = std::mem::size_of::<SqlLen>();
+        let stride = 4;
+        let mut data = [0xA5_u8; 32];
+        let mut indicators = [SQL_NULL_DATA; 3];
+        let mut octet_lengths: [SqlLen; 3] = [-7; 3];
+        let bindings = [ColumnBinding {
+            column_number: 1,
+            target_type: SQL_C_BINARY,
+            target_value_ptr: data.as_mut_ptr().cast(),
+            buffer_length: stride as SqlLen,
+            strlen_or_ind_ptr: indicators.as_mut_ptr(),
+            octet_length_ptr: octet_lengths.as_mut_ptr(),
+        }];
+
+        let mut writer = BoundRowWriter::new(&bindings, 1, offset, TextOutput::UTF8);
+        writer.write_bytes(0, Cow::Borrowed(&[1, 2, 3]));
+
+        assert_eq!(writer.outcome, RowOutcome::Success);
+        let slot = offset + stride;
+        assert_eq!(&data[slot..slot + stride], &[1, 2, 3, 0xA5]);
+        assert!(
+            data[..slot]
+                .iter()
+                .chain(&data[slot + stride..])
+                .all(|b| *b == 0xA5),
+            "only the displaced row 1 slot may change"
+        );
+        assert_eq!(indicators, [SQL_NULL_DATA, SQL_NULL_DATA, 0]);
+        assert_eq!(octet_lengths, [-7, -7, 3]);
+    }
+
     #[test]
     fn bound_row_writer_matches_established_conversion_path() {
         macro_rules! check {
@@ -8639,6 +9384,538 @@ mod tests {
             ColumnValues::SmallMoney(smallmoney.clone()),
             |w: &mut BoundRowWriter<'_>| w.write_smallmoney(0, smallmoney.clone())
         );
+    }
+
+    /// Decimal, numeric, money and smallmoney values at the scale, magnitude
+    /// and sign boundaries of their text: scale 0 (no point), scale 38, scales
+    /// past the 45 `format_into` clamps to, zero, negative zero and sub-one.
+    fn exact_numeric_values() -> Vec<ColumnValues> {
+        let mut values = Vec::new();
+        for scale in [0_u8, 1, 4, 10, 37, 38, 45, 255] {
+            let digits = u32::from(scale.min(38));
+            for magnitude in [
+                0,
+                1,
+                5,
+                10_u128.pow(digits) - 1,
+                10_u128.pow(digits),
+                12_345_678,
+                10_u128.pow(38) - 1,
+            ] {
+                for is_positive in [true, false] {
+                    let parts = DecimalParts::new(is_positive, 38, scale, magnitude);
+                    values.push(ColumnValues::Decimal(parts));
+                    values.push(ColumnValues::Numeric(parts));
+                }
+            }
+        }
+        for scaled in [
+            0_i64,
+            1,
+            -1,
+            5_000,
+            -5_000,
+            123_400,
+            -123_400,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            values.push(ColumnValues::Money(SqlMoney {
+                lsb_part: scaled as i32,
+                msb_part: (scaled >> 32) as i32,
+            }));
+        }
+        for int_val in [0, 5_000, -123_000, i32::MIN, i32::MAX] {
+            values.push(ColumnValues::SmallMoney(SqlSmallMoney { int_val }));
+        }
+        values.extend([
+            ColumnValues::TinyInt(0),
+            ColumnValues::TinyInt(u8::MAX),
+            ColumnValues::SmallInt(i16::MIN),
+            ColumnValues::Int(-1),
+            ColumnValues::Int(i32::MAX),
+            ColumnValues::BigInt(i64::MIN),
+            ColumnValues::Bit(true),
+            ColumnValues::Bit(false),
+        ]);
+        values
+    }
+
+    fn write_exact_numeric_value(
+        writer: &mut BoundRowWriter<'_>,
+        col: usize,
+        value: &ColumnValues,
+    ) {
+        match value {
+            ColumnValues::Decimal(parts) => writer.write_decimal(col, *parts),
+            ColumnValues::Numeric(parts) => writer.write_numeric(col, *parts),
+            ColumnValues::Money(money) => writer.write_money(col, money.clone()),
+            ColumnValues::SmallMoney(money) => writer.write_smallmoney(col, money.clone()),
+            ColumnValues::TinyInt(x) => writer.write_u8(col, *x),
+            ColumnValues::SmallInt(x) => writer.write_i16(col, *x),
+            ColumnValues::Int(x) => writer.write_i32(col, *x),
+            ColumnValues::BigInt(x) => writer.write_i64(col, *x),
+            ColumnValues::Bit(x) => writer.write_bool(col, *x),
+            _ => unreachable!("not an exact numeric"),
+        }
+    }
+
+    /// Everything one bound delivery can touch, captured for comparison.
+    #[derive(Debug, PartialEq)]
+    struct BoundCell {
+        outcome: RowOutcome,
+        data: Vec<u8>,
+        indicators: [SqlLen; 4],
+        octet_lengths: [SqlLen; 4],
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Pointers {
+        /// Indicator and octet length at different addresses, both holding a
+        /// stale `SQL_NULL_DATA`, displaced by one `SqlLen` and written at row 1.
+        Split,
+        NullTarget,
+        NullLengths,
+    }
+
+    /// Delivers `value` into row 1 of a binding displaced by one `SqlLen`,
+    /// through the writer when `writer` is set and `deliver_bound` otherwise,
+    /// returning the captured buffers and the allocations the delivery made
+    /// (None under Miri, which counts nothing).
+    fn deliver_exact_numeric_cell(
+        value: &ColumnValues,
+        target_type: SqlSmallInt,
+        buffer_length: SqlLen,
+        text_output: TextOutput,
+        pointers: Pointers,
+        writer: bool,
+    ) -> (BoundCell, Option<usize>) {
+        let bind_offset = std::mem::size_of::<SqlLen>();
+        let stride = element_stride(target_type, buffer_length);
+        let mut data = vec![0xA5_u8; bind_offset + 3 * stride + 8];
+        let mut indicators = [SQL_NULL_DATA; 4];
+        let mut octet_lengths: [SqlLen; 4] = [-7; 4];
+        let binding = ColumnBinding {
+            column_number: 1,
+            target_type,
+            target_value_ptr: match pointers {
+                Pointers::NullTarget => ptr::null_mut(),
+                _ => data.as_mut_ptr().cast(),
+            },
+            buffer_length,
+            strlen_or_ind_ptr: match pointers {
+                Pointers::NullLengths => ptr::null_mut(),
+                _ => indicators.as_mut_ptr(),
+            },
+            octet_length_ptr: match pointers {
+                Pointers::NullLengths => ptr::null_mut(),
+                _ => octet_lengths.as_mut_ptr(),
+            },
+        };
+        let bindings = [binding];
+        let (outcome, allocations) = if writer {
+            let mut row = BoundRowWriter::new(&bindings, 1, bind_offset, text_output);
+            let ((), allocations) =
+                allocations_during(|| write_exact_numeric_value(&mut row, 0, value));
+            assert_eq!(row.last_column_read, 1);
+            (row.outcome, allocations)
+        } else {
+            allocations_during(|| unsafe {
+                deliver_bound(&bindings[0], 1, bind_offset, value, text_output)
+            })
+        };
+        let cell = BoundCell {
+            outcome,
+            data,
+            indicators,
+            octet_lengths,
+        };
+        (cell, allocations)
+    }
+
+    /// Every number type through the row writer, across every buffer size around
+    /// its text, both character targets, displaced split pointers, a null target
+    /// and null length pointers, under UTF-8 and CP1252 clients. The text that
+    /// fits is checked against `reference_text`, which shares nothing with the
+    /// stack renderer; the truncated shapes are pinned against msodbcsql by
+    /// `fit_text_matches_msodbcsql` and the literal tests below. No delivery
+    /// may allocate.
+    #[test]
+    #[cfg_attr(miri, ignore = "allocations are not counted under Miri")]
+    fn bound_row_writer_delivers_numbers_from_the_stack() {
+        let (_, counted) = allocations_during(|| String::from("counter check"));
+        assert!(
+            counted.is_some_and(|n| n > 0),
+            "the allocation counter works"
+        );
+        let bind_offset = std::mem::size_of::<SqlLen>();
+        let mut fitting = 0_usize;
+        for value in exact_numeric_values() {
+            let text = reference_text(&value);
+            for target_type in [SQL_C_CHAR, SQL_C_WCHAR] {
+                let unit = if target_type == SQL_C_WCHAR { 2 } else { 1 };
+                let full = unit * (text.len() as SqlLen + 1);
+                for buffer_length in (0..=full + 1).chain([128]) {
+                    for text_output in [TextOutput::UTF8, client_output(1252, true)] {
+                        let pointers: &[Pointers] = if buffer_length == full {
+                            &[Pointers::Split, Pointers::NullTarget, Pointers::NullLengths]
+                        } else {
+                            &[Pointers::Split]
+                        };
+                        for &pointers in pointers {
+                            let case = format!(
+                                "{value:?} into {target_type} {buffer_length} under code page {}, {pointers:?}",
+                                text_output.encoding.code_page()
+                            );
+                            let (cell, allocations) = deliver_exact_numeric_cell(
+                                &value,
+                                target_type,
+                                buffer_length,
+                                text_output,
+                                pointers,
+                                true,
+                            );
+                            assert_eq!(allocations, Some(0), "{case}");
+                            let fits = buffer_length >= full;
+                            if !fits && !matches!(pointers, Pointers::NullTarget) {
+                                continue;
+                            }
+                            let mut expected = BoundCell {
+                                outcome: RowOutcome::Success,
+                                data: vec![0xA5; cell.data.len()],
+                                indicators: [SQL_NULL_DATA; 4],
+                                octet_lengths: [-7; 4],
+                            };
+                            match pointers {
+                                Pointers::NullTarget => {
+                                    expected.outcome = RowOutcome::Info(RowIssue::StringTruncated);
+                                }
+                                _ => {
+                                    let slot =
+                                        bind_offset + element_stride(target_type, buffer_length);
+                                    let written: Vec<u8> = text
+                                        .bytes()
+                                        .chain([0])
+                                        .flat_map(|b| if unit == 2 { vec![b, 0] } else { vec![b] })
+                                        .collect();
+                                    expected.data[slot..slot + written.len()]
+                                        .copy_from_slice(&written);
+                                }
+                            }
+                            if !matches!(pointers, Pointers::NullLengths) {
+                                expected.indicators[2] = 0;
+                                expected.octet_lengths[2] = text.len() as SqlLen * unit;
+                            }
+                            assert_eq!(cell, expected, "{case}");
+                            fitting += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fitting > 1_000, "{fitting}");
+    }
+
+    /// A narrow client whose text is not ASCII keeps the plain truncation:
+    /// UTF-32LE text, its full length, and `01004` rather than `22003`.
+    #[cfg(unix)]
+    #[test]
+    fn non_ascii_narrow_client_keeps_plain_numeric_truncation() {
+        let utf32 =
+            |s: &str| -> Vec<u8> { s.chars().flat_map(|c| u32::from(c).to_le_bytes()).collect() };
+        let value = ColumnValues::Int(12_345);
+        for (buffer_length, outcome, shown) in [
+            (24, RowOutcome::Success, "12345"),
+            (12, RowOutcome::Info(RowIssue::StringTruncated), "12"),
+        ] {
+            let mut data = [0xA5_u8; 32];
+            let mut length: SqlLen = -7;
+            let binding = binding(
+                1,
+                SQL_C_CHAR,
+                data.as_mut_ptr().cast(),
+                buffer_length,
+                &mut length,
+            );
+            let delivered =
+                unsafe { deliver_bound_value(&binding, &value, client_output(12000, false)) };
+            assert_eq!(delivered, outcome, "{buffer_length}");
+            assert_eq!(length, 20, "{buffer_length}");
+            let expected = utf32(shown);
+            assert_eq!(&data[..expected.len()], expected, "{buffer_length}");
+        }
+    }
+    /// A numeric's truncation is merged into the row's outcome, not replaced by
+    /// the next numeric column's success.
+    #[test]
+    fn bound_row_writer_keeps_an_exact_numeric_truncation_for_the_row() {
+        let mut short = [0xA5_u8; 4];
+        let mut wide = [0xA5_u8; 32];
+        let (mut short_len, mut wide_len): (SqlLen, SqlLen) = (0, 0);
+        let bindings = [
+            binding(1, SQL_C_CHAR, short.as_mut_ptr().cast(), 4, &mut short_len),
+            binding(2, SQL_C_CHAR, wide.as_mut_ptr().cast(), 32, &mut wide_len),
+        ];
+        let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+        writer.write_decimal(0, DecimalParts::new(true, 18, 4, 123_456_789));
+        writer.write_money(
+            1,
+            SqlMoney {
+                lsb_part: 70_000,
+                msb_part: 0,
+            },
+        );
+        assert_eq!(writer.outcome, RowOutcome::Info(RowIssue::StringTruncated));
+        assert_eq!(&wide[..8], b"7.0000\0\xA5");
+    }
+
+    /// The equivalence sweep cannot see pointer arithmetic that the writer and
+    /// `deliver_bound` share, so this pins it with literal bytes: row 1 of a
+    /// binding displaced by one `SqlLen`, with split indicator and length
+    /// pointers both holding a stale `SQL_NULL_DATA`, through both paths.
+    #[test]
+    fn exact_numeric_text_lands_in_the_displaced_row() {
+        let value = ColumnValues::Decimal(DecimalParts::new(true, 18, 4, 123_400));
+        let ok = RowOutcome::Success;
+        let truncated = RowOutcome::Info(RowIssue::StringTruncated);
+        let out_of_range = RowOutcome::Error(RowIssue::OutOfRange);
+        for (target, buffer_length, outcome, text, length) in [
+            (SQL_C_CHAR, 6, ok, Some("12.34"), 5),
+            (SQL_C_CHAR, 4, truncated, Some("12"), 7),
+            (SQL_C_CHAR, 1, out_of_range, None, 0),
+            (SQL_C_WCHAR, 12, ok, Some("12.34"), 10),
+            (SQL_C_WCHAR, 8, truncated, Some("12"), 14),
+            (SQL_C_WCHAR, 2, out_of_range, None, 0),
+        ] {
+            let bind_offset = std::mem::size_of::<SqlLen>();
+            let stride = buffer_length as usize;
+            let mut data = vec![0xA5_u8; bind_offset + 3 * stride + 8];
+            let mut indicators = [SQL_NULL_DATA; 4];
+            let mut octet_lengths: [SqlLen; 4] = [-7; 4];
+            if let Some(text) = text {
+                let slot = bind_offset + stride;
+                let written: Vec<u8> = if target == SQL_C_WCHAR {
+                    text.bytes().chain([0]).flat_map(|b| [b, 0]).collect()
+                } else {
+                    text.bytes().chain([0]).collect()
+                };
+                data[slot..slot + written.len()].copy_from_slice(&written);
+                indicators[2] = 0;
+                octet_lengths[2] = length;
+            }
+            let expected = BoundCell {
+                outcome,
+                data,
+                indicators,
+                octet_lengths,
+            };
+            for writer in [true, false] {
+                let (cell, _) = deliver_exact_numeric_cell(
+                    &value,
+                    target,
+                    buffer_length,
+                    TextOutput::UTF8,
+                    Pointers::Split,
+                    writer,
+                );
+                assert_eq!(
+                    cell, expected,
+                    "{target} into {buffer_length}, writer {writer}"
+                );
+            }
+        }
+    }
+
+    /// msodbcsql's outcomes (see `fit_text`) as an application sees them
+    /// through both character targets, and what a `22003` leaves behind.
+    #[test]
+    fn bound_row_writer_truncates_exact_numerics_like_msodbcsql() {
+        let decimal = |text: &str, scale| {
+            ColumnValues::Decimal(DecimalParts::from_string(text, 38, scale).unwrap())
+        };
+        let money = |scaled: i32| {
+            ColumnValues::Money(SqlMoney {
+                lsb_part: scaled,
+                msb_part: scaled >> 31,
+            })
+        };
+        let fits = RowOutcome::Success;
+        let truncated = RowOutcome::Info(RowIssue::StringTruncated);
+        let out_of_range = RowOutcome::Error(RowIssue::OutOfRange);
+        let cases = [
+            // Trailing fractional zeros give way before anything else does.
+            (decimal("12.3400", 4), SQL_C_CHAR, 6, fits, Some("12.34"), 5),
+            (
+                decimal("12.3400", 4),
+                SQL_C_CHAR,
+                7,
+                fits,
+                Some("12.340"),
+                6,
+            ),
+            (
+                decimal("1234567.0000", 4),
+                SQL_C_CHAR,
+                9,
+                fits,
+                Some("1234567"),
+                7,
+            ),
+            // A decimal's truncated prefix drops a trailing point; money's keeps it.
+            (
+                decimal("12.3400", 4),
+                SQL_C_CHAR,
+                4,
+                truncated,
+                Some("12"),
+                7,
+            ),
+            (money(123_400), SQL_C_CHAR, 4, truncated, Some("12."), 7),
+            // Decimal integer digits may be cut while a fraction remains; money's
+            // may not.
+            (
+                decimal("123.4567", 4),
+                SQL_C_CHAR,
+                3,
+                truncated,
+                Some("12"),
+                8,
+            ),
+            (money(1_234_567), SQL_C_CHAR, 3, out_of_range, None, 0),
+            (
+                decimal("1234567.0000", 4),
+                SQL_C_CHAR,
+                7,
+                out_of_range,
+                None,
+                0,
+            ),
+            (decimal("12.3400", 4), SQL_C_CHAR, 1, out_of_range, None, 0),
+            (decimal("12.3400", 4), SQL_C_CHAR, 0, out_of_range, None, 0),
+            // Sub-one values in the smallest buffers.
+            (decimal("0.5", 4), SQL_C_CHAR, 2, truncated, Some("0"), 5),
+            (
+                decimal("-0.1234", 4),
+                SQL_C_CHAR,
+                3,
+                truncated,
+                Some("0"),
+                6,
+            ),
+            (decimal("0", 4), SQL_C_CHAR, 2, fits, Some("0"), 1),
+            // The same rules in UTF-16 units, lengths in bytes.
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                12,
+                fits,
+                Some("12.34"),
+                10,
+            ),
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                13,
+                fits,
+                Some("12.34"),
+                10,
+            ),
+            (
+                decimal("12.3400", 4),
+                SQL_C_WCHAR,
+                8,
+                truncated,
+                Some("12"),
+                14,
+            ),
+            (money(-5_000), SQL_C_WCHAR, 4, truncated, Some("0"), 12),
+            (decimal("12.3400", 4), SQL_C_WCHAR, 3, out_of_range, None, 0),
+            // Parity deviation 58: msodbcsql returns "12" with SQL_SUCCESS.
+            (decimal("12345", 0), SQL_C_WCHAR, 6, out_of_range, None, 0),
+            // Integers and bit fit whole or are 22003, on both targets.
+            (
+                ColumnValues::Int(12_345),
+                SQL_C_CHAR,
+                6,
+                fits,
+                Some("12345"),
+                5,
+            ),
+            (
+                ColumnValues::Int(12_345),
+                SQL_C_CHAR,
+                5,
+                out_of_range,
+                None,
+                0,
+            ),
+            (
+                ColumnValues::TinyInt(200),
+                SQL_C_WCHAR,
+                6,
+                out_of_range,
+                None,
+                0,
+            ),
+            (
+                ColumnValues::BigInt(-1_234_567_890_123),
+                SQL_C_WCHAR,
+                30,
+                fits,
+                Some("-1234567890123"),
+                28,
+            ),
+            (
+                ColumnValues::BigInt(-1_234_567_890_123),
+                SQL_C_WCHAR,
+                29,
+                out_of_range,
+                None,
+                0,
+            ),
+            (ColumnValues::Bit(true), SQL_C_CHAR, 2, fits, Some("1"), 1),
+            (
+                ColumnValues::Bit(true),
+                SQL_C_CHAR,
+                1,
+                out_of_range,
+                None,
+                0,
+            ),
+        ];
+        for (value, target, buffer_length, outcome, text, length) in cases {
+            let case = format!("{value:?} into {target} {buffer_length}");
+            let mut data = [0xA5_u8; 32];
+            let mut indicators = [SQL_NULL_DATA, -7];
+            let bindings = [ColumnBinding {
+                column_number: 1,
+                target_type: target,
+                target_value_ptr: data.as_mut_ptr().cast(),
+                buffer_length,
+                strlen_or_ind_ptr: &raw mut indicators[0],
+                octet_length_ptr: &raw mut indicators[1],
+            }];
+            let mut writer = BoundRowWriter::new(&bindings, 0, 0, TextOutput::UTF8);
+            write_exact_numeric_value(&mut writer, 0, &value);
+            assert_eq!(writer.outcome, outcome, "{case}");
+            let Some(text) = text else {
+                assert!(data.iter().all(|byte| *byte == 0xA5), "{case}");
+                assert_eq!(indicators, [SQL_NULL_DATA, -7], "{case}");
+                assert_eq!(
+                    unsafe { deliver_bound_value(&bindings[0], &value, TextOutput::UTF8) },
+                    out_of_range,
+                    "an output parameter converts the same way: {case}"
+                );
+                continue;
+            };
+            let expected: Vec<u8> = if target == SQL_C_WCHAR {
+                text.bytes().chain([0]).flat_map(|b| [b, 0]).collect()
+            } else {
+                text.bytes().chain([0]).collect()
+            };
+            assert_eq!(&data[..expected.len()], expected, "{case}");
+            assert_eq!(indicators, [0, length], "{case}");
+        }
     }
 
     #[test]
@@ -9071,7 +10348,7 @@ mod tests {
             8,
             ind.as_mut_ptr(),
         );
-        let value = ColumnValues::Int(1234567890);
+        let value = ColumnValues::String(SqlString::from_utf8_string("1234567890".into()));
         let outcome = unsafe { deliver_bound(&b, 0, 0, &value, TextOutput::UTF8) };
         assert!(matches!(
             outcome,

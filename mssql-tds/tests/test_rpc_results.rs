@@ -46,14 +46,10 @@ mod rpc_results {
 
         // Do the actual test of the stored procedure.
         let param_value = SqlType::Int(Some(45612));
-        let param1 = RpcParameter::new(
-            Some("@InputInt".to_string()),
-            StatusFlags::NONE,
-            param_value,
-        );
+        let param1 = RpcParameter::new(Some("@InputInt".into()), StatusFlags::NONE, param_value);
 
         let param2 = RpcParameter::new(
-            Some("@OutputInt".to_string()),
+            Some("@OutputInt".into()),
             StatusFlags::BY_REF_VALUE, // Output parameter
             SqlType::Int(None),        // This is an output parameter. Set to null.
         );
@@ -104,14 +100,10 @@ mod rpc_results {
 
         // Do the actual test of the stored procedure.
         let param_value = SqlType::Int(Some(45612));
-        let param1 = RpcParameter::new(
-            Some("@InputInt".to_string()),
-            StatusFlags::NONE,
-            param_value,
-        );
+        let param1 = RpcParameter::new(Some("@InputInt".into()), StatusFlags::NONE, param_value);
 
         let param2 = RpcParameter::new(
-            Some("@OutputInt".to_string()),
+            Some("@OutputInt".into()),
             StatusFlags::BY_REF_VALUE, // Output parameter
             SqlType::Int(None),        // This is an output parameter. Set to null.
         );
@@ -148,17 +140,135 @@ mod rpc_results {
         assert_eq!(returned_parameter.status, ReturnValueStatus::OutputParam);
     }
 
+    /// Non-ASCII parameter names travel as B_VARCHARs counted in UTF-16 units
+    /// (issue #1175). A UTF-8 byte count made the server read past `@é` and
+    /// fail with error 8009.
+    #[tokio::test]
+    async fn test_stored_proc_non_ascii_parameter_names() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+
+        execute_non_query(
+            &mut connection,
+            "CREATE PROCEDURE #NonAsciiParamNames
+                @é INT,
+                @résultat INT OUTPUT
+            AS
+            BEGIN
+                SET @résultat = @é + 1;
+            END;"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let params = vec![
+            RpcParameter::new(Some("@é".into()), StatusFlags::NONE, SqlType::Int(Some(41))),
+            RpcParameter::new(
+                Some("@résultat".into()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(None),
+            ),
+        ];
+        connection
+            .execute_stored_procedure("#NonAsciiParamNames".to_string(), None, Some(params), ())
+            .await
+            .unwrap();
+        connection.advance_to_rows().await.unwrap();
+
+        let returned = connection.get_return_values();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].param_name, "@résultat");
+        assert_eq!(returned[0].value, ColumnValues::Int(42));
+        assert_eq!(returned[0].status, ReturnValueStatus::OutputParam);
+    }
+
+    /// The parameter-name bound is 128 UTF-16 units, not 255 UTF-8 bytes
+    /// (issue #1175): a 128-unit name of 382 UTF-8 bytes reaches the server,
+    /// and a 129-unit name, which SQL Server rejects with error 8005, fails
+    /// locally and leaves the connection usable.
+    #[tokio::test]
+    async fn test_stored_proc_parameter_name_length_bound() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let max_name = format!("@{}", "名".repeat(127));
+        assert_eq!(max_name.encode_utf16().count(), 128);
+        assert!(max_name.len() > 255);
+
+        execute_non_query(
+            &mut connection,
+            format!(
+                "CREATE PROCEDURE #MaxParamName
+                    {max_name} INT,
+                    @r INT OUTPUT
+                AS
+                BEGIN
+                    SET @r = {max_name} + 1;
+                END;"
+            ),
+        )
+        .await
+        .unwrap();
+
+        let params = vec![
+            RpcParameter::new(
+                Some(max_name.clone().into()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(41)),
+            ),
+            RpcParameter::new(
+                Some("@r".into()),
+                StatusFlags::BY_REF_VALUE,
+                SqlType::Int(None),
+            ),
+        ];
+        connection
+            .execute_stored_procedure("#MaxParamName".to_string(), None, Some(params), ())
+            .await
+            .unwrap();
+        connection.advance_to_rows().await.unwrap();
+        let returned = connection.get_return_values();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].value, ColumnValues::Int(42));
+
+        let over_name = format!("@{}", "名".repeat(128));
+        let result = connection
+            .execute_stored_procedure(
+                "#MaxParamName".to_string(),
+                None,
+                Some(vec![RpcParameter::new(
+                    Some(over_name.into()),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(41)),
+                )]),
+                (),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(Error::UsageError(m)) if m.contains("too long")),
+            "{:?}",
+            result.err()
+        );
+
+        connection
+            .execute("SELECT 7".to_string(), ())
+            .await
+            .unwrap();
+        assert_eq!(
+            get_scalar_value(&mut connection).await.unwrap(),
+            Some(ColumnValues::Int(7))
+        );
+    }
+
     #[tokio::test]
     async fn test_sp_execute_sql_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );
@@ -185,7 +295,7 @@ mod rpc_results {
     async fn test_sp_execute_sql_single_param() {
         let query = "select name from sys.databases where database_id = @database_id";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
@@ -212,7 +322,7 @@ mod rpc_results {
     async fn test_sp_executesql_completion_tail_releases_batch() {
         let mut connection = begin_connection(&build_tcp_datasource()).await;
         let parameter = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(42)),
         );
@@ -253,7 +363,7 @@ mod rpc_results {
         let mut orphaned = None;
         let make_parameter = || {
             RpcParameter::new(
-                Some("@P1".to_string()),
+                Some("@P1".into()),
                 StatusFlags::NONE,
                 SqlType::Int(Some(42)),
             )
@@ -287,7 +397,7 @@ mod rpc_results {
         let mut statement = PreparedStatement::new("SELECT @P1; SELECT @P1 + 1");
         let mut orphaned = None;
         let parameter = RpcParameter::new(
-            Some("@P1".to_string()),
+            Some("@P1".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(42)),
         );
@@ -327,13 +437,13 @@ mod rpc_results {
     async fn test_sp_prepare_and_unprepare_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );
@@ -364,7 +474,7 @@ mod rpc_results {
     async fn test_sp_prepare_with_named_nvarchar_param_succeeds() {
         let query = "select name from sys.databases where name = @db_name";
         let db_name_param = RpcParameter::new(
-            Some("@db_name".to_string()),
+            Some("@db_name".into()),
             StatusFlags::NONE,
             SqlType::NVarchar(
                 Some(SqlString::from_utf8_string("master".to_string())),
@@ -526,7 +636,7 @@ mod rpc_results {
         let flt_val: f64 = 12_345.678_901_234_567;
 
         let make_param = |name: &str, value: SqlType| -> RpcParameter {
-            RpcParameter::new(Some(name.to_string()), StatusFlags::NONE, value)
+            RpcParameter::new(Some(name.into()), StatusFlags::NONE, value)
         };
 
         let insert_sql = "insert into #prepare_param_tests
@@ -604,7 +714,7 @@ mod rpc_results {
             column = column,
             param_name = param_name,
         );
-        let param = RpcParameter::new(Some(param_name.to_string()), StatusFlags::NONE, value);
+        let param = RpcParameter::new(Some(param_name.into()), StatusFlags::NONE, value);
 
         let statement = connection
             .execute_sp_prepare_for_test(sql.clone(), vec![param.clone()], ())
@@ -649,13 +759,13 @@ mod rpc_results {
     async fn test_sp_prepareexec_and_unprepare_multi_param() {
         let query = "select name from sys.databases where database_id = @database_id and compatibility_level > @compat_level";
         let database_id_param = RpcParameter::new(
-            Some("@database_id".to_string()),
+            Some("@database_id".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(1)),
         );
 
         let compat_level_param = RpcParameter::new(
-            Some("@compat_level".to_string()),
+            Some("@compat_level".into()),
             StatusFlags::NONE,
             SqlType::Int(Some(100)),
         );
@@ -801,5 +911,137 @@ mod rpc_results {
         }
 
         Ok(())
+    }
+
+    fn sql_error_numbers(error: Error) -> Vec<u32> {
+        match error {
+            Error::SqlServerError { diagnostics } => {
+                diagnostics.errors.iter().map(|e| e.number).collect()
+            }
+            other => panic!("expected a SQL Server error, got {other:?}"),
+        }
+    }
+
+    /// Checks the connection answers its next request with that request's own
+    /// result, not a token the previous response left unread.
+    async fn assert_reusable(connection: &mut TdsClient) {
+        assert!(!connection.is_connection_dead());
+        connection
+            .execute("SELECT 2".to_string(), ())
+            .await
+            .unwrap();
+        let scalar = get_scalar_value(connection).await.unwrap();
+        assert!(matches!(scalar, Some(ColumnValues::Int(2))), "{scalar:?}");
+    }
+
+    fn int_param(value: i32) -> RpcParameter {
+        RpcParameter::new(
+            Some("@P1".into()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(value)),
+        )
+    }
+
+    /// A procedure called as an RPC raises, then returns a row set: the drain
+    /// after the error reads the row set and the RPC's DONEPROC (#1220).
+    #[tokio::test]
+    async fn test_procedure_error_then_rowset_leaves_connection_reusable() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        execute_non_query(
+            &mut connection,
+            "CREATE PROCEDURE #RaiseThenSelect AS BEGIN RAISERROR('raised', 16, 1); SELECT 7 AS a; END"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let error = connection
+            .execute_stored_procedure("#RaiseThenSelect".to_string(), None, None, ())
+            .await
+            .unwrap_err();
+
+        assert_eq!(sql_error_numbers(error), [50000]);
+        assert_reusable(&mut connection).await;
+    }
+
+    /// `sp_prepexec` returns its `@handle` after a failed statement's
+    /// DONEINPROC, whether the error comes before or inside a row set. The
+    /// handle must be captured and run on re-execution (#1220).
+    #[tokio::test]
+    async fn test_failed_prepexec_captures_handle_for_reuse() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        for (sql, failing) in [
+            (
+                "IF @P1 = 0 RAISERROR('raised', 16, 1) ELSE SELECT @P1 AS a",
+                50000,
+            ),
+            ("SELECT 10 / @P1 AS a", 8134),
+        ] {
+            let mut statement = PreparedStatement::new(sql);
+            let mut orphaned = None;
+
+            let error = match connection
+                .execute_prepared(&mut statement, vec![int_param(0)], &mut orphaned, ())
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => connection.next_row().await.unwrap_err(),
+            };
+            assert_eq!(sql_error_numbers(error), [failing], "{sql}");
+            let id = statement.id().expect("the failed prepexec's handle");
+            assert_reusable(&mut connection).await;
+
+            let result = connection
+                .execute_prepared(&mut statement, vec![int_param(5)], &mut orphaned, ())
+                .await
+                .unwrap();
+            assert!(matches!(result, StatementResult::Rows), "{sql}");
+            assert_eq!(statement.id(), Some(id), "{sql}: re-prepared");
+            let expected = if failing == 8134 { 2 } else { 5 };
+            assert!(matches!(
+                connection.next_row().await.unwrap().as_deref(),
+                Some([ColumnValues::Int(value)]) if *value == expected
+            ));
+            connection.close_query().await.unwrap();
+            connection.unprepare(id, ()).await.unwrap();
+            assert_reusable(&mut connection).await;
+        }
+    }
+
+    /// A parameter-array batch whose middle set fails reports the error on
+    /// that set and reads every RPC's DONEPROC (#1220).
+    #[tokio::test]
+    async fn test_parameter_array_with_failing_set_leaves_connection_reusable() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let mut statement = PreparedStatement::new("SELECT 10 / @P1 AS a");
+        let mut orphaned = None;
+        let rows = [1, 0, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| Ok((index, vec![int_param(value)])));
+
+        let result = connection
+            .execute_prepared_batch(&mut statement, rows, &mut orphaned, ())
+            .await
+            .unwrap();
+
+        assert!(result.complete);
+        let sets: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let errors: Vec<_> = row.errors.iter().map(|e| e.number).collect();
+                (row.row_index, row.has_result_set, errors)
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            [(0, true, vec![]), (1, true, vec![8134]), (2, true, vec![])]
+        );
+        assert_reusable(&mut connection).await;
+        connection
+            .unprepare(statement.id().unwrap(), ())
+            .await
+            .unwrap();
     }
 }

@@ -45,3 +45,27 @@ test('transaction rollback', async (t) => {
     await connection.close();
   }
 });
+
+test('empty rollback name leaves the transaction active', async (t) => {
+  const connection = await openConnection(await createContext());
+  try {
+    const transaction = new Transaction(connection);
+    const request = new Request(connection);
+    const countTransactions = 'SELECT @@TRANCOUNT AS transactionCount';
+    await transaction.begin();
+
+    await t.throwsAsync(() => transaction.rollback(''), {
+      message:
+        'Failed to rollback transaction: Usage Error: A named rollback requires a non-empty name.',
+    });
+
+    const active = await request.query(countTransactions);
+    t.is(active.IRecordSet[0].transactionCount, 1);
+
+    await transaction.rollback();
+    const rolledBack = await request.query(countTransactions);
+    t.is(rolledBack.IRecordSet[0].transactionCount, 0);
+  } finally {
+    await connection.close();
+  }
+});

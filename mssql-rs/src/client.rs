@@ -11,6 +11,8 @@
 
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult, TdsClient};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use futures_core::Stream;
@@ -19,6 +21,59 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::operation::{Operation, ensure_usable};
 use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_encoding};
+
+/// Isolation requested by [`Client::begin_transaction_with_isolation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IsolationLevel {
+    /// Keep the current session isolation (normally read committed on a new connection).
+    Unspecified,
+    /// Permit dirty reads.
+    ReadUncommitted,
+    /// Read only committed data.
+    ReadCommitted,
+    /// Prevent changes to rows already read until the transaction ends.
+    RepeatableRead,
+    /// Prevent changes to rows and key ranges already read until the transaction ends.
+    Serializable,
+    /// Read a transaction-level snapshot; requires snapshot isolation on the database.
+    Snapshot,
+}
+
+impl IsolationLevel {
+    fn into_native(self) -> TransactionIsolationLevel {
+        match self {
+            Self::Unspecified => TransactionIsolationLevel::NoChange,
+            Self::ReadUncommitted => TransactionIsolationLevel::ReadUncommitted,
+            Self::ReadCommitted => TransactionIsolationLevel::ReadCommitted,
+            Self::RepeatableRead => TransactionIsolationLevel::RepeatableRead,
+            Self::Serializable => TransactionIsolationLevel::Serializable,
+            Self::Snapshot => TransactionIsolationLevel::Snapshot,
+        }
+    }
+}
+
+/// SQL Server's identifier limit for savepoint names (error 103 beyond it).
+/// Mirrors `mssql-tds`'s private transaction-name limit so invalid names fail
+/// before the unread-result drain; a unit test pins the two together.
+const MAX_SAVEPOINT_NAME_UTF16_UNITS: usize = 32;
+
+/// Rejects names before any I/O. `TM_SAVE_XACT` requires a nonempty name
+/// (MS-TDS 2.2.6.9).
+fn validate_savepoint_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::Tds(mssql_tds::error::Error::UsageError(
+            "Savepoint name must not be empty".into(),
+        )));
+    }
+    let units = name.encode_utf16().count();
+    if units > MAX_SAVEPOINT_NAME_UTF16_UNITS {
+        return Err(Error::Tds(mssql_tds::error::Error::UsageError(format!(
+            "Savepoint name is {units} UTF-16 code units; the maximum is {MAX_SAVEPOINT_NAME_UTF16_UNITS}"
+        ))));
+    }
+    Ok(())
+}
 
 /// An async SQL Server client with tiberius-style query methods.
 ///
@@ -35,7 +90,7 @@ use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_e
 /// discards dead connections on recycle. [`is_connection_dead`](Self::is_connection_dead)
 /// observes this state without I/O.
 ///
-/// This applies to queries, execution, prepared statements, and bulk
+/// This applies to queries, execution, transactions, prepared statements, and bulk
 /// sends, including response collection and cleanup. Unpolled futures and
 /// unused bulk builders do not affect the connection. [`ping`](Self::ping) only
 /// checks cached health and completes on its first poll. For wire streams, dropping
@@ -58,6 +113,24 @@ use crate::query::{ExecuteResult, QueryResult, ToSql, build_params_with_string_e
 /// native operation must keep being polled to finish its ATTENTION cleanup.
 /// Direct operations through [`inner_mut`](Self::inner_mut) bypass the driver's
 /// guards; see that method's safety contract.
+///
+/// # Transaction drain errors
+///
+/// The transaction methods drain unread results before sending a request. If
+/// the drain returns an error, the request is not sent. If the session survives
+/// that drain failure, any transaction still active after the previous statement
+/// remains open.
+///
+/// An unread SQL error comes from the previous statement, not the new request.
+/// A fatal SQL error (severity 20 or higher) retires the connection. Check
+/// [`is_connection_dead`](Self::is_connection_dead) before reusing the client.
+/// See the [Tiberius compatibility guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-rs/docs/data-api-compatibility.md#transactions).
+///
+/// # Transaction deadlines
+///
+/// The transaction methods have no built-in deadline or per-call timeout option.
+/// If an external timeout drops an in-flight call, the connection is retired
+/// and the outcome of the begin, commit, rollback, or save may be unknown.
 ///
 /// # Example
 ///
@@ -314,6 +387,94 @@ impl Client {
         }
         .await;
         operation.complete(result)
+    }
+
+    /// Begin a transaction using the current session isolation level.
+    ///
+    /// Drains unread results before sending the request. Finish the transaction
+    /// explicitly with [`Self::commit_transaction`] or [`Self::rollback_transaction`].
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn begin_transaction(&mut self) -> Result<()> {
+        self.begin_transaction_with_isolation(IsolationLevel::Unspecified)
+            .await
+    }
+
+    /// Begin a transaction with the requested isolation level.
+    ///
+    /// Like [`Self::begin_transaction`], this drains any unread results first.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn begin_transaction_with_isolation(&mut self, level: IsolationLevel) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.begin_transaction(level.into_native(), None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Commit the current transaction after draining any unread results.
+    ///
+    /// The request is never retried on another session.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn commit_transaction(&mut self) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.commit_transaction(None, None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Roll back the current transaction after draining any unread results.
+    ///
+    /// The request is never retried on another session.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    pub async fn rollback_transaction(&mut self) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.rollback_transaction(None, None).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
+    }
+
+    /// Create a named savepoint in the current transaction.
+    ///
+    /// The name is sent in a Transaction Manager request, never interpolated
+    /// into SQL, so quotes and brackets are kept as written. Names must be
+    /// nonempty and at most 32 UTF-16 code units; other names are rejected
+    /// before unread results are drained. SQL Server compares names using the
+    /// current database's collation, so a case-insensitive database matches
+    /// `sp` and `SP`; reuse the exact name to stay portable. Reusing a name
+    /// creates another savepoint.
+    /// See [drain errors](Self#transaction-drain-errors) and
+    /// [transaction deadlines](Self#transaction-deadlines).
+    ///
+    /// # Errors
+    ///
+    /// All errors are [`Error::Tds`]. An invalid name yields
+    /// [`UsageError`](mssql_tds::error::Error::UsageError) without any I/O.
+    /// Otherwise the method returns the dead-connection, drain, or I/O error
+    /// unchanged, or [`SqlServerError`](mssql_tds::error::Error::SqlServerError)
+    /// from the server. Saving outside a transaction fails with SQL Server
+    /// error 628 and leaves the connection usable.
+    pub async fn save_transaction<'a>(&mut self, name: impl Into<Cow<'a, str>>) -> Result<()> {
+        let name = name.into();
+        validate_savepoint_name(&name)?;
+        let mut operation = Operation::new(&mut self.inner)?;
+        let result = async {
+            operation.close_query().await?;
+            operation.save_transaction(name.into_owned()).await
+        }
+        .await;
+        operation.complete(result.map_err(Error::Tds))
     }
 
     /// Execute a parameterized query and return rows as a true wire-level
@@ -760,11 +921,228 @@ mod tests {
     use super::*;
     use mssql_tds::test_client_support::{tds_client_from_int_rows, tds_client_from_tokens};
 
+    #[test]
+    fn isolation_levels_map_to_transaction_manager_values() {
+        // MS-TDS 2.2.6.9, ISOLATION_LEVEL.
+        for (level, expected) in [
+            (IsolationLevel::Unspecified, 0x00),
+            (IsolationLevel::ReadUncommitted, 0x01),
+            (IsolationLevel::ReadCommitted, 0x02),
+            (IsolationLevel::RepeatableRead, 0x03),
+            (IsolationLevel::Serializable, 0x04),
+            (IsolationLevel::Snapshot, 0x05),
+        ] {
+            assert_eq!(level.into_native() as u8, expected, "{level:?}");
+        }
+    }
+
     fn client_for_test(inner: TdsClient) -> Client {
         Client {
             inner,
             send_string_parameters_as_unicode: true,
             prepared_session: Arc::new(()),
+        }
+    }
+
+    mod savepoints {
+        use super::*;
+        use mssql_tds::error::Error as TdsError;
+        use mssql_tds::test_client_support::{
+            ScriptedToken, col_metadata, done_no_more, done_select_no_more, int_columns, sql_error,
+            tds_client_from_tokens, tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
+        };
+        use std::sync::Mutex;
+
+        // MS-TDS 2.2.6.9 RequestType.
+        const TM_SAVE_XACT: u16 = 9;
+        const TRANSACTION_MANAGER_PACKET: u8 = 0x0E;
+
+        fn is_usage_error(result: &Result<()>) -> bool {
+            matches!(result, Err(Error::Tds(TdsError::UsageError(_))))
+        }
+
+        /// A client positioned on an unread result whose remaining tokens are
+        /// `unread`, followed by `tm_response` for the next request.
+        async fn client_with_unread_result(
+            unread: Vec<ScriptedToken>,
+            tm_response: Vec<ScriptedToken>,
+        ) -> (Client, Arc<Mutex<Vec<u8>>>) {
+            let mut tokens = vec![col_metadata(int_columns(1))];
+            tokens.extend(unread);
+            tokens.extend(tm_response);
+            let (inner, sent) = tds_client_from_tokens_capturing(tokens);
+            let mut client = client_for_test(inner);
+            client
+                .inner
+                .execute("SELECT 1".into(), ())
+                .await
+                .expect("scripted batch should start");
+            (client, sent)
+        }
+
+        /// The payloads of captured Transaction Manager packets, after ALL_HEADERS.
+        fn transaction_manager_requests(sent: &Mutex<Vec<u8>>) -> Vec<Vec<u8>> {
+            let sent = sent.lock().expect("capture lock");
+            let mut requests = Vec::new();
+            let mut rest = sent.as_slice();
+            while let [packet_type, _, hi, lo, ..] = rest {
+                let length = usize::from(u16::from_be_bytes([*hi, *lo]));
+                let (packet, tail) = rest.split_at(length);
+                if *packet_type == TRANSACTION_MANAGER_PACKET {
+                    let body = packet.get(8..).expect("TDS header");
+                    let headers = u32::from_le_bytes(
+                        body.get(..4)
+                            .expect("ALL_HEADERS length")
+                            .try_into()
+                            .expect("four bytes"),
+                    );
+                    let payload = body.get(headers as usize..).expect("request after headers");
+                    requests.push(payload.to_vec());
+                }
+                rest = tail;
+            }
+            requests
+        }
+
+        fn b_varbyte_name(name: &str) -> Vec<u8> {
+            let bytes: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut out = vec![u8::try_from(bytes.len()).expect("short name")];
+            out.extend(bytes);
+            out
+        }
+
+        #[test]
+        fn savepoint_names_are_limited_by_utf16_code_units() {
+            for valid in [
+                "a",
+                "a]b'c\"[d ;--",
+                &"x".repeat(32),
+                // Sixteen surrogate pairs: 16 chars, 32 UTF-16 code units.
+                &"\u{1F600}".repeat(16),
+            ] {
+                assert!(validate_savepoint_name(valid).is_ok(), "{valid}");
+            }
+            for invalid in ["", &"x".repeat(33), &"\u{1F600}".repeat(17)] {
+                assert!(
+                    is_usage_error(&validate_savepoint_name(invalid)),
+                    "{invalid}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn facade_limit_matches_the_native_limit() {
+            for units in [
+                MAX_SAVEPOINT_NAME_UTF16_UNITS,
+                MAX_SAVEPOINT_NAME_UTF16_UNITS + 1,
+            ] {
+                let name = "x".repeat(units);
+                let mut native = tds_client_from_tokens(vec![done_no_more()]);
+                let native_ok = native.save_transaction(name.clone()).await.is_ok();
+                assert_eq!(
+                    validate_savepoint_name(&name).is_ok(),
+                    native_ok,
+                    "{units} units"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_names_are_rejected_before_draining_or_sending() {
+            let mut client = client_for_test(tds_client_from_int_rows(vec![vec![7]]));
+            client
+                .inner
+                .execute("SELECT 7".into(), ())
+                .await
+                .expect("scripted query should start");
+
+            assert!(is_usage_error(&client.save_transaction("").await));
+            assert!(is_usage_error(
+                &client.save_transaction("x".repeat(33)).await
+            ));
+
+            assert!(!client.is_connection_dead());
+            let results = Client::collect_results(&mut client.inner)
+                .await
+                .expect("unread rows should still be readable")
+                .into_results();
+            let values: Vec<_> = results
+                .iter()
+                .flatten()
+                .map(|row| row.get::<i32, _>(0))
+                .collect();
+            assert_eq!(values, [Some(7)]);
+        }
+
+        #[tokio::test]
+        async fn save_transaction_drains_then_sends_the_name_unquoted() {
+            let name = "a]b'c\"[d";
+            let (mut client, sent) =
+                client_with_unread_result(vec![done_select_no_more()], vec![done_no_more()]).await;
+
+            client
+                .save_transaction(name)
+                .await
+                .expect("savepoint should be created");
+
+            let mut expected = TM_SAVE_XACT.to_le_bytes().to_vec();
+            expected.extend(b_varbyte_name(name));
+            assert_eq!(transaction_manager_requests(&sent), [expected]);
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn drain_errors_are_returned_without_sending_the_request() {
+            let (mut client, sent) = client_with_unread_result(
+                vec![sql_error(50001, 16, "unread error"), done_select_no_more()],
+                Vec::new(),
+            )
+            .await;
+
+            let result = client.save_transaction("sp").await;
+
+            assert!(
+                matches!(&result, Err(Error::Tds(TdsError::SqlServerError { diagnostics }))
+                    if diagnostics.errors.first().map(|e| e.number) == Some(50001)),
+                "{result:?}"
+            );
+            assert!(transaction_manager_requests(&sent).is_empty());
+            assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn known_dead_connections_are_rejected() {
+            let (inner, sent) = tds_client_from_tokens_capturing(Vec::new());
+            let mut client = client_for_test(inner);
+            client.inner.mark_connection_dead();
+
+            let result = client.save_transaction("sp").await;
+            assert!(
+                matches!(result, Err(Error::Tds(TdsError::ConnectionClosed(_)))),
+                "{result:?}"
+            );
+            assert!(sent.lock().expect("capture lock").is_empty());
+        }
+
+        #[tokio::test]
+        async fn dropping_while_awaiting_the_response_retires_the_connection() {
+            use futures_util::poll;
+
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let mut client = client_for_test(tds_client_from_tokens_gated(
+                vec![done_no_more()],
+                gate,
+                Arc::default(),
+            ));
+            {
+                let mut request = Box::pin(client.save_transaction("sp"));
+                assert!(poll!(request.as_mut()).is_pending());
+            }
+            assert!(client.is_connection_dead());
+            assert!(matches!(
+                client.save_transaction("sp").await,
+                Err(Error::Tds(TdsError::ConnectionClosed(_)))
+            ));
         }
     }
 

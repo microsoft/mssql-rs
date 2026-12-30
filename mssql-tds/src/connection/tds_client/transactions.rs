@@ -48,6 +48,7 @@ impl TdsClient {
     /// to check whether a transaction is already open. Runs unbounded — see
     /// [`begin_transaction_with_options`](Self::begin_transaction_with_options)
     /// to bound the wait (e.g. with a statement's `SQL_ATTR_QUERY_TIMEOUT`).
+    /// Names longer than 32 UTF-16 code units are rejected before starting a command.
     #[instrument(skip(self), level = "info")]
     pub async fn begin_transaction(
         &mut self,
@@ -64,6 +65,7 @@ impl TdsClient {
     /// cannot wait past a caller-supplied deadline. Mirrors msodbcsql's
     /// `CheckOptions`, which passes `GetQueryTimeOut(lpstmt)` to
     /// `ExecTMRImmediate` (`sqlccmd.cpp:10572-10586`).
+    /// Names longer than 32 UTF-16 code units are rejected before starting a command.
     #[instrument(skip(self, options), level = "info")]
     pub async fn begin_transaction_with_options<'a>(
         &mut self,
@@ -91,6 +93,11 @@ impl TdsClient {
     ///
     /// The savepoint `name` can later be passed to
     /// [`rollback_transaction`](Self::rollback_transaction) to partially undo work.
+    /// The name must be nonempty and at most 32 UTF-16 code units.
+    ///
+    /// Like commit and rollback, a savepoint is rejected on a known-dead
+    /// connection rather than reconnecting, because a new session has no
+    /// transaction to save into.
     #[instrument(skip(self), level = "info")]
     pub async fn save_transaction(&mut self, name: String) -> TdsResult<()> {
         if self.command_is_busy() {
@@ -98,18 +105,8 @@ impl TdsClient {
                 "Cannot save transaction while another batch is executing.".to_string(),
             ));
         }
-        self.begin_command();
-        let transaction = TransactionManagementRequest::new(
-            TransactionManagementType::Save(name),
-            &self.execution_context,
-        );
-        let mut packet_writer =
-            transaction.create_packet_writer(self.transport.as_writer(), None, None);
-        transaction.serialize(&mut packet_writer).await?;
-
-        self.consume_transaction_response().await?;
-
-        Ok(())
+        self.execute_transaction_request(TransactionManagementType::Save(name), ().into(), None)
+            .await
     }
 
     /// Commit the current transaction.
@@ -118,6 +115,7 @@ impl TdsClient {
     /// after the commit (atomic commit-and-begin).
     /// Runs unbounded; use [`commit_transaction_with_options`](Self::commit_transaction_with_options)
     /// to supply a timeout or cancellation handle.
+    /// Both names must be at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn commit_transaction(
         &mut self,
@@ -130,6 +128,7 @@ impl TdsClient {
 
     /// Commits with a request timeout and cancellation budget supplied through
     /// `options`. Transaction completion never reconnects onto a new session.
+    /// Both names must be at most 32 UTF-16 code units.
     pub async fn commit_transaction_with_options<'a>(
         &mut self,
         name: Option<String>,
@@ -158,6 +157,8 @@ impl TdsClient {
     /// after the rollback.
     /// Runs unbounded; use [`rollback_transaction_with_options`](Self::rollback_transaction_with_options)
     /// to supply a timeout or cancellation handle.
+    /// Use `None` for an unnamed full rollback; an explicit empty `name` is rejected.
+    /// Both names must be at most 32 UTF-16 code units.
     #[instrument(skip(self), level = "info")]
     pub async fn rollback_transaction(
         &mut self,
@@ -170,6 +171,8 @@ impl TdsClient {
 
     /// Rolls back with a request timeout and cancellation budget supplied through
     /// `options`. Transaction completion never reconnects onto a new session.
+    /// Use `None` for an unnamed full rollback; an explicit empty `name` is rejected.
+    /// Both names must be at most 32 UTF-16 code units.
     pub async fn rollback_transaction_with_options<'a>(
         &mut self,
         name: Option<String>,
@@ -204,6 +207,7 @@ impl TdsClient {
                     .to_string(),
             ));
         }
+        transaction_params.payload_lengths()?;
         Self::bulk_copy_time_remaining(operation_deadline)?;
         let ExecuteOptions {
             timeout,
@@ -305,9 +309,69 @@ impl TdsClient {
 
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn consume_transaction_response(&mut self) -> TdsResult<()> {
-        let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        // A drop guard cannot hold `&mut self` across the drain, so the flag is
+        // the guard: every return below clears it, and a dropped future leaves
+        // it for the next request boundary to retire.
+        self.transaction_response_pending = true;
+        let mut errors = Vec::new();
+        let drained = self.drain_transaction_response(&mut errors).await;
+        self.transaction_response_pending = false;
+        if let Err(error) = drained {
+            self.retire_after_failed_drain(&error);
+            let connection_retired = self.transport.connection_known_dead();
+            if connection_retired {
+                // Transaction APIs that send directly may not consult the dead
+                // flag before writing. Drop the stream so they cannot consume
+                // this failed response's trailing tokens as their own.
+                self.transport.abort_transport();
+            }
+            if errors.is_empty() {
+                return Err(error);
+            }
+            // Same precedence as the drain after a statement error: the server's
+            // COMMIT/ROLLBACK failure reason outranks the drain failure, which has
+            // already decided how the connection is retired. That includes a
+            // timeout or cancellation whose ATTENTION settled: the stream is in
+            // sync and the request failed on the server before it was cut short.
+            warn!(connection_retired, error = ?error, "Transaction response drain failed after server errors");
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::error::Error::from_sql_errors(errors))
+        }
+    }
+
+    /// Retires the connection when a transaction-manager response was abandoned
+    /// mid-read because its future was dropped. Its remaining tokens are still
+    /// unread, so the next request would read them as its own response.
+    ///
+    /// Called from both request-boundary sites, like
+    /// `settle_abandoned_reset_verification`, and idempotent.
+    pub(super) fn settle_abandoned_transaction_response(&mut self) {
+        if !std::mem::take(&mut self.transaction_response_pending) {
+            return;
+        }
+        warn!("A transaction-manager response was abandoned mid-read; retiring the connection");
+        // Drop the stream, not just mark it dead: `get_dtc_address` sends
+        // without consulting the dead flag, and the abandoned response's
+        // tokens are still in the socket.
+        self.transport.abort_transport();
+        self.recovery_context.session_recovery_negotiated = false;
+    }
+
+    async fn drain_transaction_response(
+        &mut self,
+        collected_errors: &mut Vec<SqlErrorInfo>,
+    ) -> TdsResult<()> {
         loop {
             let token = self.next_response_token(&ParserContext::None(())).await?;
+            // MS-TDS 2.2.7.6-2.2.7.8: DONEINPROC never ends a response, and a
+            // DONE or DONEPROC with DONE_MORE or DONE_RPCINBATCH leaves tokens unread.
+            let ends_response = match &token {
+                Tokens::Done(done) | Tokens::DoneProc(done) => done.ends_response(),
+                _ => false,
+            };
 
             match token {
                 Tokens::DoneInProc(done) | Tokens::DoneProc(done) | Tokens::Done(done) => {
@@ -324,13 +388,10 @@ impl TdsClient {
                     // Use saturating_add to prevent integer overflow from malicious/corrupted TDS responses
                     *count = count.saturating_add(done.row_count);
 
-                    if !done.has_more() {
+                    if ends_response {
                         info!("No more rows for current command: {:?}", done.cur_cmd);
-                        if !collected_errors.is_empty() {
-                            return Err(crate::error::Error::from_sql_errors(collected_errors));
-                        }
+                        return Ok(());
                     }
-                    break;
                 }
                 Tokens::Error(error_token) => {
                     info!(?error_token);
@@ -358,12 +419,11 @@ impl TdsClient {
                 }
                 _ => {
                     return Err(crate::error::Error::ProtocolError(format!(
-                        "Unexpected token while reading transaction request response: {token:?}"
+                        "Unexpected token while reading transaction request response: {}",
+                        Self::token_variant_name(&token)
                     )));
                 }
             }
         }
-
-        Ok(())
     }
 }

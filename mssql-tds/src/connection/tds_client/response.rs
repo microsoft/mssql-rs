@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// What [`TdsClient::drain_stream_flagging_done_errors`] read.
+struct DrainedStream {
+    errors: Vec<SqlErrorInfo>,
+    saw_error_done: bool,
+}
+
 impl TdsClient {
     /// Collects a return value. While an `sp_prepexec` is in flight (an armed
     /// `pending_capture`) the `@handle` (RETURNVALUE ordinal 0) is diverted into
@@ -145,9 +151,7 @@ impl TdsClient {
     /// `ConnectionClosed`, and after a transport loss it attempts session
     /// recovery when it is available. Closing the socket here is the wrong remedy:
     /// `close_transport` writes a TLS close_notify on a socket we just failed to
-    /// read from, and its `?` returns before `self.stream = None`, so a
-    /// swallowed error would leave the stream alive in exactly the degraded case
-    /// retirement exists for. This drain path only marks the session dead;
+    /// read from. This drain path only marks the session dead;
     /// interrupted writes additionally discard their transport without I/O.
     pub(super) fn retire_after_failed_drain(&mut self, error: &crate::error::Error) {
         if self.take_settled_drain_interruption(error) {
@@ -189,8 +193,18 @@ impl TdsClient {
     pub(in crate::connection) async fn drain_stream_or_retire(
         &mut self,
     ) -> TdsResult<Vec<SqlErrorInfo>> {
-        match self.drain_stream().await {
-            Ok(errors) => Ok(errors),
+        match self.drain_stream_flagging_done_errors().await {
+            // Callers decide success from the collected ERROR tokens alone, so an
+            // error-flagged DONE (DONE_ERROR, or DONE_SRVERROR in its place for a
+            // severe error, MS-TDS 2.2.7.6) with none would read as success.
+            Ok(drained) if drained.saw_error_done && drained.errors.is_empty() => {
+                self.execution_context.set_has_open_batch(false);
+                self.current_result_set_has_been_read_till_end = true;
+                Err(crate::error::Error::ProtocolError(
+                    "Server reported error in DONE token without preceding ERROR token".to_string(),
+                ))
+            }
+            Ok(drained) => Ok(drained.errors),
             Err(error) => {
                 self.execution_context.set_has_open_batch(false);
                 self.retire_after_failed_drain(&error);
@@ -209,9 +223,21 @@ impl TdsClient {
     /// only be parsed with the preceding COLMETADATA in the parser context.
     /// Skipping that step would leave unparsed row bytes in the transport and
     /// corrupt the connection for reuse.
+    ///
+    /// Callers that run after the request's error was already surfaced use this
+    /// form: that error's DONE still carries the error flag, which the
+    /// collected-errors list no longer explains.
     pub(in crate::connection) async fn drain_stream(&mut self) -> TdsResult<Vec<SqlErrorInfo>> {
+        Ok(self.drain_stream_flagging_done_errors().await?.errors)
+    }
+
+    /// [`Self::drain_stream`], also reporting whether any drained DONE-family
+    /// token carried an error flag ([`DoneToken::has_error`]). It returns only
+    /// after the token that ends the response, so nothing is left unread.
+    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<DrainedStream> {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
+        let mut saw_error_done = false;
         // A COLMETADATA reached at the top level of the drain must be parsed with
         // the same Always Encrypted awareness as advance_to_result_boundary: when
         // column encryption is negotiated the token carries a CEK-table prefix
@@ -222,39 +248,63 @@ impl TdsClient {
             self.negotiated_settings.is_column_encryption_supported(),
         );
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = match self.next_response_token(&parser_context).await? {
+                // A row-returning result set began. Consume its rows via the
+                // row-decoding path and judge the DONE that ends it below.
+                Tokens::ColMetadata(colmetadata) => {
+                    self.drain_result_set_rows(colmetadata, &mut collected_errors)
+                        .await?
+                }
+                token => token,
+            };
 
-            match token {
+            match &token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
-                    info!(?done.status);
-                    if !done.has_more() {
-                        if !collected_errors.is_empty() || done.has_error() {
-                            self.abort_pending_prepare_capture();
-                        }
-                        break;
-                    }
+                    saw_error_done |= done.has_error();
                 }
-                Tokens::ColMetadata(colmetadata) => {
-                    // A row-returning result set began. Consume its rows via the
-                    // row-decoding path; the trailing DONE tells us whether the
-                    // batch continues.
-                    let batch_ended = self
-                        .drain_result_set_rows(colmetadata, &mut collected_errors)
-                        .await?;
-                    if batch_ended {
-                        break;
-                    }
+                _ => {
+                    self.apply_drain_side_effect(token, &mut collected_errors)?;
+                    continue;
                 }
-                other => self.apply_drain_side_effect(other, &mut collected_errors)?,
+            }
+            if Self::ends_response(&token) {
+                // Checked only here: sp_prepexec returns its `@handle` after a
+                // failed statement's DONEINPROC, and that capture must land
+                // before an unfulfilled one is aborted.
+                if !collected_errors.is_empty() || saw_error_done {
+                    self.abort_pending_prepare_capture();
+                }
+                break;
             }
         }
-        Ok(collected_errors)
+        Ok(DrainedStream {
+            errors: collected_errors,
+            saw_error_done,
+        })
+    }
+
+    /// Whether `token` is a DONE or DONEPROC that ends the response; see
+    /// [`done_ends_response`](Self::done_ends_response).
+    pub(super) fn ends_response(token: &Tokens) -> bool {
+        match token {
+            Tokens::Done(done) | Tokens::DoneProc(done) => Self::done_ends_response(done, false),
+            _ => false,
+        }
+    }
+
+    /// Whether a DONE-family token ends the response. MORE clear alone does
+    /// not: a DONEINPROC never does (MS-TDS 2.2.7.7), and DONE_RPCINBATCH on a
+    /// DONEPROC means another RPC's tokens follow (2.2.7.8). Stopping at either
+    /// leaves the rest unread on a connection that still reports healthy.
+    pub(super) fn done_ends_response(done: &DoneToken, is_done_in_proc: bool) -> bool {
+        !is_done_in_proc && done.ends_response()
     }
 
     /// Consumes every ROW/NBCROW token of one result set (given its
-    /// `metadata`), discarding the decoded values, and returns `true` when the
-    /// result set's DONE token terminates the batch (no MORE flag).
+    /// `metadata`), discarding the decoded values, and returns the DONE,
+    /// DONEPROC or DONEINPROC token that ends it, so the caller can judge
+    /// whether it also ends the response or an RPC.
     ///
     /// Rows are read with [`ColumnPolicy::SkipAll`] into a [`DiscardRowWriter`],
     /// so `receive_row_into` fully consumes each row — including PLP payloads —
@@ -263,7 +313,7 @@ impl TdsClient {
         &mut self,
         metadata: Arc<ColMetadataToken>,
         collected_errors: &mut Vec<SqlErrorInfo>,
-    ) -> TdsResult<bool> {
+    ) -> TdsResult<Tokens> {
         // Rows are skipped, so no cell decryptor is resolved: encrypted columns
         // are consumed as raw ciphertext bytes without decoding. Resolving a
         // decryptor here would add key-store round trips and decryption
@@ -309,21 +359,24 @@ impl TdsClient {
                         "Row read paused while draining a result set; the drain writer never requests a pause".to_string(),
                     ));
                 }
-                RowReadResult::Token(token) => match token {
-                    Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
-                        info!(
-                            ?done,
-                            discarded_rows, "Draining DONE token ending result set"
-                        );
-                        return Ok(!done.has_more());
+                RowReadResult::Token(token) => {
+                    self.retire_on_server_error_done(&token);
+                    match token {
+                        Tokens::Done(_) | Tokens::DoneProc(_) | Tokens::DoneInProc(_) => {
+                            info!(
+                                ?token,
+                                discarded_rows, "Draining DONE token ending result set"
+                            );
+                            return Ok(token);
+                        }
+                        Tokens::ColMetadata(_) => {
+                            return Err(crate::error::Error::ProtocolError(
+                                "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
+                            ));
+                        }
+                        other => self.apply_drain_side_effect(other, collected_errors)?,
                     }
-                    Tokens::ColMetadata(_) => {
-                        return Err(crate::error::Error::ProtocolError(
-                            "Unexpected COLMETADATA token before the previous result set's DONE while draining".to_string(),
-                        ));
-                    }
-                    other => self.apply_drain_side_effect(other, collected_errors)?,
-                },
+                }
             }
         }
     }
@@ -463,6 +516,7 @@ impl TdsClient {
             return false;
         }
         for token in settlement.tokens {
+            self.retire_on_server_error_done(&token);
             if let Err(error) = self
                 .observe_response_token(&token)
                 .and_then(|_| self.apply_attention_side_effect(token))
@@ -562,8 +616,8 @@ impl TdsClient {
 
             let token = self.next_response_token(&parser_context).await?;
             // `Tokens` moves into the match below; capture the one distinction
-            // the shared DONE arm erases — only an RPC emits DONEINPROC, and
-            // only there is the MORE flag ambiguous.
+            // the shared DONE arm erases — only an RPC emits DONEINPROC, which
+            // never ends the response, whatever its MORE flag says.
             let is_done_in_proc = matches!(token, Tokens::DoneInProc(_));
             match token {
                 Tokens::ColMetadata(md) => {
@@ -622,7 +676,7 @@ impl TdsClient {
                     self.current_result_set_has_been_read_till_end = true;
                     self.current_result_ended_with_done_in_proc = is_done_in_proc;
 
-                    let is_last = !done.has_more();
+                    let is_last = Self::done_ends_response(&done, is_done_in_proc);
 
                     // Capture update counts for `SQLRowCount`. DONE_COUNT on a
                     // SQLSELECT command is not an update-count result.
@@ -676,10 +730,10 @@ impl TdsClient {
                             self.last_rows_affected = -1;
                         }
                         self.execution_context.set_has_open_batch(!is_last);
-                        if !is_last && is_done_in_proc {
-                            // The MORE flag may only be reporting the RPC's own
-                            // trailing DONEPROC; find out before the caller
-                            // treats it as another result.
+                        if is_done_in_proc {
+                            // What follows may only be the RPC's own trailing
+                            // DONEPROC; find out before the caller treats it
+                            // as another result.
                             self.settle_rpc_terminator(&parser_context).await?;
                             self.current_result_ended_with_done_in_proc = false;
                         }
@@ -693,29 +747,27 @@ impl TdsClient {
                     }
 
                     if is_last {
-                        // No more result sets - end of batch.
-                        info!("No more result sets (has_more=false), ending batch");
+                        info!("DONE ends the response, ending batch");
                         self.execution_context.set_has_open_batch(false);
                         return Ok(ResultBoundaryKind::End);
                     }
 
-                    // has_more() is true - there are more result sets coming.
-                    // For no-row statements (PRINT / RAISERROR / DDL / DML) there
-                    // is no ColMetadata; in result-set navigation (and for
-                    // collapsed no-op statements above) we skip over their DONE
-                    // token to find the next result set with ColMetadata (SELECT).
-                    info!(
-                        "More result sets available (has_more=true), continuing to look for ColMetadata"
-                    );
+                    // More of the response follows. For no-row statements
+                    // (PRINT / RAISERROR / DDL / DML) there is no ColMetadata;
+                    // in result-set navigation (and for collapsed no-op
+                    // statements above) we skip over their DONE token to find
+                    // the next result set with ColMetadata (SELECT).
+                    info!("The response continues, continuing to look for ColMetadata");
 
-                    // Prevent infinite loops from malicious inputs sending endless Done tokens with has_more=true
+                    // Prevent infinite loops from malicious inputs sending
+                    // endless DONE tokens that do not end the response.
                     if loop_count > 10000 {
                         error!(
                             loop_count,
                             "Excessive iterations in advance_to_result_boundary - possible malicious input or protocol violation"
                         );
                         return Err(crate::error::Error::UsageError(
-                            "Too many Done tokens with has_more=true without ColMetadata"
+                            "Too many DONE tokens that do not end the response without ColMetadata"
                                 .to_string(),
                         ));
                     }
@@ -902,7 +954,8 @@ impl TdsClient {
             }
             ResultBoundaryKind::NoRows { rows_affected } => {
                 // A no-row statement has zero columns; `has_open_batch` was set
-                // by `advance_to_result_boundary` based on the DONE MORE flag.
+                // by `advance_to_result_boundary` from whether its DONE ended
+                // the response.
                 self.current_metadata = None;
                 StatementResult::NoRows { rows_affected }
             }
@@ -1041,6 +1094,7 @@ impl TdsClient {
                 )),
             );
         }
+        self.retire_on_server_error_done(&token);
         if let Err(error) = self
             .observe_response_token(&token)
             .and_then(|()| self.observe_prepared_batch_done(&token))
@@ -1141,11 +1195,13 @@ impl TdsClient {
     /// Resolves whether an RPC response has anything left after the no-row
     /// result just positioned on, closing the batch when it does not.
     ///
-    /// Every `DONEINPROC` carries the MORE flag, because the RPC's own
-    /// `DONEPROC` still follows it, so the flag alone cannot tell "another
-    /// statement result is coming" from "that was the last one". Resolving that
-    /// ambiguity here lets every caller distinguish an exhausted RPC from one
-    /// with another result still available.
+    /// A `DONEINPROC` never ends the response, because the RPC's own `DONEPROC`
+    /// still follows it (MS-TDS 2.2.7.7), so it cannot tell "another statement
+    /// result is coming" from "that was the last one". SQL Server sets MORE on
+    /// every one, including a failed statement's (2019 and 2025 captures); the
+    /// look-ahead runs whatever the flag says. Resolving that ambiguity here
+    /// lets every caller distinguish an exhausted RPC from one with another
+    /// result still available.
     ///
     /// Anything that is not the terminator is parked for the next read, so the
     /// look-ahead never consumes a result the caller has yet to navigate to.
@@ -1214,11 +1270,32 @@ impl TdsClient {
                         processing_error.get_or_insert(error);
                     }
                 }
-                Tokens::DoneProc(done) if !done.has_more() && !done.has_error() => {
+                Tokens::DoneProc(done) if done.ends_response() && !done.has_error() => {
                     self.remaining_request_timeout = None;
                     self.cancel_handle = None;
                     self.execution_context.set_has_open_batch(false);
                     return processing_error.map_or(Ok(()), Err);
+                }
+                // A statement DONE that navigation collapses: no count, no error,
+                // and no message ahead of it (a message is parked above). A
+                // procedure called from a prepared or parameterized batch puts
+                // its EXEC statement's DONEINPROC between the row set's and the
+                // return tokens; msodbcsql reads through it to deliver output
+                // parameters on the fetch that ends the row set. It stops at a
+                // counted one, even SELECT-tagged (a `SET @v = ...` under
+                // NOCOUNT OFF), and leaves the outputs to the terminal
+                // SQLMoreResults (both measured on 18.07.0001). MS-TDS 2.2.7.7
+                // says DONEPROC or DONEINPROC follows; SQL Server sends the
+                // wrapper's RETURNSTATUS — see docs/protocols/spec-ambiguities.md.
+                Tokens::DoneInProc(done)
+                    if done.has_more()
+                        && !done.has_count()
+                        && !done.status.intersects(
+                            DoneStatus::ERROR | DoneStatus::ATTN | DoneStatus::SERVER_ERROR,
+                        ) =>
+                {
+                    let count = self.count_map.entry(done.cur_cmd).or_insert(0);
+                    *count = count.saturating_add(done.row_count);
                 }
                 other => {
                     self.parked_token = Some(Box::new(other));
@@ -1456,17 +1533,16 @@ impl TdsClient {
             };
             match token {
                 Tokens::DoneInProc(done) if !in_procedure_tail => {
+                    // A DONEINPROC never ends the response, even with MORE
+                    // clear: the procedure's DONEPROC is still to come.
                     self.settle_failed_statement_done(&done, true)?;
-                    if !done.has_more() {
-                        return Ok(false);
-                    }
                     in_procedure_tail = true;
                 }
                 Tokens::DoneProc(done) | Tokens::Done(done)
                     if !in_procedure_tail || self.closes_procedure_tail(&done) =>
                 {
                     self.settle_failed_statement_done(&done, false)?;
-                    return Ok(done.has_more());
+                    return Ok(self.has_open_batch());
                 }
                 Tokens::ReturnStatus(return_status) if in_procedure_tail => {
                     self.last_return_status = ReturnStatus::Received(return_status.value);
@@ -1523,7 +1599,7 @@ impl TdsClient {
         self.last_result_row_count = None;
         self.current_result_set_has_been_read_till_end = true;
         self.current_result_ended_with_done_in_proc = is_done_in_proc;
-        if !done.has_more() {
+        if Self::done_ends_response(done, is_done_in_proc) {
             self.execution_context.set_has_open_batch(false);
         }
         Ok(())
@@ -1602,8 +1678,7 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
-        // Mirrors `settle_rpc_terminator` reading these tokens one at a time
-        // through `next_response_token`.
+        // The pre-scan leaves tails containing DONEINPROC to the async reader.
         while let Some((token, length)) = self.transport.peek_buffered_tail_token(0)
             && Self::is_sync_rpc_tail_token(&token)
         {
@@ -1661,15 +1736,16 @@ impl TdsClient {
         false
     }
 
-    /// A procedure-tail token the synchronous reader handles as
-    /// `settle_rpc_terminator` does. An encrypted RETURNVALUE is excluded
+    /// A procedure-tail token the synchronous reader can consume.
+    /// DONEINPROC read-through belongs to `settle_rpc_terminator`.
+    /// An encrypted RETURNVALUE is excluded
     /// because decrypting it can fail; `buffered_return_value_token` never
     /// yields one, and this keeps both loops of the reader from relying on that.
     fn is_sync_rpc_tail_token(token: &Tokens) -> bool {
         match token {
             Tokens::ReturnStatus(_) => true,
             Tokens::ReturnValue(value) => value.column_metadata.crypto_metadata.is_none(),
-            Tokens::DoneProc(done) => !done.has_more() && !done.has_error(),
+            Tokens::DoneProc(done) => done.ends_response() && !done.has_error(),
             _ => false,
         }
     }
@@ -1778,8 +1854,11 @@ impl TdsClient {
                 .iter()
                 .find(|(ordinal, _)| *ordinal == token.param_ordinal)
         {
-            token.param_name.clone_from(name);
-            token.column_metadata.column_name.clone_from(name);
+            token.param_name = name.to_string();
+            token
+                .column_metadata
+                .column_name
+                .clone_from(&token.param_name);
         }
     }
 
@@ -1902,12 +1981,12 @@ impl TdsClient {
         let database_collation = self.negotiated_settings.database_collation;
 
         let tsql_param = RpcParameter::new(
-            Some("@tsql".to_string()),
+            Some("@tsql".into()),
             StatusFlags::NONE,
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(tsql.to_string()))),
         );
         let params_param = RpcParameter::new(
-            Some("@params".to_string()),
+            Some("@params".into()),
             StatusFlags::NONE,
             SqlType::NVarcharMax(Some(SqlString::from_utf8_string(params_decl.to_string()))),
         );
