@@ -715,20 +715,20 @@ ColumnSpec make_variant(std::vector<ColumnSpec>& columns, ValueKind kind,
 }
 
 // One NULL in every ten rows of each exact-numeric text column, offset per
-// column. Paired with the three rules below.
+// column.
 constexpr std::uint64_t kNumericTextNullPeriod = 10;
 // Text slot for every exact-numeric column, in characters including the
 // terminator. The longest generated rendering is 30 characters.
 constexpr std::size_t kNumericTextSlotChars = 64;
 
-// Integer multipliers are digit strings of pi, e, and sqrt(2): their low digits
-// vary, so the integer part spans every length its period allows.
+// Multipliers must not be divisible by 2 or 5, or the integer part's low digits
+// stay fixed.
 constexpr ExactNumericRule kDecimalTextRule{
     "DECIMAL(18,4)", 4, 31'415'926'535'897, 15, 7'919, 3, 9};
 constexpr ExactNumericRule kNumericTextRule{
-    "NUMERIC(38,10)", 10, 27'182'818'284'590, 19, 1'618'033'988'749, 4, 17};
+    "NUMERIC(38,10)", 10, 2'718'281'828'459, 19, 1'618'033'988'749, 4, 17};
 constexpr ExactNumericRule kMoneyTextRule{
-    "MONEY", 4, 14'142'135'623'730, 15, 2'236'067, 5, 8};
+    "MONEY", 4, 1'414'213'562'373, 15, 2'236'067, 5, 8};
 
 std::uint64_t power_of_ten(std::uint64_t exponent) {
     std::uint64_t value = 1;
@@ -1728,6 +1728,37 @@ void validate_decimal(const ColumnBuffer& buffer, std::size_t row,
                   "DECIMAL(18,4)", row_id);
 }
 
+// The terminated text in a numeric-text slot, with non-ASCII units shown as '?'
+// so a mismatch message stays printable. Empty when the indicator does not fit
+// the slot.
+std::string delivered_numeric_text(const ColumnBuffer& buffer, std::size_t row) {
+    const auto& column = buffer.column();
+    const SQLLEN indicator = buffer.indicator(row);
+    std::string delivered;
+    if (indicator < 0 || static_cast<std::size_t>(indicator) >= column.slot_size) {
+        return delivered;
+    }
+    const bool wide = column.kind == ValueKind::numeric_wide_text;
+    const auto characters = static_cast<std::size_t>(indicator) / column.unit_bytes;
+    std::array<SQLWCHAR, kNumericTextSlotChars> wide_text{};
+    if (wide) {
+        std::memcpy(wide_text.data(), buffer.row_bytes(row), column.slot_size);
+    }
+    for (std::size_t index = 0; index <= characters; ++index) {
+        const std::uint32_t unit =
+            wide ? static_cast<std::uint32_t>(wide_text[index])
+                 : static_cast<std::uint32_t>(buffer.row_bytes(row)[index]);
+        if (index == characters) {
+            if (unit != 0) {
+                delivered += "<unterminated>";
+            }
+            break;
+        }
+        delivered.push_back(unit > 0 && unit <= 0x7F ? static_cast<char>(unit) : '?');
+    }
+    return delivered;
+}
+
 // Require the exact rendering and its indicator, so a driver that changed the
 // format, dropped scale digits, or reported characters for a wide value fails
 // before timing. The message carries both texts because a mismatch here may be a
@@ -1736,29 +1767,8 @@ void validate_numeric_text(const ColumnBuffer& buffer, std::size_t row,
                            std::uint64_t row_id) {
     const auto& column = buffer.column();
     const std::string expected = expected_numeric_text(*column.numeric, row_id);
-    const bool wide = column.kind == ValueKind::numeric_wide_text;
     const SQLLEN indicator = buffer.indicator(row);
-    std::string delivered;
-    if (indicator >= 0 &&
-        static_cast<std::size_t>(indicator) < column.slot_size) {
-        const auto characters = static_cast<std::size_t>(indicator) / column.unit_bytes;
-        std::array<SQLWCHAR, kNumericTextSlotChars> wide_text{};
-        if (wide) {
-            std::memcpy(wide_text.data(), buffer.row_bytes(row), column.slot_size);
-        }
-        for (std::size_t index = 0; index <= characters; ++index) {
-            const std::uint32_t unit =
-                wide ? static_cast<std::uint32_t>(wide_text[index])
-                     : static_cast<std::uint32_t>(buffer.row_bytes(row)[index]);
-            if (index == characters) {
-                if (unit != 0) {
-                    delivered += "<unterminated>";
-                }
-                break;
-            }
-            delivered.push_back(unit > 0 && unit <= 0x7F ? static_cast<char>(unit) : '?');
-        }
-    }
+    const std::string delivered = delivered_numeric_text(buffer, row);
     const auto expected_indicator =
         static_cast<SQLLEN>(expected.size() * column.unit_bytes);
     if (indicator != expected_indicator || delivered != expected) {

@@ -219,11 +219,14 @@ five measure that path.
   `SQL_C_WCHAR`, and the same small trailing `NVARCHAR(MAX)`, read in column
   order. The row is narrower than the 15-column pattern because a driver may
   serve a narrow buffered row differently from a wide one. Values vary in sign,
-  in integer-part length (none, which renders as `.5000`, up to 18 digits), and
-  in scale digits; one value in ten of each numeric column is NULL, on different
-  rows per column. Preflight checks the exact text and indicator of every
-  non-NULL value and `SQL_NULL_DATA` on every NULL one, so a driver that renders
-  `0.5000`, drops scale digits, or reports a wide length in characters fails.
+  in integer-part length (none, which renders as `.5000`, up to 14 digits for
+  `DECIMAL` and `MONEY` and 18 for `NUMERIC`), and in scale digits; one value in
+  ten of each numeric column is NULL, on different rows per column. Preflight
+  checks the exact text and indicator of every non-NULL value and
+  `SQL_NULL_DATA` on every NULL one, so a driver that renders `0.5000`, drops
+  scale digits, or reports a wide length in characters fails. `SMALLMONEY`,
+  scale-0 `DECIMAL`, `DECIMAL`/`NUMERIC` as `SQL_C_WCHAR`, and `MONEY` as
+  `SQL_C_CHAR` are not generated.
 - `getdata/rowwise_20k_c4_variant/probe_colattribute` — `sql_variant` columns read
   through the exact sequence `mssql-python` uses: a zero-length `SQL_C_BINARY`
   probe, then `SQLColAttribute(SQL_CA_SS_VARIANT_TYPE)`, then the typed read. One
