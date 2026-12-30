@@ -386,7 +386,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   transaction-manager drain retires and disarms. The test arms recovery and covers both sides:
   disarmed right after a rejection that leaves tokens unread and after any cleanup call, and the
   site's own policy after a terminal one. Vary the DONE kind and each continuation bit on every
-  read path, rows included.
+  read path, rows included, and assert recovery per `BatchErrorMode` where the modes retire
+  differently.
   Assert it in a leg with no internal cleanup after the site, because a cleanup path that retires
   on its own masks a missing disarm.
   *Audit question:* does every early return that stops mid-response abort the transport — new
