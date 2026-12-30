@@ -23,7 +23,7 @@ cargo bclippy            # lint — -D warnings fails the build on any warning (
 cargo btest              # test with coverage via nextest
 ```
 
-`cargo bfmt` skips files pulled in with `include!` (such as `mssql-tds/src/connection/tds_client/tests/*.rs`). When a change touches one, also run `rustfmt --edition 2024 --check` on it and format the lines you changed.
+`cargo bfmt` skips files pulled in with `include!`. When a change touches one, also run `rustfmt --edition 2024 --check` on it and format the lines you changed.
 
 `mssql-py-core` and `mssql-mock-tds-py` are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*` (`.ps1` on Windows, `.sh` on Unix) rather than workspace-only `cargo bfmt` / `cargo bclippy` whenever either crate, or a crate it depends on (`mssql-tds`, `mssql-mock-tds`), is touched:
 
