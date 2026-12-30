@@ -893,6 +893,73 @@ mod rpc_results {
             .unwrap();
     }
 
+    /// A procedure statement prepares through `sp_prepexecrpc` and re-executes
+    /// its handle through `sp_execute`. Each execute reports the procedure's own
+    /// RETURN value and returns its output by position, named after the
+    /// argument it was sent as; an output in the first position must not be
+    /// mistaken for the prepare's `@handle`.
+    #[tokio::test]
+    async fn test_prepared_procedure_reuses_its_rpc_handle() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        execute_non_query(
+            &mut connection,
+            "CREATE PROCEDURE #prepared_rpc @out INT OUTPUT, @in INT AS \
+             BEGIN SELECT @in + 1 AS v; SET @out = @in * 2; RETURN 7; END"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let mut statement =
+            PreparedStatement::procedure("#prepared_rpc", " EXEC #prepared_rpc @P1 OUTPUT,@P2  ");
+        let mut orphaned = None;
+        let mut handle = None;
+        for value in [5, 6, 7] {
+            let arguments = vec![
+                RpcParameter::new(
+                    Some("@P1".into()),
+                    StatusFlags::BY_REF_VALUE,
+                    SqlType::Int(None),
+                ),
+                RpcParameter::new(
+                    Some("@P2".into()),
+                    StatusFlags::NONE,
+                    SqlType::Int(Some(value)),
+                ),
+            ];
+            let result = connection
+                .execute_prepared(&mut statement, arguments, &mut orphaned, ())
+                .await
+                .unwrap();
+            assert!(matches!(result, StatementResult::Rows));
+            assert!(matches!(
+                connection.next_row().await.unwrap().as_deref(),
+                Some([ColumnValues::Int(v)]) if *v == value + 1
+            ));
+            while connection.advance_to_rows().await.unwrap() {}
+
+            assert_eq!(connection.get_return_status(), Some(7), "value {value}");
+            let outputs = connection.get_return_values();
+            assert_eq!(outputs.len(), 1, "value {value}");
+            assert_eq!(outputs[0].param_name, "@P1");
+            assert_eq!(outputs[0].value, ColumnValues::Int(value * 2));
+
+            let id = statement.id().expect("materialized");
+            let current = connection.prepared_handle_for_test(id);
+            assert!(current.is_some());
+            assert!(
+                handle.is_none() || handle == current,
+                "re-executes reuse the handle"
+            );
+            handle = current;
+        }
+
+        connection
+            .unprepare(statement.id().unwrap(), ())
+            .await
+            .unwrap();
+    }
+
     // Executes the query and reads till the end of the result.
     async fn execute_non_query(
         connection: &mut mssql_tds::connection::tds_client::TdsClient,

@@ -2616,3 +2616,312 @@ async fn close_query_success_leaves_connection_alive() {
         "a complete drain must not retire the connection"
     );
 }
+
+// ── PreparedStatement::procedure: sp_prepexecrpc / sp_execute on an RPC handle ──
+
+/// An unnamed RETURNVALUE token at RPC ordinal `ordinal`, as SQL Server sends
+/// a positional output or the `@handle` of a prepare.
+fn unnamed_return_value_token(ordinal: u16, value: ColumnValues) -> Tokens {
+    let mut token = ae_return_value_token("", value, None);
+    token.param_ordinal = ordinal;
+    Tokens::ReturnValue(token)
+}
+
+fn procedure_args() -> Vec<RpcParameter> {
+    vec![
+        RpcParameter::new(
+            Some("@P1".into()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(5)),
+        ),
+        RpcParameter::new(
+            Some("@P2".into()),
+            StatusFlags::BY_REF_VALUE,
+            SqlType::Int(None),
+        ),
+    ]
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The RPC body after `NameLenProcID` for procedure id `proc_id`:
+/// [MS-TDS] 2.2.6.6 `ProcIDSwitch` (0xFFFF) then the USHORT id, little-endian.
+fn rpc_body_after_proc_id(sent: &[u8], proc_id: u16) -> &[u8] {
+    let mut marker = vec![0xFF, 0xFF];
+    marker.extend_from_slice(&proc_id.to_le_bytes());
+    let at = find(sent, &marker).expect("RPC sent by procedure id");
+    &sent[at + marker.len()..]
+}
+
+/// The first execute of a procedure statement is `sp_prepexecrpc` by procedure
+/// id 14 (by name, SQL Server reports RETURNSTATUS 0 instead of the procedure's
+/// RETURN). Arguments: `@handle INT OUTPUT` (NULL), the procedure name as a
+/// bounded `nvarchar(4000)` (no PLP), then the procedure's own values unnamed.
+#[tokio::test]
+async fn procedure_first_execute_sends_prepexecrpc_by_proc_id() {
+    let (mut client, sent) = create_capturing_client(vec![
+        return_status(7),
+        unnamed_return_value_token(0, ColumnValues::Int(4)),
+        unnamed_return_value_token(3, ColumnValues::Int(10)),
+        done_proc_final(),
+    ]);
+    let mut statement = PreparedStatement::procedure("#p", " EXEC #p @P1,@P2 OUTPUT  ");
+    let mut orphaned = None;
+
+    client
+        .execute_prepared(&mut statement, procedure_args(), &mut orphaned, ())
+        .await
+        .unwrap();
+
+    let sent = sent.lock().unwrap().clone();
+    let body = rpc_body_after_proc_id(&sent, 14);
+    // OptionFlags, then `@handle`: B_VARCHAR name length 0, fByRefValue,
+    // INTN(4) TYPE_INFO, NULL (length 0).
+    assert_eq!(&body[..7], &[0x00, 0x00, 0x00, 0x01, 0x26, 0x04, 0x00]);
+    // The name: unnamed, by value, NVARCHAR maxlen 8000 bytes, 5-byte collation,
+    // USHORT byte length 4, UTF-16LE "#p".
+    assert_eq!(&body[7..12], &[0x00, 0x00, 0xE7, 0x40, 0x1F]);
+    assert_eq!(&body[17..23], &[0x04, 0x00, b'#', 0x00, b'p', 0x00]);
+    // The procedure's values, unnamed: INTN 5 by value, INTN NULL by reference.
+    assert_eq!(
+        &body[23..],
+        &[
+            0x00, 0x00, 0x26, 0x04, 0x04, 0x05, 0x00, 0x00, 0x00, // @a = 5
+            0x00, 0x01, 0x26, 0x04, 0x00, // @b OUTPUT
+        ]
+    );
+    assert!(find(&sent, &[b'@', 0, b'P', 0]).is_none(), "no names on the wire");
+
+    let id = statement.id().expect("materialized");
+    assert_eq!(client.prepared_handles.get(&id).copied(), Some(4));
+    assert_eq!(client.get_return_status(), Some(7));
+    let outputs = client.get_return_values();
+    assert_eq!(outputs.len(), 1, "the @handle is not an output");
+    assert_eq!(outputs[0].param_name, "@P2", "ordinal 3 is the second argument");
+    assert_eq!(outputs[0].value, ColumnValues::Int(10));
+}
+
+/// A live procedure handle re-executes through `sp_execute` (procedure id 12)
+/// with the values by position even when the statement has no recorded
+/// declaration, which would otherwise select by-name binding.
+#[tokio::test]
+async fn procedure_reexecute_sends_sp_execute_by_ordinal() {
+    let (mut client, sent) = create_capturing_client(vec![
+        return_status(7),
+        unnamed_return_value_token(2, ColumnValues::Int(12)),
+        done_proc_final(),
+    ]);
+    let mut statement = PreparedStatement::procedure("#p", " EXEC #p @P1,@P2 OUTPUT  ");
+    statement.id = Some(client.register_prepared_handle_for_test(4));
+    let mut orphaned = None;
+
+    client
+        .execute_prepared(&mut statement, procedure_args(), &mut orphaned, ())
+        .await
+        .unwrap();
+
+    let sent = sent.lock().unwrap().clone();
+    let body = rpc_body_after_proc_id(&sent, 12);
+    assert_eq!(
+        body,
+        &[
+            0x00, 0x00, // OptionFlags
+            0x00, 0x00, 0x26, 0x04, 0x04, 0x04, 0x00, 0x00, 0x00, // handle 4
+            0x00, 0x00, 0x26, 0x04, 0x04, 0x05, 0x00, 0x00, 0x00, // @a = 5
+            0x00, 0x01, 0x26, 0x04, 0x00, // @b OUTPUT
+        ]
+    );
+    assert_eq!(client.get_return_status(), Some(7));
+    let outputs = client.get_return_values();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].param_name, "@P2", "ordinal 2 is the second argument");
+}
+
+/// An orphaned handle rides in `@handle`, as on `sp_prepexec`; the server drops
+/// it whether or not the call then succeeds, so the orphan is consumed.
+#[tokio::test]
+async fn procedure_prepare_piggybacks_the_orphan_in_handle() {
+    let (mut client, sent) = create_capturing_client(vec![
+        return_status(0),
+        unnamed_return_value_token(0, ColumnValues::Int(5)),
+        done_proc_final(),
+    ]);
+    let orphan_id = client.register_prepared_handle_for_test(9);
+    let mut statement = PreparedStatement::procedure("#p", " EXEC #p  ");
+    let mut orphaned = Some(orphan_id);
+
+    client
+        .execute_prepared(&mut statement, Vec::new(), &mut orphaned, ())
+        .await
+        .unwrap();
+
+    let sent = sent.lock().unwrap().clone();
+    let body = rpc_body_after_proc_id(&sent, 14);
+    assert_eq!(
+        &body[..11],
+        &[0x00, 0x00, 0x00, 0x01, 0x26, 0x04, 0x04, 0x09, 0x00, 0x00, 0x00]
+    );
+    assert_eq!(orphaned, None);
+    assert!(!client.prepared_handles.contains_key(&orphan_id));
+    assert_eq!(
+        client.prepared_handles.get(&statement.id().unwrap()).copied(),
+        Some(5)
+    );
+}
+
+/// A failed prepare (here an unknown procedure, error 2812) returns `@handle`
+/// as NULL. It must end the capture without surfacing as an output of the
+/// caller's first parameter, for `sp_prepexecrpc` and `sp_prepexec` alike.
+#[tokio::test]
+async fn null_prepare_handle_is_consumed_not_surfaced() {
+    use crate::token::tokens::ErrorToken;
+
+    for procedure in [true, false] {
+        let mut client = create_test_client_with_tokens(vec![
+            Tokens::Error(ErrorToken {
+                number: 2812,
+                state: 62,
+                severity: 16,
+                message: "Could not find stored procedure '#nope'.".to_string(),
+                server_name: String::new(),
+                proc_name: String::new(),
+                line_number: 1,
+            }),
+            unnamed_return_value_token(0, ColumnValues::Null),
+            done_proc_final(),
+        ]);
+        let mut statement = if procedure {
+            PreparedStatement::procedure("#nope", " EXEC #nope @P1  ")
+        } else {
+            PreparedStatement::new("EXEC #nope @P1")
+        };
+        let mut orphaned = None;
+
+        let result = client
+            .execute_prepared(&mut statement, procedure_args(), &mut orphaned, ())
+            .await;
+
+        assert!(result.is_err(), "procedure={procedure}");
+        assert_eq!(statement.id(), None, "procedure={procedure}");
+        assert!(client.prepared_handles.is_empty(), "procedure={procedure}");
+        assert!(client.pending_capture.is_none(), "procedure={procedure}");
+        assert!(
+            client.get_return_values().is_empty(),
+            "the NULL @handle is not an output (procedure={procedure})"
+        );
+    }
+}
+
+#[test]
+fn null_handle_ends_the_capture_and_later_outputs_surface() {
+    use crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult;
+
+    let mut client = create_test_client();
+    client.pending_capture = Some(sid(1));
+    client.pending_prepared_param_encryption =
+        Some(Arc::new(DescribeParameterEncryptionResult::new()));
+    let mut null_handle = int_return_value(0, 0);
+    null_handle.value = ColumnValues::Null;
+
+    client.push_return_value(null_handle);
+    assert!(client.pending_capture.is_none());
+    assert!(client.pending_prepared_param_encryption.is_none());
+    assert!(client.prepared_handles.is_empty());
+    assert!(client.return_values.is_empty());
+
+    client.push_return_value(int_return_value(0, 7));
+    assert_eq!(client.return_values.len(), 1, "capture is one-shot");
+}
+
+/// Shapes the procedure route cannot send are refused before anything is
+/// written or the command boundary opens.
+#[tokio::test]
+async fn unsupported_procedure_calls_are_refused_before_io() {
+    let too_long = "p".repeat(4001);
+    for name in ["", too_long.as_str()] {
+        let (mut client, sent) = create_capturing_client(Vec::new());
+        let mut statement = PreparedStatement::procedure(name, " EXEC p  ");
+        let mut orphaned = Some(client.register_prepared_handle_for_test(3));
+        let err = client
+            .execute_prepared(&mut statement, procedure_args(), &mut orphaned, ())
+            .await
+            .expect_err("invalid procedure name");
+        assert!(matches!(err, UsageError(_)), "name length {}", name.len());
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(orphaned.is_some(), "the orphan stays with the caller");
+        assert!(!client.command_is_busy());
+    }
+
+    let (mut client, sent) = create_capturing_client(Vec::new());
+    let mut statement = PreparedStatement::procedure("p", " EXEC p @P1  ");
+    let err = client
+        .execute_prepared_batch(
+            &mut statement,
+            vec![Ok((0, vec![RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(1)))]))],
+            &mut None,
+            (),
+        )
+        .await
+        .expect_err("procedure statements do not batch");
+    assert!(matches!(err, UsageError(_)));
+
+    let err = client
+        .begin_execute_prepared(
+            &mut statement,
+            vec![streamed_varbinary("@P1")],
+            &mut None,
+            (),
+        )
+        .await
+        .expect_err("procedure statements do not stream");
+    assert!(matches!(err, UsageError(_)));
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(!client.command_is_busy());
+}
+
+/// The route does not describe parameters, so it refuses Always Encrypted
+/// rather than send plaintext.
+#[tokio::test]
+async fn procedure_call_is_refused_under_always_encrypted() {
+    use crate::connection::client_context::ExecutionColumnEncryptionSetting;
+    use crate::message::features::always_encrypted::AlwaysEncryptedFeature;
+    use crate::message::login::Feature;
+
+    let mut negotiated_settings =
+        crate::handler::handler_factory::create_test_negotiated_settings_internal();
+    let mut feature = AlwaysEncryptedFeature::default();
+    feature.set_acknowledged(true);
+    negotiated_settings
+        .session_settings
+        .supported_features
+        .push(Box::new(feature));
+    let transport = TestTransport::new();
+    let sent = Arc::clone(&transport.sent);
+    let mut client = TdsClient::new(
+        AnyTransport::dynamic(transport),
+        negotiated_settings,
+        crate::connection::execution_context::ExecutionContext::new(),
+        ClientContext::with_data_source("tcp:localhost,1433"),
+        Vec::new(),
+    );
+
+    for live in [false, true] {
+        let mut statement = PreparedStatement::procedure("p", " EXEC p @P1  ");
+        if live {
+            statement.id = Some(client.register_prepared_handle_for_test(4));
+        }
+        let err = client
+            .execute_prepared(
+                &mut statement,
+                procedure_args(),
+                &mut None,
+                ExecuteOptions::new().column_encryption(ExecutionColumnEncryptionSetting::Enabled),
+            )
+            .await
+            .expect_err("encrypted procedure call");
+        assert!(matches!(err, UsageError(_)), "live handle = {live}");
+        assert!(sent.lock().unwrap().is_empty());
+    }
+}

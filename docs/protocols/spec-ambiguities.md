@@ -34,6 +34,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.6.4` | `LOGIN7` length limit | The mock closes a `LOGIN7` once it exceeds the spec's 128K-1 bytes, without waiting for `EOM`; SQL Server 2025 LocalDB closed shorter ones (48,354 bytes and up), which the mock accepts; it doesn't cap `FEDAUTH_TOKEN` or requests |
 | `MS-TDS` | `2.2.6.6` | `sp_prepare` column descriptions and `sp_prepexec` handles | Omission and `int` 1 both describe a single rowset without rows; `NULL` or zero yields error 214, even with `fDefaultValue`. A by-value handle yields 591 (state 52 or 53); both release a live OUTPUT handle with `>= 3` args, echo the request's handle name, and answer `590` on `NoExecFlag` |
 | `MS-TDS` | `2.2.6.6` | RPC parameter name length | Count names in UTF-16 code units and reject names over 128 units before writing the RPC, which also keeps the `NoExecFlag`/`BatchFlag` counts `0xFE`/`0xFF` off the wire |
+| `MS-TDS` | `2.2.6.6` | `Sp_PrepExecRpc` / `Sp_Execute` by procedure id | Send both by ProcID so RETURNSTATUS carries the called procedure's `RETURN`; read `@handle` at RETURNVALUE ordinal 0 (NULL when no plan) and positional outputs at their outer-RPC ordinals |
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | Zero-length `TM_PROPAGATE_XACT` cookie | An empty `US_VARBYTE` cookie unenlists the connection rather than enlisting it; keep the bytes and document the meaning |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
@@ -423,6 +424,41 @@ the reserved `0xFE`/`0xFF` counts off the wire.
 `test_stored_proc_non_ascii_parameter_names`, and
 `test_stored_proc_parameter_name_length_bound` in `mssql-tds`.
 
+## MS-TDS 2.2.6.6 — `Sp_PrepExecRpc` and `Sp_Execute` on an RPC handle
+
+**What the spec says / leaves open.** The RPC request lists `Sp_PrepExecRpc = 14` and
+`Sp_Execute = 12` among the special procedure ids, but documents neither their parameters nor what
+RETURNSTATUS and RETURNVALUE carry, and does not say that calling one by id and by name differ.
+
+**What really happens.** Against SQL Server 2022 (16.0.1230), `sp_prepexecrpc` takes
+`@handle INT OUTPUT`, the procedure name as text, then the procedure's own arguments by position.
+`sp_execute` on the handle it returns takes the handle, then the same arguments.
+- **By procedure id:** RETURNSTATUS is the called procedure's `RETURN` value.
+- **By name** (`sp_prepexecrpc` sent as a named RPC): RETURNSTATUS is `0`, so the procedure's
+  status is lost.
+- **Response shape:** one DONEPROC. RETURNSTATUS precedes the RETURNVALUEs.
+- **`@handle`:** RETURNVALUE ordinal 0, unnamed. It is NULL when no plan was created (for example
+  error 2812, unknown procedure), and an INT when the procedure ran, even if it then raised an
+  error.
+- **Output arguments:** unnamed. Their ordinal is the argument's position plus 2 under
+  `sp_prepexecrpc` and plus 1 under `sp_execute`.
+- **Non-NULL `@handle` input:** a non-NULL `@handle` drops that handle (a batch handle from
+  `sp_prepexec` or an RPC handle) before preparing, even when the call then fails.
+- **msodbcsql:** prepared `{? = call p(?, ?)}` goes out as `sp_prepexecrpc` then `sp_execute` by
+  id, and returns `p`'s RETURN on every execute (`sqlccmd.cpp` `PrepareExecutePrepExecRPC`).
+
+**Resolution (what we do).** Send both RPCs by procedure id, never by name. The procedure name is a
+bounded `nvarchar(4000)`. While a prepare is in flight, consume RETURNVALUE ordinal 0 as the
+`@handle`, including a NULL one, which ends the capture without surfacing as an output.
+
+**Authoritative source.** Live probes against SQL Server 2022 16.0.1230 (by-id and by-name token
+traces) and an XE capture of msodbcsql 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`) through
+`System.Data.Odbc`. msodbcsql: `sqlccmd.cpp` `PrepareExecutePrepExecRPC`.
+
+**Pinned by.** `mssql-tds/src/connection/tds_client/tests/prepared_execution.rs` +
+`procedure_first_execute_sends_prepexecrpc_by_proc_id`,
+`procedure_reexecute_sends_sp_execute_by_ordinal`, `null_prepare_handle_is_consumed_not_surfaced`;
+`mssql-tds/tests/test_rpc_results.rs` + `test_prepared_procedure_reuses_its_rpc_handle`.
 ## MS-TDS 2.2.6.9 — Transaction manager names
 
 **What the spec says / leaves open.** The transaction and savepoint name fields

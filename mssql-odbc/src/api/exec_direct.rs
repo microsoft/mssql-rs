@@ -349,6 +349,7 @@ fn sql_exec_direct_w_operation(
                             &mut stmt_state,
                             marker_count,
                             skip,
+                            false,
                             bind_offset,
                             "SQLExecDirectW",
                         )
