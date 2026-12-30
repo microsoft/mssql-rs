@@ -1440,6 +1440,49 @@ mod tests {
         );
     }
 
+    // Each bound sits below the unboxed size (5-8 KiB on x64), so dropping a
+    // `boxed` call inside these bodies fails here rather than only in the
+    // 128 KiB release small_stack_connect_test.
+    #[test]
+    fn connect_futures_hold_boxed_children() {
+        let context = ClientContext::default();
+        let transport = &context.transport_context;
+        let mut redirects = 0;
+        let failed = || Err(Error::ProtocolError("unused".to_string()));
+        let r = &mut redirects;
+        let dac = std::mem::size_of_val(&TdsConnectionProvider::connect_default_instance_dac(
+            &context, transport, 1434, None, r, None,
+        ));
+        let login = std::mem::size_of_val(&TdsConnectionProvider::connect_and_login(
+            &context, transport, None, r, None,
+        ));
+        let logged_in = std::mem::size_of_val(&TdsConnectionProvider::logged_in(
+            &context,
+            failed(),
+            None,
+            r,
+            None,
+        ));
+        let redirect = std::mem::size_of_val(&TdsConnectionProvider::follow_redirects(
+            &context,
+            failed(),
+            None,
+            r,
+            None,
+        ));
+        let oversized: Vec<String> = [
+            ("connect_and_login", 1024, login),
+            ("connect_default_instance_dac", 4096, dac),
+            ("logged_in", 4096, logged_in),
+            ("follow_redirects", 3072, redirect),
+        ]
+        .into_iter()
+        .filter(|&(_, max, size)| size > max)
+        .map(|(name, max, size)| format!("{name} future is {size} B, expected <= {max} B"))
+        .collect();
+        assert!(oversized.is_empty(), "{oversized:#?}");
+    }
+
     #[tokio::test]
     async fn cancelling_a_pending_connect_closes_its_transport() {
         use tokio::io::AsyncReadExt;
