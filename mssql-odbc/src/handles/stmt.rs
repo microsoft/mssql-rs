@@ -1962,7 +1962,9 @@ pub(crate) struct PreparedPlan {
     /// Only `SQLExecute` sets it, after it has installed that translation as
     /// `stmt`; a new plan starts without it, and `stmt`'s text never changes in
     /// place, so a present key always describes the current text.
-    pub(crate) escape_translation: Option<EscapeTranslation>,
+    ///
+    /// Boxed because every execute moves the plan out of `StmtState` and back.
+    pub(crate) escape_translation: Option<Box<EscapeTranslation>>,
 }
 
 /// Inputs that determine `translate_for_execution`'s output for a fixed
