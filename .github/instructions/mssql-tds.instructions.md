@@ -343,23 +343,28 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Capture pre-stamp inbound classification under the session lock at dequeue time and advance a
   dequeued-payload epoch so queued drained-start requests are refused even after the reader drains
   the queue, and never clear outbound response-owed/response-done bookkeeping or run reset-ack
-  verification against a pre-stamp inbound packet (enforcing cleanliness on every session-cache
-  admission path): re-checking live `reserved_sends` only at framing or token-consumption time
-  races a background driver that stamps the queued frame between dequeue and framing, between
-  framing and token consumption, or between halves of a split stale reply — clearing
-  `response_owed`, falsely certifying the session clean for cache admission, or triggering a false
-  unacknowledged-reset failure on the stale token. *Audit question:* can a queued outbound frame
-  stamp after stale inbound bytes are dequeued (single-frame or split across reads, before framing
-  or before token consumption) and then let that stale EOM/DONE clear `response_owed`, mark
-  `response_done`, admit the session to cache, or fail reset verification? *Required test shape:*
-  queue a dropped outbound frame (both `require_drained` starts with/without reset and
-  non-`require_drained` continuations) behind a blocked sibling write, cover (1) split stale
-  replies whose second piece arrives after the sibling drains, (2) stamping between dequeue and
-  framing, and (3) stamping between framing and token consumption, asserting refused drained
-  starts write zero bytes, `response_owed` and `!is_smp_clean` hold, every cache push entry point
-  rejects before settlement without clearing tracking, and reset verification does not falsely
-  condemn the connection, falsifying the dequeued-payload epoch and each pre-stamp guard
-  independently.
+  verification (in any reset phase, including both `Armed` and `AwaitingAck`, or clearing an armed
+  reset on a stale `ResetConnection` `ENVCHANGE`) against a pre-stamp inbound packet (enforcing
+  cleanliness on every session-cache admission path): re-checking live `reserved_sends` only at
+  framing or token-consumption time races a background driver that stamps the queued frame between
+  dequeue and framing, between framing and token consumption, or between halves of a split stale
+  reply — clearing `response_owed`, falsely certifying the session clean for cache admission,
+  clearing an armed reset, or triggering a false unacknowledged-reset failure on the stale token.
+  *Audit question:* can a queued outbound frame stamp after stale inbound bytes are dequeued
+  (single-frame, multi-packet, coalesced two-packet frame, or split across reads, before framing
+  or before token consumption) and then let that stale EOM/DONE/ROW/`ENVCHANGE 18` clear
+  `response_owed`, mark `response_done`, admit the session to cache, clear `Armed`, or fail reset
+  verification in `AwaitingAck`? *Required test shape:* queue a dropped outbound frame (both
+  `require_drained` starts with/without reset and non-`require_drained` continuations) behind a
+  blocked sibling write, cover (1) split stale replies whose second piece arrives after the sibling
+  drains, (2) stamping between dequeue and framing, (3) stamping between framing and token
+  consumption, (4) `INFO` → pre-stamp `DONE`/`ROW` in `AwaitingAck` and stale `ENVCHANGE 18` while
+  `Armed`, and (5) multi-packet `message_pre_stamp` (across `reset_reader`), coalesced two-packet
+  `extra_bytes` carry, and `ATTENTION` acknowledgement clearing, asserting refused drained starts
+  write zero bytes, `response_owed` and `!is_smp_clean` hold, every cache push entry point rejects
+  before settlement without clearing tracking, and reset verification neither clears an armed reset
+  nor falsely condemns the connection, falsifying the dequeued-payload epoch and each pre-stamp
+  guard independently.
 - Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
   millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
   `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past

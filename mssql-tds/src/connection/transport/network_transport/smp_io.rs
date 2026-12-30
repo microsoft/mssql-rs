@@ -113,12 +113,13 @@ impl SmpTransportIo {
         response_pre_stamp
     }
 
-    /// Resets framed/message pre-stamp classification when the reader buffer is
-    /// reset; preserves `working_pre_stamp` when unframed `pending_bytes` remain
+    /// Resets framed pre-stamp classification when the reader buffer is reset;
+    /// keeps `message_pre_stamp` until EOM or `ATTENTION` acknowledgement (so a
+    /// re-entry between two packets of a stale reply cannot lose classification)
+    /// and preserves `working_pre_stamp` when unframed `pending_bytes` remain
     /// in `tds_read_buffer`.
     pub(super) fn clear_pre_stamp_on_reset(&mut self, has_pending_bytes: bool) {
         self.framed_pre_stamp = false;
-        self.message_pre_stamp = false;
         if !has_pending_bytes {
             self.working_pre_stamp = false;
             self.last_read_pre_stamp = false;
@@ -171,7 +172,7 @@ impl SmpTransportIo {
 
 /// Ends a session reader's wait when the read that waited is dropped, so a
 /// cancelled read, or a lookahead past its deadline, leaves no read demand
-/// behind (see `SmpSession::poll_recv_data_with_budget`). Armed by the first
+/// behind (see `SmpSession::poll_recv_chunk_with_budget`). Armed by the first
 /// `Pending`.
 #[derive(Default)]
 pub(super) struct SmpReadWait(Option<Arc<SmpSession>>);

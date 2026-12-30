@@ -816,14 +816,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether transport detach drops the tracking handle before post-detach inspection, and whether
   request-boundary or response-token verification consumes a still-`Pending` queued send as a
   destructive boolean (either dropping a reset arm before stamp refusal or re-arming a duplicate
-  reset before stamp commit),   and whether consuming a stale inbound EOM/terminal token (single-frame or split across reads,
-  including when the driver stamps between dequeue and framing or between framing and token
-  consumption) clears response-owed/response-done state, fails reset-ack verification, or allows
-  session-cache admission before settlement; require tests through the real framing writer,
-  pre-drain/post-detach peer-close legs, graceful teardown drain, end-to-end early client re-entry
-  + stale-token reads while `Pending`, split stale replies, dequeue→stamp→frame and
-  frame→stamp→token-consumption races, and rejected cache admission before releasing the blocked
-  sibling. Also check any shared environment mirror carved across branches against every current
+  reset before stamp commit), and whether consuming a stale inbound EOM/terminal token or
+  `ResetConnection` `ENVCHANGE` (single-frame or split across packets/reads, in every reset phase
+  including `Armed` and `AwaitingAck`, including when the driver stamps between dequeue and framing
+  or between framing and token consumption) clears response-owed/response-done state, clears an
+  armed reset, fails reset-ack verification, or allows session-cache admission before settlement;
+  require tests through the real framing writer, pre-drain/post-detach peer-close legs, graceful
+  teardown drain, end-to-end early client re-entry and stale-token reads while `Pending`, split
+  and multi-packet stale replies, coalesced two-packet frames, `INFO` → pre-stamp `DONE`/`ROW` and
+  stale `ENVCHANGE 18` sequences, dequeue→stamp→frame and frame→stamp→token-consumption races, and
+  rejected cache admission before releasing the blocked sibling. Also check any shared environment mirror carved across branches against every current
   connection-scoped and sticky `NegotiatedSettings` field across commit, aborted/cancelled
   mutation, resync, recovery, reset, and copy-into. When an async wait
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel

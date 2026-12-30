@@ -285,9 +285,10 @@ pub(super) async fn bounded_wait<T>(
 /// Connection-scoped transaction descriptor and epoch shared across MARS sessions
 /// (`MS-TDS 2.2.7.9` `ENVCHANGE` types 8–12 and 17).
 ///
-/// Over MARS, successful outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, full
-/// `TM_ROLLBACK_XACT` (`MS-TDS 2.2.6.9`), and DTC enlist/defect emit
-/// connection-scoped transaction `ENVCHANGE`s (`8`/`9`/`10`/`11`/`12`); nested
+/// Over MARS, successful outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, and full
+/// `TM_ROLLBACK_XACT` (`MS-TDS 2.2.6.9`) emit connection-scoped transaction
+/// `ENVCHANGE`s (`8`/`9`/`10`, with DTC `11`/`12` and bound-session `17`
+/// handled per `MS-TDS 2.2.7.9` and parser fixtures); nested
 /// `TM_BEGIN_XACT`/`TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful
 /// savepoint rollback return bare `DONE`, whereas savepoint rollback with
 /// `fBeginXact` returns error 3978 + rollback `ENVCHANGE` 10

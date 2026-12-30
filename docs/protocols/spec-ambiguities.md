@@ -799,24 +799,32 @@ other outer or inner lengths with `Error::ProtocolError`. In
 
 ## MS-TDS 2.2.7.9 — Transaction `ENVCHANGE` emission under MARS (TM vs. batch-owned T-SQL)
 
-**What the spec says / leaves open.** `[MS-TDS] 2.2.7.9` defines transaction `ENVCHANGE` subtypes
-`8` (`BeginTransaction`), `9` (`CommitTransaction`), `10` (`RollbackTransaction`), `11`
-(`EnlistDtcTransaction`), `12` (`DefectTransaction`), and `17` (`TransactionEnded`), and `[MS-TDS]
-2.2.6.9` defines Transaction Manager (`TM_*`) requests, without specifying which operations emit
-transaction `ENVCHANGE` tokens over MARS or how batch-scoped T-SQL transactions interact with
-connection-scoped TM transactions.
+**What the spec says / leaves open.** `[MS-TDS] 2.2.7.9` specifies that transaction `ENVCHANGE`
+types `8`–`12` are returned *"only if the transaction lifetime is controlled by the user, for
+example, explicit transaction commands"*, that *"For operations that change only the value of
+@@trancount, no ENVCHANGE stream is generated"*, that type `12` (`DefectTransaction`) applies to
+DTC/bound-session defects, and that type `17` (`TransactionEnded`) applies *"in the bound session
+case"*; `[MS-TDS] 2.2.6.9` adds that `TM_BEGIN_XACT` returns the descriptor in `ENVCHANGE` type
+`8`. Nested TM requests returning bare `DONE` and absent types `11`/`12`/`17` in non-DTC/non-bound
+sessions therefore follow the spec. What neither `2.2.7.9` nor `2.2.6.9` states is that under MARS
+an explicit **batch-owned** T-SQL `BEGIN TRAN` (and its matching `COMMIT`/`ROLLBACK`) emits **no**
+transaction `ENVCHANGE` `8`/`9`/`10` — and rolls back with error `3997` if left open at batch end
+— whereas T-SQL `COMMIT`/`ROLLBACK` ending a TM-opened transaction *does* emit `ENVCHANGE`
+`9`/`10`.
 
 **What really happens.** Measured on SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, MARS TDS
 7.4, 4,096-byte packets, plaintext; 105 replies across 7 logins, 109 `DONE`s, 74 witness rows;
 both SIDs survived every case under the same SPID):
 
-- Outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, and full `TM_ROLLBACK_XACT` emitted `ENVCHANGE`
-  `8` (`NEW`), `9` (`OLD`), and `10` (`OLD`) followed by `DONE(0x0000, CurCmd=0xFD, rows=0)`.
-  Chained `TM_COMMIT_XACT` / `TM_ROLLBACK_XACT` with `fBeginXact` emitted `ENVCHANGE 9`/`10`
-  (`OLD`) → `ENVCHANGE 8` (`NEW`) → `DONE(0x0000, CurCmd=0xFD, rows=0)`.
+- Outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, and full `TM_ROLLBACK_XACT` (with no pending
+  sibling output; beside pending sibling output, `§2.2.5.3.2` records error `3988`) emitted
+  `ENVCHANGE` `8` (`NEW`), `9` (`OLD`), and `10` (`OLD`) followed by `DONE(0x0000, CurCmd=0xFD,
+  rows=0)`. Chained `TM_COMMIT_XACT` / `TM_ROLLBACK_XACT` with `fBeginXact` (with no pending
+  sibling output) emitted `ENVCHANGE 9`/`10` (`OLD`) → `ENVCHANGE 8` (`NEW`) → `DONE(0x0000,
+  CurCmd=0xFD, rows=0)`.
 - Nested `TM_BEGIN_XACT`, nested `TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful savepoint
   rollback returned bare `DONE(0x0000, CurCmd=0xFD, rows=0)` with no `ENVCHANGE` (`@@TRANCOUNT`
-  `2`/`1`/`1`/`1`).
+  `2`/`1`/`1`/`1`), matching `2.2.7.9`'s `@@trancount`-only rule.
 - Savepoint rollback with `fBeginXact` returned `ERROR 3978` (severity 16, state 1) →
   `ENVCHANGE 10` (`OLD`) → `DONE(0x0002, CurCmd=0xFD, rows=0)` (see also `2.2.6.9` above).
 - Plain savepoint rollback on SID 0 while SID 1 held unsent rows (stalled at 4 receive frames)
@@ -832,8 +840,9 @@ both SIDs survived every case under the same SPID):
 - Unclosed batch-owned T-SQL `BEGIN TRAN` at MARS batch end returned `DONE(0x0001, CurCmd=0xD4,
   rows=0)` → `ERROR 3997` (severity 16, state 1) → `DONE(0x0002, CurCmd=0xFD, rows=0)` with **no**
   `ENVCHANGE` and `@@TRANCOUNT = 0`.
-- Subtypes `12` (`DefectTransaction`) and `17` (`TransactionEnded`) were not emitted by LocalDB in
-  these cases and remain verified via wire-parser and state-machine unit fixtures.
+- Subtypes `11` (`EnlistDtcTransaction`), `12` (`DefectTransaction`), and `17`
+  (`TransactionEnded`) were not exercised on LocalDB in these non-DTC/non-bound cases and remain
+  verified via wire-parser and state-machine unit fixtures.
 
 **Resolution (what we do).** In dark-launched `TransactionState::apply_envchange`
 (`mssql-tds/src/connection/mars/state.rs`), track only server-emitted connection-scoped

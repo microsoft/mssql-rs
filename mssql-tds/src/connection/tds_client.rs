@@ -1306,8 +1306,17 @@ impl TdsClient {
     /// intentional: this is the protocol-level transition shared by every token
     /// processing path, including resets not coordinated by the ODBC checkout
     /// flow.
+    ///
+    /// Only clears `reset_state` once the armed request has actually dispatched
+    /// (`AwaitingAck`) and this token is not from a pre-stamp stale SMP reply;
+    /// a stale `ResetConnection` ENVCHANGE arriving while still `Armed` (or
+    /// pre-stamp) leaves the pending reset arm intact for the next request.
     fn on_reset_connection_ack(&mut self) {
-        self.reset_state = ResetAckState::Idle;
+        if matches!(self.reset_state, ResetAckState::AwaitingAck)
+            && !self.transport.as_writer_ref().is_pre_stamp_response()
+        {
+            self.reset_state = ResetAckState::Idle;
+        }
         self.recovery_context.session_state_table.reset();
         self.clear_session_bound_caches();
         self.negotiated_settings.restore_login_defaults();
@@ -1331,8 +1340,15 @@ impl TdsClient {
     /// server diagnostic reaches the caller instead of being masked by this
     /// one; a reset still unacknowledged after it is caught on the next token.
     fn observe_response_token(&mut self, token: &Tokens) -> TdsResult<()> {
+        // Tokens parsed from a pre-stamp SMP response were dequeued while an
+        // outbound frame was still queued unstamped and cannot belong to that
+        // request's reply; skip verification in every reset phase (`Armed` and
+        // `AwaitingAck`).
+        if self.transport.as_writer_ref().is_pre_stamp_response() {
+            return Ok(());
+        }
+
         if matches!(self.reset_state, ResetAckState::Armed(_))
-            && !self.transport.as_writer_ref().is_pre_stamp_response()
             && self.transport.as_writer().take_settled_reset_dispatched() == Some(true)
         {
             self.reset_state = ResetAckState::AwaitingAck;
