@@ -82,11 +82,16 @@ def test_live_default_credential_keys_by_exact_token_and_closes_each_credential(
         "SELECT CAST(transaction_isolation_level AS int) "
         "FROM sys.dm_exec_sessions WHERE session_id=@@SPID"
     )
-    # SQL Server can reuse a freed SPID, so the physical login time identifies a session.
-    physical = (
-        "SELECT CONCAT(@@SPID, '@', CONVERT(varchar(40), connect_time, 126)) "
-        "FROM sys.dm_exec_connections WHERE session_id=@@SPID"
-    )
+
+    async def physical_connection_id(connection):
+        # The current request is visible without performance-state permissions.
+        connection_id = await scalar(
+            connection,
+            "SELECT CONVERT(varchar(36), connection_id) FROM sys.dm_exec_requests "
+            "WHERE session_id = @@SPID AND request_id = CURRENT_REQUEST_ID()",
+        )
+        assert connection_id is not None
+        return connection_id
 
     async def run():
         async with default_pool() as active:
@@ -100,19 +105,22 @@ def test_live_default_credential_keys_by_exact_token_and_closes_each_credential(
             first = await pooled_connect(
                 context, active, entra_tenant=tenant, isolation_level="SERIALIZABLE"
             )
-            session = await scalar(first, physical)
-            login = await scalar(first, "SELECT SUSER_SNAME()")
-            # SERIALIZABLE first, so READ COMMITTED on reuse proves the reset.
-            assert await scalar(first, isolation) == 4
-            await scalar(first, "CREATE TABLE #pool_default_boundary(n int); SELECT 1")
-            await first.close()
+            try:
+                session = await physical_connection_id(first)
+                login = await scalar(first, "SELECT SUSER_SNAME()")
+                # SERIALIZABLE first, so READ COMMITTED on reuse proves the reset.
+                assert await scalar(first, isolation) == 4
+                await scalar(first, "CREATE TABLE #pool_default_boundary(n int); SELECT 1")
+            finally:
+                await first.close()
 
             second = await pooled_connect(context, active, entra_tenant=tenant)
             try:
                 assert await scalar(second, "SELECT SUSER_SNAME()") == login
+                second_session = await physical_connection_id(second)
                 if tokens[0] == tokens[1]:
                     # The same exact token reuses the reset session.
-                    assert await scalar(second, physical) == session
+                    assert second_session == session
                     assert (
                         await scalar(second, "SELECT OBJECT_ID('tempdb..#pool_default_boundary')")
                         is None
@@ -120,7 +128,7 @@ def test_live_default_credential_keys_by_exact_token_and_closes_each_credential(
                     assert await scalar(second, isolation) == 2
                 else:
                     # A rotated token never reuses another token's session.
-                    assert await scalar(second, physical) != session
+                    assert second_session != session
             finally:
                 await second.close()
 
