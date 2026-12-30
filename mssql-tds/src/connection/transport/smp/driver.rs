@@ -711,10 +711,22 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
                 SmpDriverCmd::Data {
-                    done_tx: Some(done_tx),
+                    entry,
+                    done_tx,
+                    stamp_track,
                     ..
+                } => {
+                    if let Some(generation) = stamp_track {
+                        let _core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                        entry.finish_tracked_send(generation, true);
+                    }
+                    if let Some(done_tx) = done_tx {
+                        let _ = done_tx.send(Err(Error::ConnectionClosed(
+                            "SMP connection closed".to_string(),
+                        )));
+                    }
                 }
-                | SmpDriverCmd::Shutdown {
+                SmpDriverCmd::Shutdown {
                     graceful: true,
                     done_tx,
                 } => {
@@ -731,7 +743,7 @@ impl SmpDriver {
                 SmpDriverCmd::Syn { entry } => {
                     self.drop_unstamped_session(&entry);
                 }
-                SmpDriverCmd::Data { done_tx: None, .. } | SmpDriverCmd::Ack { .. } => {}
+                SmpDriverCmd::Ack { .. } => {}
             }
             drained += 1;
         }
@@ -1140,10 +1152,20 @@ impl SmpDriver {
             self.shared.cmd_taken();
             match cmd {
                 SmpDriverCmd::Data {
-                    done_tx: Some(done_tx),
+                    entry,
+                    done_tx,
+                    stamp_track,
                     ..
+                } => {
+                    if let Some(generation) = stamp_track {
+                        let _core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                        entry.finish_tracked_send(generation, true);
+                    }
+                    if let Some(done_tx) = done_tx {
+                        let _ = done_tx.send(Err(self.shared.dead_error()));
+                    }
                 }
-                | SmpDriverCmd::Shutdown { done_tx, .. } => {
+                SmpDriverCmd::Shutdown { done_tx, .. } => {
                     let _ = done_tx.send(Err(self.shared.dead_error()));
                 }
                 SmpDriverCmd::Fin { entry, done_tx } => {
@@ -1153,7 +1175,7 @@ impl SmpDriver {
                 SmpDriverCmd::Syn { entry } => {
                     self.drop_unstamped_session(&entry);
                 }
-                SmpDriverCmd::Data { done_tx: None, .. } | SmpDriverCmd::Ack { .. } => {}
+                SmpDriverCmd::Ack { .. } => {}
             }
         }
     }

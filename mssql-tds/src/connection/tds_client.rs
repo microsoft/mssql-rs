@@ -1332,7 +1332,7 @@ impl TdsClient {
     /// one; a reset still unacknowledged after it is caught on the next token.
     fn observe_response_token(&mut self, token: &Tokens) -> TdsResult<()> {
         if matches!(self.reset_state, ResetAckState::Armed(_))
-            && self.transport.as_writer().take_reset_dispatched()
+            && self.transport.as_writer().take_settled_reset_dispatched() == Some(true)
         {
             self.reset_state = ResetAckState::AwaitingAck;
         }
@@ -1449,7 +1449,12 @@ impl TdsClient {
     /// reset with nothing to notice. Re-arming the carried mode restores the
     /// invariant that `Armed` means "the next eligible request carries it".
     fn settle_abandoned_reset_verification(&mut self) {
-        let carried = self.transport.as_writer().take_reset_dispatched();
+        let Some(carried) = self.transport.as_writer().take_settled_reset_dispatched() else {
+            // A queued SMP RESETCONNECTION frame is still pending wire stamping:
+            // preserve both the client's armed state and the transport's refusal
+            // handle until the driver definitively stamps or refuses it.
+            return;
+        };
         let abandoned = match self.reset_state {
             ResetAckState::Idle => false,
             // Still `Armed` with the bit already sent: an earlier request

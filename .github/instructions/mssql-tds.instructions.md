@@ -323,14 +323,23 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   that hook must not erase the same send's refusal tracker; once peer close makes an unstamped
   queued send impossible, transition pending tracking to refused under the session lock (leaving
   already-stamped sends intact), and keep the tracking handle alive across transport detach so
-  post-detach queries still observe late refusals. *Audit question:* can a framing writer's
-  post-commit hook wipe transport refusal tracking, or can teardown or dispatch inspection run
-  after peer close (or detach) before a blocked background driver reaches the queued frame?
+  post-detach queries still observe late refusals. Never collapse an indeterminate `Pending`
+  queued-send tracking state into a destructive boolean at request-boundary or response-token
+  verification sites: return `None` without consuming the arm or tracking handle until the driver
+  definitively stamps, refuses, or drains the command unstamped (so early re-entry neither drops
+  the arm for a later-refused start nor double-arms a start that still stamps). *Audit question:*
+  can a framing writer's post-commit hook wipe transport refusal tracking, can teardown or
+  dispatch inspection run after peer close (or detach) before a blocked background driver reaches
+  the queued frame, or can early client re-entry or stale-token reading consume a still-`Pending`
+  reset tracker before the driver stamps or refuses it?
   *Required test shape:* drive queued frames through the real framing writer across external drop,
-  local cancel, and local timeout, and run teardown, settlement, and direct inspection both
-  before a blocked sibling drains and after detaching ahead of refusal (paired with
-  stamped-then-close and fatal-plus-close controls), asserting zero wire bytes and exact dispatch
-  state, falsified per reconciliation and linearization site.
+  local cancel, and local timeout, run teardown, settlement, and direct inspection both before a
+  blocked sibling drains and across live post-detach driver drain (paired with stamped-then-close
+  and fatal-plus-close controls), and drive end-to-end client re-entry and stale-token reading
+  while the queued reset is still `Pending` behind a blocked sibling write (covering both refused
+  retry carrying the reset bit and written retry omitting a duplicate reset bit), asserting zero
+  spurious wire bytes and exact dispatch state, falsified per reconciliation, linearization, and
+  `Pending`-preservation site.
 - Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
   millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
   `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past

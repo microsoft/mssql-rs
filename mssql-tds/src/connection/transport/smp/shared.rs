@@ -118,9 +118,16 @@ impl TrackedSendHandle {
         self.generation
     }
 
+    /// True while the tracked queued send is still awaiting `SmpDriver::stamp_cmd`
+    /// (neither stamped nor refused).
+    pub(crate) fn is_pending(&self) -> bool {
+        self.state.load(Ordering::Acquire)
+            == ((self.generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_PENDING)
+    }
+
     /// True iff the tracked queued send identified by this handle was refused
-    /// without writing any bytes to the wire (either at `SmpDriver::stamp_cmd`
-    /// or linearized on peer `FIN`).
+    /// without writing any bytes to the wire (either at `SmpDriver::stamp_cmd`,
+    /// linearized on peer `FIN`, or drained unstamped during driver shutdown).
     pub(crate) fn was_refused(&self) -> bool {
         self.state.load(Ordering::Acquire)
             == ((self.generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
@@ -898,19 +905,27 @@ mod tests {
     fn tracked_send_cas_ignores_stale_generation_preserves_stamped_and_skips_zero_on_wrap() {
         let entry = fixed_entry(0);
         let h1 = entry.begin_tracked_send();
+        assert!(h1.is_pending());
         let h2 = entry.begin_tracked_send();
         assert_ne!(h1.generation(), h2.generation());
+        assert!(
+            !h1.is_pending(),
+            "superseded generation is no longer pending"
+        );
+        assert!(h2.is_pending());
         assert!(!h1.was_refused());
         assert!(!h2.was_refused());
 
         // Stale generation completion must not overwrite newer generation's pending state.
         entry.finish_tracked_send(h1.generation(), true);
+        assert!(h2.is_pending());
         assert!(!h1.was_refused());
         assert!(!h2.was_refused());
 
         // Finishing the active generation as stamped (not refused) protects it from
         // a later peer-FIN `refuse_pending_tracked_send`.
         entry.finish_tracked_send(h2.generation(), false);
+        assert!(!h2.is_pending());
         assert!(!h2.was_refused());
         entry.refuse_pending_tracked_send();
         assert!(!h2.was_refused());
@@ -918,8 +933,10 @@ mod tests {
         // A pending tracked send transitions to REFUSED on peer-FIN linearization,
         // and a subsequent stale finish cannot un-refuse it.
         let h3 = entry.begin_tracked_send();
+        assert!(h3.is_pending());
         assert!(!h3.was_refused());
         entry.refuse_pending_tracked_send();
+        assert!(!h3.is_pending());
         assert!(h3.was_refused());
         entry.finish_tracked_send(h3.generation(), false);
         assert!(h3.was_refused());

@@ -52,7 +52,7 @@ pub(super) const ENV_RESYNC_QUERY: &str = "SELECT DB_NAME(), @@LANGUAGE, CAST(NU
 const MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW: u8 = 14;
 
 /// Target bytes of base in-flight SMP receive credit per logical session on
-/// verified servers (yielding the 64-packet base window measured at 8 KiB
+/// verified servers (yielding the 64-packet base window measured with 8,000-byte
 /// packets in `docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.3.1 / 3.1.5.2.3`;
 /// smaller packets clamp to [`MAX_SMP_RECV_WINDOW`], e.g. 256 KiB at 4 KiB).
 const MARS_RECV_WINDOW_BYTES: u32 = 512 * 1024;

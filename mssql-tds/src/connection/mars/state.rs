@@ -285,24 +285,44 @@ pub(super) async fn bounded_wait<T>(
 /// Connection-scoped transaction descriptor and epoch shared across MARS sessions
 /// (`MS-TDS 2.2.7.9` `ENVCHANGE` types 8–12 and 17).
 ///
-/// Over MARS, outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, full
+/// Over MARS, successful outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, full
 /// `TM_ROLLBACK_XACT` (`MS-TDS 2.2.6.9`), and DTC enlist/defect emit
-/// connection-scoped transaction `ENVCHANGE`s (whereas nested `TM_BEGIN_XACT`
-/// and savepoint `TM_ROLLBACK_XACT` return bare `DONE` without `ENVCHANGE`;
-/// see `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.6.9`). In-batch T-SQL
-/// `BEGIN TRAN`/`COMMIT`/`ROLLBACK` over MARS are batch-scoped on SQL Server
-/// (verified on SQL Server 2025 LocalDB `17.0.4025.3`: no `ENVCHANGE` `8`/`9`/`10`,
-/// rolling back any open batch-scoped transaction at batch end with error 3997
-/// and `DONE_ERROR`). Non-TM responses still route any server-emitted
-/// transaction `ENVCHANGE` (for example server-initiated rollback or
-/// `TransactionEnded`) through [`Self::apply_envchange`] with CAS verification.
+/// connection-scoped transaction `ENVCHANGE`s (`8`/`9`/`10`/`11`/`12`); nested
+/// `TM_BEGIN_XACT`/`TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful
+/// savepoint rollback return bare `DONE`, whereas savepoint rollback with
+/// `fBeginXact` returns error 3978 + rollback `ENVCHANGE` 10 and
+/// `TM_COMMIT_XACT`/`TM_SAVE_XACT`/savepoint `TM_ROLLBACK_XACT` beside pending
+/// sibling output return error 3981 + rollback `ENVCHANGE` 10 (see
+/// `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`). On SQL Server
+/// 2025 LocalDB (`17.0.4025.3`) over MARS, batch-owned T-SQL transactions
+/// (opened with `BEGIN TRAN` inside a SQL batch) emit no `ENVCHANGE` `8`/`9`/`10`
+/// and roll back any transaction left open at batch end with error 3997 and
+/// `DONE_ERROR`, whereas T-SQL `COMMIT`/`ROLLBACK` ending a TM-opened
+/// transaction emits `ENVCHANGE` `9`/`10` (OLD-side). Non-TM responses route
+/// all server-emitted transaction `ENVCHANGE`s through [`Self::apply_envchange`]
+/// with CAS verification.
 #[derive(Debug, Default)]
 pub(crate) struct TransactionState {
-    pub(crate) descriptor: u64,
-    pub(crate) epoch: u64,
+    descriptor: u64,
+    epoch: u64,
 }
 
 impl TransactionState {
+    pub(crate) fn descriptor(&self) -> u64 {
+        self.descriptor
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Clears any active transaction descriptor on connection reset or reconnect,
+    /// advancing the transaction epoch.
+    pub(crate) fn reset(&mut self) {
+        self.descriptor = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
     /// Applies a transaction `ENVCHANGE` (`MS-TDS 2.2.7.9`) with CAS descriptor
     /// verification matching `EnvChangeTokenParser`'s per-subtype `(old_val, new_val)`
     /// side layout.
@@ -369,10 +389,10 @@ impl TransactionState {
 /// The connection-default environment fields a batch's `ENVCHANGE`s (`MS-TDS 2.2.7.9`) set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EnvFields {
-    pub(crate) database: bool,
-    pub(crate) language: bool,
-    pub(crate) char_set: bool,
-    pub(crate) collation: bool,
+    database: bool,
+    language: bool,
+    char_set: bool,
+    collation: bool,
 }
 
 impl EnvFields {
@@ -407,18 +427,18 @@ impl EnvFields {
 /// environment back.
 #[derive(Debug, Clone)]
 pub(crate) struct SharedEnvState {
-    pub(crate) database: String,
-    pub(crate) language: String,
-    pub(crate) char_set: Option<String>,
-    pub(crate) database_collation: SqlCollation,
-    pub(crate) database_change_count: u64,
-    pub(crate) login_database: String,
-    pub(crate) login_language: String,
-    pub(crate) login_char_set: Option<String>,
-    pub(crate) login_database_collation: SqlCollation,
+    database: String,
+    language: String,
+    char_set: Option<String>,
+    database_collation: SqlCollation,
+    database_change_count: u64,
+    login_database: String,
+    login_language: String,
+    login_char_set: Option<String>,
+    login_database_collation: SqlCollation,
     /// Batches between their first environment `ENVCHANGE` and their end.
-    pub(crate) active_env_mutators: u32,
-    pub(crate) env_state_uncertain: bool,
+    active_env_mutators: u32,
+    env_state_uncertain: bool,
 }
 
 impl SharedEnvState {
@@ -436,6 +456,51 @@ impl SharedEnvState {
             active_env_mutators: 0,
             env_state_uncertain: false,
         }
+    }
+
+    pub(crate) fn database(&self) -> &str {
+        &self.database
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub(crate) fn char_set(&self) -> Option<&str> {
+        self.char_set.as_deref()
+    }
+
+    pub(crate) fn database_collation(&self) -> SqlCollation {
+        self.database_collation
+    }
+
+    pub(crate) fn database_change_count(&self) -> u64 {
+        self.database_change_count
+    }
+
+    pub(crate) fn active_env_mutators(&self) -> u32 {
+        self.active_env_mutators
+    }
+
+    pub(crate) fn is_uncertain(&self) -> bool {
+        self.env_state_uncertain
+    }
+
+    /// Snapshot epoch eligible for an environment resync probe, or `None` while
+    /// a batch with environment changes is still active.
+    pub(super) fn resync_epoch(&self) -> Option<u64> {
+        (self.active_env_mutators == 0).then_some(self.database_change_count)
+    }
+
+    /// Copies the five connection-default environment fields into `ns`, reusing
+    /// its string buffers, and returns the `database_change_count` copied.
+    pub(super) fn copy_into(&self, ns: &mut NegotiatedSettings) -> u64 {
+        ns.database.clone_from(&self.database);
+        ns.language.clone_from(&self.language);
+        ns.char_set.clone_from(&self.char_set);
+        ns.database_collation = self.database_collation;
+        ns.database_change_count = self.database_change_count;
+        self.database_change_count
     }
 
     pub(crate) fn begin_batch_mutation(&mut self) {
@@ -478,6 +543,13 @@ impl SharedEnvState {
         self.database_change_count = self.database_change_count.wrapping_add(1);
     }
 
+    /// Marks the shared environment uncertain (for example after an unparsed
+    /// cancellation skipped response tokens) and advances `database_change_count`.
+    pub(crate) fn mark_uncertain(&mut self) {
+        self.env_state_uncertain = true;
+        self.database_change_count = self.database_change_count.wrapping_add(1);
+    }
+
     pub(crate) fn restore_login_defaults(&mut self) {
         self.database = self.login_database.clone();
         self.language = self.login_language.clone();
@@ -486,6 +558,46 @@ impl SharedEnvState {
         self.database_change_count = self.database_change_count.wrapping_add(1);
         self.active_env_mutators = 0;
         self.env_state_uncertain = false;
+    }
+
+    /// Adopts the environment reported by a recovered physical connection,
+    /// advancing `database_change_count` and clearing uncertainty.
+    pub(super) fn adopt_recovered(&mut self, ns: &NegotiatedSettings) {
+        self.database.clone_from(&ns.database);
+        self.language.clone_from(&ns.language);
+        self.char_set.clone_from(&ns.char_set);
+        self.database_collation = ns.database_collation;
+        self.database_change_count = self.database_change_count.wrapping_add(1);
+        self.active_env_mutators = 0;
+        self.env_state_uncertain = false;
+    }
+
+    /// Publishes an environment resync probe result if no change occurred since
+    /// `expected_epoch` and no batch mutator is active; returns `None` when
+    /// applied or `Some(current_change_count)` when discarded as stale.
+    pub(super) fn apply_resync(
+        &mut self,
+        expected_epoch: Option<u64>,
+        database: Option<String>,
+        language: Option<String>,
+        collation: Option<SqlCollation>,
+    ) -> Option<u64> {
+        if expected_epoch == Some(self.database_change_count) && self.active_env_mutators == 0 {
+            if let Some(db) = database {
+                self.database = db;
+            }
+            if let Some(lang) = language {
+                self.language = lang;
+            }
+            if let Some(collation) = collation {
+                self.database_collation = collation;
+            }
+            self.database_change_count = self.database_change_count.wrapping_add(1);
+            self.env_state_uncertain = false;
+            None
+        } else {
+            Some(self.database_change_count)
+        }
     }
 
     /// Whether the connection's environment is known, and in `database`.

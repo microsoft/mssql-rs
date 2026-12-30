@@ -197,8 +197,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      failure, and remove each guard independently. Cross queued-send refusal tracking through the
      real upper-layer framing writer across external drop, local cancel, and local timeout (not
      only raw transport sends), and run teardown, settlement, and inspection both *before* a
-     blocked sibling write drains after peer close and after detaching ahead of late stamp refusal,
-     paired with stamped-then-close controls.
+     blocked sibling write drains after peer close and across live post-detach driver drain,
+     paired with stamped-then-close controls. Also cross early client re-entry and stale-token
+     reads while a queued tracked start is still `Pending` (before stamping or refusal) against
+     both refused-then-retried and written-then-retried outcomes so indeterminate `Pending` state
+     is never collapsed into a destructive boolean.
    - **Timer-wheel sub-millisecond boundary:** under paused time, advance to fractional-millisecond
      offsets (such as `+500µs`) and test deadline-bounded async waits on both initial entry with a
      ready inner future and re-poll after `Pending`, asserting timeout with zero post-expiry inner

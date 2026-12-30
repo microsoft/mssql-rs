@@ -812,9 +812,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   When a transport tracks queued-send refusal outcomes, ask whether an upper-layer framing
   writer's post-commit hook (on drop, local cancel, or local timeout) clobbers the same send's
   refusal handle, whether an irreversible peer close arriving behind a blocked sibling write
-  linearizes pending refusal under the session lock (without flipping already-stamped sends), and
-  whether transport detach drops the tracking handle before post-detach inspection; require tests
-  through the real framing writer and pre-drain/post-detach peer-close legs. When an async wait
+  linearizes pending refusal under the session lock (without flipping already-stamped sends),
+  whether transport detach drops the tracking handle before post-detach inspection, and whether
+  request-boundary or response-token verification consumes a still-`Pending` queued send as a
+  destructive boolean (either dropping a reset arm before stamp refusal or re-arming a duplicate
+  reset before stamp commit); require tests through the real framing writer, pre-drain/post-detach
+  peer-close legs, and end-to-end early client re-entry + stale-token reads while `Pending`. When
+  an async wait
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
   rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
   require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.

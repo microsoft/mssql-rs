@@ -1702,6 +1702,17 @@ impl NetworkWriter for NetworkTransport {
         std::mem::replace(&mut self.reset_dispatched, false)
     }
 
+    fn take_settled_reset_dispatched(&mut self) -> Option<bool> {
+        if self
+            .reset_stamp_track
+            .as_ref()
+            .is_some_and(crate::connection::transport::smp::shared::TrackedSendHandle::is_pending)
+        {
+            return None;
+        }
+        Some(self.take_reset_dispatched())
+    }
+
     fn atomic_packet_sends(&self) -> bool {
         matches!(self.stream, Some(TransportIo::Smp(_)))
     }

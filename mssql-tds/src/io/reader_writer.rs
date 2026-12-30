@@ -45,6 +45,18 @@ pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
     /// [`note_reset_dispatched`](Self::note_reset_dispatched).
     fn take_reset_dispatched(&mut self) -> bool;
 
+    /// As [`take_reset_dispatched`](Self::take_reset_dispatched), but returns
+    /// `None` without consuming the record or its refusal handle while a queued
+    /// `[MC-SMP]` reset packet is still pending wire stamping in `SmpDriver`.
+    ///
+    /// Request-boundary and response-token verification paths use this instead
+    /// of [`take_reset_dispatched`](Self::take_reset_dispatched) so an early
+    /// re-entry before stamping neither discards the reset arm (if the queued
+    /// start is later refused) nor re-arms a duplicate reset (if it is stamped).
+    fn take_settled_reset_dispatched(&mut self) -> Option<bool> {
+        Some(self.take_reset_dispatched())
+    }
+
     /// Whether this transport commits each packet whole or not at all, so a
     /// dropped [`send`](Self::send) can never leave a partial packet on the wire.
     /// True for `[MC-SMP]` sessions, whose `DATA` frames the multiplexer writes

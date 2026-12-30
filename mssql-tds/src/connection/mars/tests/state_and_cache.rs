@@ -529,7 +529,7 @@ async fn parse_txn_envchange(
 #[tokio::test]
 async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_parser() {
     let mut st = TransactionState::default();
-    assert_eq!((st.descriptor, st.epoch), (0, 0));
+    assert_eq!((st.descriptor(), st.epoch()), (0, 0));
 
     let desc_aa = 0xAAu64.to_le_bytes();
     let desc_bb = 0xBBu64.to_le_bytes();
@@ -541,25 +541,25 @@ async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_pa
         parse_txn_envchange(EnvChangeTokenSubType::CommitTransaction, &[], &desc_aa).await;
     for from_tm in [false, true] {
         st.apply_envchange(sub, old, new, from_tm).unwrap();
-        assert_eq!((st.descriptor, st.epoch), (0, 0));
+        assert_eq!((st.descriptor(), st.epoch()), (0, 0));
     }
 
     // Unrelated ENVCHANGE subtype is ignored.
     st.apply_envchange(EnvChangeTokenSubType::Database, 0, 0x11, true)
         .unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0, 0));
+    assert_eq!((st.descriptor(), st.epoch()), (0, 0));
 
     // Begin from TM sets descriptor and bumps epoch (NEW-side from parser: (0, 0xAA)).
     let (sub, old, new) =
         parse_txn_envchange(EnvChangeTokenSubType::BeginTransaction, &desc_aa, &[]).await;
     assert_eq!((old, new), (0, 0xAA));
     st.apply_envchange(sub, old, new, true).unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0xAA, 1));
+    assert_eq!((st.descriptor(), st.epoch()), (0xAA, 1));
 
     // Idempotent repeat of active descriptor succeeds even when non-TM.
     st.apply_envchange(sub, old, new, false).unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0xAA, 2));
-    let e2 = st.epoch;
+    assert_eq!((st.descriptor(), st.epoch()), (0xAA, 2));
+    let e2 = st.epoch();
 
     // Every ending subtype (including NEW-side DefectTransaction 12 and both OLD-side
     // and NEW-side TransactionEnded 17 layouts) ignores a stale descriptor when non-TM.
@@ -611,7 +611,7 @@ async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_pa
         let (sub, old, new) = parse_txn_envchange(sub_type, new_b, old_b).await;
         assert_eq!((old, new), expected_pair, "{label}: parser layout");
         st.apply_envchange(sub, old, new, false).unwrap();
-        assert_eq!((st.descriptor, st.epoch), (0xAA, e2), "{label}");
+        assert_eq!((st.descriptor(), st.epoch()), (0xAA, e2), "{label}");
     }
 
     // Unexpected non-TM Begin or Enlist while another descriptor is active fails closed
@@ -624,14 +624,14 @@ async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_pa
         assert_eq!((old, new), (0, 0xCC));
         let err = st.apply_envchange(sub, old, new, false).unwrap_err();
         assert!(matches!(err, Error::ProtocolError(_)), "{sub_type:?}");
-        assert_eq!((st.descriptor, st.epoch), (0xAA, e2), "{sub_type:?}");
+        assert_eq!((st.descriptor(), st.epoch()), (0xAA, e2), "{sub_type:?}");
     }
 
     // Authoritative TM Begin (e.g. commit+begin chain) replaces active descriptor.
     let (sub, old, new) =
         parse_txn_envchange(EnvChangeTokenSubType::BeginTransaction, &desc_cc, &[]).await;
     st.apply_envchange(sub, old, new, true).unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0xCC, e2 + 1));
+    assert_eq!((st.descriptor(), st.epoch()), (0xCC, e2 + 1));
 
     // Every ending subtype clears an active descriptor and bumps epoch when parsed from
     // real wire bytes (covering OLD-side Commit/Rollback, NEW-side DefectTransaction 12,
@@ -674,38 +674,47 @@ async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_pa
         ),
     ];
     for &(label, sub_type, new_b, old_b, expected_pair) in matching_end_cases {
-        st.descriptor = 0xCC;
-        let prev_epoch = st.epoch;
+        st.apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0xCC, true)
+            .unwrap();
+        let prev_epoch = st.epoch();
         let (sub, old, new) = parse_txn_envchange(sub_type, new_b, old_b).await;
         assert_eq!((old, new), expected_pair, "{label}: parser layout");
         st.apply_envchange(sub, old, new, false).unwrap();
-        assert_eq!((st.descriptor, st.epoch), (0, prev_epoch + 1), "{label}");
+        assert_eq!(
+            (st.descriptor(), st.epoch()),
+            (0, prev_epoch + 1),
+            "{label}"
+        );
     }
 
     // Wrong-side descriptor is NOT falsely accepted for Commit, Rollback, or Defect.
-    st.descriptor = 0xCC;
-    let prev_epoch = st.epoch;
+    st.apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0xCC, true)
+        .unwrap();
+    let prev_epoch = st.epoch();
     st.apply_envchange(EnvChangeTokenSubType::CommitTransaction, 0, 0xCC, false)
         .unwrap();
     st.apply_envchange(EnvChangeTokenSubType::RollbackTransaction, 0, 0xCC, false)
         .unwrap();
     st.apply_envchange(EnvChangeTokenSubType::DefectTransaction, 0xCC, 0, false)
         .unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0xCC, prev_epoch));
+    assert_eq!((st.descriptor(), st.epoch()), (0xCC, prev_epoch));
+
+    // Explicit reset() clears active descriptor and advances epoch.
+    st.reset();
+    assert_eq!((st.descriptor(), st.epoch()), (0, prev_epoch + 1));
 
     // Non-TM EnlistDtcTransaction from idle sets descriptor; TM Commit clears even
     // when old_val does not match.
-    st.descriptor = 0;
-    let prev_epoch = st.epoch;
+    let prev_epoch = st.epoch();
     let (sub, old, new) =
         parse_txn_envchange(EnvChangeTokenSubType::EnlistDtcTransaction, &desc_dd, &[]).await;
     st.apply_envchange(sub, old, new, false).unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0xDD, prev_epoch + 1));
+    assert_eq!((st.descriptor(), st.epoch()), (0xDD, prev_epoch + 1));
 
     let (sub, old, new) =
         parse_txn_envchange(EnvChangeTokenSubType::CommitTransaction, &[], &desc_bb).await;
     st.apply_envchange(sub, old, new, true).unwrap();
-    assert_eq!((st.descriptor, st.epoch), (0, prev_epoch + 2));
+    assert_eq!((st.descriptor(), st.epoch()), (0, prev_epoch + 2));
 }
 
 #[test]
@@ -722,41 +731,19 @@ fn env_fields_mark_tracks_only_the_four_connection_env_subtypes() {
         assert!(!fields.any(), "{unrelated:?}");
     }
 
-    let cases = [
-        (
-            EnvChangeTokenSubType::Database,
-            EnvFields {
-                database: true,
-                ..Default::default()
-            },
-        ),
-        (
-            EnvChangeTokenSubType::Language,
-            EnvFields {
-                language: true,
-                ..Default::default()
-            },
-        ),
-        (
-            EnvChangeTokenSubType::CharacterSet,
-            EnvFields {
-                char_set: true,
-                ..Default::default()
-            },
-        ),
-        (
-            EnvChangeTokenSubType::SqlCollation,
-            EnvFields {
-                collation: true,
-                ..Default::default()
-            },
-        ),
+    let subtypes = [
+        EnvChangeTokenSubType::Database,
+        EnvChangeTokenSubType::Language,
+        EnvChangeTokenSubType::CharacterSet,
+        EnvChangeTokenSubType::SqlCollation,
     ];
-    for (sub_type, expected) in cases {
+    let mut distinct = Vec::new();
+    for sub_type in subtypes {
         let mut f = EnvFields::default();
         f.mark(sub_type);
-        assert_eq!(f, expected);
-        assert!(f.any());
+        assert!(f.any(), "{sub_type:?}");
+        assert!(!distinct.contains(&f), "{sub_type:?} must mark its own bit");
+        distinct.push(f);
     }
 }
 
@@ -774,6 +761,12 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
         col_flags: 0xD0,
         sort_id: 0,
     };
+    let resync_collation = SqlCollation {
+        info: 0x0000_040C,
+        lcid_language_id: 0x040C,
+        col_flags: 0xD0,
+        sort_id: 0,
+    };
     let mut ns = create_test_negotiated_settings_internal();
     ns.database = "master".to_string();
     ns.language = "us_english".to_string();
@@ -784,12 +777,13 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     let mut env = SharedEnvState::from_negotiated(&ns);
     assert!(env.is_known_in_database("master"));
     assert!(!env.is_known_in_database("tempdb"));
-    assert_eq!(env.active_env_mutators, 0);
-    assert!(!env.env_state_uncertain);
+    assert_eq!(env.active_env_mutators(), 0);
+    assert!(!env.is_uncertain());
+    assert_eq!(env.resync_epoch(), Some(10));
 
-    let only = |set_field: fn(&mut EnvFields)| {
+    let only = |sub_type: EnvChangeTokenSubType| {
         let mut fields = EnvFields::default();
-        set_field(&mut fields);
+        fields.mark(sub_type);
         fields
     };
 
@@ -801,65 +795,139 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     batch.database_collation = batch_collation;
 
     env.begin_batch_mutation();
-    assert_eq!(env.active_env_mutators, 1);
-    assert!(!env.commit_batch_mutation(only(|f| f.database = true), &batch, false));
-    assert_eq!(env.database, "tempdb");
-    assert_eq!(env.language, "us_english");
-    assert_eq!(env.char_set.as_deref(), Some("iso_1"));
-    assert_eq!(env.database_collation, login_collation);
-    assert_eq!(env.database_change_count, 11);
-    assert_eq!(env.active_env_mutators, 0);
+    assert_eq!(env.active_env_mutators(), 1);
+    assert_eq!(env.resync_epoch(), None);
+    assert!(!env.commit_batch_mutation(only(EnvChangeTokenSubType::Database), &batch, false));
+    assert_eq!(env.database(), "tempdb");
+    assert_eq!(env.language(), "us_english");
+    assert_eq!(env.char_set(), Some("iso_1"));
+    assert_eq!(env.database_collation(), login_collation);
+    assert_eq!(env.database_change_count(), 11);
+    assert_eq!(env.active_env_mutators(), 0);
     assert!(env.is_known_in_database("tempdb"));
 
     batch.database = "stale_db".to_string();
     batch.char_set = Some("cp850".to_string());
     env.begin_batch_mutation();
-    assert!(!env.commit_batch_mutation(only(|f| f.char_set = true), &batch, false));
-    assert_eq!(env.database, "tempdb");
-    assert_eq!(env.char_set.as_deref(), Some("cp850"));
-    assert_eq!(env.database_collation, login_collation);
+    assert!(!env.commit_batch_mutation(only(EnvChangeTokenSubType::CharacterSet), &batch, false));
+    assert_eq!(env.database(), "tempdb");
+    assert_eq!(env.char_set(), Some("cp850"));
+    assert_eq!(env.database_collation(), login_collation);
 
     batch.char_set = Some("stale_cs".to_string());
     env.begin_batch_mutation();
-    assert!(!env.commit_batch_mutation(only(|f| f.collation = true), &batch, false));
-    assert_eq!(env.char_set.as_deref(), Some("cp850"));
-    assert_eq!(env.database_collation, batch_collation);
+    assert!(!env.commit_batch_mutation(only(EnvChangeTokenSubType::SqlCollation), &batch, false));
+    assert_eq!(env.char_set(), Some("cp850"));
+    assert_eq!(env.database_collation(), batch_collation);
 
     // A raced change publishes its field and marks env_state_uncertain.
     batch.language = "Deutsch".to_string();
     env.begin_batch_mutation();
-    assert!(env.commit_batch_mutation(only(|f| f.language = true), &batch, true));
-    assert_eq!(env.language, "Deutsch");
-    assert!(env.env_state_uncertain);
+    assert!(env.commit_batch_mutation(only(EnvChangeTokenSubType::Language), &batch, true));
+    assert_eq!(env.language(), "Deutsch");
+    assert!(env.is_uncertain());
     assert!(!env.is_known_in_database("tempdb"));
 
     // A later unraced commit does NOT clear an already-uncertain environment.
     batch.database = "model".to_string();
     env.begin_batch_mutation();
-    assert!(!env.commit_batch_mutation(only(|f| f.database = true), &batch, false));
-    assert_eq!(env.database, "model");
-    assert!(env.env_state_uncertain);
+    assert!(!env.commit_batch_mutation(only(EnvChangeTokenSubType::Database), &batch, false));
+    assert_eq!(env.database(), "model");
+    assert!(env.is_uncertain());
 
-    // restore_login_defaults restores all 4 fields, resets mutator count, and clears uncertainty.
+    // apply_resync rejects stale epoch or active mutators, and applies on exact epoch when idle.
+    let current_epoch = env.database_change_count();
+    assert_eq!(
+        env.apply_resync(
+            Some(current_epoch - 1),
+            Some("stale".to_string()),
+            None,
+            None
+        ),
+        Some(current_epoch)
+    );
+    assert!(env.is_uncertain());
+    assert_eq!(env.database(), "model");
+
     env.begin_batch_mutation();
-    let prev_count = env.database_change_count;
+    assert_eq!(
+        env.apply_resync(Some(current_epoch), Some("blocked".to_string()), None, None),
+        Some(current_epoch)
+    );
+    env.abort_batch_mutation();
+    let resync_epoch = env.resync_epoch();
+    assert_eq!(resync_epoch, Some(current_epoch + 1));
+    assert_eq!(
+        env.apply_resync(
+            resync_epoch,
+            Some("msdb".to_string()),
+            Some("Français".to_string()),
+            Some(resync_collation),
+        ),
+        None
+    );
+    assert!(!env.is_uncertain());
+    assert_eq!(env.database(), "msdb");
+    assert_eq!(env.language(), "Français");
+    assert_eq!(env.database_collation(), resync_collation);
+    assert_eq!(env.database_change_count(), current_epoch + 2);
+
+    // copy_into copies all 5 fields into target NegotiatedSettings.
+    let mut synced = create_test_negotiated_settings_internal();
+    let copied_version = env.copy_into(&mut synced);
+    assert_eq!(copied_version, env.database_change_count());
+    assert_eq!(synced.database, "msdb");
+    assert_eq!(synced.language, "Français");
+    assert_eq!(synced.char_set.as_deref(), Some("cp850"));
+    assert_eq!(synced.database_collation, resync_collation);
+    assert_eq!(synced.database_change_count, copied_version);
+
+    // mark_uncertain marks uncertain and bumps database_change_count.
+    let before_uncertain = env.database_change_count();
+    env.mark_uncertain();
+    assert!(env.is_uncertain());
+    assert_eq!(
+        env.database_change_count(),
+        before_uncertain.wrapping_add(1)
+    );
+
+    // adopt_recovered replaces environment from recovered settings and clears uncertainty.
+    let mut recovered = create_test_negotiated_settings_internal();
+    recovered.database = "recovered_db".to_string();
+    recovered.language = "Italian".to_string();
+    recovered.char_set = Some("utf8".to_string());
+    recovered.database_collation = batch_collation;
+    let before_recover = env.database_change_count();
+    env.adopt_recovered(&recovered);
+    assert!(!env.is_uncertain());
+    assert_eq!(env.active_env_mutators(), 0);
+    assert_eq!(env.database(), "recovered_db");
+    assert_eq!(env.language(), "Italian");
+    assert_eq!(env.char_set(), Some("utf8"));
+    assert_eq!(env.database_collation(), batch_collation);
+    assert_eq!(env.database_change_count(), before_recover.wrapping_add(1));
+
+    // restore_login_defaults restores all 4 login fields, resets mutator count, and clears uncertainty.
+    env.begin_batch_mutation();
+    env.mark_uncertain();
+    let prev_count = env.database_change_count();
     env.restore_login_defaults();
-    assert!(!env.env_state_uncertain);
-    assert_eq!(env.active_env_mutators, 0);
-    assert_eq!(env.database, "master");
-    assert_eq!(env.language, "us_english");
-    assert_eq!(env.char_set.as_deref(), Some("iso_1"));
-    assert_eq!(env.database_collation, login_collation);
-    assert_eq!(env.database_change_count, prev_count.wrapping_add(1));
+    assert!(!env.is_uncertain());
+    assert_eq!(env.active_env_mutators(), 0);
+    assert_eq!(env.database(), "master");
+    assert_eq!(env.language(), "us_english");
+    assert_eq!(env.char_set(), Some("iso_1"));
+    assert_eq!(env.database_collation(), login_collation);
+    assert_eq!(env.database_change_count(), prev_count.wrapping_add(1));
     assert!(env.is_known_in_database("master"));
 
     // abort_batch_mutation decrements active_env_mutators, marks uncertain, and bumps count.
     env.begin_batch_mutation();
-    let before_abort = env.database_change_count;
+    let before_abort = env.database_change_count();
     env.abort_batch_mutation();
-    assert_eq!(env.active_env_mutators, 0);
-    assert!(env.env_state_uncertain);
-    assert_eq!(env.database_change_count, before_abort.wrapping_add(1));
+    assert_eq!(env.active_env_mutators(), 0);
+    assert!(env.is_uncertain());
+    assert_eq!(env.database_change_count(), before_abort.wrapping_add(1));
 }
 
 #[test]
