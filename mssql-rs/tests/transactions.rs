@@ -732,7 +732,12 @@ async fn live_savepoint_names_follow_a_case_sensitive_database_collation() {
         client.begin_transaction().await?;
         client.save_transaction("sp").await?;
         let mismatched = client.rollback_to_savepoint("SP").await;
-        let trancount = scalar(&mut client, "SELECT @@TRANCOUNT").await;
+        let trancount = client
+            .simple_query("SELECT @@TRANCOUNT")
+            .await?
+            .into_first_result()
+            .first()
+            .and_then(|row| row.get::<i32, _>(0usize));
         let exact = client.rollback_to_savepoint("sp").await;
         client.rollback_transaction().await?;
         Ok::<_, Error>((mismatched, trancount, exact))
@@ -747,6 +752,6 @@ async fn live_savepoint_names_follow_a_case_sensitive_database_collation() {
         .expect("drop case-sensitive test database");
     let (mismatched, trancount, exact) = outcome.expect("case-sensitive savepoint session");
     assert_sql_error(mismatched, 6401);
-    assert_eq!(trancount, 1);
+    assert_eq!(trancount, Some(1));
     exact.expect("exact-case rollback to savepoint");
 }

@@ -530,14 +530,14 @@ impl Client {
     /// All errors are [`Error::Tds`]. An invalid name yields
     /// [`UsageError`](mssql_tds::error::Error::UsageError) without any I/O, and
     /// a rollback that ended the entire transaction, as described above, also
-    /// yields `UsageError`. The two leave opposite states, and `UsageError`
-    /// alone doesn't say which: only a name that is empty or longer than 32
-    /// UTF-16 code units is rejected before any I/O, leaving the transaction
-    /// untouched, so a `UsageError` for any other name means no transaction
-    /// remains. `SELECT @@TRANCOUNT` confirms the state. Otherwise the method
-    /// returns the dead-connection,
-    /// drain, or I/O error unchanged, or
-    /// [`SqlServerError`](mssql_tds::error::Error::SqlServerError) from the
+    /// yields `UsageError`. `UsageError` alone doesn't say which state you are
+    /// in: it also comes from a protocol failure while draining unread results,
+    /// which sends no rollback and retires the connection, and from an invalid
+    /// name, which leaves the transaction untouched. Check
+    /// [`Self::is_connection_dead`] first and discard a dead connection; on a
+    /// live one, `SELECT @@TRANCOUNT` shows whether a transaction remains.
+    /// Other dead-connection, drain, or I/O errors are returned unchanged, as
+    /// is [`SqlServerError`](mssql_tds::error::Error::SqlServerError) from the
     /// server: 3903 outside a transaction, or 6401 for an unknown or
     /// already-rolled-back savepoint (including a case mismatch on a
     /// case-sensitive database). With the default `XACT_ABORT OFF`, the
@@ -1041,9 +1041,10 @@ mod tests {
         use super::*;
         use mssql_tds::error::Error as TdsError;
         use mssql_tds::test_client_support::{
-            ScriptedToken, col_metadata, done_no_more, done_select_no_more,
-            env_change_begin_transaction, env_change_rollback_transaction, int_columns, sql_error,
-            tds_client_from_tokens, tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
+            ScriptedToken, col_metadata, done_more, done_no_more, done_select_no_more,
+            env_change_begin_transaction, env_change_rollback_transaction, int_columns, order,
+            sql_error, tds_client_from_tokens, tds_client_from_tokens_capturing,
+            tds_client_from_tokens_gated,
         };
         use std::sync::Mutex;
 
@@ -1244,6 +1245,31 @@ mod tests {
             assert_eq!(transaction_manager_requests(&sent), [expected]);
             assert!(!client.inner.has_active_transaction());
             assert!(!client.is_connection_dead());
+        }
+
+        #[tokio::test]
+        async fn a_usage_error_from_the_drain_sends_no_rollback() {
+            let (mut client, sent) = client_with_unread_result(
+                vec![
+                    env_change_begin_transaction(7),
+                    done_more(),
+                    order(),
+                    done_no_more(),
+                ],
+                vec![env_change_rollback_transaction(), done_no_more()],
+            )
+            .await;
+
+            let result = client.rollback_to_savepoint("outer").await;
+
+            assert!(
+                matches!(&result, Err(Error::Tds(TdsError::UsageError(message)))
+                    if message.starts_with("Unexpected token")),
+                "{result:?}"
+            );
+            assert!(transaction_manager_requests(&sent).is_empty());
+            assert!(client.inner.has_active_transaction());
+            assert!(client.is_connection_dead());
         }
 
         #[tokio::test]
