@@ -1118,12 +1118,14 @@ impl TdsConnectionProvider {
                 routed.database = database;
                 routed
             });
-            let redirect_future = Self::connect_with_transport_context(
-                routed_context.as_deref().unwrap_or(context),
-                &tcp_transport_context,
-                None,
-                diagnosis,
-            );
+            let redirect_future = boxed(|| {
+                Self::connect_with_transport_context(
+                    routed_context.as_deref().unwrap_or(context),
+                    &tcp_transport_context,
+                    None,
+                    diagnosis,
+                )
+            });
             // Recompute remaining time budget for redirected connect
             let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
             result = match remaining {
