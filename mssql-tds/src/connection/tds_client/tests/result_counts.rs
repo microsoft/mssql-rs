@@ -647,6 +647,30 @@ async fn prepared_batch_reports_a_short_reply_with_no_error_to_explain_it() {
     );
 }
 
+/// A row set ending at the response's final DONEPROC with sets outstanding
+/// is the same short reply as above, not a desynchronized socket.
+#[tokio::test]
+async fn prepared_batch_reports_a_short_reply_ending_in_a_row_set() {
+    let tokens = vec![empty_col_metadata(), batch_done_proc(false, false)];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+    let rows = vec![Ok((0, Vec::new())), Ok((1, Vec::new()))];
+
+    let result = client
+        .execute_sp_execute_batch_for_test(statement_id, rows)
+        .await
+        .expect("a short batch is reported, not rejected");
+    assert!(!result.complete, "one of two commands reported");
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set))
+        .collect();
+    assert_eq!(sets, [(0, true)]);
+    assert!(!client.is_connection_dead());
+    assert!(!client.has_open_batch());
+}
+
 #[tokio::test]
 async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
     let tokens = vec![
@@ -668,6 +692,149 @@ async fn prepared_batch_reports_instead_of_silently_discarding_result_sets() {
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0].row_index, 4);
     assert!(result.rows[0].has_result_set);
+}
+
+/// A row set ending in a DONEINPROC with MORE clear ends its statement, not
+/// its RPC (MS-TDS 2.2.7.7): the RPC's DONEPROC still decides the set.
+#[tokio::test]
+async fn prepared_batch_drain_reads_past_a_row_set_done_in_proc_without_more() {
+    let statement_done = || {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::empty(),
+            cur_cmd: CurrentCommand::Select,
+            row_count: 0,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 7,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        statement_done(),
+        Tokens::ReturnStatus(crate::token::tokens::ReturnStatusToken { value: 0 }),
+        rpc_done(DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        statement_done(),
+        rpc_done(DoneStatus::COUNT),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, None), (1, true, Some(7))]);
+    assert!(!client.is_connection_dead());
+}
+
+/// DONE_RPCINBATCH, not MORE, says another RPC follows: a DONEPROC carrying
+/// both, whether it ends a row set or arrives on its own, files its parameter
+/// set and moves to the next one rather than reading the next RPC's tokens
+/// into it.
+#[tokio::test]
+async fn prepared_batch_drain_advances_at_a_done_proc_with_more_and_rpc_in_batch() {
+    let rpc_done = |status, row_count| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::Insert,
+            row_count,
+        })
+    };
+    let next_rpc = DoneStatus::MORE | DoneStatus::COUNT | DoneStatus::RPC_IN_BATCH;
+    let tokens = vec![
+        empty_col_metadata(),
+        rpc_done(next_rpc, 1),
+        rpc_done(next_rpc, 2),
+        empty_col_metadata(),
+        rpc_done(DoneStatus::COUNT, 3),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![
+                Ok((0, Vec::new())),
+                Ok((1, Vec::new())),
+                Ok((2, Vec::new())),
+            ],
+        )
+        .await
+        .expect("each RPC's DONEPROC reports its set");
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(
+        sets,
+        [(0, true, Some(1)), (1, false, Some(2)), (2, true, Some(3))]
+    );
+    assert!(!client.is_connection_dead());
+}
+
+/// Row-returning DML (`INSERT ... OUTPUT`) ends its row set with a counted
+/// DONEINPROC. The drained batch counts it, as `observe_prepared_batch_done`
+/// does on the row-preserving path, and keeps a SELECT row set uncounted.
+#[tokio::test]
+async fn prepared_batch_drain_counts_a_row_set_done_in_proc_from_dml() {
+    let in_proc = |cur_cmd, row_count| {
+        Tokens::DoneInProc(DoneToken {
+            status: DoneStatus::MORE | DoneStatus::COUNT,
+            cur_cmd,
+            row_count,
+        })
+    };
+    let rpc_done = |status| {
+        Tokens::DoneProc(DoneToken {
+            status,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        })
+    };
+    let tokens = vec![
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Insert, 2),
+        rpc_done(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH),
+        empty_col_metadata(),
+        in_proc(CurrentCommand::Select, 5),
+        rpc_done(DoneStatus::empty()),
+    ];
+    let (mut client, _) = create_capturing_client(tokens);
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let result = client
+        .execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        )
+        .await
+        .unwrap();
+
+    assert!(result.complete);
+    let sets: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| (row.row_index, row.has_result_set, row.rows_affected))
+        .collect();
+    assert_eq!(sets, [(0, true, Some(2)), (1, true, None)]);
+    assert!(!client.is_connection_dead());
 }
 
 #[tokio::test]
