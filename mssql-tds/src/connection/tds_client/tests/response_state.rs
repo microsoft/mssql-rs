@@ -372,9 +372,21 @@ async fn unexpected_token_diagnostics_omit_the_token_payload() {
             Some("Unexpected token during bulk load token=\"ReturnValue\""),
         ),
         (
+            Site::BulkLoad,
+            row(),
+            Some("Unexpected token while executing bulk load: Row"),
+            Some("Unexpected token during bulk load token=\"Row\""),
+        ),
+        (
             Site::NextRow,
             return_status(),
             Some("Unexpected token while finding the next row: ReturnStatus"),
+            None,
+        ),
+        (
+            Site::NextRow,
+            row(),
+            Some("Unexpected token while finding the next row: Row"),
             None,
         ),
         (

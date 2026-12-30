@@ -398,8 +398,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Sweep every match arm that binds one of these tokens, not a text pattern: a grep for one
   formatting form misses the other.
   *Required test shape:* drive the path with a distinctive token value of each value-bearing kind
-  the arm accepts, capture logs at `debug`, assert the returned error's full message (exact
-  equality, not a prefix match) and that the log names the variant without the value.
+  the arm accepts (for a catch-all, every one of ROW, RETURNVALUE and RETURNSTATUS that has no
+  dedicated arm before it, not only the kinds that prompted the fix), capture logs at `debug`,
+  assert the returned error's full message (exact equality, not a prefix match) and that the log
+  names the variant without the value.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

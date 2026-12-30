@@ -423,7 +423,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   formatting form.
   Require the variant name, an exact-equality assertion on the returned error (a prefix match
   accepts an appended value) and a `debug`-level log capture that omits a distinctive value for
-  each value-bearing kind the arm accepts.
+  each value-bearing kind the arm accepts. A catch-all accepts every value-bearing kind with no
+  dedicated arm before it; check the test table against that list, not the kinds the fix named.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
