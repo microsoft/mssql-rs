@@ -84,6 +84,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   into an adaptive range. Preserve the fixed invariant in both the constructor and normalizer, and
   test constructor + normalizer against hand-computed literals at `below_min`, `min`, `max_base`,
   `max_base + 1`, and `u32::MAX` (plus an end-to-end consumer with a non-empty budget/pool).
+- Match every token variant's parsed payload side in downstream state-machine consumers: when a
+  token parser populates old-value vs. new-value (or either-side dual-layout) fields depending on
+  the subtype, every consumer must read the exact side the parser produces for each subtype rather
+  than assuming one side uniformly. *Audit question:* do state-machine tests feed real token-parser
+  outputs for every subtype and dual-side wire layout rather than hand-constructed tuples?
+  *Required test shape:* parse fixed-byte wire tokens through the real token parser for every
+  subtype and layout (matching and stale descriptors, plus wrong-side controls for fixed-side
+  subtypes) and assert the consumer's transition on each, falsified by dropping each subtype's
+  side branch.
 
 ## Errors, Async & Performance
 
@@ -307,6 +316,32 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   handle dead? *Required test shape:* test untouched handles after shared EOF and sibling
   retirement plus per-session peer-close sends across idle, credit-wait, queued-start, and
   continuation paths, falsifying each liveness and rollback clause.
+- Keep layered post-commit dispatch hooks idempotent on per-send refusal tracking, linearize
+  irreversible peer-close refusals under the session lock, and retain the tracking handle across
+  stream detach: when a transport records queued-send refusal tracking on enqueue and a higher-layer
+  framing writer invokes a post-commit hook on normal exit, drop, local cancel, or local timeout,
+  that hook must not erase the same send's refusal tracker; once peer close makes an unstamped
+  queued send impossible, transition pending tracking to refused under the session lock (leaving
+  already-stamped sends intact), and keep the tracking handle alive across transport detach so
+  post-detach queries still observe late refusals. *Audit question:* can a framing writer's
+  post-commit hook wipe transport refusal tracking, or can teardown or dispatch inspection run
+  after peer close (or detach) before a blocked background driver reaches the queued frame?
+  *Required test shape:* drive queued frames through the real framing writer across external drop,
+  local cancel, and local timeout, and run teardown, settlement, and direct inspection both
+  before a blocked sibling drains and after detaching ahead of refusal (paired with
+  stamped-then-close and fatal-plus-close controls), asserting zero wire bytes and exact dispatch
+  state, falsified per reconciliation and linearization site.
+- Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
+  millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
+  `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past
+  expiry within the same millisecond tick. Check cancellation first, check
+  `Instant::now() >= deadline` on *every* poll before polling the inner future, and still poll the
+  timer future to register wakeups. *Audit question:* can a ready or re-polled wait execute after
+  its deadline expires at a fractional-millisecond offset? *Required test shape:* under paused
+  time advanced to a fractional millisecond (such as `+500µs`), test both an already-expired ready
+  future and a future returning `Pending` then re-polled after crossing a sub-millisecond deadline,
+  asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
+  per-poll clock check.
 
 ## Testing & Validation
 

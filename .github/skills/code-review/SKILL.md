@@ -802,9 +802,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
   validation succeeds, whether transition/accounting/queue fields are writable outside the state
   machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
-  predicates share the closing and terminal lifecycle guards of their paired actions, and whether
+  predicates share the closing and terminal lifecycle guards of their paired actions, whether
+  downstream consumers read the exact old-value/new-value side the real token parser emits for
+  every variant (tested through the real parser rather than hand-assembled tuples), and whether
   every helper, closing-state bookkeeping update, and adaptive derived-limit update has
   mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
+- **Layered post-commit hooks can wipe refusal tracking, pre-drain peer close or detach can race
+  pending refusal reconciliation, and timer-wheel rounding can let expired waits poll work.**
+  When a transport tracks queued-send refusal outcomes, ask whether an upper-layer framing
+  writer's post-commit hook (on drop, local cancel, or local timeout) clobbers the same send's
+  refusal handle, whether an irreversible peer close arriving behind a blocked sibling write
+  linearizes pending refusal under the session lock (without flipping already-stamped sends), and
+  whether transport detach drops the tracking handle before post-detach inspection; require tests
+  through the real framing writer and pre-drain/post-detach peer-close legs. When an async wait
+  combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
+  rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
+  require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

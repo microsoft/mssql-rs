@@ -3,7 +3,6 @@
 
 //! `[MC-SMP]` connection multiplexer and per-session async handle.
 
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
@@ -23,7 +22,7 @@ use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
 };
 use crate::connection::transport::smp::shared::{
-    FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
+    FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared, TrackedSendHandle,
 };
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
@@ -412,12 +411,6 @@ impl SmpSession {
             .store(outstanding, Ordering::Release);
     }
 
-    /// True iff the tracked queued send identified by `generation` was refused
-    /// at `SmpDriver::stamp_cmd` without writing any bytes to the wire.
-    pub(crate) fn was_tracked_send_refused(&self, generation: NonZeroU64) -> bool {
-        self.entry.was_tracked_send_refused(generation)
-    }
-
     /// Ends the whole connection instead of closing only this session — either
     /// because its request may still run on the server (see
     /// [`FatalSmpError::Retired`]) or because an unparsed withdrawal discarded
@@ -563,15 +556,15 @@ impl SmpSession {
     /// [`crate::connection::transport::smp::io::holds_payload_for`]). A sender
     /// that stops waiting once the frame is queued does not hear a refusal at
     /// the stamp, unless `options.track_stamp_refusal` is set — in which case
-    /// `on_enqueued` receives a `Some(generation)` that
-    /// [`Self::was_tracked_send_refused`] can query after stamping.
+    /// `on_enqueued` receives a `Some(handle)` whose
+    /// [`TrackedSendHandle::was_refused`] reports stamp or peer-`FIN` refusal.
     pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         options: SendOptions,
-        mut on_enqueued: impl FnMut(Option<NonZeroU64>),
+        mut on_enqueued: impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<bool> {
         let SendOptions {
             await_write,
@@ -756,7 +749,7 @@ impl SmpSession {
         gate: WriteGate<'_>,
         await_write: bool,
         track_stamp_refusal: bool,
-        on_enqueued: &mut impl FnMut(Option<NonZeroU64>),
+        on_enqueued: &mut impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<Enqueued> {
         let WriteGate {
             deadline,
@@ -820,7 +813,7 @@ impl SmpSession {
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
             require_drained,
-            stamp_track,
+            stamp_track: stamp_track.as_ref().map(TrackedSendHandle::generation),
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();

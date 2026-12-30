@@ -135,6 +135,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        (`DONE`, `DONEPROC` and `DONEINPROC`, with and without `RPC_IN_BATCH`), not only the
        canonical one, and assert each records what the canonical one does: a fact recorded
        elsewhere, such as by a parser, may cover only some of them.
+     - *Parser-to-consumer payload-side handoff:* feed real wire bytes through the actual token
+       parser for every variant and dual-side wire layout (old-value, new-value, and either-side
+       descriptors) rather than hand-constructed tuples, crossing matching, stale, and wrong-side
+       descriptors.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      Cross declared input totals with per-call truncation or code-unit rounding:
@@ -190,7 +194,15 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Teardown entry point:** cross graceful close, abort, owner drop and failure with active
      and idle work. Can detachment make later cleanup ineffective, or a caller mask a missing
      cleanup? Assert shared state at each boundary before the fallback runs, even after I/O
-     failure, and remove each guard independently.
+     failure, and remove each guard independently. Cross queued-send refusal tracking through the
+     real upper-layer framing writer across external drop, local cancel, and local timeout (not
+     only raw transport sends), and run teardown, settlement, and inspection both *before* a
+     blocked sibling write drains after peer close and after detaching ahead of late stamp refusal,
+     paired with stamped-then-close controls.
+   - **Timer-wheel sub-millisecond boundary:** under paused time, advance to fractional-millisecond
+     offsets (such as `+500µs`) and test deadline-bounded async waits on both initial entry with a
+     ready inner future and re-poll after `Pending`, asserting timeout with zero post-expiry inner
+     polls so millisecond timer-wheel rounding cannot hide late execution.
    - **Shared-transport death propagation:** when multiple logical handles share one background I/O
      driver, cross both peer EOF and sibling retirement against an untouched handle across every
      cached (non-probing) and live liveness predicate before that handle attempts I/O, and cross a

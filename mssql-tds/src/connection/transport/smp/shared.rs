@@ -97,10 +97,35 @@ const RETIRED_MESSAGE: &str =
     "MARS connection retired: a session whose request may still run could not be settled";
 
 const TRACKED_SEND_STATUS_BITS: u32 = 2;
+const TRACKED_SEND_STATUS_MASK: u64 = (1u64 << TRACKED_SEND_STATUS_BITS) - 1;
 const TRACKED_SEND_GEN_MASK: u64 = (1u64 << (64 - TRACKED_SEND_STATUS_BITS)) - 1;
 const TRACKED_SEND_NONE: u64 = 0;
 const TRACKED_SEND_PENDING: u64 = 1;
 const TRACKED_SEND_REFUSED: u64 = 2;
+
+/// Handle to one tracked queued `DATA` frame's stamp outcome on an
+/// [`SmpSessionEntry`]. Survives transport detach (`self.stream = None`) so
+/// `take_reset_dispatched` can still observe a late stamp-time refusal after
+/// `close_transport` or `abort_transport`.
+#[derive(Debug, Clone)]
+pub(crate) struct TrackedSendHandle {
+    state: Arc<AtomicU64>,
+    generation: NonZeroU64,
+}
+
+impl TrackedSendHandle {
+    pub(crate) fn generation(&self) -> NonZeroU64 {
+        self.generation
+    }
+
+    /// True iff the tracked queued send identified by this handle was refused
+    /// without writing any bytes to the wire (either at `SmpDriver::stamp_cmd`
+    /// or linearized on peer `FIN`).
+    pub(crate) fn was_refused(&self) -> bool {
+        self.state.load(Ordering::Acquire)
+            == ((self.generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
+    }
+}
 
 /// Shared state for a single SMP session (`SID`).
 pub(crate) struct SmpSessionEntry {
@@ -118,8 +143,8 @@ pub(crate) struct SmpSessionEntry {
     /// Stamp outcome of the latest queued `DATA` frame that opted into refusal
     /// tracking (`SendOptions::track_stamp_refusal`), packed as
     /// `(generation << 2) | status` (`0` = none/stamped, `1` = pending,
-    /// `2` = refused at stamp without writing any wire bytes).
-    tracked_send: AtomicU64,
+    /// `2` = refused without writing any wire bytes).
+    tracked_send: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -143,13 +168,13 @@ impl SmpSessionEntry {
             send_window_notify: Notify::new(),
             streaming: AtomicBool::new(false),
             streaming_lock: Mutex::new(()),
-            tracked_send: AtomicU64::new(TRACKED_SEND_NONE),
+            tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
         }
     }
 
     /// Reserves a non-zero tracking generation for a queued `DATA` frame and
     /// marks it pending. Called under [`Self::core`] lock before queueing.
-    pub(crate) fn begin_tracked_send(&self) -> NonZeroU64 {
+    pub(crate) fn begin_tracked_send(&self) -> TrackedSendHandle {
         let prev_gen = self.tracked_send.load(Ordering::Relaxed) >> TRACKED_SEND_STATUS_BITS;
         let next_gen = (prev_gen + 1) & TRACKED_SEND_GEN_MASK;
         let generation = NonZeroU64::new(next_gen).unwrap_or(NonZeroU64::MIN);
@@ -157,12 +182,15 @@ impl SmpSessionEntry {
             (generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_PENDING,
             Ordering::Release,
         );
-        generation
+        TrackedSendHandle {
+            state: Arc::clone(&self.tracked_send),
+            generation,
+        }
     }
 
     /// Records `SmpDriver::stamp_cmd`'s outcome for `generation`, ignoring it
-    /// if a newer tracked send has already superseded it. Called under
-    /// [`Self::core`] lock.
+    /// if a newer tracked send has already superseded it or peer `FIN` already
+    /// marked it refused. Called under [`Self::core`] lock.
     pub(crate) fn finish_tracked_send(&self, generation: NonZeroU64, refused: bool) {
         let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
         let expected = shifted | TRACKED_SEND_PENDING;
@@ -180,11 +208,16 @@ impl SmpSessionEntry {
         );
     }
 
-    /// True iff the tracked queued send identified by `generation` was refused
-    /// at stamp time without writing any bytes to the wire.
-    pub(crate) fn was_tracked_send_refused(&self, generation: NonZeroU64) -> bool {
-        self.tracked_send.load(Ordering::Acquire)
-            == ((generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
+    /// Transitions an unstamped (`PENDING`) tracked send to `REFUSED` under
+    /// [`Self::core`] lock once an irreversible session-state transition (such
+    /// as peer `FIN`) guarantees `stamp_data` can never stamp it. An
+    /// already-stamped (`NONE`) send is left untouched.
+    pub(crate) fn refuse_pending_tracked_send(&self) {
+        let current = self.tracked_send.load(Ordering::Relaxed);
+        if (current & TRACKED_SEND_STATUS_MASK) == TRACKED_SEND_PENDING {
+            let refused = (current & !TRACKED_SEND_STATUS_MASK) | TRACKED_SEND_REFUSED;
+            self.tracked_send.store(refused, Ordering::Release);
+        }
     }
 }
 
@@ -859,6 +892,47 @@ mod tests {
             INITIAL_SMP_WINDOW.into(),
             Arc::new(SmpRecvGrowthPool::new(0)),
         ))
+    }
+
+    #[test]
+    fn tracked_send_cas_ignores_stale_generation_preserves_stamped_and_skips_zero_on_wrap() {
+        let entry = fixed_entry(0);
+        let h1 = entry.begin_tracked_send();
+        let h2 = entry.begin_tracked_send();
+        assert_ne!(h1.generation(), h2.generation());
+        assert!(!h1.was_refused());
+        assert!(!h2.was_refused());
+
+        // Stale generation completion must not overwrite newer generation's pending state.
+        entry.finish_tracked_send(h1.generation(), true);
+        assert!(!h1.was_refused());
+        assert!(!h2.was_refused());
+
+        // Finishing the active generation as stamped (not refused) protects it from
+        // a later peer-FIN `refuse_pending_tracked_send`.
+        entry.finish_tracked_send(h2.generation(), false);
+        assert!(!h2.was_refused());
+        entry.refuse_pending_tracked_send();
+        assert!(!h2.was_refused());
+
+        // A pending tracked send transitions to REFUSED on peer-FIN linearization,
+        // and a subsequent stale finish cannot un-refuse it.
+        let h3 = entry.begin_tracked_send();
+        assert!(!h3.was_refused());
+        entry.refuse_pending_tracked_send();
+        assert!(h3.was_refused());
+        entry.finish_tracked_send(h3.generation(), false);
+        assert!(h3.was_refused());
+
+        // Wraparound past TRACKED_SEND_GEN_MASK skips generation 0 and allocates 1.
+        entry.tracked_send.store(
+            (TRACKED_SEND_GEN_MASK << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_NONE,
+            Ordering::SeqCst,
+        );
+        let wrapped = entry.begin_tracked_send();
+        assert_eq!(wrapped.generation(), NonZeroU64::MIN);
+        entry.finish_tracked_send(wrapped.generation(), true);
+        assert!(wrapped.was_refused());
     }
 
     #[test]

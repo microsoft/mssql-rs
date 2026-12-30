@@ -5,7 +5,6 @@
 //! [`NetworkTransport`].
 
 use std::future::poll_fn;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -17,6 +16,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::transport::network_transport::{
     AttentionSettlement, NetworkTransport, SharedStream, Stream,
 };
+use crate::connection::transport::smp::shared::TrackedSendHandle;
 use crate::connection::transport::smp::{SendOptions, SmpSession, SmpSessionState};
 use crate::core::{EncryptionSetting, NegotiatedEncryptionSetting, TdsResult};
 use crate::error::Error::TimeoutError;
@@ -238,10 +238,6 @@ pub(super) struct SmpRequestFacts {
     /// The message's last packet waited for the peer's send credit, so its next
     /// one is written inline too ([`SMP_INLINE_PACKETS`]).
     pub(super) window_bound: bool,
-    /// Tracking generation of the queued `RESETCONNECTION` packet that set
-    /// `NetworkTransport::reset_dispatched`, so a dropped sender's stamp-time
-    /// refusal is reconciled on settlement, teardown, or `take_reset_dispatched`.
-    pub(super) reset_stamp_track: Option<NonZeroU64>,
 }
 
 impl SmpRequestFacts {
@@ -251,7 +247,8 @@ impl SmpRequestFacts {
         &mut self,
         packet: CommittedPacket,
         reset_dispatched: &mut bool,
-        stamp_track: Option<NonZeroU64>,
+        reset_stamp_track: &mut Option<TrackedSendHandle>,
+        stamp_track: Option<TrackedSendHandle>,
         session: &SmpSession,
         reset_hook: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) {
@@ -285,7 +282,7 @@ impl SmpRequestFacts {
         }
         if packet.carries_reset {
             *reset_dispatched = true;
-            self.reset_stamp_track = stamp_track;
+            *reset_stamp_track = stamp_track;
             if let Some(cb) = reset_hook {
                 cb();
             }
@@ -583,8 +580,13 @@ impl NetworkTransport {
         // would be read as its response (see `frame_previous_response`).
         let message_start =
             !self.smp_request.mid_message && packet.packet_type != PacketType::Attention as u8;
-        let before = (self.smp_request, self.reset_dispatched);
+        let before = (
+            self.smp_request,
+            self.reset_dispatched,
+            self.reset_stamp_track.clone(),
+        );
         let reset_dispatched = &mut self.reset_dispatched;
+        let reset_stamp_track = &mut self.reset_stamp_track;
         let request = &mut self.smp_request;
         let res = session
             .send_data_gated(
@@ -606,6 +608,7 @@ impl NetworkTransport {
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
+                        reset_stamp_track,
                         stamp_track,
                         session,
                         hook.as_ref(),
@@ -624,11 +627,11 @@ impl NetworkTransport {
                 // kinds but keeps its facts); the reset hook's call is not
                 // undone, and a sender dropped once queued keeps its
                 // response/partial-message facts as sent while any stamp-time
-                // refusal of `RESETCONNECTION` is recorded on the session and
-                // reconciled in `settle_smp_session`, teardown, and
-                // `take_reset_dispatched`. Any closed or refused send marks
-                // this transport dead; a pre-commit deadline expiry leaves a
-                // healthy session alive.
+                // or peer-FIN refusal of `RESETCONNECTION` is recorded on the
+                // session and reconciled across `settle_smp_session`, teardown,
+                // and `take_reset_dispatched` (even after stream detach). Any
+                // closed or refused send marks this transport dead; a
+                // pre-commit deadline expiry leaves a healthy session alive.
                 let refused = message_start
                     && !session.is_dead()
                     && matches!(
@@ -637,7 +640,11 @@ impl NetworkTransport {
                             | crate::error::Error::ConnectionClosed(_)
                     );
                 if refused {
-                    (self.smp_request, self.reset_dispatched) = before;
+                    (
+                        self.smp_request,
+                        self.reset_dispatched,
+                        self.reset_stamp_track,
+                    ) = before;
                     self.smp_request.send_committed = false;
                 }
                 if session.is_dead()
@@ -746,20 +753,20 @@ impl NetworkTransport {
     pub(crate) fn clear_reset_arm(&mut self) {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
-        self.smp_request.reset_stamp_track = None;
+        self.reset_stamp_track = None;
     }
 
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
-    /// set it was later refused at `SmpDriver::stamp_cmd` after its sender
-    /// future was dropped, so nothing reached the wire.
+    /// set it was refused without reaching the wire (at `SmpDriver::stamp_cmd`
+    /// or linearized on peer `FIN`), including after stream detach.
     pub(super) fn reconcile_refused_reset(&mut self) {
-        if let Some(generation) = self.smp_request.reset_stamp_track
-            && self
-                .smp_session()
-                .is_some_and(|session| session.was_tracked_send_refused(generation))
+        if self
+            .reset_stamp_track
+            .as_ref()
+            .is_some_and(TrackedSendHandle::was_refused)
         {
             self.reset_dispatched = false;
-            self.smp_request.reset_stamp_track = None;
+            self.reset_stamp_track = None;
         }
     }
 

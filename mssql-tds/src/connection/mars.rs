@@ -51,8 +51,10 @@ pub(super) const ENV_RESYNC_QUERY: &str = "SELECT DB_NAME(), @@LANGUAGE, CAST(NU
 /// `docs/protocols/spec-ambiguities.md` (`MC-SMP 3.1.3.1 / 3.1.5.2.3`).
 const MIN_SERVER_MAJOR_FOR_WIDE_SMP_WINDOW: u8 = 14;
 
-/// Target bytes of in-flight SMP receive credit per logical session on verified
-/// servers, matching `Microsoft.Data.SqlClient`'s 512 KB budget at 4 KB packets.
+/// Target bytes of base in-flight SMP receive credit per logical session on
+/// verified servers (yielding the 64-packet base window measured at 8 KiB
+/// packets in `docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.3.1 / 3.1.5.2.3`;
+/// smaller packets clamp to [`MAX_SMP_RECV_WINDOW`], e.g. 256 KiB at 4 KiB).
 const MARS_RECV_WINDOW_BYTES: u32 = 512 * 1024;
 
 /// Ceiling on one session's grown receive window while a single stream drains it.

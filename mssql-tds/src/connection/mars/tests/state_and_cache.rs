@@ -211,10 +211,57 @@ async fn command_deadline_earliest_deadline_and_seconds_until() {
         seconds_until(Some(earlier), "past deadline"),
         Err(Error::TimeoutError(_))
     ));
+
+    // Sub-millisecond offset (+500us) still reports exact expiry and rounds up sub-ms remaining.
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let mid_tick = tokio::time::Instant::now();
+    assert!(matches!(
+        seconds_until(Some(mid_tick), "subms exact"),
+        Err(Error::TimeoutError(_))
+    ));
+    assert_eq!(
+        seconds_until(Some(mid_tick + Duration::from_micros(100)), "subms left").unwrap(),
+        Some(1)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn bounded_wait_enforces_bias_cancellation_deadline_and_completion() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct CountingReady {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl std::future::Future for CountingReady {
+        type Output = usize;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            Poll::Ready(n)
+        }
+    }
+
+    struct PendingThenReady {
+        polls: Arc<AtomicUsize>,
+        ready_after_first: bool,
+    }
+
+    impl std::future::Future for PendingThenReady {
+        type Output = usize;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.ready_after_first {
+                Poll::Ready(n)
+            } else {
+                self.ready_after_first = true;
+                Poll::Pending
+            }
+        }
+    }
+
     let now = tokio::time::Instant::now();
 
     // Ready value succeeds when uncancelled and unexpired.
@@ -236,11 +283,15 @@ async fn bounded_wait_enforces_bias_cancellation_deadline_and_completion() {
         7
     );
 
-    // Biased select: cancellation beats both an expired deadline and a ready future.
+    // Biased select: cancellation beats both an expired deadline and a ready future
+    // without polling the inner future.
     let cancelled = CancelHandle::new();
     cancelled.cancel();
+    let polls = Arc::new(AtomicUsize::new(0));
     let err = bounded_wait(
-        std::future::ready(1),
+        CountingReady {
+            polls: Arc::clone(&polls),
+        },
         Some(now),
         Some(&cancelled),
         "acquiring session",
@@ -251,18 +302,75 @@ async fn bounded_wait_enforces_bias_cancellation_deadline_and_completion() {
         matches!(&err, Error::OperationCancelledError(msg) if msg == "Request cancelled while acquiring session"),
         "{err:?}"
     );
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
 
-    // Biased select: already-expired deadline beats an immediately ready future.
-    let err = bounded_wait(std::future::ready(1), Some(now), None, "waiting for reset")
+    // Sub-millisecond expiry (+500us inside Tokio's 1ms timer wheel tick):
+    // sleep_until rounds up to the next ms tick, yet bounded_wait must reject
+    // an already-expired ready future at entry with zero inner polls.
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let mid_tick = tokio::time::Instant::now();
+    for (label, deadline) in [
+        ("exact subms", mid_tick),
+        (
+            "past within same tick",
+            mid_tick - Duration::from_micros(100),
+        ),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let err = bounded_wait(
+            CountingReady {
+                polls: Arc::clone(&polls),
+            },
+            Some(deadline),
+            None,
+            "waiting for reset",
+        )
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            Error::TimeoutError(TimeoutErrorType::String(msg))
-                if msg == "Timed out waiting for reset"
-        ),
-        "{err:?}"
+        assert!(
+            matches!(
+                &err,
+                Error::TimeoutError(TimeoutErrorType::String(msg))
+                    if msg == "Timed out waiting for reset"
+            ),
+            "{label}: {err:?}"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "{label}: expired wait must not poll inner future"
+        );
+    }
+
+    // Sub-millisecond expiry on re-poll: first poll before deadline returns Pending
+    // (1 poll); advancing 500us crosses the deadline while still in the same 1ms
+    // timer wheel tick, so the second poll must time out without re-polling work.
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let tick_start = tokio::time::Instant::now();
+    let repoll_count = Arc::new(AtomicUsize::new(0));
+    let fut = bounded_wait(
+        PendingThenReady {
+            polls: Arc::clone(&repoll_count),
+            ready_after_first: false,
+        },
+        Some(tick_start + Duration::from_micros(500)),
+        None,
+        "repoll expiry",
+    );
+    tokio::pin!(fut);
+    assert!(futures::poll!(&mut fut).is_pending());
+    assert_eq!(repoll_count.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_micros(500)).await;
+    match futures::poll!(&mut fut) {
+        Poll::Ready(Err(Error::TimeoutError(TimeoutErrorType::String(msg)))) => {
+            assert_eq!(msg, "Timed out repoll expiry");
+        }
+        other => panic!("expected TimeoutError on sub-ms re-poll, got {other:?}"),
+    }
+    assert_eq!(
+        repoll_count.load(Ordering::SeqCst),
+        1,
+        "re-poll past sub-ms deadline must not poll inner future again"
     );
 
     // Pending future resolves before its deadline.
@@ -357,15 +465,82 @@ async fn spawn_reaping_finished_drops_completed_entries_before_spawning() {
     assert_eq!(ran.load(Ordering::SeqCst), 5);
 }
 
-#[test]
-fn transaction_state_cas_and_ambiguous_non_tm_begin() {
+/// Parses a real fixed-byte `[MS-TDS] 2.2.7.9` transaction `ENVCHANGE` token
+/// through `TdsTokenStreamReader` / `EnvChangeTokenParser` and returns
+/// `(sub_type, old_val, new_val)`.
+async fn parse_txn_envchange(
+    sub_type: EnvChangeTokenSubType,
+    new_bytes: &[u8],
+    old_bytes: &[u8],
+) -> (EnvChangeTokenSubType, u64, u64) {
+    use crate::connection::transport::ssl_handler::SslHandler;
+    use crate::core::EncryptionOptions;
+    use crate::io::token_stream::ParserContext;
+    use crate::token::tokens::{EnvChangeContainer, TokenType, Tokens};
+    use tokio::io::AsyncWriteExt;
+
+    let mut body = Vec::new();
+    body.push(sub_type.as_u8());
+    body.push(new_bytes.len() as u8);
+    body.extend_from_slice(new_bytes);
+    body.push(old_bytes.len() as u8);
+    body.extend_from_slice(old_bytes);
+
+    let mut payload = Vec::with_capacity(3 + body.len());
+    payload.push(TokenType::EnvChange as u8);
+    payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&body);
+
+    let total_len = (8 + payload.len()) as u16;
+    let mut packet = Vec::with_capacity(total_len as usize);
+    packet.push(PacketType::TabularResult as u8);
+    packet.push(PacketStatusFlags::Eom as u8);
+    packet.extend_from_slice(&total_len.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 1, 0]);
+    packet.extend_from_slice(&payload);
+
+    let (client_stream, mut server) = duplex(1024);
+    server.write_all(&packet).await.unwrap();
+    let mut transport = NetworkTransport::new(
+        Box::new(client_stream),
+        SslHandler {
+            server_host_name: String::new(),
+            encryption_options: EncryptionOptions::new(),
+        },
+        4096,
+        EncryptionSetting::PreferOff,
+        false,
+    );
+    let token = transport
+        .receive_token(&ParserContext::default(), None, None)
+        .await
+        .unwrap();
+    match token {
+        Tokens::EnvChange(env) => match env.change_type {
+            EnvChangeContainer::UInt64(pair) => {
+                (env.sub_type, *pair.old_value(), *pair.new_value())
+            }
+            other => panic!("expected UInt64 ENVCHANGE, got {other:?}"),
+        },
+        other => panic!("expected EnvChange token, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_parser() {
     let mut st = TransactionState::default();
     assert_eq!((st.descriptor, st.epoch), (0, 0));
 
+    let desc_aa = 0xAAu64.to_le_bytes();
+    let desc_bb = 0xBBu64.to_le_bytes();
+    let desc_cc = 0xCCu64.to_le_bytes();
+    let desc_dd = 0xDDu64.to_le_bytes();
+
     // Ending notifications while idle are no-ops and do not bump epoch.
+    let (sub, old, new) =
+        parse_txn_envchange(EnvChangeTokenSubType::CommitTransaction, &[], &desc_aa).await;
     for from_tm in [false, true] {
-        st.apply_envchange(EnvChangeTokenSubType::CommitTransaction, 0xAA, 0, from_tm)
-            .unwrap();
+        st.apply_envchange(sub, old, new, from_tm).unwrap();
         assert_eq!((st.descriptor, st.epoch), (0, 0));
     }
 
@@ -374,26 +549,69 @@ fn transaction_state_cas_and_ambiguous_non_tm_begin() {
         .unwrap();
     assert_eq!((st.descriptor, st.epoch), (0, 0));
 
-    // Begin from TM sets descriptor and bumps epoch.
-    st.apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0xAA, true)
-        .unwrap();
+    // Begin from TM sets descriptor and bumps epoch (NEW-side from parser: (0, 0xAA)).
+    let (sub, old, new) =
+        parse_txn_envchange(EnvChangeTokenSubType::BeginTransaction, &desc_aa, &[]).await;
+    assert_eq!((old, new), (0, 0xAA));
+    st.apply_envchange(sub, old, new, true).unwrap();
     assert_eq!((st.descriptor, st.epoch), (0xAA, 1));
 
     // Idempotent repeat of active descriptor succeeds even when non-TM.
-    st.apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0xAA, false)
-        .unwrap();
+    st.apply_envchange(sub, old, new, false).unwrap();
     assert_eq!((st.descriptor, st.epoch), (0xAA, 2));
     let e2 = st.epoch;
 
-    // Stale Commit/Rollback/Defect/TransactionEnded with mismatched old descriptor is ignored.
-    for sub_type in [
-        EnvChangeTokenSubType::CommitTransaction,
-        EnvChangeTokenSubType::RollbackTransaction,
-        EnvChangeTokenSubType::DefectTransaction,
-        EnvChangeTokenSubType::TransactionEnded,
-    ] {
-        st.apply_envchange(sub_type, 0xBB, 0, false).unwrap();
-        assert_eq!((st.descriptor, st.epoch), (0xAA, e2), "{sub_type:?}");
+    // Every ending subtype (including NEW-side DefectTransaction 12 and both OLD-side
+    // and NEW-side TransactionEnded 17 layouts) ignores a stale descriptor when non-TM.
+    type EndCase<'a> = (
+        &'a str,
+        EnvChangeTokenSubType,
+        &'a [u8],
+        &'a [u8],
+        (u64, u64),
+    );
+    let stale_end_cases: &[EndCase<'_>] = &[
+        (
+            "Commit OLD-side stale",
+            EnvChangeTokenSubType::CommitTransaction,
+            &[],
+            &desc_bb,
+            (0xBB, 0),
+        ),
+        (
+            "Rollback OLD-side stale",
+            EnvChangeTokenSubType::RollbackTransaction,
+            &[],
+            &desc_bb,
+            (0xBB, 0),
+        ),
+        (
+            "Defect NEW-side stale",
+            EnvChangeTokenSubType::DefectTransaction,
+            &desc_bb,
+            &[],
+            (0, 0xBB),
+        ),
+        (
+            "TransactionEnded OLD-side stale",
+            EnvChangeTokenSubType::TransactionEnded,
+            &[],
+            &desc_bb,
+            (0xBB, 0),
+        ),
+        (
+            "TransactionEnded NEW-side stale",
+            EnvChangeTokenSubType::TransactionEnded,
+            &desc_bb,
+            &[],
+            (0, 0xBB),
+        ),
+    ];
+    for &(label, sub_type, new_b, old_b, expected_pair) in stale_end_cases {
+        let (sub, old, new) = parse_txn_envchange(sub_type, new_b, old_b).await;
+        assert_eq!((old, new), expected_pair, "{label}: parser layout");
+        st.apply_envchange(sub, old, new, false).unwrap();
+        assert_eq!((st.descriptor, st.epoch), (0xAA, e2), "{label}");
     }
 
     // Unexpected non-TM Begin or Enlist while another descriptor is active fails closed
@@ -402,41 +620,91 @@ fn transaction_state_cas_and_ambiguous_non_tm_begin() {
         EnvChangeTokenSubType::BeginTransaction,
         EnvChangeTokenSubType::EnlistDtcTransaction,
     ] {
-        let err = st.apply_envchange(sub_type, 0, 0xCC, false).unwrap_err();
+        let (sub, old, new) = parse_txn_envchange(sub_type, &desc_cc, &[]).await;
+        assert_eq!((old, new), (0, 0xCC));
+        let err = st.apply_envchange(sub, old, new, false).unwrap_err();
         assert!(matches!(err, Error::ProtocolError(_)), "{sub_type:?}");
         assert_eq!((st.descriptor, st.epoch), (0xAA, e2), "{sub_type:?}");
     }
 
     // Authoritative TM Begin (e.g. commit+begin chain) replaces active descriptor.
-    st.apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0xAA, 0xCC, true)
-        .unwrap();
+    let (sub, old, new) =
+        parse_txn_envchange(EnvChangeTokenSubType::BeginTransaction, &desc_cc, &[]).await;
+    st.apply_envchange(sub, old, new, true).unwrap();
     assert_eq!((st.descriptor, st.epoch), (0xCC, e2 + 1));
 
-    // Matching non-TM ending notifications clear descriptor and bump epoch.
-    for sub_type in [
-        EnvChangeTokenSubType::CommitTransaction,
-        EnvChangeTokenSubType::RollbackTransaction,
-        EnvChangeTokenSubType::DefectTransaction,
-        EnvChangeTokenSubType::TransactionEnded,
-    ] {
+    // Every ending subtype clears an active descriptor and bumps epoch when parsed from
+    // real wire bytes (covering OLD-side Commit/Rollback, NEW-side DefectTransaction 12,
+    // and both OLD-side and NEW-side TransactionEnded 17).
+    let matching_end_cases: &[EndCase<'_>] = &[
+        (
+            "Commit OLD-side match",
+            EnvChangeTokenSubType::CommitTransaction,
+            &[],
+            &desc_cc,
+            (0xCC, 0),
+        ),
+        (
+            "Rollback OLD-side match",
+            EnvChangeTokenSubType::RollbackTransaction,
+            &[],
+            &desc_cc,
+            (0xCC, 0),
+        ),
+        (
+            "Defect NEW-side match",
+            EnvChangeTokenSubType::DefectTransaction,
+            &desc_cc,
+            &[],
+            (0, 0xCC),
+        ),
+        (
+            "TransactionEnded OLD-side match",
+            EnvChangeTokenSubType::TransactionEnded,
+            &[],
+            &desc_cc,
+            (0xCC, 0),
+        ),
+        (
+            "TransactionEnded NEW-side match",
+            EnvChangeTokenSubType::TransactionEnded,
+            &desc_cc,
+            &[],
+            (0, 0xCC),
+        ),
+    ];
+    for &(label, sub_type, new_b, old_b, expected_pair) in matching_end_cases {
         st.descriptor = 0xCC;
         let prev_epoch = st.epoch;
-        st.apply_envchange(sub_type, 0xCC, 0, false).unwrap();
-        assert_eq!(
-            (st.descriptor, st.epoch),
-            (0, prev_epoch + 1),
-            "{sub_type:?}"
-        );
+        let (sub, old, new) = parse_txn_envchange(sub_type, new_b, old_b).await;
+        assert_eq!((old, new), expected_pair, "{label}: parser layout");
+        st.apply_envchange(sub, old, new, false).unwrap();
+        assert_eq!((st.descriptor, st.epoch), (0, prev_epoch + 1), "{label}");
     }
+
+    // Wrong-side descriptor is NOT falsely accepted for Commit, Rollback, or Defect.
+    st.descriptor = 0xCC;
+    let prev_epoch = st.epoch;
+    st.apply_envchange(EnvChangeTokenSubType::CommitTransaction, 0, 0xCC, false)
+        .unwrap();
+    st.apply_envchange(EnvChangeTokenSubType::RollbackTransaction, 0, 0xCC, false)
+        .unwrap();
+    st.apply_envchange(EnvChangeTokenSubType::DefectTransaction, 0xCC, 0, false)
+        .unwrap();
+    assert_eq!((st.descriptor, st.epoch), (0xCC, prev_epoch));
 
     // Non-TM EnlistDtcTransaction from idle sets descriptor; TM Commit clears even
     // when old_val does not match.
+    st.descriptor = 0;
     let prev_epoch = st.epoch;
-    st.apply_envchange(EnvChangeTokenSubType::EnlistDtcTransaction, 0, 0xDD, false)
-        .unwrap();
+    let (sub, old, new) =
+        parse_txn_envchange(EnvChangeTokenSubType::EnlistDtcTransaction, &desc_dd, &[]).await;
+    st.apply_envchange(sub, old, new, false).unwrap();
     assert_eq!((st.descriptor, st.epoch), (0xDD, prev_epoch + 1));
-    st.apply_envchange(EnvChangeTokenSubType::CommitTransaction, 0x99, 0, true)
-        .unwrap();
+
+    let (sub, old, new) =
+        parse_txn_envchange(EnvChangeTokenSubType::CommitTransaction, &[], &desc_bb).await;
+    st.apply_envchange(sub, old, new, true).unwrap();
     assert_eq!((st.descriptor, st.epoch), (0, prev_epoch + 2));
 }
 
@@ -595,7 +863,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
 }
 
 #[test]
-fn shared_prepared_state_clear_empties_every_cache_and_settlement_counts_default() {
+fn shared_prepared_state_clear_empties_every_cache() {
     let mut prepared = SharedPreparedState::new();
     let id = StatementId::from_raw_for_test(1);
     let describe = Arc::new(DescribeParameterEncryptionResult::default());
@@ -616,24 +884,6 @@ fn shared_prepared_state_clear_empties_every_cache_and_settlement_counts_default
     assert!(prepared.prepared_handles.is_empty());
     assert!(prepared.prepared_param_encryption.is_empty());
     assert!(prepared.query_metadata_cache.get(&key).is_none());
-
-    // CachedDescribe and MarsSettlementCounts shape checks.
-    assert!(matches!(
-        CachedDescribe::Hit(Arc::clone(&describe)),
-        CachedDescribe::Hit(hit) if Arc::ptr_eq(&hit, &describe)
-    ));
-    assert!(matches!(CachedDescribe::Miss(7), CachedDescribe::Miss(7)));
-    assert!(matches!(CachedDescribe::Bypass, CachedDescribe::Bypass));
-
-    let counts = MarsSettlementCounts::default();
-    assert_eq!(
-        counts,
-        MarsSettlementCounts {
-            tails: 0,
-            withdrawals: 0,
-            attentions: 0,
-        }
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -836,9 +1086,21 @@ async fn session_cache_grown_priority_tie_replacement_and_full_displacement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn session_cache_push_clean_client_and_prepare_for_session_cache() {
+async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
     let (mux, mut server) = growing_mux(1024);
     let mut cache = MarsSessionCache::new(DEFAULT_MARS_SESSION_CACHE_CAPACITY);
+
+    let seed_session_state = |transport: &mut NetworkTransport| -> Arc<AtomicUsize> {
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hook_hits_clone = Arc::clone(&hook_hits);
+        transport.set_on_reset_enqueued(Some(Arc::new(move || {
+            hook_hits_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        transport.note_reset_dispatched();
+        transport.set_pending_bulk_load_preamble(true);
+        hook_hits
+    };
 
     // Non-network (Dynamic) client is rejected cleanly without caching.
     let dynamic_client = Box::new(crate::test_client_support::tds_client_from_tokens(
@@ -851,64 +1113,73 @@ async fn session_cache_push_clean_client_and_prepare_for_session_cache() {
     assert_eq!(rejected_dynamic.granted_growth(), 0);
     assert_eq!(cache.len(), 0);
 
-    // Clean SMP child client preserves growth and is popped ahead of ungrown transport.
+    // Seed per-request state on BOTH a grown child client (`push_clean_client`)
+    // and an ungrown transport (`push`) before caching, then verify reuse clears
+    // all per-request state through BOTH cache admission paths.
     let grown = mux.open_session().unwrap();
     let grown_sid = grown.sid();
     retrieve_fast(&mut server, &grown, 1, 64).await;
-    let client = build_smp_client(grown);
+    let mut client = build_smp_client(grown);
+    let client_hook_hits = seed_session_state(
+        client
+            .transport
+            .as_network_mut()
+            .expect("SMP client transport"),
+    );
     assert!(cache.push_clean_client(client).is_none());
 
-    let ungrown = mux.open_session().unwrap();
-    assert!(
-        cache
-            .push(NetworkTransport::from_smp_session(
-                ungrown,
-                &test_template(),
-            ))
-            .is_none()
-    );
+    let mut ungrown =
+        NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+    let transport_hook_hits = seed_session_state(&mut ungrown);
+    assert!(cache.push(ungrown).is_none());
     assert_eq!(cache.len(), 2);
 
-    let popped = cache.pop().unwrap();
-    assert!(matches!(popped, CachedMarsSession::Client(_)));
-    assert!(popped.is_smp_clean());
-    assert_eq!(cached_sid(&popped), (grown_sid, 192));
+    let mut popped_client = cache.pop().unwrap();
+    assert!(matches!(popped_client, CachedMarsSession::Client(_)));
+    assert!(popped_client.is_smp_clean());
+    assert_eq!(cached_sid(&popped_client), (grown_sid, 192));
 
-    // prepare_for_session_cache clears reset arm, reset_dispatched, reset hook,
-    // and pending_bulk_load_preamble.
-    let mut transport =
-        NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
-    let hook_hits = Arc::new(AtomicUsize::new(0));
-    let hook_hits_clone = Arc::clone(&hook_hits);
-    transport.set_on_reset_enqueued(Some(Arc::new(move || {
-        hook_hits_clone.fetch_add(1, Ordering::SeqCst);
-    })));
-    transport.set_reset_mode(ResetConnectionMode::Reset);
-    transport.note_reset_dispatched();
-    transport.set_pending_bulk_load_preamble(true);
+    let mut popped_transport = cache.pop().unwrap();
+    assert!(matches!(popped_transport, CachedMarsSession::Transport(_)));
+    assert!(popped_transport.is_smp_clean());
 
-    prepare_for_session_cache(&mut transport);
-    assert_eq!(transport.take_reset_mode(), ResetConnectionMode::None);
-    assert!(!transport.take_reset_dispatched());
-
-    // Sending a packet with ResetConnection + EOM must neither invoke the cleared
-    // hook nor promote awaiting_bulk_load.
     let mut pkt = vec![0u8; 16];
     pkt[0] = PacketType::SqlBatch as u8;
     pkt[1] = PacketStatusFlags::Eom as u8 | PacketStatusFlags::ResetConnection as u8;
     pkt[2] = 0;
     pkt[3] = 16;
     pkt[6] = 1;
-    transport.send(&pkt).await.unwrap();
-    assert_eq!(
-        hook_hits.load(Ordering::SeqCst),
-        0,
-        "cleared reset hook must not fire"
-    );
-    assert!(
-        !transport.awaiting_bulk_load(),
-        "cleared pending_bulk_load_preamble must not promote awaiting_bulk_load"
-    );
+
+    // Borrow both popped entries without dropping the first while its response is
+    // owed (dropping an unsettled transport retires the shared SMP connection).
+    for (label, entry, hook_hits) in [
+        ("push_clean_client", &mut popped_client, client_hook_hits),
+        ("push", &mut popped_transport, transport_hook_hits),
+    ] {
+        let transport = match entry {
+            CachedMarsSession::Client(c) => c.transport.as_network_mut().expect("SMP network"),
+            CachedMarsSession::Transport(net) => net,
+        };
+        assert_eq!(
+            transport.take_reset_mode(),
+            ResetConnectionMode::None,
+            "{label}: reset arm cleared"
+        );
+        assert!(
+            !transport.take_reset_dispatched(),
+            "{label}: reset_dispatched cleared"
+        );
+        transport.send(&pkt).await.unwrap();
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "{label}: cleared reset hook must not fire on reused session"
+        );
+        assert!(
+            !transport.awaiting_bulk_load(),
+            "{label}: cleared pending_bulk_load_preamble must not promote awaiting_bulk_load"
+        );
+    }
 }
 
 trait HeaderExt {

@@ -79,9 +79,9 @@ impl ConnectionLifecycleState {
 /// [`ConnectionLifecycleState`] behind a mutex, with its generation mirrored in an
 /// atomic so per-row generation checks and liveness reads never take the lock.
 pub(crate) struct Lifecycle {
-    pub(super) state: Mutex<ConnectionLifecycleState>,
+    state: Mutex<ConnectionLifecycleState>,
     /// Republished by every [`LifecycleGuard`] drop while the lock is still held.
-    pub(super) generation: AtomicU64,
+    generation: AtomicU64,
     /// Requests admitted so far. Read and written only while the lock is held,
     /// so an environment change is judged entirely before or after any
     /// admission (see [`RequestInterval`]).
@@ -113,7 +113,10 @@ impl Lifecycle {
     /// `active_requests`. Caller must hold the lifecycle lock.
     pub(super) fn next_interval(&self, active_requests: u32) -> RequestInterval {
         RequestInterval {
-            admission: self.admissions.fetch_add(1, Ordering::Relaxed) + 1,
+            admission: self
+                .admissions
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
             others_running: active_requests > 1,
         }
     }
@@ -235,44 +238,62 @@ pub(crate) fn earliest_deadline(
 }
 
 /// Awaits `wait` unless `deadline` passes or `cancel` fires first.
+///
+/// Checks cancellation and the exact clock (`Instant::now() >= deadline`) on
+/// every poll before polling `wait`, because Tokio's timer wheel rounds
+/// `sleep_until` deadlines up to millisecond ticks and could otherwise poll a
+/// ready or re-polled future past a sub-millisecond expiry.
 pub(super) async fn bounded_wait<T>(
     wait: impl Future<Output = T>,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&CancelHandle>,
     what: &str,
 ) -> TdsResult<T> {
-    let cancelled = async {
+    let cancel_fut = async {
         match cancel {
             Some(handle) => handle.cancel_token.cancelled().await,
             None => std::future::pending().await,
         }
     };
-    let expired = async {
+    let sleep_fut = async {
         match deadline {
             Some(at) => tokio::time::sleep_until(at).await,
             None => std::future::pending().await,
         }
     };
-    tokio::select! {
-        biased;
-        () = cancelled => Err(Error::OperationCancelledError(format!(
-            "Request cancelled while {what}"
-        ))),
-        () = expired => Err(Error::TimeoutError(TimeoutErrorType::String(format!(
-            "Timed out {what}"
-        )))),
-        value = wait => Ok(value),
-    }
+    tokio::pin!(wait, cancel_fut, sleep_fut);
+    std::future::poll_fn(|cx| {
+        if cancel.is_some_and(|handle| handle.cancel_token.is_cancelled())
+            || cancel_fut.as_mut().poll(cx).is_ready()
+        {
+            return std::task::Poll::Ready(Err(Error::OperationCancelledError(format!(
+                "Request cancelled while {what}"
+            ))));
+        }
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+            || sleep_fut.as_mut().poll(cx).is_ready()
+        {
+            return std::task::Poll::Ready(Err(Error::TimeoutError(TimeoutErrorType::String(
+                format!("Timed out {what}"),
+            ))));
+        }
+        wait.as_mut().poll(cx).map(Ok)
+    })
+    .await
 }
 
 /// Connection-scoped transaction descriptor and epoch shared across MARS sessions
 /// (`MS-TDS 2.2.7.9` `ENVCHANGE` types 8–12 and 17).
 ///
-/// Over MARS, Transaction Manager (`TM_*`) requests (`MS-TDS 2.2.6.9`) emit
-/// `ENVCHANGE` `8`/`9`/`10` for connection-scoped transactions, whereas in-batch
-/// T-SQL `BEGIN TRAN`/`COMMIT`/`ROLLBACK` are batch-scoped on SQL Server, emit no
-/// `ENVCHANGE` `8`/`9`/`10`, and roll back any open transaction at batch end with
-/// error 3997 and `DONE_ERROR`. Non-TM responses still route any server-emitted
+/// Over MARS, outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, full
+/// `TM_ROLLBACK_XACT` (`MS-TDS 2.2.6.9`), and DTC enlist/defect emit
+/// connection-scoped transaction `ENVCHANGE`s (whereas nested `TM_BEGIN_XACT`
+/// and savepoint `TM_ROLLBACK_XACT` return bare `DONE` without `ENVCHANGE`;
+/// see `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.6.9`). In-batch T-SQL
+/// `BEGIN TRAN`/`COMMIT`/`ROLLBACK` over MARS are batch-scoped on SQL Server
+/// (verified on SQL Server 2025 LocalDB `17.0.4025.3`: no `ENVCHANGE` `8`/`9`/`10`,
+/// rolling back any open batch-scoped transaction at batch end with error 3997
+/// and `DONE_ERROR`). Non-TM responses still route any server-emitted
 /// transaction `ENVCHANGE` (for example server-initiated rollback or
 /// `TransactionEnded`) through [`Self::apply_envchange`] with CAS verification.
 #[derive(Debug, Default)]
@@ -283,7 +304,8 @@ pub(crate) struct TransactionState {
 
 impl TransactionState {
     /// Applies a transaction `ENVCHANGE` (`MS-TDS 2.2.7.9`) with CAS descriptor
-    /// verification.
+    /// verification matching `EnvChangeTokenParser`'s per-subtype `(old_val, new_val)`
+    /// side layout.
     ///
     /// Returns `Err` when an unexpected non-TM `BeginTransaction` or
     /// `EnlistDtcTransaction` arrives with a different descriptor while another
@@ -313,9 +335,27 @@ impl TransactionState {
             | EnvChangeTokenSubType::RollbackTransaction
             | EnvChangeTokenSubType::DefectTransaction
             | EnvChangeTokenSubType::TransactionEnded => {
+                // Match the descriptor side emitted by `EnvChangeTokenParser`:
+                // Commit (9) and Rollback (10) place it in OLDVALUE; Defect (12)
+                // places it in NEWVALUE per the MS-TDS 2.2.7.9 type table;
+                // TransactionEnded (17) accepts either side
+                // (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.9`).
+                let ended = match sub_type {
+                    EnvChangeTokenSubType::CommitTransaction
+                    | EnvChangeTokenSubType::RollbackTransaction => old_val,
+                    EnvChangeTokenSubType::DefectTransaction => new_val,
+                    EnvChangeTokenSubType::TransactionEnded => {
+                        if old_val != 0 {
+                            old_val
+                        } else {
+                            new_val
+                        }
+                    }
+                    _ => unreachable!(),
+                };
                 // CAS check: a delayed notification for an older transaction must never
                 // clobber a newer active transaction descriptor.
-                if self.descriptor != 0 && (old_val == self.descriptor || from_tm_request) {
+                if self.descriptor != 0 && (ended == self.descriptor || from_tm_request) {
                     self.descriptor = 0;
                     self.epoch = self.epoch.wrapping_add(1);
                 }
@@ -555,8 +595,8 @@ pub(super) enum Admission {
 /// the most growth, and closes the other, so growth split across sessions while
 /// they ran concurrently does not stay split once they idle.
 pub(super) struct MarsSessionCache {
-    pub(super) sessions: Vec<CachedMarsSession>,
-    pub(super) capacity: usize,
+    sessions: Vec<CachedMarsSession>,
+    capacity: usize,
 }
 
 impl MarsSessionCache {

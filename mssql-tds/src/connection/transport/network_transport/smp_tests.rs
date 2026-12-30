@@ -7319,6 +7319,713 @@ async fn a_dropped_reset_request_start_reconciles_stamp_refusal_vs_dispatch() {
     }
 }
 
+/// Drives a reset-armed `PacketWriter` across external drop (`AtomicSendGuard`),
+/// local `CancelHandle`, and local timeout while queued (`Pending`), verifying
+/// `note_reset_dispatched()` never clears the refusal-tracking handle: a frame
+/// refused at stamp settles cleanly with `!take_reset_dispatched()` (and later
+/// reuse via `PacketWriter` still reports `true`), while a frame stamped and
+/// written reports `true`.
+#[tokio::test(start_paused = true)]
+async fn packet_writer_refused_reset_reconciles_across_drop_cancel_and_timeout() {
+    use crate::io::packet_writer::TdsPacketWriter;
+
+    // 1. Single-packet `PacketWriter::finalize` queued behind stale response data:
+    //    external drop, local cancel, and local timeout all run `note_reset_dispatched()`,
+    //    yet stamp refusal must still reconcile to `take_reset_dispatched() == false`.
+    for (exit_kind, reset_mode) in [
+        ("external drop", ResetConnectionMode::Reset),
+        ("local cancel", ResetConnectionMode::Reset),
+        ("local timeout", ResetConnectionMode::ResetSkipTran),
+    ] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let last = if exit_kind == "local timeout" {
+            // Queue the reset start behind a backpressured sibling write first,
+            // then deliver `stale` while queued so `try_enqueue_data` succeeds
+            // and `SmpDriver::stamp_cmd` refuses it after `local timeout` fires.
+            0
+        } else {
+            frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+            let last = STREAMED_RESPONSE_PACKETS + 1;
+            let end = tabular_packet(&done_token(0x0000), true);
+            let stale = tabular_packet(&done_token(0x0000), true);
+            let wire = [
+                encode_frame(SmpHeader::data(0, end.len(), last, 4).unwrap(), &end),
+                encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1),
+                encode_frame(
+                    SmpHeader::data(0, stale.len(), last + 1, 4).unwrap(),
+                    &stale,
+                ),
+            ]
+            .concat();
+            server.write_all(&wire).await.unwrap();
+            transport.read_tds_packet().await.unwrap();
+            transport.discard_unread();
+            last
+        };
+
+        transport.set_reset_mode(reset_mode);
+        let cell = mux.read_cell().expect("the stream");
+        let canceller = CancelHandle::new();
+        {
+            let (timeout_sec, cancel) = match exit_kind {
+                "local cancel" => (None, Some(&canceller)),
+                "local timeout" => (Some(1), None),
+                _ => (None, None),
+            };
+            // For `local timeout`, backpressure `SmpDriver` before creating
+            // `PacketWriter` so `start_time` is fresh and `finalize` queues cleanly.
+            let sibling_backpressure = if exit_kind == "local timeout" {
+                let sibling = mux.open_session().unwrap();
+                let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling.sid()));
+                let big = vec![0x55u8; MAX_BUFFER_SIZE + 512];
+                sibling
+                    .send_data_with_hook(&big, None, None, false, false, || {})
+                    .await
+                    .unwrap();
+                let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+                server.read_exact(&mut sib_hdr).await.unwrap();
+                Some((sibling, big.len()))
+            } else {
+                None
+            };
+            let mut writer =
+                PacketWriter::new(PacketType::SqlBatch, &mut transport, timeout_sec, cancel);
+            writer.write_async(b"SELECT 1").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            match exit_kind {
+                "external drop" => {
+                    let _held = cell.try_lock_io().expect("stream idle");
+                    assert!(
+                        finalize.as_mut().now_or_never().is_none(),
+                        "{exit_kind}: queued"
+                    );
+                }
+                "local cancel" => {
+                    let _held = cell.try_lock_io().expect("stream idle");
+                    assert!(
+                        finalize.as_mut().now_or_never().is_none(),
+                        "{exit_kind}: queued"
+                    );
+                    canceller.cancel();
+                    let err = finalize
+                        .as_mut()
+                        .now_or_never()
+                        .expect("cancel resolves synchronously")
+                        .unwrap_err();
+                    assert!(
+                        matches!(err, crate::error::Error::OperationCancelledError(_)),
+                        "{exit_kind}: {err:?}"
+                    );
+                }
+                "local timeout" => {
+                    let (_sibling, big_len) = sibling_backpressure.expect("sibling");
+                    assert!(
+                        futures::poll!(&mut finalize).is_pending(),
+                        "{exit_kind}: queued behind sibling write"
+                    );
+                    // Deliver stale inbound DATA while our reset start sits queued.
+                    let stale = tabular_packet(&done_token(0x0000), true);
+                    write_smp_frame(
+                        &mut server,
+                        SmpHeader::data(0, stale.len(), 1, 4).unwrap(),
+                        &stale,
+                    )
+                    .await;
+                    timeout(Duration::from_secs(5), async {
+                        while !session.has_queued_recv_bytes() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("stale DATA dispatched while reset start queued");
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    let err = finalize.await.unwrap_err();
+                    assert!(
+                        matches!(err, crate::error::Error::TimeoutError(_)),
+                        "{exit_kind}: {err:?}"
+                    );
+                    let mut drain = vec![0u8; big_len];
+                    server.read_exact(&mut drain).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        timeout(Duration::from_secs(5), async {
+            while !session.has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver refuses start and dispatches stale data");
+
+        let settle = settle_in_background(transport).await;
+        let written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                break payload;
+            }
+        };
+        assert_eq!(
+            written,
+            crate::test_packet_support::ATTENTION_PACKET,
+            "{exit_kind}: refused reset never hit the wire"
+        );
+        let ack = tabular_packet(&done_token(0x0020), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, ack.len(), last + 2, 4).unwrap(),
+            &ack,
+        )
+        .await;
+        let (mut transport, result) = settle.await.unwrap();
+        result.unwrap();
+        assert!(transport.is_smp_clean(), "{exit_kind}");
+        assert!(!mux.is_dead(), "{exit_kind}");
+        assert!(
+            !transport.reset_dispatched,
+            "{exit_kind}: settle_smp_session must reconcile refused reset"
+        );
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{exit_kind}: PacketWriter refused reset must report false"
+        );
+
+        // Reuse the settled session through PacketWriter with a real reset:
+        // must write to the wire and report take_reset_dispatched() == true.
+        transport.set_reset_mode(reset_mode);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"SELECT 2").await.unwrap();
+            writer.finalize().await.unwrap();
+        }
+        let reused_payload = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                break payload;
+            }
+        };
+        assert_ne!(
+            reused_payload[1]
+                & (PacketStatusFlags::ResetConnection as u8
+                    | PacketStatusFlags::ResetConnectionSkipTran as u8),
+            0,
+            "{exit_kind}: reused request carried reset bit"
+        );
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "{exit_kind}: reused real reset must report true"
+        );
+    }
+
+    // 2. Positive control through real PacketWriter: queued reset frame that IS
+    //    stamped and written still reports `take_reset_dispatched() == true` across
+    //    external drop, local cancel, and local timeout.
+    for exit_kind in ["external drop", "local cancel", "local timeout"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        let cell = mux.read_cell().expect("the stream");
+        let canceller = CancelHandle::new();
+        {
+            let (timeout_sec, cancel) = match exit_kind {
+                "local cancel" => (None, Some(&canceller)),
+                "local timeout" => (Some(1), None),
+                _ => (None, None),
+            };
+            let sibling_backpressure = if exit_kind == "local timeout" {
+                let sibling = mux.open_session().unwrap();
+                let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling.sid()));
+                let big = vec![0x66u8; MAX_BUFFER_SIZE + 512];
+                sibling
+                    .send_data_with_hook(&big, None, None, false, false, || {})
+                    .await
+                    .unwrap();
+                let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+                server.read_exact(&mut sib_hdr).await.unwrap();
+                Some((sibling, big.len()))
+            } else {
+                None
+            };
+            let mut writer =
+                PacketWriter::new(PacketType::SqlBatch, &mut transport, timeout_sec, cancel);
+            writer.write_async(b"SELECT 1").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            match exit_kind {
+                "external drop" => {
+                    let _held = cell.try_lock_io().expect("stream idle");
+                    assert!(
+                        finalize.as_mut().now_or_never().is_none(),
+                        "{exit_kind}: queued"
+                    );
+                }
+                "local cancel" => {
+                    let _held = cell.try_lock_io().expect("stream idle");
+                    assert!(
+                        finalize.as_mut().now_or_never().is_none(),
+                        "{exit_kind}: queued"
+                    );
+                    canceller.cancel();
+                    assert!(matches!(
+                        finalize.as_mut().now_or_never(),
+                        Some(Err(crate::error::Error::OperationCancelledError(_)))
+                    ));
+                }
+                "local timeout" => {
+                    let (_sibling, big_len) = sibling_backpressure.expect("sibling");
+                    assert!(futures::poll!(&mut finalize).is_pending());
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    assert!(matches!(
+                        finalize.await,
+                        Err(crate::error::Error::TimeoutError(_))
+                    ));
+                    let mut drain = vec![0u8; big_len];
+                    server.read_exact(&mut drain).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let first_written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                break payload;
+            }
+        };
+        assert_ne!(
+            first_written[1] & PacketStatusFlags::ResetConnection as u8,
+            0,
+            "{exit_kind}: reset frame was written"
+        );
+        let settle = settle_in_background(transport).await;
+        let attn = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                break payload;
+            }
+        };
+        assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET);
+        let ack = tabular_packet(&done_token(0x0020), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, ack.len(), 1, 4).unwrap(),
+            &ack,
+        )
+        .await;
+        let (mut transport, result) = settle.await.unwrap();
+        result.unwrap();
+        assert!(transport.is_smp_clean(), "{exit_kind}");
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "{exit_kind}: written reset must report true"
+        );
+    }
+
+    // 3. Multi-packet `PacketWriter::write_async` first packet refused at stamp on external drop.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        let last = STREAMED_RESPONSE_PACKETS + 1;
+        let end = tabular_packet(&done_token(0x0000), true);
+        let stale = tabular_packet(&done_token(0x0000), true);
+        let wire = [
+            encode_frame(SmpHeader::data(0, end.len(), last, 4).unwrap(), &end),
+            encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1),
+            encode_frame(
+                SmpHeader::data(0, stale.len(), last + 1, 4).unwrap(),
+                &stale,
+            ),
+        ]
+        .concat();
+        server.write_all(&wire).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        let cell = mux.read_cell().expect("the stream");
+        let big_payload = vec![0x41u8; 600];
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            let write = writer.write_async(&big_payload);
+            tokio::pin!(write);
+            let _held = cell.try_lock_io().expect("stream idle");
+            assert!(write.as_mut().now_or_never().is_none(), "packet 1 queued");
+        }
+        timeout(Duration::from_secs(5), async {
+            while !session.has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver refuses packet 1 and dispatches stale data");
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(mux.is_dead());
+        assert!(!transport.reset_dispatched);
+        assert!(!NetworkWriter::take_reset_dispatched(&mut transport));
+    }
+}
+
+/// When peer `FIN` arrives while a sibling write still blocks `SmpDriver`,
+/// `on_recv_fin` linearizes pending tracked-send refusal under `entry.core`
+/// lock so `abort_transport`, `close_transport`, `settle_smp_session`, and
+/// direct `take_reset_dispatched` all observe `false` *before* the sibling
+/// drains; detaching before refusal also reconciles once stamped; a frame
+/// already stamped before peer `FIN` keeps `true`; and fatal+`FIN` still
+/// retires the shared connection while reporting `false`.
+#[tokio::test(start_paused = true)]
+async fn peer_fin_and_post_detach_reconcile_pending_refused_reset_before_sibling_drain() {
+    use crate::io::packet_writer::TdsPacketWriter;
+
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 512,
+        server_spid: 0,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+
+    // 1. Peer FIN dispatched while sibling `busy` still blocks `SmpDriver`:
+    //    act BEFORE draining `busy` across abort, close, settle, and direct take.
+    for action in ["abort", "close", "settle", "direct_take"] {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xAB; 16 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"queued-reset").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            assert!(
+                futures::poll!(&mut finalize).is_pending(),
+                "{action}: queued"
+            );
+        }
+        write_smp_frame(&mut server, SmpHeader::fin(sid, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN dispatched while sibling write still blocked");
+
+        // Act BEFORE draining `busy` (driver has not reached stamp_cmd yet!).
+        match action {
+            "abort" => {
+                transport.abort_transport();
+                assert!(!transport.reset_dispatched, "{action}");
+            }
+            "close" => {
+                transport.close_transport().await.unwrap();
+                assert!(!transport.reset_dispatched, "{action}");
+            }
+            "settle" => {
+                let err = transport
+                    .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+                assert!(!transport.reset_dispatched, "{action}");
+            }
+            "direct_take" => {
+                assert!(transport.reset_dispatched, "{action}: flag before take");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{action}: peer-FIN pre-drain refusal must report false"
+        );
+
+        // Now drain sibling `busy` and verify zero DATA for `sid` and sibling survival.
+        let mut frame = vec![0u8; busy.len()];
+        server.read_exact(&mut frame).await.unwrap();
+        sibling_session
+            .send_data(b"sync", None, None)
+            .await
+            .unwrap();
+        loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == sibling_session.sid() {
+                assert_eq!(payload, b"sync", "{action}");
+                break;
+            }
+            assert!(
+                header.sid != sid || header.flags != SmpFlags::Data,
+                "{action}: refused reset reached the wire"
+            );
+        }
+        assert!(!mux.is_dead(), "{action}: sibling survives");
+    }
+
+    // 2. Post-detach reconciliation: detaching via `abort_transport` / `close_transport`
+    //    after peer FIN (before sibling drains) and inspecting `take_reset_dispatched()`
+    //    only AFTER the sibling drains and `stamp_cmd` completes still observes `false`
+    //    — and `TrackedSendHandle` itself survives stream detachment even when refusal
+    //    arrives strictly after `self.stream = None`.
+    for detach in ["abort", "close"] {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xCD; 16 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"detach-first").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            assert!(
+                futures::poll!(&mut finalize).is_pending(),
+                "{detach}: queued"
+            );
+        }
+        write_smp_frame(&mut server, SmpHeader::fin(sid, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN dispatched");
+
+        // Detach stream BEFORE sibling drains (before driver reaches stamp_cmd).
+        match detach {
+            "abort" => transport.abort_transport(),
+            "close" => transport.close_transport().await.unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            transport.smp_session().is_none(),
+            "{detach}: stream detached"
+        );
+
+        let mut frame = vec![0u8; busy.len()];
+        server.read_exact(&mut frame).await.unwrap();
+        sibling_session
+            .send_data(b"sync", None, None)
+            .await
+            .unwrap();
+        loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == sibling_session.sid() {
+                assert_eq!(payload, b"sync", "{detach}");
+                break;
+            }
+            assert!(
+                header.sid != sid || header.flags != SmpFlags::Data,
+                "{detach}: refused reset reached the wire"
+            );
+        }
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{detach}: post-detach take_reset_dispatched must observe refusal"
+        );
+        assert!(!mux.is_dead(), "{detach}: sibling survives");
+    }
+
+    // 2b. Verify `reset_stamp_track` survives `abort_transport` / `close_transport`
+    //     when refusal lands strictly AFTER `self.stream = None` (independent of
+    //     pre-detach peer-FIN linearization).
+    for detach in ["abort", "close"] {
+        let (mut transport, _server) = create_smp_network_transport(512).await;
+        let entry = crate::connection::transport::smp::shared::SmpSessionEntry::new(
+            0,
+            INITIAL_SMP_WINDOW.into(),
+            Arc::new(crate::connection::transport::smp::session::SmpRecvGrowthPool::new(0)),
+        );
+        let handle = entry.begin_tracked_send();
+        let generation = handle.generation();
+        transport.reset_dispatched = true;
+        transport.reset_stamp_track = Some(handle);
+        match detach {
+            "abort" => transport.abort_transport(),
+            "close" => transport.close_transport().await.unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(transport.smp_session().is_none(), "{detach}: detached");
+        // Refusal happens AFTER detach.
+        entry.finish_tracked_send(generation, true);
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{detach}: TrackedSendHandle must reconcile post-detach stamp refusal"
+        );
+    }
+
+    // 3. Stamped-then-FIN positive control: queued reset frame IS stamped and written
+    //    before peer FIN arrives -> `take_reset_dispatched()` MUST stay `true`.
+    for action in ["abort", "close", "settle", "direct_take"] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let sibling_session = mux.open_session().unwrap();
+        let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_session.sid()));
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let cell = mux.read_cell().expect("the stream");
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"stamped-then-fin").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            let _held = cell.try_lock_io().expect("stream idle");
+            assert!(
+                finalize.as_mut().now_or_never().is_none(),
+                "{action}: queued"
+            );
+        }
+        let written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == 0 {
+                break payload;
+            }
+        };
+        assert_ne!(
+            written[1] & PacketStatusFlags::ResetConnection as u8,
+            0,
+            "{action}: reset stamped and written"
+        );
+
+        write_smp_frame(&mut server, SmpHeader::fin(0, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN arrived after stamp");
+
+        match action {
+            "abort" => transport.abort_transport(),
+            "close" => transport.close_transport().await.unwrap(),
+            "settle" => {
+                let err = transport
+                    .settle_smp_session(Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+            }
+            "direct_take" => {}
+            _ => unreachable!(),
+        }
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "{action}: stamped-then-FIN must keep reset_dispatched == true"
+        );
+        assert!(!mux.is_dead(), "{action}: sibling survives");
+    }
+
+    // 4. Fatal DONE_SRVERROR + peer FIN arriving before sibling `busy` drains:
+    //    shared connection retires AND reset_dispatched reconciles to `false`.
+    {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xEF; 16 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+
+        transport.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut transport, None, None);
+            writer.write_async(b"fatal-fin").await.unwrap();
+            let finalize = writer.finalize();
+            tokio::pin!(finalize);
+            assert!(futures::poll!(&mut finalize).is_pending());
+        }
+        let fatal = tabular_packet(&done_token(DoneStatus::SERVER_ERROR.bits()), true);
+        let wire = [
+            encode_frame(SmpHeader::data(sid, fatal.len(), 1, 4).unwrap(), &fatal),
+            encode_frame(SmpHeader::fin(sid, 1, 4), &[]),
+        ]
+        .concat();
+        server.write_all(&wire).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fatal DATA + FIN dispatched before sibling drains");
+
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(
+            mux.is_dead(),
+            "fatal DONE_SRVERROR retires shared connection"
+        );
+        assert!(!transport.reset_dispatched);
+        assert!(!NetworkWriter::take_reset_dispatched(&mut transport));
+    }
+}
+
 /// A send failing after the server closed only this SMP session with `FIN`
 /// must mark this transport known-dead across every send path (idle, credit
 /// wait, queued start refused at stamp, continuation packet, and `TdsClient`)

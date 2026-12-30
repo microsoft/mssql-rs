@@ -33,8 +33,7 @@ pub(super) use crate::security::query_metadata_cache::QueryMetadataCache;
 pub(super) use crate::token::tokens::{EnvChangeTokenSubType, SqlCollation};
 
 pub(super) use super::state::{
-    CachedMarsSession, MarsSessionCache, bounded_wait, prepare_for_session_cache, seconds_until,
-    spawn_reaping_finished,
+    CachedMarsSession, MarsSessionCache, bounded_wait, seconds_until, spawn_reaping_finished,
 };
 pub(super) use super::*;
 

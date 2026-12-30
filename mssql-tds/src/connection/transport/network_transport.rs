@@ -1543,6 +1543,11 @@ pub(crate) struct NetworkTransport {
     /// `ResetConnection` ENVCHANGE, which is what makes the acknowledgement
     /// verifiable.
     reset_dispatched: bool,
+    /// Refusal handle for the queued SMP `RESETCONNECTION` packet that set
+    /// `reset_dispatched`. Stored outside `stream` so `take_reset_dispatched`
+    /// can still reconcile a refusal after `close_transport` / `abort_transport`
+    /// detaches the session.
+    reset_stamp_track: Option<crate::connection::transport::smp::shared::TrackedSendHandle>,
     /// Transport-level facts of what the server may still hold or owe on an
     /// `[MC-SMP]` session, which decides how the session is settled (see
     /// [`SmpSettlement`]).
@@ -1675,7 +1680,7 @@ impl NetworkWriter for NetworkTransport {
         // A newly armed reset supersedes any earlier one, so the record of a
         // previous dispatch must not be attributed to it.
         self.reset_dispatched = false;
-        self.smp_request.reset_stamp_track = None;
+        self.reset_stamp_track = None;
     }
 
     fn take_reset_mode(&mut self) -> ResetConnectionMode {
@@ -1683,13 +1688,17 @@ impl NetworkWriter for NetworkTransport {
     }
 
     fn note_reset_dispatched(&mut self) {
+        // Preserve `self.reset_stamp_track`: on SMP, `PacketWriter` calls this
+        // after committing the same packet whose queued refusal handle
+        // `record_packet_committed` already recorded (on normal completion,
+        // drop, local cancel, or local timeout). New arms, enqueues, and takes
+        // replace or clear `reset_stamp_track`.
         self.reset_dispatched = true;
-        self.smp_request.reset_stamp_track = None;
     }
 
     fn take_reset_dispatched(&mut self) -> bool {
         self.reconcile_refused_reset();
-        self.smp_request.reset_stamp_track = None;
+        self.reset_stamp_track = None;
         std::mem::replace(&mut self.reset_dispatched, false)
     }
 
@@ -1752,6 +1761,7 @@ impl NetworkTransport {
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
+            reset_stamp_track: None,
             smp_request: SmpRequestFacts::default(),
             known_dead: false,
             last_response_at: None,
