@@ -14,6 +14,7 @@ Follow this workflow for pull requests in `microsoft/mssql-rs`.
 - Include the tests and documentation needed for that change; put unrelated fixes, refactoring, and formatting in separate PRs.
 - Multiple related issues may be addressed together when they form one cohesive change.
 - Name every crate or component the PR touches in its description, including test-only changes, so reviewers can tell whether a stated "no behavior change" claim covers it.
+- Verify any claim that a PR does or does not overlap another open PR with a test merge (`git merge-tree --write-tree <head> <other-head>`), not by comparing which files change behavior: doc-only hunks conflict too. When they overlap, say in both PRs which text the second-merged PR must keep.
 
 ## Draft-first PRs
 
