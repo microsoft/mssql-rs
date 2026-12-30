@@ -3,11 +3,12 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
-managed identity, client-secret service principal and caller-owned
-`token_provider` pooling. It exposes no Deadpool objects or caller-supplied keys.
-For a `token_provider`, the same private boundary resolves one opaque token per
-logical connect and freezes it into a key/open specification. Raw token and
-default credential pooling remain gated.
+managed identity, client-secret service principal, caller-owned
+`token_provider` and driver-owned `ActiveDirectoryDefault` pooling. It exposes
+no Deadpool objects or caller-supplied keys. For a `token_provider` or an
+`ActiveDirectoryDefault` credential, the same private boundary resolves one
+opaque token per logical connect, before lookup, and freezes it into a key/open
+specification. Raw token pooling remains gated.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
@@ -48,7 +49,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` is the only admitted exact-token source. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, a trusted-tenant client-secret service principal (client UUID and non-empty secret), or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open. The admitted exact-token sources are a caller-owned `token_provider` and a driver-owned `DefaultAzureCredential` for `ActiveDirectoryDefault`, both resolved before lookup. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -126,8 +127,8 @@ remain in the fingerprint, so pooled sessions are reused only with the same
 effective count and interval. The native AQE adapter validates them (count
 0-255, interval 1-60 seconds). SQL password keeps the connection-string defaults
 (count 1, interval 10) when they are omitted, and zero disables recovery. Entra
-and `token_provider` connections require a count of zero, which is also their
-default. See [pooled session recovery](#pooled-session-recovery).
+(including `ActiveDirectoryDefault`) and `token_provider` connections require a
+count of zero, which is also their default. See [pooled session recovery](#pooled-session-recovery).
 Managed identity uses the same physical-option classification with the identity
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
@@ -170,10 +171,23 @@ follow if shared pools need it.
 With a `token_provider`, `prepare_exact_token_context` validates the adapted
 options before the provider is awaited or any socket opens: the provider must be
 the only authentication source (no Authentication, UID, PWD, trusted connection,
-raw token, token factory or managed identity binding arguments), recovery count
+raw token, token factory or Entra binding arguments), recovery count
 must be zero, and the context must already pass native preparation. Only after
 that does the adapter resolve the token and call
 `prepare_exact_token_connection`, which repeats the same checks.
+
+Pooled `ActiveDirectoryDefault` uses the same exact-token preparation through
+`prepare_default_credential_context`. It requires the trusted concrete tenant in
+`entra_tenant` and rejects multi-tenant aliases, UID, PWD, raw tokens, a
+`token_provider` and managed identity binding arguments before any credential is
+constructed. `DefaultAzureCredential` can resolve to a different identity over
+time and no verified stable binding contract exists, so the key is the exact
+token fingerprint, never a principal. The source and normalized tenant are added
+to the descriptor and the rotation family only to separate Default sessions from
+caller-provider sessions; they never merge two tokens. Pooled Default is never
+recovered: the adapter turns an omitted `connect_retry_count` into 0 and
+rejects a nonzero count with `InterfaceError` before any credential exists, and
+preparation rejects a nonzero count again.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -285,9 +299,11 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 Pooled admission supports SQL password, system- or user-assigned managed
 identity and client-secret service principal authentication in Azure Public,
-and a caller-owned async `token_provider` keyed by its exact token. Raw access
-tokens, certificate credentials, ActiveDirectoryDefault, other Entra and trusted
-modes stay gated.
+and two exact-token sources, each resolved before lookup and keyed by the
+token it resolves: a caller-owned async `token_provider` and a driver-owned
+`DefaultAzureCredential` for `ActiveDirectoryDefault` with a trusted
+`entra_tenant`. Raw access tokens,
+certificate credentials, other Entra and trusted modes stay gated.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
 exactly once per logical connect, before lookup and including on hits, through
@@ -318,8 +334,9 @@ SDK cache, misses on every connect. Each new token also retires the previous
 generation's idle clients, so the pool silently degrades to one physical login
 per checkout with no error or warning.
 
-Because the pooled scope is fixed, the provider path fails closed against
-national clouds. Before the provider is awaited or any socket opens,
+Because the pooled scope is fixed, the provider path (and pooled
+`ActiveDirectoryDefault`, below) fails closed against national clouds. Before
+the provider is awaited, a credential is constructed or any socket opens,
 `validate_public_server` derives the SQL resource from the data source host
 (`chinacloudapi.cn`, `azure.cn`, `usgovcloudapi.net` and `cloudapi.de` zones
 name their own resource) and runs it through `validate_public_scope`, the scope
@@ -338,6 +355,61 @@ admission. Driver-generated token validation causes remain available and
 cancels the provider task on its loop; a token it returns afterwards is
 discarded before keying, so it never reaches the server or the pool. The bridge
 holds a separate pool attempt until that task settles, so `aclose()` joins it.
+
+For pooled `ActiveDirectoryDefault`, the same resolver runs exactly once per
+logical connect, before lookup and including on hits, under the original
+deadline. Lookup precedes login, so the server's FEDAUTHINFO cannot choose the
+tenant: the adapter passes `https://login.microsoftonline.com/<entra_tenant>/`
+as the STS URL, the built-in bridge validates it as an Azure Public authority and
+requests that tenant (`get_token(scope, tenant_id=...)`) from a
+`DefaultAzureCredential(authority="login.microsoftonline.com")`. The credential
+is driver-owned and scoped to one token attempt on the caller's loop: it is
+constructed when the attempt starts and closed exactly once after the token
+task settles, including after failure, cancellation and timeout, and the token
+is published only after that close completes. A separate pool attempt is held
+until close settles, so `aclose()` waits for it within its shutdown budget and a
+later `aclose()` can rejoin it. The adapter is dropped after resolution, so idle
+clients keep no credential, loop or contextvars reference. Unlike a custom
+provider, a driver-owned credential must report an integer `expires_on`; a
+missing or invalid value fails with the driver's controlled cause, and a token
+inside the refresh margin fails closed with `TokenExpired`. Default can switch
+identities, so the key is the exact token: an equal token reuses its session,
+another token opens a new one and never reuses another token's session. Failure
+semantics match the custom provider: sanitized `OperationalError` causes,
+preserved `CancelledError`, `AcquireTimeout` at `ResolveToken`, late tokens
+discarded, capacity restored, and no fallback to another identity or an unpooled
+connect after admission. It requests the same fixed Azure Public scope, so a
+national cloud server fails `validate_public_server` before any credential is
+constructed. Without `pool`, direct Default keeps requesting the server's
+validated FEDAUTHINFO tenant and resource.
+
+Pooled Default reuses a session only when `DefaultAzureCredential` returns the
+identical token. The credential is created per logical connect and closed after
+it, so idle clients hold no credential, and any token cache that lives only in
+that instance is discarded with it. A source with such a cache is expected to
+return a new token on every connect; each new token logs in again and retires
+the previous token's idle clients, with no error or warning. The driver passes
+only `authority`, so no persistent cache is configured. Checked against
+azure-identity 1.27.1, the chain members are expected to behave as follows:
+
+- `EnvironmentCredential` (client secret or certificate) and
+  `WorkloadIdentityCredential` cache in an in-memory MSAL cache owned by the
+  instance: a new token per connect, so no reuse.
+- `ManagedIdentityCredential` also caches per instance, so every connect calls
+  the managed identity endpoint. Reuse holds only while that endpoint returns
+  its own cached token, which azure-identity does not control.
+- `AzureCliCredential`, `AzureDeveloperCliCredential` and
+  `AzurePowerShellCredential` do not cache and run the tool on every call.
+  Reuse holds only while the tool returns its own cached token.
+- `SharedTokenCacheCredential` reads the persistent cache shared by Microsoft
+  developer tools, so reuse holds while that cached access token is valid.
+- `VisualStudioCodeCredential` is not characterized here.
+
+When reuse matters, omit `Authentication` and pass one long-lived, caller-owned
+credential with its own cache (for example a `ClientSecretCredential` or
+`ManagedIdentityCredential` kept for the application's lifetime) as
+`token_provider`, so that cache survives across connects. The CLI credentials
+do not cache, so they keep the tool-dependent behavior above either way.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
@@ -394,7 +466,8 @@ loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
 ## Pooled session recovery
 
 Only pooled SQL password connections recover, through the TDS recovery engine;
-the pool has no reconnect loop of its own. Physical opens use
+the pool has no reconnect loop of its own. Pooled Entra connections, including
+`ActiveDirectoryDefault`, and `token_provider` connections never recover. Physical opens use
 `TdsConnectionProvider::create_client`, so they retry with the same settings as
 a direct connect. Checkout discards a session whose
 socket is closed and opens or reuses another. On a borrowed connection, only an application request recovers,
