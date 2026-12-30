@@ -82,7 +82,12 @@ There is no "silently partial" bucket:
   tests and their coverage, and ODBC Miri — so back those claims with full local logs. A pass that
   needed a retry is not a pass: nextest's retries (the `ci` profile in `.config/nextest.toml`
   allows 5) turn a real failure into FLAKY. Name the cause of every FLAKY test before calling it
-  flaky, and back a live suite with a parallel run at `--retries 0`.
+  flaky, and back a live suite with a parallel run at `--retries 0`. Keep PR-description
+  validation and coverage figures current across every merge or push: a SHA, build, or coverage
+  table left on an older head misstates what covers the live diff. *Audit question:* does every
+  validation and coverage figure presented as current match the live head? After each push,
+  compare every cited commit SHA, CI build, and coverage header in the PR description against the
+  live head and refresh any stale entry (or mark historical records explicitly as superseded).
 - **Docs and scripts naming what does not exist.** Every command, flag, test target and link
   anchor a changed doc, README or script names is executed or resolved at that commit. A command
   labeled as one tool that runs another, a target that a later change adds, and a link to an entry

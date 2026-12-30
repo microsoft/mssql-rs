@@ -4576,7 +4576,8 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
             require_drained: false,
         },
         true,
-        &mut || {
+        false,
+        &mut |_| {
             direct_called = true;
         },
     );
@@ -4599,7 +4600,8 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
             require_drained: false,
         },
         false,
-        &mut || {
+        false,
+        &mut |_| {
             cancel_called = true;
         },
     );

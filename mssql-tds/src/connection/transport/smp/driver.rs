@@ -24,6 +24,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll};
@@ -61,6 +62,9 @@ pub(crate) enum SmpDriverCmd {
         done_tx: Option<oneshot::Sender<TdsResult<()>>>,
         /// Refused if the session holds received payload bytes when stamped.
         require_drained: bool,
+        /// Non-zero generation when the sender wants stamp-time refusal
+        /// recorded on `entry` even if its future is dropped before `done_tx`.
+        stamp_track: Option<NonZeroU64>,
     },
     Ack {
         entry: Arc<SmpSessionEntry>,
@@ -770,6 +774,7 @@ impl SmpDriver {
                 mut credit,
                 done_tx,
                 require_drained,
+                stamp_track,
             } => {
                 let payload_len = frame.len() - SMP_HEADER_SIZE;
                 let (stamped, frees_quota) = {
@@ -800,6 +805,9 @@ impl SmpDriver {
                             entry.sid
                         )))
                     };
+                    if let Some(generation) = stamp_track {
+                        entry.finish_tracked_send(generation, stamped.is_err());
+                    }
                     (stamped, frees_quota)
                 };
                 if frees_quota || stamped.is_err() {
@@ -1610,6 +1618,7 @@ mod tests {
             credit: SendCreditGuard::new(Arc::clone(entry)),
             done_tx,
             require_drained: false,
+            stamp_track: None,
         };
         assert!(send_cmd(shared, cmd_tx, cmd), "driver channel open");
         drop(core);

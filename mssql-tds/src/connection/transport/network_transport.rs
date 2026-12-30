@@ -1675,6 +1675,7 @@ impl NetworkWriter for NetworkTransport {
         // A newly armed reset supersedes any earlier one, so the record of a
         // previous dispatch must not be attributed to it.
         self.reset_dispatched = false;
+        self.smp_request.reset_stamp_track = None;
     }
 
     fn take_reset_mode(&mut self) -> ResetConnectionMode {
@@ -1683,9 +1684,12 @@ impl NetworkWriter for NetworkTransport {
 
     fn note_reset_dispatched(&mut self) {
         self.reset_dispatched = true;
+        self.smp_request.reset_stamp_track = None;
     }
 
     fn take_reset_dispatched(&mut self) -> bool {
+        self.reconcile_refused_reset();
+        self.smp_request.reset_stamp_track = None;
         std::mem::replace(&mut self.reset_dispatched, false)
     }
 
@@ -1914,6 +1918,7 @@ impl NetworkTransport {
     /// requests send without checking that flag, so no outcome may leave a
     /// stream to write to.
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
+        self.reconcile_refused_reset();
         self.retire_if_request_may_be_active("was closed without being settled");
         self.known_dead = true;
         let mut guard = AbortTransportUnlessClosed {
@@ -1934,6 +1939,7 @@ impl NetworkTransport {
     }
 
     pub(crate) fn abort_transport(&mut self) {
+        self.reconcile_refused_reset();
         self.retire_if_request_may_be_active("was closed without being settled");
         if let Some(TransportIo::Direct(stream)) = &mut self.stream {
             stream.abort();

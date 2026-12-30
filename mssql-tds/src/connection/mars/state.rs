@@ -1,0 +1,681 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Lifecycle, environment, transaction, prepared-statement, and session-cache
+//! state machines shared across a physical MARS connection.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use tracing::debug;
+
+use crate::connection::tds_client::{StatementId, TdsClient};
+use crate::connection::transport::network_transport::NetworkTransport;
+use crate::core::{CancelHandle, TdsResult};
+use crate::error::{Error, TimeoutErrorType};
+use crate::handler::handler_factory::NegotiatedSettings;
+use crate::message::messages::ResetConnectionMode;
+use crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult;
+use crate::security::query_metadata_cache::QueryMetadataCache;
+use crate::token::tokens::{EnvChangeTokenSubType, SqlCollation};
+
+/// Spawns `task` into `set` after dropping tasks that already finished. Only
+/// graceful shutdown joins the set, so without this a long-lived connection
+/// would retain one entry per dirty-drop settlement.
+pub(super) fn spawn_reaping_finished(
+    set: &mut JoinSet<()>,
+    task: impl Future<Output = ()> + Send + 'static,
+    runtime: &tokio::runtime::Handle,
+) {
+    while set.try_join_next().is_some() {}
+    set.spawn_on(task, runtime);
+}
+
+/// `RESETCONNECTION` handshake phase within [`ConnectionLifecycleState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetPhase {
+    Idle,
+    Armed(ResetConnectionMode),
+    InFlight(ResetConnectionMode),
+}
+
+/// Unified connection lifecycle state machine coordinating admission, liveness,
+/// `checkout_generation`, `RESETCONNECTION`, and idle `SessionRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionLifecycleState {
+    Live {
+        /// Active user requests PLUS in-flight dirty-drop cleanup tasks.
+        active_requests: u32,
+        reset: ResetPhase,
+        generation: u64,
+    },
+    /// Entered ONLY when a physical failure occurs while `active_requests == 0`,
+    /// no transaction is active, no reset is in flight, and session recovery is
+    /// eligible. A reset of this state is satisfied by the recovery login.
+    BrokenIdle { generation: u64 },
+    /// Single caller rebuilding physical transport under `reconnect_mutex`.
+    Recovering { generation: u64 },
+    /// Terminal state: physical failure during active work/txn, fatal server error,
+    /// failed/abandoned reset, ambiguous txn state, or explicit `close_connection`.
+    BrokenUnrecoverable,
+}
+
+impl ConnectionLifecycleState {
+    /// The checkout generation, or 0 once the connection is unrecoverable.
+    fn generation(&self) -> u64 {
+        match *self {
+            Self::Live { generation, .. }
+            | Self::BrokenIdle { generation }
+            | Self::Recovering { generation } => generation,
+            Self::BrokenUnrecoverable => 0,
+        }
+    }
+}
+
+/// [`ConnectionLifecycleState`] behind a mutex, with its generation mirrored in an
+/// atomic so per-row generation checks and liveness reads never take the lock.
+pub(crate) struct Lifecycle {
+    pub(super) state: Mutex<ConnectionLifecycleState>,
+    /// Republished by every [`LifecycleGuard`] drop while the lock is still held.
+    pub(super) generation: AtomicU64,
+    /// Requests admitted so far. Read and written only while the lock is held,
+    /// so an environment change is judged entirely before or after any
+    /// admission (see [`RequestInterval`]).
+    admissions: AtomicU64,
+}
+
+impl Lifecycle {
+    pub(super) fn new(state: ConnectionLifecycleState) -> Self {
+        Self {
+            generation: AtomicU64::new(state.generation()),
+            state: Mutex::new(state),
+            admissions: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> LifecycleGuard<'_> {
+        LifecycleGuard {
+            state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            generation: &self.generation,
+        }
+    }
+
+    /// The generation as of the last released lock; 0 once unrecoverable.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Stamps the admission interval of a request just counted in
+    /// `active_requests`. Caller must hold the lifecycle lock.
+    pub(super) fn next_interval(&self, active_requests: u32) -> RequestInterval {
+        RequestInterval {
+            admission: self.admissions.fetch_add(1, Ordering::Relaxed) + 1,
+            others_running: active_requests > 1,
+        }
+    }
+
+    /// Whether another request's interval overlaps the one `interval` describes,
+    /// so that an environment change it made may have raced that request. A change
+    /// without an interval is assumed raced. Called with the lock held.
+    pub(super) fn overlapped(&self, interval: Option<RequestInterval>) -> bool {
+        interval.is_none_or(|interval| {
+            interval.others_running || self.admissions.load(Ordering::Relaxed) != interval.admission
+        })
+    }
+
+    /// [`Self::overlapped`], taking the lock.
+    pub(crate) fn overlapped_now(&self, interval: Option<RequestInterval>) -> bool {
+        let _lc = self.lock();
+        self.overlapped(interval)
+    }
+
+    /// Whether the calling admitted session is the only active request on the
+    /// live connection (`active_requests == 1`, counting only itself).
+    pub(crate) fn only_this_request_active(&self) -> bool {
+        matches!(
+            *self.lock(),
+            ConnectionLifecycleState::Live {
+                active_requests: 1,
+                ..
+            }
+        )
+    }
+}
+
+/// When a request ran, from its admission to the end of its response, relative
+/// to the connection's other requests.
+///
+/// SQL Server copies a request's whole environment back to the connection when
+/// it ends (see [`SharedEnvState`]). A request that overlaps no other one starts
+/// on the server after every earlier request ended and ends before any later one
+/// starts, so its copy is the environment the client last published and its
+/// changes are final. Once requests overlap, the server's order is unknown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestInterval {
+    /// Its number among the connection's admissions.
+    admission: u64,
+    /// Another request was running when it was admitted.
+    others_running: bool,
+}
+
+impl RequestInterval {
+    /// No other request was running when this one was admitted: nothing that
+    /// started before it can still copy an older environment back.
+    pub(crate) fn admitted_alone(self) -> bool {
+        !self.others_running
+    }
+}
+
+pub(crate) struct LifecycleGuard<'a> {
+    state: std::sync::MutexGuard<'a, ConnectionLifecycleState>,
+    generation: &'a AtomicU64,
+}
+
+impl std::ops::Deref for LifecycleGuard<'_> {
+    type Target = ConnectionLifecycleState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for LifecycleGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl Drop for LifecycleGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before the `state` field releases the mutex.
+        self.generation
+            .store(self.state.generation(), Ordering::Release);
+    }
+}
+
+/// The instant a command's `timeout_sec` budget runs out; `None` or `0` is unbounded.
+pub(crate) fn command_deadline(timeout_sec: Option<u32>) -> Option<tokio::time::Instant> {
+    timeout_sec
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds)))
+}
+
+/// The whole seconds left before `deadline`, rounded up, for the timeout of a
+/// request sent now, which the deadline then bounds exactly; `None` without one.
+pub(super) fn seconds_until(
+    deadline: Option<tokio::time::Instant>,
+    what: &str,
+) -> TdsResult<Option<u32>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err(Error::TimeoutError(TimeoutErrorType::String(format!(
+            "Timed out {what}"
+        ))));
+    }
+    let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    Ok(Some(u32::try_from(seconds).unwrap_or(u32::MAX)))
+}
+
+/// The earlier of two optional deadlines; `None` only when neither is set.
+pub(crate) fn earliest_deadline(
+    a: Option<tokio::time::Instant>,
+    b: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Awaits `wait` unless `deadline` passes or `cancel` fires first.
+pub(super) async fn bounded_wait<T>(
+    wait: impl Future<Output = T>,
+    deadline: Option<tokio::time::Instant>,
+    cancel: Option<&CancelHandle>,
+    what: &str,
+) -> TdsResult<T> {
+    let cancelled = async {
+        match cancel {
+            Some(handle) => handle.cancel_token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let expired = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(Error::OperationCancelledError(format!(
+            "Request cancelled while {what}"
+        ))),
+        () = expired => Err(Error::TimeoutError(TimeoutErrorType::String(format!(
+            "Timed out {what}"
+        )))),
+        value = wait => Ok(value),
+    }
+}
+
+/// Connection-scoped transaction descriptor and epoch shared across MARS sessions
+/// (`MS-TDS 2.2.7.9` `ENVCHANGE` types 8–12 and 17).
+///
+/// Over MARS, Transaction Manager (`TM_*`) requests (`MS-TDS 2.2.6.9`) emit
+/// `ENVCHANGE` `8`/`9`/`10` for connection-scoped transactions, whereas in-batch
+/// T-SQL `BEGIN TRAN`/`COMMIT`/`ROLLBACK` are batch-scoped on SQL Server, emit no
+/// `ENVCHANGE` `8`/`9`/`10`, and roll back any open transaction at batch end with
+/// error 3997 and `DONE_ERROR`. Non-TM responses still route any server-emitted
+/// transaction `ENVCHANGE` (for example server-initiated rollback or
+/// `TransactionEnded`) through [`Self::apply_envchange`] with CAS verification.
+#[derive(Debug, Default)]
+pub(crate) struct TransactionState {
+    pub(crate) descriptor: u64,
+    pub(crate) epoch: u64,
+}
+
+impl TransactionState {
+    /// Applies a transaction `ENVCHANGE` (`MS-TDS 2.2.7.9`) with CAS descriptor
+    /// verification.
+    ///
+    /// Returns `Err` when an unexpected non-TM `BeginTransaction` or
+    /// `EnlistDtcTransaction` arrives with a different descriptor while another
+    /// transaction descriptor is already active (caller fails closed).
+    pub(crate) fn apply_envchange(
+        &mut self,
+        sub_type: EnvChangeTokenSubType,
+        old_val: u64,
+        new_val: u64,
+        from_tm_request: bool,
+    ) -> TdsResult<()> {
+        match sub_type {
+            EnvChangeTokenSubType::BeginTransaction
+            | EnvChangeTokenSubType::EnlistDtcTransaction => {
+                if from_tm_request || self.descriptor == 0 || self.descriptor == new_val {
+                    self.descriptor = new_val;
+                    self.epoch = self.epoch.wrapping_add(1);
+                    Ok(())
+                } else {
+                    Err(Error::ProtocolError(format!(
+                        "Ambiguous concurrent MARS transaction BEGIN (active=0x{:x}, incoming=0x{:x})",
+                        self.descriptor, new_val
+                    )))
+                }
+            }
+            EnvChangeTokenSubType::CommitTransaction
+            | EnvChangeTokenSubType::RollbackTransaction
+            | EnvChangeTokenSubType::DefectTransaction
+            | EnvChangeTokenSubType::TransactionEnded => {
+                // CAS check: a delayed notification for an older transaction must never
+                // clobber a newer active transaction descriptor.
+                if self.descriptor != 0 && (old_val == self.descriptor || from_tm_request) {
+                    self.descriptor = 0;
+                    self.epoch = self.epoch.wrapping_add(1);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The connection-default environment fields a batch's `ENVCHANGE`s (`MS-TDS 2.2.7.9`) set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EnvFields {
+    pub(crate) database: bool,
+    pub(crate) language: bool,
+    pub(crate) char_set: bool,
+    pub(crate) collation: bool,
+}
+
+impl EnvFields {
+    pub(crate) fn any(self) -> bool {
+        self.database || self.language || self.char_set || self.collation
+    }
+
+    pub(crate) fn mark(&mut self, sub_type: EnvChangeTokenSubType) {
+        match sub_type {
+            EnvChangeTokenSubType::Database => self.database = true,
+            EnvChangeTokenSubType::Language => self.language = true,
+            EnvChangeTokenSubType::CharacterSet => self.char_set = true,
+            EnvChangeTokenSubType::SqlCollation => self.collation = true,
+            _ => {}
+        }
+    }
+}
+
+/// Connection-default execution environment shared across MARS sessions
+/// (`MS-TDS 2.2.7.9` `ENVCHANGE` subtypes Database 1, Language 2, CharacterSet 3,
+/// SqlCollation 7).
+///
+/// SQL Server gives each MARS request a cloned copy of the connection's batch
+/// execution environment when it starts and merges all of it back when the
+/// request ends, changed or not, with no `ENVCHANGE` for that copy-back. A
+/// batch's changes therefore stay with its session until its final `DONE`, and
+/// then only the fields it changed are published. Whichever request ends last on
+/// the server decides the outcome, which the client cannot see once requests
+/// overlap, so a change whose request overlapped another ([`RequestInterval`])
+/// sets `env_state_uncertain`. It stays set until a request admitted alone asks
+/// the server: until then any running request may still copy an older
+/// environment back.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedEnvState {
+    pub(crate) database: String,
+    pub(crate) language: String,
+    pub(crate) char_set: Option<String>,
+    pub(crate) database_collation: SqlCollation,
+    pub(crate) database_change_count: u64,
+    pub(crate) login_database: String,
+    pub(crate) login_language: String,
+    pub(crate) login_char_set: Option<String>,
+    pub(crate) login_database_collation: SqlCollation,
+    /// Batches between their first environment `ENVCHANGE` and their end.
+    pub(crate) active_env_mutators: u32,
+    pub(crate) env_state_uncertain: bool,
+}
+
+impl SharedEnvState {
+    pub(super) fn from_negotiated(ns: &NegotiatedSettings) -> Self {
+        Self {
+            database: ns.database.clone(),
+            language: ns.language.clone(),
+            char_set: ns.char_set.clone(),
+            database_collation: ns.database_collation,
+            database_change_count: ns.database_change_count,
+            login_database: ns.database.clone(),
+            login_language: ns.language.clone(),
+            login_char_set: ns.char_set.clone(),
+            login_database_collation: ns.database_collation,
+            active_env_mutators: 0,
+            env_state_uncertain: false,
+        }
+    }
+
+    pub(crate) fn begin_batch_mutation(&mut self) {
+        self.active_env_mutators = self.active_env_mutators.saturating_add(1);
+    }
+
+    /// Publishes the `changed` fields of a finished batch's environment `batch`.
+    /// Its other fields are a copy taken when the request was admitted, which
+    /// another request may have changed since. A `raced` change also makes the
+    /// environment uncertain; returns `raced`.
+    pub(crate) fn commit_batch_mutation(
+        &mut self,
+        changed: EnvFields,
+        batch: &NegotiatedSettings,
+        raced: bool,
+    ) -> bool {
+        self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
+        self.database_change_count = self.database_change_count.wrapping_add(1);
+        if changed.database {
+            self.database.clone_from(&batch.database);
+        }
+        if changed.language {
+            self.language.clone_from(&batch.language);
+        }
+        if changed.char_set {
+            self.char_set.clone_from(&batch.char_set);
+        }
+        if changed.collation {
+            self.database_collation = batch.database_collation;
+        }
+        if raced {
+            self.env_state_uncertain = true;
+        }
+        raced
+    }
+
+    pub(crate) fn abort_batch_mutation(&mut self) {
+        self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
+        self.env_state_uncertain = true;
+        self.database_change_count = self.database_change_count.wrapping_add(1);
+    }
+
+    pub(crate) fn restore_login_defaults(&mut self) {
+        self.database = self.login_database.clone();
+        self.language = self.login_language.clone();
+        self.char_set = self.login_char_set.clone();
+        self.database_collation = self.login_database_collation;
+        self.database_change_count = self.database_change_count.wrapping_add(1);
+        self.active_env_mutators = 0;
+        self.env_state_uncertain = false;
+    }
+
+    /// Whether the connection's environment is known, and in `database`.
+    pub(super) fn is_known_in_database(&self, database: &str) -> bool {
+        !self.env_state_uncertain && self.database == database
+    }
+}
+
+/// Connection-scoped prepared statement identity, handle map, and Always Encrypted caches.
+#[derive(Debug)]
+pub(crate) struct SharedPreparedState {
+    pub(crate) prepared_handles: HashMap<StatementId, i32>,
+    pub(crate) prepared_param_encryption:
+        HashMap<StatementId, Arc<DescribeParameterEncryptionResult>>,
+    pub(crate) query_metadata_cache: QueryMetadataCache,
+}
+
+impl SharedPreparedState {
+    pub(super) fn new() -> Self {
+        Self {
+            prepared_handles: HashMap::new(),
+            prepared_param_encryption: HashMap::new(),
+            query_metadata_cache: QueryMetadataCache::new(),
+        }
+    }
+
+    pub(crate) fn clear_for_reset_or_reconnect(&mut self) {
+        *self = Self::new();
+    }
+}
+
+/// What the connection's Always Encrypted describe cache holds for one client's
+/// statement.
+#[derive(Debug)]
+pub(crate) enum CachedDescribe {
+    Hit(Arc<DescribeParameterEncryptionResult>),
+    /// Not cached. A describe made now may be cached while the environment is
+    /// still at this epoch.
+    Miss(u64),
+    /// The connection is not known to be in the client's database, so the
+    /// cache can neither serve nor keep its describe.
+    Bypass,
+}
+
+/// How many sessions a MARS connection settled without parser state, by
+/// settlement kind.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarsSettlementCounts {
+    /// Responses whose final DONE was read, finished by reading their last packet.
+    pub(crate) tails: u64,
+    /// Messages withdrawn with `EOM | IGNORE`, answered with `DONE_ERROR`.
+    pub(crate) withdrawals: u64,
+    /// Requests cancelled with `ATTENTION`, read to the acknowledgement.
+    pub(crate) attentions: u64,
+}
+
+/// An idle, clean `[MC-SMP]` session held in [`MarsSessionCache`]: either a
+/// whole reset child [`TdsClient`] ready to reuse without heap allocation, or a
+/// bare [`NetworkTransport`] returned by primary-client or background settlement.
+pub(super) enum CachedMarsSession {
+    Client(Box<TdsClient>),
+    Transport(NetworkTransport),
+}
+
+impl CachedMarsSession {
+    pub(super) fn is_smp_clean(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::is_smp_clean),
+            Self::Transport(net) => net.is_smp_clean(),
+        }
+    }
+
+    pub(super) fn granted_growth(&self) -> u32 {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .map_or(0, NetworkTransport::smp_granted_growth),
+            Self::Transport(net) => net.smp_granted_growth(),
+        }
+    }
+}
+
+/// How [`MarsSessionCache`] takes in a clean session.
+pub(super) enum Admission {
+    Push,
+    /// Push, handing back the cached entry at this index to be closed.
+    Replace(usize),
+    /// Hand the session back to be closed.
+    Reject,
+}
+
+/// Bounded cache of up to [`super::DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean
+/// SMP sessions, handed out most recently cached first, except that a session
+/// holding receive-window growth goes first.
+///
+/// Growth is credit a session already advertised: `WNDW` never regresses
+/// (`MC-SMP 3.1.5.1`), so it returns to the connection's pool only when the
+/// session closes. A cached session keeps it, sparing the next large read the
+/// ramp from the base window (`docs/protocols/spec-ambiguities.md`,
+/// `MC-SMP 3.1.3.1 / 3.1.5.2.3`); it has no request, so the server sends nothing
+/// on it meanwhile. The cache keeps at most one grown session, the one holding
+/// the most growth, and closes the other, so growth split across sessions while
+/// they ran concurrently does not stay split once they idle.
+pub(super) struct MarsSessionCache {
+    pub(super) sessions: Vec<CachedMarsSession>,
+    pub(super) capacity: usize,
+}
+
+impl MarsSessionCache {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            sessions: Vec::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    /// The grown session if one is cached, else the most recently cached one,
+    /// which the caller checks outside the lock: a transport is never dropped
+    /// while the cache is locked, since dropping one can end the connection (see
+    /// `NetworkTransport`'s `Drop`).
+    pub(super) fn pop(&mut self) -> Option<CachedMarsSession> {
+        match self
+            .sessions
+            .iter()
+            .position(|cached| cached.granted_growth() > 0)
+        {
+            Some(grown) => Some(self.sessions.remove(grown)),
+            None => self.sessions.pop(),
+        }
+    }
+
+    /// How a session holding `growth` is taken in: a grown session replaces a
+    /// cached one holding less growth (it stays on a tie), and the least recently
+    /// cached session when the cache is full.
+    fn admission(&self, growth: u32) -> Admission {
+        if self.capacity == 0 {
+            return Admission::Reject;
+        }
+        if growth > 0 {
+            if let Some(grown) = self
+                .sessions
+                .iter()
+                .position(|cached| cached.granted_growth() > 0)
+            {
+                return if self.sessions[grown].granted_growth() < growth {
+                    Admission::Replace(grown)
+                } else {
+                    Admission::Reject
+                };
+            }
+            if self.sessions.len() == self.capacity {
+                return Admission::Replace(0);
+            }
+        }
+        if self.sessions.len() < self.capacity {
+            Admission::Push
+        } else {
+            Admission::Reject
+        }
+    }
+
+    /// Caches `entry` as `admission` decides, handing back what is not kept for
+    /// the caller to drop once the lock is released.
+    fn admit(
+        &mut self,
+        entry: CachedMarsSession,
+        admission: Admission,
+    ) -> Option<CachedMarsSession> {
+        let replaced = match admission {
+            Admission::Reject => {
+                debug!("Closing a MARS session the session cache does not keep");
+                return Some(entry);
+            }
+            Admission::Push => None,
+            Admission::Replace(index) => Some(self.sessions.remove(index)),
+        };
+        self.sessions.push(entry);
+        replaced
+    }
+
+    /// Caches a clean transport, or hands back a dirty or unkept one, or the
+    /// session it replaces, for the caller to drop once the lock is released.
+    pub(super) fn push(&mut self, mut transport: NetworkTransport) -> Option<CachedMarsSession> {
+        if !transport.is_smp_clean() {
+            return Some(CachedMarsSession::Transport(transport));
+        }
+        let admission = self.admission(transport.smp_granted_growth());
+        if !matches!(admission, Admission::Reject) {
+            prepare_for_session_cache(&mut transport);
+        }
+        self.admit(CachedMarsSession::Transport(transport), admission)
+    }
+
+    /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
+    /// already verified `Clean`, or hands back an unkept one, or the session it
+    /// replaces, for the caller to drop once the lock is released.
+    pub(super) fn push_clean_client(
+        &mut self,
+        mut client: Box<TdsClient>,
+    ) -> Option<CachedMarsSession> {
+        let Some(transport) = client.transport.as_network_mut() else {
+            return Some(CachedMarsSession::Client(client));
+        };
+        let admission = self.admission(transport.smp_granted_growth());
+        if !matches!(admission, Admission::Reject) {
+            prepare_for_session_cache(transport);
+        }
+        self.admit(CachedMarsSession::Client(client), admission)
+    }
+
+    /// Empties the cache, handing the sessions back to be dropped unlocked.
+    pub(super) fn clear(&mut self) -> Vec<CachedMarsSession> {
+        std::mem::take(&mut self.sessions)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
+/// Readies a transport to idle in the session cache: nothing left to read, and
+/// no reset hook or armed reset of the request that used it.
+pub(super) fn prepare_for_session_cache(transport: &mut NetworkTransport) {
+    crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
+    transport.set_on_reset_enqueued(None);
+    transport.clear_reset_arm();
+    transport.set_pending_bulk_load_preamble(false);
+}

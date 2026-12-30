@@ -5,6 +5,7 @@
 //! [`NetworkTransport`].
 
 use std::future::poll_fn;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -237,6 +238,10 @@ pub(super) struct SmpRequestFacts {
     /// The message's last packet waited for the peer's send credit, so its next
     /// one is written inline too ([`SMP_INLINE_PACKETS`]).
     pub(super) window_bound: bool,
+    /// Tracking generation of the queued `RESETCONNECTION` packet that set
+    /// `NetworkTransport::reset_dispatched`, so a dropped sender's stamp-time
+    /// refusal is reconciled on settlement, teardown, or `take_reset_dispatched`.
+    pub(super) reset_stamp_track: Option<NonZeroU64>,
 }
 
 impl SmpRequestFacts {
@@ -246,6 +251,7 @@ impl SmpRequestFacts {
         &mut self,
         packet: CommittedPacket,
         reset_dispatched: &mut bool,
+        stamp_track: Option<NonZeroU64>,
         session: &SmpSession,
         reset_hook: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) {
@@ -279,6 +285,7 @@ impl SmpRequestFacts {
         }
         if packet.carries_reset {
             *reset_dispatched = true;
+            self.reset_stamp_track = stamp_track;
             if let Some(cb) = reset_hook {
                 cb();
             }
@@ -593,11 +600,13 @@ impl NetworkTransport {
                     await_write: message_start || packet.is_eom,
                     inline,
                     require_drained: message_start,
+                    track_stamp_refusal: packet.carries_reset,
                 },
-                || {
+                |stamp_track| {
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
+                        stamp_track,
                         session,
                         hook.as_ref(),
                     );
@@ -613,9 +622,13 @@ impl NetworkTransport {
                 // A refused request start is rolled back while the shared
                 // connection is alive (a shared failure reports the same error
                 // kinds but keeps its facts); the reset hook's call is not
-                // undone, and a sender dropped once queued stays recorded as
-                // sent. Any closed or refused send marks this transport dead; a
-                // pre-commit deadline expiry leaves a healthy session alive.
+                // undone, and a sender dropped once queued keeps its
+                // response/partial-message facts as sent while any stamp-time
+                // refusal of `RESETCONNECTION` is recorded on the session and
+                // reconciled in `settle_smp_session`, teardown, and
+                // `take_reset_dispatched`. Any closed or refused send marks
+                // this transport dead; a pre-commit deadline expiry leaves a
+                // healthy session alive.
                 let refused = message_start
                     && !session.is_dead()
                     && matches!(
@@ -733,6 +746,21 @@ impl NetworkTransport {
     pub(crate) fn clear_reset_arm(&mut self) {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
+        self.smp_request.reset_stamp_track = None;
+    }
+
+    /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
+    /// set it was later refused at `SmpDriver::stamp_cmd` after its sender
+    /// future was dropped, so nothing reached the wire.
+    pub(super) fn reconcile_refused_reset(&mut self) {
+        if let Some(generation) = self.smp_request.reset_stamp_track
+            && self
+                .smp_session()
+                .is_some_and(|session| session.was_tracked_send_refused(generation))
+        {
+            self.reset_dispatched = false;
+            self.smp_request.reset_stamp_track = None;
+        }
     }
 
     #[cfg(test)]
@@ -1131,6 +1159,7 @@ impl NetworkTransport {
         // Kept for a client that is gone; settling discards them unread.
         let discarded_attention_settlement = self.attention_settlement.take().is_some();
         if unread_fatal {
+            self.reconcile_refused_reset();
             self.mark_connection_broken();
             self.tds_read_buffer.reset_to_length(0);
             return Err(crate::error::Error::ConnectionClosed(
@@ -1155,6 +1184,7 @@ impl NetworkTransport {
                 ))
             }
         };
+        self.reconcile_refused_reset();
         // Reclassify after draining: a peer FIN queued behind the final packet
         // (or unsolicited trailing bytes) can leave the session `Ended` or
         // `Close` instead of `Clean`.

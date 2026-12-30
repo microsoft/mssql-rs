@@ -7005,6 +7005,320 @@ async fn a_dropped_request_start_refused_at_its_stamp_is_settled_as_if_written()
     }
 }
 
+/// A dropped single-packet request start carrying `RESETCONNECTION` or
+/// `RESETCONNECTIONSKIPTRAN` whose queued frame is refused at stamp time never
+/// reached the wire, so settlement (and direct `take_reset_dispatched` /
+/// teardown) must report `!take_reset_dispatched()`, while a dropped start that
+/// *is* stamped and written still reports `true` — and reusing a settled
+/// session for a later reset still records dispatch accurately.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_reset_request_start_reconciles_stamp_refusal_vs_dispatch() {
+    // 1. Refused at stamp (unread stale response data): RESETCONNECTION and
+    //    RESETCONNECTIONSKIPTRAN both settle cleanly and report !reset_dispatched,
+    //    and a subsequent reset on the same cleaned session (inline and queued)
+    //    still reports reset_dispatched == true.
+    for (case, flag, followup_queued) in [
+        (
+            "reset refused then inline reuse",
+            PacketStatusFlags::ResetConnection as u8,
+            false,
+        ),
+        (
+            "reset-skip-tran refused then queued reuse",
+            PacketStatusFlags::ResetConnectionSkipTran as u8,
+            true,
+        ),
+    ] {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        let last = STREAMED_RESPONSE_PACKETS + 1;
+        let end = tabular_packet(&done_token(0x0000), true);
+        let stale = tabular_packet(&done_token(0x0000), true);
+        let wire = [
+            encode_frame(SmpHeader::data(0, end.len(), last, 4).unwrap(), &end),
+            encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1),
+            encode_frame(
+                SmpHeader::data(0, stale.len(), last + 1, 4).unwrap(),
+                &stale,
+            ),
+        ]
+        .concat();
+        server.write_all(&wire).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+
+        let cell = mux.read_cell().expect("the stream");
+        let mut request = tabular_packet(b"reset-refused", true);
+        request[1] |= flag;
+        {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let _held = cell.try_lock_io().expect("nothing else holds the stream");
+            assert!(send.as_mut().now_or_never().is_none(), "{case}: queued");
+        }
+        assert_eq!(mux.data_frame_paths(), (0, 1), "{case}");
+        timeout(Duration::from_secs(5), async {
+            while !session.has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver refuses the start, then dispatches stale data");
+
+        let settle = settle_in_background(transport).await;
+        let written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(
+            written,
+            crate::test_packet_support::ATTENTION_PACKET,
+            "{case}: refused reset never reached the wire"
+        );
+        let ack = tabular_packet(&done_token(0x0020), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, ack.len(), last + 2, 4).unwrap(),
+            &ack,
+        )
+        .await;
+        let (mut transport, result) = settle.await.unwrap();
+        result.unwrap();
+        assert!(transport.is_smp_clean(), "{case}");
+        assert!(!mux.is_dead(), "{case}");
+        assert!(
+            !transport.reset_dispatched,
+            "{case}: settle_smp_session must reconcile reset_dispatched before returning"
+        );
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{case}: refused dropped reset start must not report reset_dispatched"
+        );
+
+        // Reuse the settled session for a real reset start: old refusal must not poison it.
+        let mut next = tabular_packet(b"reset-real", true);
+        next[1] |= flag;
+        {
+            let next_send = transport.send(&next);
+            tokio::pin!(next_send);
+            if followup_queued {
+                let _held = cell.try_lock_io().expect("stream idle");
+                assert!(
+                    next_send.as_mut().now_or_never().is_none(),
+                    "{case}: queued reuse"
+                );
+            }
+            next_send.await.unwrap();
+        }
+        let next_written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(next_written, next, "{case}");
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "{case}: subsequent real reset must report reset_dispatched"
+        );
+    }
+
+    // 2. Positive control: a dropped queued RESETCONNECTION start that IS stamped
+    //    and written still reports reset_dispatched == true after settlement.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let cell = mux.read_cell().expect("the stream");
+        let mut request = tabular_packet(b"reset-written", true);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let _held = cell.try_lock_io().expect("stream idle");
+            assert!(send.as_mut().now_or_never().is_none(), "queued");
+        }
+        assert_eq!(mux.data_frame_paths(), (0, 1));
+        let first_written = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(first_written, request, "dropped reset start was written");
+
+        let settle = settle_in_background(transport).await;
+        let attn = loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data {
+                break payload;
+            }
+        };
+        assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET);
+        let ack = tabular_packet(&done_token(0x0020), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, ack.len(), 1, 4).unwrap(),
+            &ack,
+        )
+        .await;
+        let (mut transport, result) = settle.await.unwrap();
+        result.unwrap();
+        assert!(transport.is_smp_clean());
+        assert!(
+            NetworkWriter::take_reset_dispatched(&mut transport),
+            "written dropped reset start must still report reset_dispatched"
+        );
+    }
+
+    // 3. Refused dropped RESETCONNECTION start observed via abort_transport,
+    //    close_transport (stream released before take_reset_dispatched), and
+    //    direct take_reset_dispatched after peer FIN at stamp.
+    for (case, teardown) in [
+        ("abort before take", "abort"),
+        ("close before take", "close"),
+        ("direct take after peer FIN", "none"),
+    ] {
+        let (client_side, mut server) = duplex(4 * SMP_HEADER_SIZE);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xAB; 16 * SMP_HEADER_SIZE];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let template = SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            server_spid: 0,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        };
+        let mut transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sibling_header).await.unwrap();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        let mut request = tabular_packet(b"fin-refused", true);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending(), "{case}: queued");
+        }
+        write_smp_frame(&mut server, SmpHeader::fin(sid, 0, INITIAL_SMP_WINDOW), &[]).await;
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer FIN dispatched");
+        let mut frame = vec![0u8; busy.len()];
+        server.read_exact(&mut frame).await.unwrap();
+        // Queue and await a sibling frame behind our dropped start: FIFO command
+        // processing guarantees the driver has already stamped (and refused) our
+        // start once the sibling frame reaches the peer.
+        sibling_session
+            .send_data(b"sync", None, None)
+            .await
+            .unwrap();
+        loop {
+            let (header, payload) = read_peer_frame(&mut server).await.unwrap();
+            if header.flags == SmpFlags::Data && header.sid == sibling_session.sid() {
+                assert_eq!(payload, b"sync", "{case}");
+                break;
+            }
+            assert!(
+                header.sid != sid || header.flags != SmpFlags::Data,
+                "{case}: refused reset reached the wire"
+            );
+        }
+        match teardown {
+            "abort" => transport.abort_transport(),
+            "close" => transport.close_transport().await.unwrap(),
+            _ => assert!(
+                transport.reset_dispatched,
+                "{case}: pre-take flag still set until take_reset_dispatched reconciles"
+            ),
+        }
+        assert!(
+            !NetworkWriter::take_reset_dispatched(&mut transport),
+            "{case}: peer-FIN refused dropped reset must not report reset_dispatched"
+        );
+        assert!(!mux.is_dead(), "{case}: sibling survives");
+    }
+
+    // 4. Refused dropped RESETCONNECTION start settled through the `unread_fatal`
+    //    early-return path of `settle_smp_session` still reconciles `reset_dispatched`.
+    {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let mux = transport.smp_session_for_test().multiplexer();
+        let Some(AttentionSender::Smp(session)) = transport.attention_sender() else {
+            panic!("an SMP transport");
+        };
+        frame_unended_packets(&mut transport, &mut server, STREAMED_RESPONSE_PACKETS).await;
+        let last = STREAMED_RESPONSE_PACKETS + 1;
+        let end = tabular_packet(&done_token(0x0000), true);
+        // Unread fatal reply queued behind the budget filler.
+        let fatal = tabular_packet(&done_token(DoneStatus::SERVER_ERROR.bits()), true);
+        let wire = [
+            encode_frame(SmpHeader::data(0, end.len(), last, 4).unwrap(), &end),
+            encode_frame(SmpHeader::ack(0, last, 4), &[]).repeat(MAX_INLINE_FRAMES - 1),
+            encode_frame(
+                SmpHeader::data(0, fatal.len(), last + 1, 4).unwrap(),
+                &fatal,
+            ),
+            encode_frame(SmpHeader::fin(0, last + 1, 4), &[]),
+        ]
+        .concat();
+        server.write_all(&wire).await.unwrap();
+        transport.read_tds_packet().await.unwrap();
+        transport.discard_unread();
+
+        let cell = mux.read_cell().expect("the stream");
+        let mut request = tabular_packet(b"reset-fatal", true);
+        request[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            let send = transport.send(&request);
+            tokio::pin!(send);
+            let _held = cell.try_lock_io().expect("stream idle");
+            assert!(send.as_mut().now_or_never().is_none());
+        }
+        timeout(Duration::from_secs(5), async {
+            while session.state() != SmpSessionState::FinReceived {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver refused start and dispatched fatal + FIN");
+        let err = transport
+            .settle_smp_session(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ConnectionClosed(_)));
+        assert!(mux.is_dead(), "unread DONE_SRVERROR retires connection");
+        assert!(
+            !transport.reset_dispatched,
+            "unread_fatal settle_smp_session must reconcile reset_dispatched before returning"
+        );
+        assert!(!NetworkWriter::take_reset_dispatched(&mut transport));
+    }
+}
+
 /// A send failing after the server closed only this SMP session with `FIN`
 /// must mark this transport known-dead across every send path (idle, credit
 /// wait, queued start refused at stamp, continuation packet, and `TdsClient`)

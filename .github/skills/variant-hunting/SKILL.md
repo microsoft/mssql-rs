@@ -196,6 +196,13 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      cached (non-probing) and live liveness predicate before that handle attempts I/O, and cross a
      per-session peer close with every send path (idle, credit-wait, queued start refused at stamp,
      continuation, and client request) asserting local dead marking without retiring siblings.
+   - **Fatal-error cancellation, discard, and drain paths:** when a fatal server error or severe
+     completion flag must retire a shared connection across every consumer, cross parsed
+     cancellation drains that stall, drop mid-drain, overflow token retention, or end with peer
+     `FIN` without an attention acknowledgement against unparsed discard and settlement paths —
+     including already-framed unread responses, skipped unread packet tails before end-of-message,
+     and unframed packets still queued behind peer `FIN` (`Discard` and `FinReceived` unread
+     payloads) — paired with non-fatal error controls asserting the connection stays alive.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its

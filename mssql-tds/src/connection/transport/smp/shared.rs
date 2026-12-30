@@ -4,6 +4,7 @@
 //! Shared `[MC-SMP]` connection state, session table, and send-credit guard.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Wake};
@@ -95,6 +96,12 @@ type PhysicalFailureHook = Box<dyn Fn(&dyn Fn() -> bool) + Send + Sync>;
 const RETIRED_MESSAGE: &str =
     "MARS connection retired: a session whose request may still run could not be settled";
 
+const TRACKED_SEND_STATUS_BITS: u32 = 2;
+const TRACKED_SEND_GEN_MASK: u64 = (1u64 << (64 - TRACKED_SEND_STATUS_BITS)) - 1;
+const TRACKED_SEND_NONE: u64 = 0;
+const TRACKED_SEND_PENDING: u64 = 1;
+const TRACKED_SEND_REFUSED: u64 = 2;
+
 /// Shared state for a single SMP session (`SID`).
 pub(crate) struct SmpSessionEntry {
     pub(crate) sid: u16,
@@ -108,6 +115,11 @@ pub(crate) struct SmpSessionEntry {
     /// Serializes transitions of [`Self::streaming`] with [`SmpShared::stream_state`]
     /// so a concurrent start and clear cannot interleave between flag and count updates.
     streaming_lock: Mutex<()>,
+    /// Stamp outcome of the latest queued `DATA` frame that opted into refusal
+    /// tracking (`SendOptions::track_stamp_refusal`), packed as
+    /// `(generation << 2) | status` (`0` = none/stamped, `1` = pending,
+    /// `2` = refused at stamp without writing any wire bytes).
+    tracked_send: AtomicU64,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -131,7 +143,48 @@ impl SmpSessionEntry {
             send_window_notify: Notify::new(),
             streaming: AtomicBool::new(false),
             streaming_lock: Mutex::new(()),
+            tracked_send: AtomicU64::new(TRACKED_SEND_NONE),
         }
+    }
+
+    /// Reserves a non-zero tracking generation for a queued `DATA` frame and
+    /// marks it pending. Called under [`Self::core`] lock before queueing.
+    pub(crate) fn begin_tracked_send(&self) -> NonZeroU64 {
+        let prev_gen = self.tracked_send.load(Ordering::Relaxed) >> TRACKED_SEND_STATUS_BITS;
+        let next_gen = (prev_gen + 1) & TRACKED_SEND_GEN_MASK;
+        let generation = NonZeroU64::new(next_gen).unwrap_or(NonZeroU64::MIN);
+        self.tracked_send.store(
+            (generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_PENDING,
+            Ordering::Release,
+        );
+        generation
+    }
+
+    /// Records `SmpDriver::stamp_cmd`'s outcome for `generation`, ignoring it
+    /// if a newer tracked send has already superseded it. Called under
+    /// [`Self::core`] lock.
+    pub(crate) fn finish_tracked_send(&self, generation: NonZeroU64, refused: bool) {
+        let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
+        let expected = shifted | TRACKED_SEND_PENDING;
+        let next = shifted
+            | if refused {
+                TRACKED_SEND_REFUSED
+            } else {
+                TRACKED_SEND_NONE
+            };
+        let _ = self.tracked_send.compare_exchange(
+            expected,
+            next,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// True iff the tracked queued send identified by `generation` was refused
+    /// at stamp time without writing any bytes to the wire.
+    pub(crate) fn was_tracked_send_refused(&self, generation: NonZeroU64) -> bool {
+        self.tracked_send.load(Ordering::Acquire)
+            == ((generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
     }
 }
 

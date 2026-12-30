@@ -3,6 +3,7 @@
 
 //! `[MC-SMP]` connection multiplexer and per-session async handle.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
@@ -382,6 +383,9 @@ pub(crate) struct SendOptions {
     /// Reject the frame if inbound payload bytes are queued or buffered for
     /// this session (see [`crate::connection::transport::smp::io::holds_payload_for`]).
     pub(crate) require_drained: bool,
+    /// Record a stamp-time refusal on the session so a sender dropped after
+    /// queueing can still reconcile that nothing reached the wire.
+    pub(crate) track_stamp_refusal: bool,
 }
 
 impl SmpSession {
@@ -406,6 +410,12 @@ impl SmpSession {
     pub(crate) fn set_attention_outstanding(&self, outstanding: bool) {
         self.attention_outstanding
             .store(outstanding, Ordering::Release);
+    }
+
+    /// True iff the tracked queued send identified by `generation` was refused
+    /// at `SmpDriver::stamp_cmd` without writing any bytes to the wire.
+    pub(crate) fn was_tracked_send_refused(&self, generation: NonZeroU64) -> bool {
+        self.entry.was_tracked_send_refused(generation)
     }
 
     /// Ends the whole connection instead of closing only this session — either
@@ -530,7 +540,7 @@ impl SmpSession {
         cancel: Option<&CancelHandle>,
         await_write: bool,
         inline: bool,
-        on_enqueued: impl FnMut(),
+        mut on_enqueued: impl FnMut(),
     ) -> impl Future<Output = TdsResult<bool>> {
         self.send_data_gated(
             payload,
@@ -540,8 +550,9 @@ impl SmpSession {
                 await_write,
                 inline,
                 require_drained: false,
+                track_stamp_refusal: false,
             },
-            on_enqueued,
+            move |_| on_enqueued(),
         )
     }
 
@@ -551,19 +562,22 @@ impl SmpSession {
     /// `Error::ProtocolError` at reservation and again at stamping (see
     /// [`crate::connection::transport::smp::io::holds_payload_for`]). A sender
     /// that stops waiting once the frame is queued does not hear a refusal at
-    /// the stamp.
+    /// the stamp, unless `options.track_stamp_refusal` is set — in which case
+    /// `on_enqueued` receives a `Some(generation)` that
+    /// [`Self::was_tracked_send_refused`] can query after stamping.
     pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         options: SendOptions,
-        mut on_enqueued: impl FnMut(),
+        mut on_enqueued: impl FnMut(Option<NonZeroU64>),
     ) -> TdsResult<bool> {
         let SendOptions {
             await_write,
             inline,
             require_drained,
+            track_stamp_refusal,
         } = options;
         let gate = WriteGate {
             deadline,
@@ -599,7 +613,7 @@ impl SmpSession {
                     InlineWrite::Written => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued();
+                        on_enqueued(None);
                         // As for a queued frame found written, cancellation wins.
                         if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                             return Err(Error::OperationCancelledError(
@@ -611,7 +625,7 @@ impl SmpSession {
                     InlineWrite::HandedOver(done_rx) => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued();
+                        on_enqueued(None);
                         if !await_write {
                             return Ok(waited_for_peer);
                         }
@@ -622,16 +636,26 @@ impl SmpSession {
             }
 
             // Credit is usually available, so try before registering for a wakeup.
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)?
-            {
+            if let Enqueued::Committed(done_rx) = self.try_enqueue_data(
+                payload,
+                gate,
+                await_write,
+                track_stamp_refusal,
+                &mut on_enqueued,
+            )? {
                 break done_rx;
             }
             let notified = self.entry.send_window_notify.notified();
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            let peer = match self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)? {
+            let peer = match self.try_enqueue_data(
+                payload,
+                gate,
+                await_write,
+                track_stamp_refusal,
+                &mut on_enqueued,
+            )? {
                 Enqueued::Committed(done_rx) => break done_rx,
                 Enqueued::NoCredit { peer } => peer,
             };
@@ -731,7 +755,8 @@ impl SmpSession {
         payload: &[u8],
         gate: WriteGate<'_>,
         await_write: bool,
-        on_enqueued: &mut impl FnMut(),
+        track_stamp_refusal: bool,
+        on_enqueued: &mut impl FnMut(Option<NonZeroU64>),
     ) -> TdsResult<Enqueued> {
         let WriteGate {
             deadline,
@@ -787,6 +812,7 @@ impl SmpSession {
         } else {
             (None, None)
         };
+        let stamp_track = track_stamp_refusal.then(|| self.entry.begin_tracked_send());
         let cmd = SmpDriverCmd::Data {
             entry: Arc::clone(&self.entry),
             frame,
@@ -794,6 +820,7 @@ impl SmpSession {
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
             require_drained,
+            stamp_track,
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();
@@ -810,7 +837,7 @@ impl SmpSession {
         drop(core);
         #[cfg(test)]
         self.mux.shared.note_data_frame(false);
-        on_enqueued();
+        on_enqueued(stamp_track);
         Ok(Enqueued::Committed(done_rx))
     }
 
