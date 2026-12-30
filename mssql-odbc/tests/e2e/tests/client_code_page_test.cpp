@@ -1058,6 +1058,7 @@ ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte
         ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_WCHAR, stored, sizeof(stored), &indicator),
                       SQL_HANDLE_STMT, stmt_);
         ASSERT_GT(indicator, 0);
+        ASSERT_LT(indicator, static_cast<SQLLEN>(sizeof(stored)));
         const std::u16string units(stored,
                                    stored + indicator / static_cast<SQLLEN>(sizeof(SQLWCHAR)));
         SCOPED_TRACE(Hex(Utf16ToUtf8(units)));
