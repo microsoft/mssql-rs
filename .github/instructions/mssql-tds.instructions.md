@@ -340,20 +340,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retry carrying the reset bit and written retry omitting a duplicate reset bit), asserting zero
   spurious wire bytes and exact dispatch state, falsified per reconciliation, linearization, and
   `Pending`-preservation site.
-- Never clear outbound response-owed or response-done bookkeeping from an inbound EOM or terminal
-  token while an outbound frame is still queued unstamped in the background driver, and enforce
-  session-cleanliness checks on every session-cache admission path: an inbound EOM read before a
-  queued frame is stamped cannot answer that queued request, so clearing `response_owed` or
-  marking `response_done` lets the session appear clean and enter the idle cache (scrubbing its
-  per-request state) before the queued request executes on the wire. *Audit question:* can
-  reading and consuming a stale inbound EOM response while a dropped outbound frame sits queued
-  behind a blocked sibling clear `response_owed`/`response_done`, make `is_smp_clean` true, or
-  admit the session into the cache before settlement? *Required test shape:* queue a dropped
-  outbound request (both reset-armed and non-reset) behind a blocked sibling write, dispatch and
-  consume a stale EOM response, attempt cache admission through every cache push entry point
-  before releasing the sibling (asserting rejection, preserved `response_owed`, and intact
-  tracking), then release, settle, and assert clean caching; falsify each pending-outbound and
-  cache-admission guard independently.
+- Capture pre-stamp inbound classification under the session lock at dequeue time and advance a
+  dequeued-payload epoch so queued drained-start requests are refused even after the reader drains
+  the queue, and never clear outbound response-owed/response-done bookkeeping or run reset-ack
+  verification against a pre-stamp inbound packet (enforcing cleanliness on every session-cache
+  admission path): re-checking live `reserved_sends` only at framing or token-consumption time
+  races a background driver that stamps the queued frame between dequeue and framing, between
+  framing and token consumption, or between halves of a split stale reply — clearing
+  `response_owed`, falsely certifying the session clean for cache admission, or triggering a false
+  unacknowledged-reset failure on the stale token. *Audit question:* can a queued outbound frame
+  stamp after stale inbound bytes are dequeued (single-frame or split across reads, before framing
+  or before token consumption) and then let that stale EOM/DONE clear `response_owed`, mark
+  `response_done`, admit the session to cache, or fail reset verification? *Required test shape:*
+  queue a dropped outbound frame (both `require_drained` starts with/without reset and
+  non-`require_drained` continuations) behind a blocked sibling write, cover (1) split stale
+  replies whose second piece arrives after the sibling drains, (2) stamping between dequeue and
+  framing, and (3) stamping between framing and token consumption, asserting refused drained
+  starts write zero bytes, `response_owed` and `!is_smp_clean` hold, every cache push entry point
+  rejects before settlement without clearing tracking, and reset verification does not falsely
+  condemn the connection, falsifying the dequeued-payload epoch and each pre-stamp guard
+  independently.
 - Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
   millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
   `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past
@@ -510,18 +516,23 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   paired with `DONE_ERROR` controls asserting liveness and sibling survival; for an incremental
   packet scanner, also pin every header-split offset (`1..8`), non-final sentinel-shaped tails,
   multi-message tail resets, and short/empty-continuation headers.
-- Any connection-scoped metadata field added to a transport or negotiated-settings struct
-  (negotiated settings, server SPID, protocol capabilities, sticky collation flags) must flow
-  through both its multiplexed session template (into live and parked sibling transports) and any
-  shared connection-environment mirror (`from_negotiated`, batch commit, resync, recovery, reset,
-  and copy-into) rather than zero-initializing or dropping sticky state per session. *Audit
-  question:* when a new connection-scoped or sticky field is added to the transport or negotiated
-  settings (or arrives by merge/carve), does every template and shared environment mirror
-  propagate and preserve its stickiness across switches, resets, resyncs, and recovery? *Required
-  test shape:* assert round-trip preservation and immediate observation on live and parked
-  template-built transports, and for sticky environment flags assert propagation on copy-into
-  after switching to and back from the triggering state, across reset, resync, and recovery,
-  falsified by omitting each propagation site.
+- Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
+  protocol capabilities) must flow through its multiplexed session template into both live and
+  parked sibling transports rather than zero-initializing per session. *Audit question:* when a
+  new connection-scoped field is added to the transport struct (or arrives by merge), does the
+  session template capture it and do live and parked transports publish it before their first
+  packet arrives? *Required test shape:* assert round-trip preservation and immediate observation
+  on both live and parked template-built transports before any packet is read, and falsify by
+  zero-initializing the field in the shared constructor.
+- Any connection-scoped or sticky field on negotiated settings (such as a sticky case-sensitive
+  collation flag) must likewise flow through every shared connection-environment mirror (initial
+  seeding, batch commit, aborted/cancelled batch mutation, resync, recovery, reset, and copy-into)
+  without dropping sticky state when switching back to the non-triggering value. *Audit question:*
+  when a sticky negotiated-settings field exists (or arrives by merge/carve), does every shared
+  environment transition preserve and OR it into copied settings? *Required test shape:* assert
+  propagation on copy-into after switching to and back from the triggering state (including inside
+  one batch and across aborted/cancelled mutations, reset, resync, and recovery), falsified by
+  omitting each propagation site.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early

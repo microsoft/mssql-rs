@@ -57,6 +57,14 @@ pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
         Some(self.take_reset_dispatched())
     }
 
+    /// True when the TDS packet most recently framed on this transport contained
+    /// inbound `[MC-SMP]` bytes dequeued while an outbound `DATA` frame was still
+    /// queued unstamped in `SmpDriver`, so tokens parsed from it cannot belong to
+    /// that queued request's response.
+    fn is_pre_stamp_response(&self) -> bool {
+        false
+    }
+
     /// Whether this transport commits each packet whole or not at all, so a
     /// dropped [`send`](Self::send) can never leave a partial packet on the wire.
     /// True for `[MC-SMP]` sessions, whose `DATA` frames the multiplexer writes

@@ -816,14 +816,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether transport detach drops the tracking handle before post-detach inspection, and whether
   request-boundary or response-token verification consumes a still-`Pending` queued send as a
   destructive boolean (either dropping a reset arm before stamp refusal or re-arming a duplicate
-  reset before stamp commit), and whether consuming a stale inbound EOM/terminal token while an
-  outbound frame is still queued unstamped clears response-owed/response-done state and allows
-  session-cache admission to scrub tracking before the queued request runs; require tests through
-  the real framing writer, pre-drain/post-detach peer-close legs, graceful teardown drain,
-  end-to-end early client re-entry + stale-token reads while `Pending`, and rejected cache
-  admission before releasing the blocked sibling. Also check any shared environment mirror carved
-  across branches against every current connection-scoped and sticky `NegotiatedSettings` field
-  across commit, resync, recovery, reset, and copy-into. When an async wait
+  reset before stamp commit),   and whether consuming a stale inbound EOM/terminal token (single-frame or split across reads,
+  including when the driver stamps between dequeue and framing or between framing and token
+  consumption) clears response-owed/response-done state, fails reset-ack verification, or allows
+  session-cache admission before settlement; require tests through the real framing writer,
+  pre-drain/post-detach peer-close legs, graceful teardown drain, end-to-end early client re-entry
+  + stale-token reads while `Pending`, split stale replies, dequeue→stamp→frame and
+  frame→stamp→token-consumption races, and rejected cache admission before releasing the blocked
+  sibling. Also check any shared environment mirror carved across branches against every current
+  connection-scoped and sticky `NegotiatedSettings` field across commit, aborted/cancelled
+  mutation, resync, recovery, reset, and copy-into. When an async wait
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
   rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
   require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.

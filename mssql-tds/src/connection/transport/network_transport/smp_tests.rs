@@ -8476,6 +8476,469 @@ async fn tds_client_reentry_while_queued_reset_is_pending_preserves_arm_until_se
     }
 }
 
+/// Pins pre-stamp inbound classification across the two exact stamping race
+/// windows when a queued outbound EOM (`require_drained: false` continuation of
+/// a multi-packet reset-armed request) is stamped & written to the wire mid-read:
+/// 1. **Stamp between dequeue and framing** (`dequeue -> stamp -> frame -> consume`):
+///    a stale EOM is dequeued into `smp.pending` while packet #2 is still queued,
+///    then the blocked sibling drains and `SmpDriver` stamps & writes packet #2
+///    before `read_tds_packet` frames the stale EOM — `response_owed`, `!response_done`,
+///    `!is_smp_clean()`, and `observe_response_token` (no false
+///    `ConnectionResetNotAcknowledged`) must all hold!
+/// 2. **Stamp between framing and token consumption** (`frame -> stamp -> consume`):
+///    `read_tds_packet` frames the stale EOM while packet #2 is still queued,
+///    then the sibling drains and `SmpDriver` stamps & writes packet #2 BEFORE
+///    token consumption (`close_query` / `consume_buffered_token`) — `response_done`
+///    must stay `false`, `!is_smp_clean()` must hold, and `observe_response_token`
+///    must NOT condemn the connection with `ConnectionResetNotAcknowledged`!
+#[tokio::test(start_paused = true)]
+async fn pre_stamp_classification_survives_stamping_between_dequeue_framing_and_token_consumption()
+{
+    use crate::connection::execution_context::ExecutionContext;
+    use crate::connection::tds_client::TdsClient;
+    use crate::connection::transport::any_transport::AnyTransport;
+    use crate::connection::transport::smp::SmpSession;
+    use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+    use std::task::{Context, Poll, Waker};
+
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 512,
+        server_spid: 0,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+
+    // Helper: set up a multi-packet reset-armed request whose packet #1 (carrying
+    // RESETCONNECTION, non-EOM) is already stamped & written, while packet #2 (EOM,
+    // `require_drained = false`) is queued behind a blocked sibling write, and a
+    // stale EOM DONE(0x0000) has arrived into `recv_queue`.
+    async fn setup_queued_continuation() -> (
+        TdsClient,
+        Arc<SmpMultiplexer>,
+        SmpSession,
+        u16,
+        DuplexStream,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let (client_side, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let mut transport = NetworkTransport::from_smp_session(ours, &template_512());
+        // Packet #1: non-EOM carrying RESETCONNECTION — stamped and written now.
+        let mut p1 = tabular_packet(b"part1", false);
+        p1[0] = PacketType::SqlBatch as u8;
+        p1[1] |= PacketStatusFlags::ResetConnection as u8;
+        transport.send(&p1).await.unwrap();
+        let (h1, b1) = read_peer_frame(&mut server).await.unwrap();
+        assert_eq!((h1.flags, h1.sid), (SmpFlags::Data, sid));
+        assert_eq!(b1, p1);
+
+        // Block SmpDriver with a sibling write.
+        let busy = vec![0xAA; 1024];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sib_hdr).await.unwrap();
+
+        // Queue packet #2 (EOM continuation, `message_start = false` -> `require_drained = false`)
+        // behind `busy` and drop its send future.
+        let mut p2 = tabular_packet(b"part2", true);
+        p2[0] = PacketType::SqlBatch as u8;
+        p2[6] = 2;
+        {
+            let send2 = transport.send(&p2);
+            tokio::pin!(send2);
+            assert!(futures::poll!(&mut send2).is_pending(), "p2 queued");
+        }
+
+        // Deliver a stale EOM DONE(0x0000) into `recv_queue` while p2 is still queued.
+        let stale = tabular_packet(&done_token(0x0000), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(sid, stale.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+            &stale,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while !transport.smp_session_for_test().has_queued_recv_bytes() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stale EOM queued");
+
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        // Mirror Armed(Reset) with packet #1 already dispatched on the transport.
+        client.prepare_reset_connection(false);
+        client.transport.as_writer().note_reset_dispatched();
+        (client, mux, sibling_session, sid, server, busy, p2)
+    }
+
+    fn template_512() -> SmpTransportTemplate {
+        SmpTransportTemplate {
+            encryption: None,
+            packet_size: 512,
+            server_spid: 0,
+            encryption_setting: EncryptionSetting::PreferOff,
+            use_tds74_tls_wrapping: false,
+            column_encryption_supported: false,
+            data_classification_version: None,
+        }
+    }
+
+    async fn drain_sibling_and_verify_p2(
+        server: &mut DuplexStream,
+        sibling_session: &SmpSession,
+        sid: u16,
+        busy: &[u8],
+        expected_p2: &[u8],
+        case: &str,
+    ) {
+        let mut drain = vec![0u8; busy.len()];
+        server.read_exact(&mut drain).await.unwrap();
+        let (sync_res, p2_payloads) =
+            tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                let mut payloads = Vec::new();
+                loop {
+                    let (hdr, payload) = read_peer_frame(server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                        assert_eq!(payload, b"sync", "{case}");
+                        break payloads;
+                    }
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        payloads.push(payload);
+                    }
+                }
+            });
+        sync_res.unwrap();
+        assert_eq!(
+            p2_payloads,
+            vec![expected_p2.to_vec()],
+            "{case}: p2 actually stamped & written"
+        );
+    }
+
+    // 1. Stamp between dequeue and framing (`dequeue -> stamp -> frame -> consume`).
+    {
+        let case = "stamp between dequeue and framing";
+        let (mut client, _mux, sibling_session, sid, mut server, busy, p2) =
+            setup_queued_continuation().await;
+
+        // Dequeue stale EOM from `recv_queue` into `smp.pending` (reading 4 bytes
+        // into `working_buffer` so the 21-byte packet is NOT framed yet!).
+        let mut head = [0u8; 4];
+        {
+            let net = client.transport.as_network_mut().unwrap();
+            let Some(TransportIo::Smp(smp)) = net.stream.as_mut() else {
+                panic!("SMP");
+            };
+            let mut budget = MAX_INLINE_FRAMES;
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                smp.poll_read(&mut cx, &mut head, false, &mut budget),
+                Poll::Ready(Ok(4))
+            ));
+            assert!(
+                !smp.session.has_queued_recv_bytes(),
+                "{case}: recv_queue emptied into smp.pending"
+            );
+            // Copy those 4 already-read bytes into working_buffer as `pending_bytes`
+            // so `read_tds_packet` resumes from them + `smp.pending` (17 remaining bytes).
+            net.tds_read_buffer.working_buffer[..4].copy_from_slice(&head);
+            net.tds_read_buffer.pending_bytes = 4;
+            net.tds_read_buffer.pending_bytes_offset = 0;
+        }
+
+        // NOW stamp & write packet #2 BETWEEN dequeue and framing!
+        drain_sibling_and_verify_p2(&mut server, &sibling_session, sid, &busy, &p2, case).await;
+
+        // Frame & consume the pre-stamp stale DONE via `close_query`:
+        // - `set_end_of_message` MUST NOT clear `response_owed` (`:2448`)
+        // - `note_response_done` MUST NOT set `response_done` (`:3141`)
+        // - `observe_response_token` MUST NOT fail with ConnectionResetNotAcknowledged (`tds_client.rs:1335`)
+        client.execution_context.set_has_open_batch(true);
+        client.current_result_set_has_been_read_till_end = true;
+        client.close_query().await.unwrap();
+        assert!(
+            client.reset_pending(),
+            "{case}: stale pre-stamp DONE must not trigger false reset failure or consume arm"
+        );
+        {
+            let net = client.transport.as_network().unwrap();
+            assert!(net.smp_response_owed(), "{case}: response_owed preserved");
+            assert!(
+                !net.smp_request.response_done,
+                "{case}: response_done preserved"
+            );
+            assert!(!net.is_smp_clean(), "{case}: session not clean");
+            assert_eq!(net.smp_settlement(), SmpSettlement::Attention, "{case}");
+        }
+
+        // Settle via ATTENTION + DONE_ATTN -> clean, reset still reported dispatched.
+        let settle_fut = client
+            .transport
+            .as_network_mut()
+            .unwrap()
+            .settle_smp_session(Instant::now() + Duration::from_secs(5));
+        let server_ack = async {
+            let attn = loop {
+                let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                    break payload;
+                }
+            };
+            assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+            let ack = tabular_packet(&done_token(0x0020), true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW).unwrap(),
+                &ack,
+            )
+            .await;
+        };
+        let (res, ()) = tokio::join!(settle_fut, server_ack);
+        res.unwrap();
+        assert!(client.transport.as_network().unwrap().is_smp_clean());
+        assert_eq!(
+            client.transport.as_writer().take_settled_reset_dispatched(),
+            Some(true),
+            "{case}: p1 carried reset on the wire"
+        );
+    }
+
+    // 2. Stamp between framing and token consumption (`frame -> stamp -> consume`),
+    //    exercising BOTH `close_query` (buffered-control `receive_token` + `observe_response_token`)
+    //    and direct `consume_buffered_token(13, true)`.
+    for consume_via in ["close_query", "consume_buffered_token"] {
+        let case = format!("stamp between framing and {consume_via}");
+        let (mut client, _mux, sibling_session, sid, mut server, busy, p2) =
+            setup_queued_continuation().await;
+
+        // Frame stale EOM while packet #2 is still queued, WITHOUT consuming DONE yet.
+        client
+            .transport
+            .as_network_mut()
+            .unwrap()
+            .read_tds_packet()
+            .await
+            .unwrap();
+        {
+            let net = client.transport.as_network().unwrap();
+            assert!(
+                net.smp_response_owed(),
+                "{case}: framed pre-stamp kept owed"
+            );
+            assert!(net.smp_framed_pre_stamp(), "{case}: framed_pre_stamp set");
+        }
+
+        // NOW stamp & write packet #2 BETWEEN framing and token consumption!
+        drain_sibling_and_verify_p2(&mut server, &sibling_session, sid, &busy, &p2, &case).await;
+
+        // NOW consume the buffered stale DONE token while `reserved_sends == 0`!
+        if consume_via == "close_query" {
+            client.execution_context.set_has_open_batch(true);
+            client.current_result_set_has_been_read_till_end = true;
+            client.close_query().await.unwrap();
+            assert!(
+                client.reset_pending(),
+                "{case}: observe_response_token must skip pre-stamp DONE"
+            );
+        } else {
+            client
+                .transport
+                .as_network_mut()
+                .unwrap()
+                .consume_buffered_token(13, true)
+                .unwrap();
+        }
+        {
+            let net = client.transport.as_network().unwrap();
+            assert!(net.smp_response_owed(), "{case}: response_owed preserved");
+            assert!(
+                !net.smp_request.response_done,
+                "{case}: note_response_done must skip pre-stamp DONE"
+            );
+            assert!(!net.is_smp_clean(), "{case}: session not clean");
+            assert_eq!(net.smp_settlement(), SmpSettlement::Attention, "{case}");
+        }
+
+        // Settle via ATTENTION + DONE_ATTN -> clean.
+        let settle_fut = client
+            .transport
+            .as_network_mut()
+            .unwrap()
+            .settle_smp_session(Instant::now() + Duration::from_secs(5));
+        let server_ack = async {
+            let attn = loop {
+                let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                    break payload;
+                }
+            };
+            assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+            let ack = tabular_packet(&done_token(0x0020), true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW).unwrap(),
+                &ack,
+            )
+            .await;
+        };
+        let (res, ()) = tokio::join!(settle_fut, server_ack);
+        res.unwrap();
+        assert!(client.transport.as_network().unwrap().is_smp_clean());
+        assert_eq!(
+            client.transport.as_writer().take_settled_reset_dispatched(),
+            Some(true),
+            "{case}: p1 carried reset on the wire"
+        );
+    }
+
+    // 3. `require_drained: true` start framed before sibling drains, refused at stamp
+    //    between framing and token consumption -> zero wire bytes, `!response_done`,
+    //    `!is_smp_clean()`, and after settlement `Some(false)`.
+    {
+        let case = "require_drained start refused between framing and token consumption";
+        let (client_side, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+        let sibling_session = mux.open_session().unwrap();
+        let ours = mux.open_session().unwrap();
+        let sid = ours.sid();
+        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+        server.read_exact(&mut syns).await.unwrap();
+
+        let busy = vec![0xBB; 1024];
+        sibling_session
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut sib_hdr).await.unwrap();
+
+        let transport = NetworkTransport::from_smp_session(ours, &template);
+        let mut client = TdsClient::new(
+            AnyTransport::network(transport),
+            create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            ClientContext::with_data_source("tcp:localhost,1433"),
+            Vec::new(),
+        );
+        client.prepare_reset_connection(false);
+        {
+            let exec = client.execute("SELECT 1".to_string(), ());
+            tokio::pin!(exec);
+            assert!(futures::poll!(&mut exec).is_pending());
+        }
+        let stale = tabular_packet(&done_token(0x0000), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(sid, stale.len(), 1, INITIAL_SMP_WINDOW).unwrap(),
+            &stale,
+        )
+        .await;
+        timeout(Duration::from_secs(5), async {
+            while !client
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_for_test()
+                .has_queued_recv_bytes()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stale EOM queued");
+
+        // Frame stale EOM (emptying recv_queue & bumping recv_payload_epoch) BEFORE sibling drains.
+        client
+            .transport
+            .as_network_mut()
+            .unwrap()
+            .read_tds_packet()
+            .await
+            .unwrap();
+
+        // Drain sibling: `stamp_cmd` MUST refuse the queued start via `recv_payload_epoch`.
+        let mut drain = vec![0u8; busy.len()];
+        server.read_exact(&mut drain).await.unwrap();
+        let (sync_res, sid_payloads) =
+            tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                let mut payloads = Vec::new();
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                        assert_eq!(payload, b"sync", "{case}");
+                        break payloads;
+                    }
+                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                        payloads.push(payload);
+                    }
+                }
+            });
+        sync_res.unwrap();
+        assert!(sid_payloads.is_empty(), "{case}: zero wire bytes written");
+
+        // Consume buffered stale DONE after stamp refusal.
+        client.execution_context.set_has_open_batch(true);
+        client.current_result_set_has_been_read_till_end = true;
+        client.close_query().await.unwrap();
+        assert!(client.reset_pending(), "{case}: arm preserved");
+        {
+            let net = client.transport.as_network().unwrap();
+            assert!(net.smp_response_owed(), "{case}");
+            assert!(!net.smp_request.response_done, "{case}");
+            assert!(!net.is_smp_clean(), "{case}");
+        }
+        let settle_fut = client
+            .transport
+            .as_network_mut()
+            .unwrap()
+            .settle_smp_session(Instant::now() + Duration::from_secs(5));
+        let server_ack = async {
+            let attn = loop {
+                let (hdr, payload) = read_peer_frame(&mut server).await.unwrap();
+                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                    break payload;
+                }
+            };
+            assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+            let ack = tabular_packet(&done_token(0x0020), true);
+            write_smp_frame(
+                &mut server,
+                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW).unwrap(),
+                &ack,
+            )
+            .await;
+        };
+        let (res, ()) = tokio::join!(settle_fut, server_ack);
+        res.unwrap();
+        assert!(client.transport.as_network().unwrap().is_smp_clean());
+        assert_eq!(
+            client.transport.as_writer().take_settled_reset_dispatched(),
+            Some(false),
+            "{case}: refused start reports Some(false)"
+        );
+    }
+}
+
 /// A send failing after the server closed only this SMP session with `FIN`
 /// must mark this transport known-dead across every send path (idle, credit
 /// wait, queued start refused at stamp, continuation packet, and `TdsClient`)

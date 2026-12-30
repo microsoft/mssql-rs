@@ -294,15 +294,15 @@ pub(super) async fn bounded_wait<T>(
 /// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.6.9`) and
 /// `TM_COMMIT_XACT`/`TM_SAVE_XACT`/savepoint `TM_ROLLBACK_XACT` beside pending
 /// sibling output return error 3981 + rollback `ENVCHANGE` 10
-/// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`). On SQL Server
-/// 2025 LocalDB (`17.0.4025.3`) over MARS (not yet recorded in
-/// `docs/protocols/spec-ambiguities.md`), batch-owned T-SQL transactions
-/// (opened with `BEGIN TRAN` inside a SQL batch) emit no `ENVCHANGE` `8`/`9`/`10`
-/// and roll back any transaction left open at batch end with error 3997 and
-/// `DONE_ERROR`, whereas T-SQL `COMMIT`/`ROLLBACK` ending a TM-opened
-/// transaction emits `ENVCHANGE` `9`/`10` (OLD-side). Non-TM responses route
-/// all server-emitted transaction `ENVCHANGE`s through [`Self::apply_envchange`]
-/// with CAS verification.
+/// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.5.3.2`). Batch-owned
+/// T-SQL transactions (opened with `BEGIN TRAN` inside a SQL batch over MARS)
+/// emit no `ENVCHANGE` `8`/`9`/`10` and roll back any transaction left open at
+/// batch end with error 3997 and `DONE_ERROR`, whereas T-SQL `COMMIT`/`ROLLBACK`
+/// ending a TM-opened transaction emits `ENVCHANGE` `9`/`10` (OLD-side) — see
+/// `docs/protocols/spec-ambiguities.md` (`MS-TDS 2.2.7.9`, "Transaction
+/// `ENVCHANGE` emission under MARS"). Non-TM responses route all server-emitted
+/// transaction `ENVCHANGE`s through [`Self::apply_envchange`] with CAS
+/// verification.
 #[derive(Debug, Default)]
 pub(crate) struct TransactionState {
     descriptor: u64,
@@ -556,8 +556,12 @@ impl SharedEnvState {
         raced
     }
 
-    pub(crate) fn abort_batch_mutation(&mut self) {
+    /// Records an aborted/cancelled batch mutation, preserving sticky
+    /// `case_sensitive_collation_seen` if the batch observed a case-sensitive
+    /// collation before aborting.
+    pub(crate) fn abort_batch_mutation(&mut self, case_sensitive_collation_seen: bool) {
         self.active_env_mutators = self.active_env_mutators.saturating_sub(1);
+        self.case_sensitive_collation_seen |= case_sensitive_collation_seen;
         self.env_state_uncertain = true;
         self.database_change_count = self.database_change_count.wrapping_add(1);
     }

@@ -42,6 +42,20 @@ pub(super) struct SmpTransportIo {
     /// remaining space of `tds_read_buffer.working_buffer`.
     pub(super) pending: bytes::Bytes,
     pub(super) pending_offset: usize,
+    /// Pre-stamp flag of `self.pending`, captured under `entry.core` lock at
+    /// dequeue time (`reserved_sends > 0`).
+    pending_pre_stamp: bool,
+    /// Pre-stamp flag of the most recent `poll_read` copy into `working_buffer`.
+    last_read_pre_stamp: bool,
+    /// True if any byte of the TDS packet currently being assembled in
+    /// `working_buffer` came from a pre-stamp SMP `DATA` chunk.
+    working_pre_stamp: bool,
+    /// True if any packet of the current (not-yet-EOM) TDS message came from a
+    /// pre-stamp SMP `DATA` chunk.
+    message_pre_stamp: bool,
+    /// True if the most recently framed TDS packet whose tokens are being
+    /// parsed belonged to a pre-stamp message.
+    framed_pre_stamp: bool,
     /// Optional hook fired synchronously whenever a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
     /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
@@ -64,9 +78,30 @@ impl SmpTransportIo {
     /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`]. Any catch-up
     /// triggered when EOM ends the last streaming session draws from the
     /// caller's remaining `budget` (deferring to the driver task when spent).
+    ///
+    /// Returns whether the framed TDS packet belonged to a pre-stamp inbound
+    /// message (bytes dequeued while an outbound `DATA` frame was still queued
+    /// unstamped in `SmpDriver`), preserving that classification for token
+    /// parsing (`framed_pre_stamp`) and across coalesced `pending_bytes`
+    /// (`has_extra_bytes`).
     #[inline(never)]
-    pub(super) fn note_packet_framed(&mut self, end_of_message: bool, budget: &mut usize) {
+    pub(super) fn note_packet_framed(
+        &mut self,
+        end_of_message: bool,
+        has_extra_bytes: bool,
+        budget: &mut usize,
+    ) -> bool {
+        let packet_pre_stamp = self.working_pre_stamp;
+        self.message_pre_stamp |= packet_pre_stamp;
+        let response_pre_stamp = self.message_pre_stamp;
+        self.framed_pre_stamp = response_pre_stamp;
+        self.working_pre_stamp = if has_extra_bytes {
+            self.last_read_pre_stamp
+        } else {
+            false
+        };
         if end_of_message {
+            self.message_pre_stamp = false;
             self.unended_packets = 0;
             self.session.set_streaming_with_budget(false, budget);
         } else {
@@ -74,6 +109,19 @@ impl SmpTransportIo {
             if self.unended_packets == STREAMED_RESPONSE_PACKETS {
                 self.session.set_streaming_with_budget(true, budget);
             }
+        }
+        response_pre_stamp
+    }
+
+    /// Resets framed/message pre-stamp classification when the reader buffer is
+    /// reset; preserves `working_pre_stamp` when unframed `pending_bytes` remain
+    /// in `tds_read_buffer`.
+    pub(super) fn clear_pre_stamp_on_reset(&mut self, has_pending_bytes: bool) {
+        self.framed_pre_stamp = false;
+        self.message_pre_stamp = false;
+        if !has_pending_bytes {
+            self.working_pre_stamp = false;
+            self.last_read_pre_stamp = false;
         }
     }
 
@@ -91,10 +139,11 @@ impl SmpTransportIo {
         budget: &mut usize,
     ) -> Poll<TdsResult<usize>> {
         if self.pending_offset == self.pending.len() {
-            match self.session.poll_recv_data_with_budget(cx, wait, budget) {
-                Poll::Ready(Ok(Some(payload))) => {
-                    self.pending = payload;
+            match self.session.poll_recv_chunk_with_budget(cx, wait, budget) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    self.pending = chunk.payload;
                     self.pending_offset = 0;
+                    self.pending_pre_stamp = chunk.pre_stamp;
                 }
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(0)),
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -108,10 +157,13 @@ impl SmpTransportIo {
         }
         let take = (self.pending.len() - self.pending_offset).min(dst.len());
         dst[..take].copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + take]);
+        self.last_read_pre_stamp = self.pending_pre_stamp;
+        self.working_pre_stamp |= self.pending_pre_stamp;
         self.pending_offset += take;
         if self.pending_offset == self.pending.len() {
             self.pending = bytes::Bytes::new();
             self.pending_offset = 0;
+            self.pending_pre_stamp = false;
         }
         Poll::Ready(Ok(take))
     }
@@ -715,6 +767,11 @@ impl NetworkTransport {
                 session: Arc::new(session),
                 pending: bytes::Bytes::new(),
                 pending_offset: 0,
+                pending_pre_stamp: false,
+                last_read_pre_stamp: false,
+                working_pre_stamp: false,
+                message_pre_stamp: false,
+                framed_pre_stamp: false,
                 on_reset_enqueued: None,
                 unended_packets: 0,
             }))),
@@ -826,27 +883,37 @@ impl NetworkTransport {
         if let Some(session) = self.smp_session() {
             session.set_attention_outstanding(false);
         }
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.message_pre_stamp = false;
+            smp.framed_pre_stamp = false;
+        }
         self.smp_request.awaiting_bulk_load = false;
         self.smp_request.response_done = true;
+        if self.tds_read_buffer.end_of_message {
+            self.smp_request.response_owed = false;
+            self.smp_request.withdrawal_owed = false;
+        }
     }
 
-    pub(super) fn smp_has_pending_outbound_sends(&self) -> bool {
-        self.smp_session()
-            .is_some_and(SmpSession::has_pending_outbound_sends)
+    /// True when the TDS packet most recently framed on this `[MC-SMP]`
+    /// transport belonged to a pre-stamp inbound message (lock-free).
+    pub(super) fn smp_framed_pre_stamp(&self) -> bool {
+        matches!(
+            self.stream.as_ref(),
+            Some(TransportIo::Smp(smp)) if smp.framed_pre_stamp
+        )
     }
 
     /// A request on this `[MC-SMP]` session may still be running on the server,
     /// which a `FIN` would put in the kill state (`docs/protocols/spec-ambiguities.md`,
     /// `MC-SMP 3.1.4.4`): part of a message is sent, a response is owed whose
     /// final DONE, or an ATTENTION's acknowledgement, was not read, bulk data is
-    /// awaited, an ATTENTION is unacknowledged, or an outbound `DATA` frame is
-    /// still queued unstamped in `SmpDriver`.
+    /// awaited, or an ATTENTION is unacknowledged.
     fn smp_request_may_be_active(&self) -> bool {
         self.smp_request.mid_message
             || (self.smp_request.response_owed && !self.smp_request.response_done)
             || self.smp_request.awaiting_bulk_load
             || self.attention_outstanding()
-            || self.smp_has_pending_outbound_sends()
     }
 
     /// Whether `tds_read_buffer` holds unread bytes of an already-complete
@@ -1237,6 +1304,9 @@ impl NetworkTransport {
         let fatal = self.unread_has_fatal_error();
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.framed_pre_stamp = false;
+        }
         if fatal {
             self.mark_connection_broken();
         }

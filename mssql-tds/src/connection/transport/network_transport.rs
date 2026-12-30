@@ -1713,6 +1713,10 @@ impl NetworkWriter for NetworkTransport {
         Some(self.take_reset_dispatched())
     }
 
+    fn is_pre_stamp_response(&self) -> bool {
+        self.smp_framed_pre_stamp()
+    }
+
     fn atomic_packet_sends(&self) -> bool {
         matches!(self.stream, Some(TransportIo::Smp(_)))
     }
@@ -2388,7 +2392,8 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.set_end_of_message(is_end_of_message, budget);
+        let extra_bytes = bytes_available - packet_size;
+        self.set_end_of_message(is_end_of_message, extra_bytes > 0, budget);
 
         // [MS-TDS] 2.2.3.1.4: SPID is the big-endian server session ID.
         let spid = BigEndian::read_u16(
@@ -2401,7 +2406,6 @@ impl NetworkTransport {
             }
         }
 
-        let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
             self.tds_read_buffer.pending_bytes = extra_bytes;
             self.tds_read_buffer.pending_bytes_offset = base_offset + packet_size;
@@ -2431,19 +2435,24 @@ impl NetworkTransport {
     /// and updates `[MC-SMP]` response framing state within the caller's
     /// remaining `budget`. Pass `budget = None` on the direct (non-MARS) path
     /// and `Some(&mut budget)` on `[MC-SMP]` polls.
-    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: Option<&mut usize>) {
+    fn set_end_of_message(
+        &mut self,
+        is_end_of_message: bool,
+        has_extra_bytes: bool,
+        budget: Option<&mut usize>,
+    ) {
         self.tds_read_buffer.end_of_message = is_end_of_message;
         if is_end_of_message && let Some(at) = &mut self.last_response_at {
             *at = std::time::Instant::now();
         }
         if let Some(budget) = budget {
             if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-                smp.note_packet_framed(is_end_of_message, budget);
-                // An EOM packet read while an outbound DATA frame is still
-                // queued unstamped in `SmpDriver` cannot be the response to
-                // that queued request; preserve the outstanding obligation so
-                // the session is never reported clean or cached ahead of it.
-                if is_end_of_message && !smp.session.has_pending_outbound_sends() {
+                let pre_stamp = smp.note_packet_framed(is_end_of_message, has_extra_bytes, budget);
+                // An EOM packet containing bytes dequeued while an outbound DATA
+                // frame was still queued unstamped in `SmpDriver` cannot be the
+                // response to that queued request; preserve the outstanding
+                // obligation without taking a session lock on the hot path.
+                if is_end_of_message && !pre_stamp {
                     self.smp_request.response_owed = false;
                     self.smp_request.withdrawal_owed = false;
                 }
@@ -3114,6 +3123,10 @@ impl TdsPacketReader for NetworkTransport {
         self.tds_read_buffer
             .change_packet_size(NetworkReader::packet_size(self));
         self.tds_read_buffer.reset_to_length(0);
+        let has_pending_bytes = self.tds_read_buffer.pending_bytes > 0;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.clear_pre_stamp_on_reset(has_pending_bytes);
+        }
     }
 
     #[inline(always)]
@@ -3138,7 +3151,7 @@ impl TdsPacketReader for NetworkTransport {
 
     #[inline]
     fn note_response_done(&mut self) {
-        if !self.smp_has_pending_outbound_sends() {
+        if !self.smp_framed_pre_stamp() {
             self.smp_request.response_done = true;
         }
     }

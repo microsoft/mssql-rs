@@ -60,8 +60,10 @@ pub(crate) enum SmpDriverCmd {
         credit: SendCreditGuard,
         /// `None` when the sender does not wait for the write.
         done_tx: Option<oneshot::Sender<TdsResult<()>>>,
-        /// Refused if the session holds received payload bytes when stamped.
-        require_drained: bool,
+        /// When `Some(epoch)`, refused if the session holds queued/buffered
+        /// inbound payload bytes or dequeued any non-empty inbound payload
+        /// since `epoch` before stamping.
+        require_drained_epoch: Option<u64>,
         /// Non-zero generation when the sender wants stamp-time refusal
         /// recorded on `entry` even if its future is dropped before `done_tx`.
         stamp_track: Option<NonZeroU64>,
@@ -785,7 +787,7 @@ impl SmpDriver {
                 deadline,
                 mut credit,
                 done_tx,
-                require_drained,
+                require_drained_epoch,
                 stamp_track,
             } => {
                 let payload_len = frame.len() - SMP_HEADER_SIZE;
@@ -797,12 +799,14 @@ impl SmpDriver {
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
-                    // Reject queued or buffered inbound payload before stamping
-                    // (see `smp::io::holds_payload_for` for what passes unseen:
-                    // the driver stamps its writes before it reads).
-                    let stamped = if require_drained
-                        && (core.has_queued_recv_bytes() || holds_payload_for(rx, entry.sid))
-                    {
+                    // Reject queued, buffered, or already-dequeued inbound payload
+                    // before stamping (see `smp::io::holds_payload_for` for what
+                    // passes unseen: the driver stamps its writes before it reads).
+                    let stamped = if require_drained_epoch.is_some_and(|epoch| {
+                        core.recv_payload_epoch() != epoch
+                            || core.has_queued_recv_bytes()
+                            || holds_payload_for(rx, entry.sid)
+                    }) {
                         core.release_reserved_send();
                         Err(Error::ProtocolError(format!(
                             "SMP session {} received payload bytes before its next request was sent",
@@ -1639,7 +1643,7 @@ mod tests {
             deadline,
             credit: SendCreditGuard::new(Arc::clone(entry)),
             done_tx,
-            require_drained: false,
+            require_drained_epoch: None,
             stamp_track: None,
         };
         assert!(send_cmd(shared, cmd_tx, cmd), "driver channel open");

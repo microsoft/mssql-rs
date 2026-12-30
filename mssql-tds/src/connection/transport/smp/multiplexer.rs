@@ -456,17 +456,6 @@ impl SmpSession {
             .has_queued_recv_bytes()
     }
 
-    /// True while at least one outbound `DATA` frame is reserved/queued in
-    /// `SmpDriver` and has not yet been stamped to the wire or refused.
-    pub(crate) fn has_pending_outbound_sends(&self) -> bool {
-        self.entry
-            .core
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reserved_sends()
-            > 0
-    }
-
     /// Inspects queued inbound `DATA` payloads when the peer has already closed
     /// this session (`FinReceived`). Returns `None` in every other state.
     pub(crate) fn inspect_fin_recv_queue<R>(
@@ -816,6 +805,7 @@ impl SmpSession {
         } else {
             (None, None)
         };
+        let require_drained_epoch = require_drained.then(|| core.recv_payload_epoch());
         let stamp_track = track_stamp_refusal.then(|| self.entry.begin_tracked_send());
         let cmd = SmpDriverCmd::Data {
             entry: Arc::clone(&self.entry),
@@ -823,7 +813,7 @@ impl SmpSession {
             deadline,
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
-            require_drained,
+            require_drained_epoch,
             stamp_track: stamp_track.as_ref().map(TrackedSendHandle::generation),
         };
         #[cfg(test)]
@@ -874,12 +864,12 @@ impl SmpSession {
     /// While a response streams on the connection ([`SmpShared::demand_mode`]), a
     /// reader whose queue is empty reads the stream itself (see [`read_inline`]),
     /// as the application thread does on a connection without MARS.
-    pub(crate) fn poll_recv_data_with_budget(
+    pub(crate) fn poll_recv_chunk_with_budget(
         &self,
         cx: &mut Context<'_>,
         wait: bool,
         budget: &mut usize,
-    ) -> Poll<TdsResult<Option<Bytes>>> {
+    ) -> Poll<TdsResult<Option<RecvChunk>>> {
         if *budget == 0 {
             if wait {
                 cx.waker().wake_by_ref();
@@ -966,6 +956,17 @@ impl SmpSession {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn poll_recv_data_with_budget(
+        &self,
+        cx: &mut Context<'_>,
+        wait: bool,
+        budget: &mut usize,
+    ) -> Poll<TdsResult<Option<Bytes>>> {
+        self.poll_recv_chunk_with_budget(cx, wait, budget)
+            .map_ok(|chunk| chunk.map(|chunk| chunk.payload))
+    }
+
     /// Convenience wrapper over [`Self::poll_recv_data_with_budget`] with a fresh
     /// [`MAX_INLINE_FRAMES`] budget for single-frame test polls.
     #[cfg(test)]
@@ -1041,7 +1042,7 @@ impl SmpSession {
     /// frames not yet charged by `read_inline`).
     fn take_recv_data(&self, budget: &mut usize, charge_data: bool) -> Taken {
         loop {
-            let (payload, should_ack) = {
+            let (payload, should_ack, pre_stamp) = {
                 let mut core = self
                     .entry
                     .core
@@ -1053,6 +1054,11 @@ impl SmpSession {
                     }
                     *budget -= 1;
                 }
+                // Captured under `entry.core` lock at dequeue time: if an
+                // outbound DATA frame is still queued unstamped (`reserved_sends > 0`),
+                // these bytes cannot be the response to that queued request even
+                // if `SmpDriver` stamps it before the reader frames or parses them.
+                let pre_stamp = core.reserved_sends() > 0;
                 let consumed = core.consume_recv_packet(Instant::now);
                 if consumed.is_none() && !self.is_read_terminal(&core) {
                     let maybe_dropped_unstamped = core.is_closing() && !core.is_syn_stamped();
@@ -1071,7 +1077,7 @@ impl SmpSession {
                     self.mux.shared.remove_read_waiter();
                 }
                 match consumed {
-                    Some(consumed) => consumed,
+                    Some((payload, should_ack)) => (payload, should_ack, pre_stamp),
                     None if self.mux.is_dead() => {
                         return Taken::Ready(Err(self.mux.dead_error()));
                     }
@@ -1087,7 +1093,7 @@ impl SmpSession {
                 if charge_data {
                     *budget = budget.saturating_sub(1);
                 }
-                return Taken::Ready(Ok(Some(payload)));
+                return Taken::Ready(Ok(Some(RecvChunk { payload, pre_stamp })));
             }
         }
     }
@@ -1138,7 +1144,7 @@ impl SmpSession {
     pub(crate) fn try_recv_data(&self) -> TdsResult<Option<Bytes>> {
         let mut budget = MAX_INLINE_FRAMES;
         match self.take_recv_data(&mut budget, true) {
-            Taken::Ready(result) => result,
+            Taken::Ready(result) => result.map(|chunk| chunk.map(|chunk| chunk.payload)),
             Taken::Nothing | Taken::Budget => Ok(None),
         }
     }
@@ -1206,10 +1212,17 @@ impl SmpSession {
     }
 }
 
+/// One non-empty inbound `[MC-SMP]` `DATA` payload paired with whether it was
+/// dequeued while an outbound `DATA` frame was still queued unstamped.
+pub(crate) struct RecvChunk {
+    pub(crate) payload: Bytes,
+    pub(crate) pre_stamp: bool,
+}
+
 /// What one non-blocking receive attempt found ([`SmpSession::take_recv_data`]).
 enum Taken {
     /// A payload, the session's end, or the transport's failure.
-    Ready(TdsResult<Option<Bytes>>),
+    Ready(TdsResult<Option<RecvChunk>>),
     /// Nothing queued.
     Nothing,
     /// The budget ran out with empty `DATA` payloads still queued.

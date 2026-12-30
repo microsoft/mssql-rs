@@ -1332,6 +1332,7 @@ impl TdsClient {
     /// one; a reset still unacknowledged after it is caught on the next token.
     fn observe_response_token(&mut self, token: &Tokens) -> TdsResult<()> {
         if matches!(self.reset_state, ResetAckState::Armed(_))
+            && !self.transport.as_writer_ref().is_pre_stamp_response()
             && self.transport.as_writer().take_settled_reset_dispatched() == Some(true)
         {
             self.reset_state = ResetAckState::AwaitingAck;

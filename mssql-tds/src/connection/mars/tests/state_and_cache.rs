@@ -872,7 +872,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
         env.apply_resync(Some(current_epoch), Some("blocked".to_string()), None, None),
         Some(current_epoch)
     );
-    env.abort_batch_mutation();
+    env.abort_batch_mutation(false);
     let resync_epoch = env.resync_epoch();
     assert_eq!(resync_epoch, Some(current_epoch + 1));
     assert_eq!(
@@ -954,7 +954,7 @@ fn shared_env_state_publishes_only_changed_fields_and_tracks_uncertainty() {
     // abort_batch_mutation decrements active_env_mutators, marks uncertain, and bumps count.
     env.begin_batch_mutation();
     let before_abort = env.database_change_count();
-    env.abort_batch_mutation();
+    env.abort_batch_mutation(false);
     assert_eq!(env.active_env_mutators(), 0);
     assert!(env.is_uncertain());
     assert_eq!(env.database_change_count(), before_abort.wrapping_add(1));
@@ -1073,6 +1073,19 @@ fn shared_env_state_preserves_sticky_case_sensitive_collation_flag() {
     already_cs.case_sensitive_collation_seen = true;
     env_ci.copy_into(&mut already_cs);
     assert!(already_cs.case_sensitive_collation_seen);
+
+    // 6. `abort_batch_mutation` preserves false on CI abort and flips sticky true
+    //    when a cancelled/aborted batch observed a CS collation before failing.
+    let mut env_abort = SharedEnvState::from_negotiated(&ci_settings());
+    env_abort.begin_batch_mutation();
+    env_abort.abort_batch_mutation(false);
+    assert!(!env_abort.case_sensitive_collation_seen());
+    env_abort.begin_batch_mutation();
+    env_abort.abort_batch_mutation(true);
+    assert!(env_abort.case_sensitive_collation_seen());
+    let mut after_abort = ci_settings();
+    env_abort.copy_into(&mut after_abort);
+    assert!(after_abort.case_sensitive_collation_seen);
 }
 
 #[test]
@@ -1437,266 +1450,343 @@ async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom(
         (hdr, payload)
     }
 
-    for (case, use_client_path, armed_reset) in [
-        ("push_clean_client with reset", true, true),
-        ("push_clean_client without reset", true, false),
-        ("push transport with reset", false, true),
-        ("push transport without reset", false, false),
-    ] {
-        let (client_side, mut server) = duplex(256);
-        let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
-        let sibling_session = mux.open_session().unwrap();
-        let ours = mux.open_session().unwrap();
-        let sid = ours.sid();
-        let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
-        server.read_exact(&mut syns).await.unwrap();
+    for split_stale in [false, true] {
+        for (base_case, use_client_path, armed_reset) in [
+            ("push_clean_client with reset", true, true),
+            ("push_clean_client without reset", true, false),
+            ("push transport with reset", false, true),
+            ("push transport without reset", false, false),
+        ] {
+            let case = format!("{base_case} split_stale={split_stale}");
+            let (client_side, mut server) = duplex(256);
+            let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+            let sibling_session = mux.open_session().unwrap();
+            let ours = mux.open_session().unwrap();
+            let sid = ours.sid();
+            let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+            server.read_exact(&mut syns).await.unwrap();
 
-        let busy = vec![0xAA; 1024];
-        sibling_session
-            .send_data_with_hook(&busy, None, None, false, false, || {})
-            .await
-            .unwrap();
-        let mut sibling_header = [0u8; SMP_HEADER_SIZE];
-        server.read_exact(&mut sibling_header).await.unwrap();
-
-        let mut cache = MarsSessionCache::new(DEFAULT_MARS_SESSION_CACHE_CAPACITY);
-        let stale = make_done_packet(0x0000);
-        let mut stale_hdr = [0u8; SMP_HEADER_SIZE];
-        SmpHeader::data(sid, stale.len(), 1, INITIAL_SMP_WINDOW)
-            .unwrap()
-            .encode(&mut stale_hdr);
-
-        if use_client_path {
-            let mut client = build_smp_client(ours);
-            if armed_reset {
-                client.prepare_reset_connection(false);
-            }
-            {
-                let exec = client.execute("SELECT 1".to_string(), ());
-                tokio::pin!(exec);
-                assert!(futures::poll!(&mut exec).is_pending(), "{case}: queued");
-            }
-            server.write_all(&stale_hdr).await.unwrap();
-            server.write_all(&stale).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !client
-                    .transport
-                    .as_network()
-                    .unwrap()
-                    .smp_session_for_test()
-                    .has_queued_recv_bytes()
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("stale EOM dispatched");
-
-            // Consume stale EOM response while the queued send is still pending.
-            client.execution_context.set_has_open_batch(true);
-            client.current_result_set_has_been_read_till_end = true;
-            client.close_query().await.unwrap();
-            assert!(
-                !client
-                    .transport
-                    .as_network()
-                    .unwrap()
-                    .smp_session_for_test()
-                    .has_queued_recv_bytes(),
-                "{case}: stale EOM consumed"
-            );
-            {
-                let net = client.transport.as_network().unwrap();
-                assert!(
-                    net.smp_response_owed(),
-                    "{case}: response_owed preserved across stale EOM"
-                );
-                assert!(!net.is_smp_clean(), "{case}: not clean while send pending");
-                assert_eq!(net.smp_settlement(), SmpSettlement::Attention, "{case}");
-            }
-
-            // Attempt cache admission BEFORE releasing the blocked sibling: MUST reject
-            // and MUST NOT wipe `reset_stamp_track` / `reset_pending`.
-            let Some(CachedMarsSession::Client(mut client)) = cache.push_clean_client(client)
-            else {
-                panic!("{case}: push_clean_client must reject pending queued send");
-            };
-            assert_eq!(cache.len(), 0, "{case}");
-            if armed_reset {
-                assert!(client.reset_pending(), "{case}: reset arm preserved");
-                assert_eq!(
-                    client.transport.as_writer().take_settled_reset_dispatched(),
-                    None,
-                    "{case}: tracking handle preserved across rejected cache admission"
-                );
-            }
-
-            // Release sibling; because stale EOM was consumed, queued send stamps and runs.
-            let mut drain = vec![0u8; busy.len()];
-            server.read_exact(&mut drain).await.unwrap();
-            let (sync_res, sid_payloads) =
-                tokio::join!(sibling_session.send_data(b"sync", None, None), async {
-                    let mut payloads = Vec::new();
-                    loop {
-                        let (hdr, payload) = read_frame(&mut server).await;
-                        if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
-                            assert_eq!(payload, b"sync", "{case}");
-                            break payloads;
-                        }
-                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
-                            payloads.push(payload);
-                        }
-                    }
-                });
-            sync_res.unwrap();
-            assert_eq!(sid_payloads.len(), 1, "{case}: queued request ran on wire");
-            let expected_status = if armed_reset { 0x09u8 } else { 0x01u8 };
-            assert_eq!(sid_payloads[0][1], expected_status, "{case}");
-
-            // Settle via ATTENTION + DONE_ATTN, verify settled reset dispatch, then cache.
-            let settle_fut = client
-                .transport
-                .as_network_mut()
-                .unwrap()
-                .settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
-            let server_ack = async {
-                let attn = loop {
-                    let (hdr, payload) = read_frame(&mut server).await;
-                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
-                        break payload;
-                    }
-                };
-                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
-                let ack = make_done_packet(0x0020);
-                let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
-                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW)
-                    .unwrap()
-                    .encode(&mut ack_hdr);
-                server.write_all(&ack_hdr).await.unwrap();
-                server.write_all(&ack).await.unwrap();
-            };
-            let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
-            settle_res.unwrap();
-            assert!(client.transport.as_network().unwrap().is_smp_clean());
-            if armed_reset {
-                assert_eq!(
-                    client.transport.as_writer().take_settled_reset_dispatched(),
-                    Some(true),
-                    "{case}: stamped-and-written reset reports Some(true)"
-                );
-            }
-            assert!(cache.push_clean_client(client).is_none(), "{case}: cached");
-            assert_eq!(cache.len(), 1, "{case}");
-        } else {
-            let mut transport = NetworkTransport::from_smp_session(ours, &test_template());
-            let mut req = vec![0u8; 16];
-            req[0] = PacketType::SqlBatch as u8;
-            req[1] = PacketStatusFlags::Eom as u8
-                | if armed_reset {
-                    PacketStatusFlags::ResetConnection as u8
-                } else {
-                    0
-                };
-            req[3] = 16;
-            req[6] = 1;
-            {
-                let send = transport.send(&req);
-                tokio::pin!(send);
-                assert!(futures::poll!(&mut send).is_pending(), "{case}: queued");
-            }
-            server.write_all(&stale_hdr).await.unwrap();
-            server.write_all(&stale).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !transport.smp_session_for_test().has_queued_recv_bytes() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("stale EOM dispatched");
-
-            // Frame and consume stale EOM via `receive_token` (exercising both
-            // `set_end_of_message` and `note_response_done`).
-            let token = transport
-                .receive_token(&ParserContext::default(), None, None)
+            let busy = vec![0xAA; 1024];
+            sibling_session
+                .send_data_with_hook(&busy, None, None, false, false, || {})
                 .await
                 .unwrap();
-            assert!(matches!(token, Tokens::Done(_)), "{case}: {token:?}");
-            assert!(
-                transport.smp_response_owed(),
-                "{case}: response_owed preserved across stale EOM"
-            );
-            assert!(!transport.is_smp_clean(), "{case}");
-            assert_eq!(
-                transport.smp_settlement(),
-                SmpSettlement::Attention,
-                "{case}"
-            );
+            let mut sibling_header = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut sibling_header).await.unwrap();
 
-            let Some(CachedMarsSession::Transport(mut transport)) = cache.push(transport) else {
-                panic!("{case}: push must reject pending queued send");
+            let mut cache = MarsSessionCache::new(DEFAULT_MARS_SESSION_CACHE_CAPACITY);
+            let stale = make_done_packet(0x0000);
+            let (piece1, piece2) = if split_stale {
+                (&stale[..10], &stale[10..])
+            } else {
+                (&stale[..], &[][..])
             };
-            assert_eq!(cache.len(), 0, "{case}");
-            if armed_reset {
-                assert_eq!(
-                    NetworkWriter::take_settled_reset_dispatched(&mut transport),
-                    None,
-                    "{case}: tracking handle preserved across rejected push"
-                );
-            }
+            let mut p1_hdr = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, piece1.len(), 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut p1_hdr);
+            let next_ack_seq = if split_stale { 3 } else { 2 };
 
-            let mut drain = vec![0u8; busy.len()];
-            server.read_exact(&mut drain).await.unwrap();
-            let (sync_res, sid_payloads) =
-                tokio::join!(sibling_session.send_data(b"sync", None, None), async {
-                    let mut payloads = Vec::new();
-                    loop {
-                        let (hdr, payload) = read_frame(&mut server).await;
-                        if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
-                            assert_eq!(payload, b"sync", "{case}");
-                            break payloads;
-                        }
-                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
-                            payloads.push(payload);
-                        }
+            if use_client_path {
+                let mut client = build_smp_client(ours);
+                if armed_reset {
+                    client.prepare_reset_connection(false);
+                }
+                {
+                    let exec = client.execute("SELECT 1".to_string(), ());
+                    tokio::pin!(exec);
+                    assert!(futures::poll!(&mut exec).is_pending(), "{case}: queued");
+                }
+                server.write_all(&p1_hdr).await.unwrap();
+                server.write_all(piece1).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !client
+                        .transport
+                        .as_network()
+                        .unwrap()
+                        .smp_session_for_test()
+                        .has_queued_recv_bytes()
+                    {
+                        tokio::task::yield_now().await;
                     }
-                });
-            sync_res.unwrap();
-            assert_eq!(
-                sid_payloads,
-                vec![req],
-                "{case}: queued request ran on wire"
-            );
+                })
+                .await
+                .expect("stale piece 1 dispatched");
 
-            let settle_fut =
-                transport.settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
-            let server_ack = async {
-                let attn = loop {
-                    let (hdr, payload) = read_frame(&mut server).await;
-                    if hdr.flags == SmpFlags::Data && hdr.sid == sid {
-                        break payload;
-                    }
+                client.execution_context.set_has_open_batch(true);
+                client.current_result_set_has_been_read_till_end = true;
+                if split_stale {
+                    // Dequeue piece 1 (emptying recv_queue while parking on piece 2),
+                    // then drain sibling so stamp_cmd runs BEFORE piece 2 arrives!
+                    let close_fut = client.close_query();
+                    tokio::pin!(close_fut);
+                    assert!(
+                        futures::poll!(&mut close_fut).is_pending(),
+                        "{case}: parked after dequeuing piece 1"
+                    );
+                    let mut drain = vec![0u8; busy.len()];
+                    server.read_exact(&mut drain).await.unwrap();
+                    let (sync_res, sid_payloads) =
+                        tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                            let mut payloads = Vec::new();
+                            loop {
+                                let (hdr, payload) = read_frame(&mut server).await;
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                                    assert_eq!(payload, b"sync", "{case}");
+                                    break payloads;
+                                }
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                                    payloads.push(payload);
+                                }
+                            }
+                        });
+                    sync_res.unwrap();
+                    assert!(
+                        sid_payloads.is_empty(),
+                        "{case}: queued start must be refused after piece 1 was dequeued"
+                    );
+                    let mut p2_hdr = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, piece2.len(), 2, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut p2_hdr);
+                    server.write_all(&p2_hdr).await.unwrap();
+                    server.write_all(piece2).await.unwrap();
+                    close_fut.await.unwrap();
+                } else {
+                    client.close_query().await.unwrap();
+                }
+
+                {
+                    let net = client.transport.as_network().unwrap();
+                    assert!(
+                        net.smp_response_owed(),
+                        "{case}: response_owed preserved across stale EOM"
+                    );
+                    assert!(!net.is_smp_clean(), "{case}: not clean after stale EOM");
+                    assert_eq!(net.smp_settlement(), SmpSettlement::Attention, "{case}");
+                }
+
+                let Some(CachedMarsSession::Client(mut client)) = cache.push_clean_client(client)
+                else {
+                    panic!("{case}: push_clean_client must reject unsettled session");
                 };
-                assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
-                let ack = make_done_packet(0x0020);
-                let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
-                SmpHeader::data(sid, ack.len(), 2, INITIAL_SMP_WINDOW)
+                assert_eq!(cache.len(), 0, "{case}");
+                if armed_reset {
+                    assert!(client.reset_pending(), "{case}: reset arm preserved");
+                    if !split_stale {
+                        assert_eq!(
+                            client.transport.as_writer().take_settled_reset_dispatched(),
+                            None,
+                            "{case}: tracking handle preserved across rejected cache admission"
+                        );
+                    }
+                }
+
+                if !split_stale {
+                    let mut drain = vec![0u8; busy.len()];
+                    server.read_exact(&mut drain).await.unwrap();
+                    let (sync_res, sid_payloads) =
+                        tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                            let mut payloads = Vec::new();
+                            loop {
+                                let (hdr, payload) = read_frame(&mut server).await;
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                                    assert_eq!(payload, b"sync", "{case}");
+                                    break payloads;
+                                }
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                                    payloads.push(payload);
+                                }
+                            }
+                        });
+                    sync_res.unwrap();
+                    assert!(
+                        sid_payloads.is_empty(),
+                        "{case}: queued start refused over dequeued stale EOM"
+                    );
+                }
+
+                let settle_fut = client
+                    .transport
+                    .as_network_mut()
                     .unwrap()
-                    .encode(&mut ack_hdr);
-                server.write_all(&ack_hdr).await.unwrap();
-                server.write_all(&ack).await.unwrap();
-            };
-            let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
-            settle_res.unwrap();
-            assert!(transport.is_smp_clean(), "{case}");
-            if armed_reset {
+                    .settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
+                let server_ack = async {
+                    let attn = loop {
+                        let (hdr, payload) = read_frame(&mut server).await;
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                            break payload;
+                        }
+                    };
+                    assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+                    let ack = make_done_packet(0x0020);
+                    let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, ack.len(), next_ack_seq, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut ack_hdr);
+                    server.write_all(&ack_hdr).await.unwrap();
+                    server.write_all(&ack).await.unwrap();
+                };
+                let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
+                settle_res.unwrap();
+                assert!(client.transport.as_network().unwrap().is_smp_clean());
+                if armed_reset {
+                    assert_eq!(
+                        client.transport.as_writer().take_settled_reset_dispatched(),
+                        Some(false),
+                        "{case}: refused queued reset must report Some(false)"
+                    );
+                }
+                assert!(cache.push_clean_client(client).is_none(), "{case}: cached");
+                assert_eq!(cache.len(), 1, "{case}");
+            } else {
+                let mut transport = NetworkTransport::from_smp_session(ours, &test_template());
+                let mut req = vec![0u8; 16];
+                req[0] = PacketType::SqlBatch as u8;
+                req[1] = PacketStatusFlags::Eom as u8
+                    | if armed_reset {
+                        PacketStatusFlags::ResetConnection as u8
+                    } else {
+                        0
+                    };
+                req[3] = 16;
+                req[6] = 1;
+                {
+                    let send = transport.send(&req);
+                    tokio::pin!(send);
+                    assert!(futures::poll!(&mut send).is_pending(), "{case}: queued");
+                }
+                server.write_all(&p1_hdr).await.unwrap();
+                server.write_all(piece1).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !transport.smp_session_for_test().has_queued_recv_bytes() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("stale piece 1 dispatched");
+
+                let ctx = ParserContext::default();
+                if split_stale {
+                    let recv_fut = transport.receive_token(&ctx, None, None);
+                    tokio::pin!(recv_fut);
+                    assert!(
+                        futures::poll!(&mut recv_fut).is_pending(),
+                        "{case}: parked after dequeuing piece 1"
+                    );
+                    let mut drain = vec![0u8; busy.len()];
+                    server.read_exact(&mut drain).await.unwrap();
+                    let (sync_res, sid_payloads) =
+                        tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                            let mut payloads = Vec::new();
+                            loop {
+                                let (hdr, payload) = read_frame(&mut server).await;
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                                    assert_eq!(payload, b"sync", "{case}");
+                                    break payloads;
+                                }
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                                    payloads.push(payload);
+                                }
+                            }
+                        });
+                    sync_res.unwrap();
+                    assert!(
+                        sid_payloads.is_empty(),
+                        "{case}: queued start refused after piece 1 dequeued"
+                    );
+                    let mut p2_hdr = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, piece2.len(), 2, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut p2_hdr);
+                    server.write_all(&p2_hdr).await.unwrap();
+                    server.write_all(piece2).await.unwrap();
+                    let token = recv_fut.await.unwrap();
+                    assert!(matches!(token, Tokens::Done(_)), "{case}: {token:?}");
+                } else {
+                    let token = transport.receive_token(&ctx, None, None).await.unwrap();
+                    assert!(matches!(token, Tokens::Done(_)), "{case}: {token:?}");
+                }
+
+                assert!(
+                    transport.smp_response_owed(),
+                    "{case}: response_owed preserved across stale EOM"
+                );
+                assert!(!transport.is_smp_clean(), "{case}");
                 assert_eq!(
-                    NetworkWriter::take_settled_reset_dispatched(&mut transport),
-                    Some(true),
+                    transport.smp_settlement(),
+                    SmpSettlement::Attention,
                     "{case}"
                 );
+
+                let Some(CachedMarsSession::Transport(mut transport)) = cache.push(transport)
+                else {
+                    panic!("{case}: push must reject unsettled session");
+                };
+                assert_eq!(cache.len(), 0, "{case}");
+                if armed_reset && !split_stale {
+                    assert_eq!(
+                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                        None,
+                        "{case}: tracking handle preserved across rejected push"
+                    );
+                }
+
+                if !split_stale {
+                    let mut drain = vec![0u8; busy.len()];
+                    server.read_exact(&mut drain).await.unwrap();
+                    let (sync_res, sid_payloads) =
+                        tokio::join!(sibling_session.send_data(b"sync", None, None), async {
+                            let mut payloads = Vec::new();
+                            loop {
+                                let (hdr, payload) = read_frame(&mut server).await;
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sibling_session.sid() {
+                                    assert_eq!(payload, b"sync", "{case}");
+                                    break payloads;
+                                }
+                                if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                                    payloads.push(payload);
+                                }
+                            }
+                        });
+                    sync_res.unwrap();
+                    assert!(
+                        sid_payloads.is_empty(),
+                        "{case}: queued start refused over dequeued stale EOM"
+                    );
+                }
+
+                let settle_fut = transport
+                    .settle_smp_session(tokio::time::Instant::now() + Duration::from_secs(5));
+                let server_ack = async {
+                    let attn = loop {
+                        let (hdr, payload) = read_frame(&mut server).await;
+                        if hdr.flags == SmpFlags::Data && hdr.sid == sid {
+                            break payload;
+                        }
+                    };
+                    assert_eq!(attn, crate::test_packet_support::ATTENTION_PACKET, "{case}");
+                    let ack = make_done_packet(0x0020);
+                    let mut ack_hdr = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, ack.len(), next_ack_seq, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut ack_hdr);
+                    server.write_all(&ack_hdr).await.unwrap();
+                    server.write_all(&ack).await.unwrap();
+                };
+                let (settle_res, ()) = tokio::join!(settle_fut, server_ack);
+                settle_res.unwrap();
+                assert!(transport.is_smp_clean(), "{case}");
+                if armed_reset {
+                    assert_eq!(
+                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                        Some(false),
+                        "{case}: refused queued reset must report Some(false)"
+                    );
+                }
+                assert!(cache.push(transport).is_none(), "{case}: cached");
+                assert_eq!(cache.len(), 1, "{case}");
             }
-            assert!(cache.push(transport).is_none(), "{case}: cached");
-            assert_eq!(cache.len(), 1, "{case}");
         }
     }
 }

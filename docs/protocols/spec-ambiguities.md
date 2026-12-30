@@ -41,6 +41,7 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.7.6` | Session state after `DONE_SRVERROR` | SqlClient treats `DONE_SRVERROR` as fatal except on its attention and reader-close drains; we fail the request like `DONE_ERROR` and every reader, those drains included, marks the connection known-dead, even after a non-fatal ERROR |
 | `MS-TDS` | `2.2.7.7` | Token after a procedure call's `EXEC` `DONEINPROC` | SQL Server follows a prepared or parameterized batch's `EXEC` `DONEINPROC` (no count) with the wrapper's `RETURNSTATUS`/`RETURNVALUE` tail, not a `DONEPROC` or `DONEINPROC`; the RPC-tail look-ahead reads through a count-less, error-free one |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
+| `MS-TDS` | `2.2.7.9` | Transaction `ENVCHANGE` emission under MARS (TM vs. batch-owned T-SQL) | Over MARS on SQL Server 2025, outer/full TM requests and T-SQL `COMMIT`/`ROLLBACK` ending a TM transaction emit `ENVCHANGE` `8`/`9`/`10`, whereas nested TM requests, plain savepoint rollbacks, and batch-owned T-SQL transactions emit no `ENVCHANGE` (rolling back unclosed batch-owned transactions with error `3997`); `TransactionState::apply_envchange` tracks only server-emitted connection-scoped `ENVCHANGE`s with per-subtype side matching and CAS verification |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
 | `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is settled with `ATTENTION`, `EOM \| IGNORE`, or its framing tail instead, and the physical connection is retired without `FIN` when that cannot be done |
@@ -795,6 +796,61 @@ other outer or inner lengths with `Error::ProtocolError`. In
 `test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
 `mssql-tds/src/connection/execution_context.rs` +
 `test_transaction_ended_env_change_clears_descriptor`.
+
+## MS-TDS 2.2.7.9 — Transaction `ENVCHANGE` emission under MARS (TM vs. batch-owned T-SQL)
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.7.9` defines transaction `ENVCHANGE` subtypes
+`8` (`BeginTransaction`), `9` (`CommitTransaction`), `10` (`RollbackTransaction`), `11`
+(`EnlistDtcTransaction`), `12` (`DefectTransaction`), and `17` (`TransactionEnded`), and `[MS-TDS]
+2.2.6.9` defines Transaction Manager (`TM_*`) requests, without specifying which operations emit
+transaction `ENVCHANGE` tokens over MARS or how batch-scoped T-SQL transactions interact with
+connection-scoped TM transactions.
+
+**What really happens.** Measured on SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, MARS TDS
+7.4, 4,096-byte packets, plaintext; 105 replies across 7 logins, 109 `DONE`s, 74 witness rows;
+both SIDs survived every case under the same SPID):
+
+- Outer `TM_BEGIN_XACT`, full `TM_COMMIT_XACT`, and full `TM_ROLLBACK_XACT` emitted `ENVCHANGE`
+  `8` (`NEW`), `9` (`OLD`), and `10` (`OLD`) followed by `DONE(0x0000, CurCmd=0xFD, rows=0)`.
+  Chained `TM_COMMIT_XACT` / `TM_ROLLBACK_XACT` with `fBeginXact` emitted `ENVCHANGE 9`/`10`
+  (`OLD`) → `ENVCHANGE 8` (`NEW`) → `DONE(0x0000, CurCmd=0xFD, rows=0)`.
+- Nested `TM_BEGIN_XACT`, nested `TM_COMMIT_XACT`, `TM_SAVE_XACT`, and plain successful savepoint
+  rollback returned bare `DONE(0x0000, CurCmd=0xFD, rows=0)` with no `ENVCHANGE` (`@@TRANCOUNT`
+  `2`/`1`/`1`/`1`).
+- Savepoint rollback with `fBeginXact` returned `ERROR 3978` (severity 16, state 1) →
+  `ENVCHANGE 10` (`OLD`) → `DONE(0x0002, CurCmd=0xFD, rows=0)` (see also `2.2.6.9` above).
+- Plain savepoint rollback on SID 0 while SID 1 held unsent rows (stalled at 4 receive frames)
+  returned `ERROR 3981` (severity 16, state 3) → `ENVCHANGE 10` (`OLD`) → `DONE(0x0002,
+  CurCmd=0xFD, rows=0)` on SID 0; SID 1 still delivered all 8,192 rows → `DONE(0x0011,
+  CurCmd=0xC1, rows=8192)` → `ERROR 3998` (severity 16, state 1) → duplicate `ENVCHANGE 10`
+  (`OLD`) → `DONE(0x0002, CurCmd=0xFD, rows=0)` (see also `2.2.5.3.2` above).
+- T-SQL `COMMIT` / `ROLLBACK` inside a SQL batch ending a **TM-opened** transaction emitted
+  `ENVCHANGE 9` (`OLD`) / `10` (`OLD`) → `DONE(0x0000, CurCmd=0xD5|0xD2, rows=0)`.
+- **Batch-owned** T-SQL `BEGIN TRAN` + `COMMIT` / `ROLLBACK` inside a SQL batch returned
+  `DONE(0x0001, CurCmd=0xD4, rows=0)` → `DONE(0x0000, CurCmd=0xD5|0xD2, rows=0)` with **no**
+  `ENVCHANGE`.
+- Unclosed batch-owned T-SQL `BEGIN TRAN` at MARS batch end returned `DONE(0x0001, CurCmd=0xD4,
+  rows=0)` → `ERROR 3997` (severity 16, state 1) → `DONE(0x0002, CurCmd=0xFD, rows=0)` with **no**
+  `ENVCHANGE` and `@@TRANCOUNT = 0`.
+- Subtypes `12` (`DefectTransaction`) and `17` (`TransactionEnded`) were not emitted by LocalDB in
+  these cases and remain verified via wire-parser and state-machine unit fixtures.
+
+**Resolution (what we do).** In dark-launched `TransactionState::apply_envchange`
+(`mssql-tds/src/connection/mars/state.rs`), track only server-emitted connection-scoped
+transaction `ENVCHANGE` subtypes (`8`/`9`/`10`/`11`/`12`/`17`) using `EnvChangeTokenParser`'s
+per-subtype descriptor side (`8`/`11`/`12` on `NEW`, `9`/`10` on `OLD`, `17` on either side) with
+CAS verification on non-TM responses — clearing active TM transactions ended by T-SQL
+`COMMIT`/`ROLLBACK` and ignoring duplicate/stale `ENVCHANGE 10` notifications (as after
+`3981`/`3998`), while batch-owned T-SQL transactions emit no `ENVCHANGE` and never mutate
+connection-scoped state. `TransactionState::reset` clears `descriptor` to `0` and advances `epoch`
+only on full `RESETCONNECTION` or reconnect (`RESETCONNECTIONSKIPTRAN` preserves the transaction).
+
+**Authoritative source.** Live wire probe on SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe,
+MARS TDS 7.4, 4,096-byte packets, plaintext); `[MS-TDS] 2.2.7.9` and `2.2.6.9`.
+
+**Pinned by.** `mssql-tds/src/connection/mars/state.rs` (`TransactionState::apply_envchange`,
+`TransactionState::reset`) + `mssql-tds/src/connection/mars/tests/state_and_cache.rs` +
+`transaction_state_cas_and_ambiguous_non_tm_begin_from_real_envchange_parser`.
 
 ## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
 

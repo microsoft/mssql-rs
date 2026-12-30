@@ -286,6 +286,11 @@ pub(crate) struct SmpSessionCore {
     /// read demand (`SmpShared::read_waiters`). Changed only under this core's
     /// lock, and the count only on its transitions.
     reader_waiting: bool,
+    /// Monotonic count of non-empty inbound `DATA` payloads dequeued by the
+    /// session reader. Captured when a `require_drained` request start is
+    /// queued so `SmpDriver::stamp_cmd` still refuses it even if the reader
+    /// already emptied `recv_queue` before stamping.
+    recv_payload_epoch: u64,
 }
 
 impl SmpSessionCore {
@@ -328,7 +333,13 @@ impl SmpSessionCore {
             block_packets: 0,
             block_bytes: 0,
             reader_waiting: false,
+            recv_payload_epoch: 0,
         }
+    }
+
+    /// Monotonic count of non-empty inbound `DATA` payloads dequeued so far.
+    pub(crate) fn recv_payload_epoch(&self) -> u64 {
+        self.recv_payload_epoch
     }
 
     /// Marks the session's reader as waiting; `true` if it was not.
@@ -760,6 +771,9 @@ impl SmpSessionCore {
         now: impl FnOnce() -> Instant,
     ) -> Option<(Bytes, bool)> {
         let payload = self.recv_queue.pop_front()?;
+        if !payload.is_empty() {
+            self.recv_payload_epoch = self.recv_payload_epoch.wrapping_add(1);
+        }
         self.recv_buffered_bytes = self.recv_buffered_bytes.saturating_sub(payload.len());
         self.high_water_for_recv = self.high_water_for_recv.wrapping_add(1);
 
