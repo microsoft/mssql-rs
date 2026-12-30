@@ -2013,8 +2013,10 @@ msodbcsql build is measured.
     unwritten, where msodbcsql writes the digits that fit, terminated
     (`1234567.0000` into 7 bytes arrives as `123456`). Bound columns and
     `SQLGetData` also leave the length untouched, where msodbcsql writes 0;
-    a procedure output parameter sets it to 0, as msodbcsql does
-    (`output_params::write_value`). ODBC leaves both undefined after
+    a procedure output parameter sets its indicator to 0, as msodbcsql does
+    (`output_params::write_value`), which is `SQLBindParameter`'s shared
+    length/indicator; an octet-length pointer bound separately through the
+    APD stays untouched. ODBC leaves both undefined after
     `SQL_ERROR`. Measured through `SQLGetData`, and pinned by the untouched
     buffer and length in `get_data_number_text_matches_msodbcsql`.
     Signed off by Theekshna Kotian (product owner) on 2026-12-28 (option A in

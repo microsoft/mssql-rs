@@ -468,7 +468,9 @@ msodbcsql shortens it when the buffer is too small:
 - If the integer digits cannot fit, the conversion fails with `22003` and the
   buffer is not written (msodbcsql writes the digits that fit). Bound columns
   and `SQLGetData` also leave the length untouched, where msodbcsql writes 0;
-  a procedure output parameter's length is set to 0, as in msodbcsql (see
+  a procedure output parameter's indicator is set to 0, as in msodbcsql
+  (`SQLBindParameter`'s shared length/indicator; an octet-length pointer bound
+  separately through the APD stays untouched; see
   [parity deviation 58](parity-deviations.md)).
   For a `decimal`, that is when no fractional digit
   remains to cut; for `money`, when the digits before the point do not fit.
