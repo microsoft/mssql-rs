@@ -203,9 +203,16 @@ fn release_connection_runtime(
 /// Builds the runtime a DBC owns. `current_thread` lets the thread inside
 /// `block_on` drive the reactor itself, so a round trip that has to wait
 /// costs one wakeup instead of a worker hop (ADO 50014).
+///
+/// The reactor serves this connection's socket and the runtime's waker, so a
+/// tick rarely has more than a few events; extras (a MultiSubnetFailover login
+/// races up to 64 sockets) stay queued for the next tick. Above 16 entries,
+/// Windows `GetQueuedCompletionStatusEx` gets slower per call (kernel pool
+/// allocation); Tokio's default of 1024 costs ~2 µs more per wait.
 pub(crate) fn new_connection_runtime(reaper: Weak<RuntimeReaper>) -> io::Result<ConnectionRuntime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_io_events_per_tick(16)
         .build()
         .inspect_err(|e| {
             error!(%e, "failed to create connection Tokio runtime");
