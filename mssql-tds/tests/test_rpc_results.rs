@@ -912,4 +912,136 @@ mod rpc_results {
 
         Ok(())
     }
+
+    fn sql_error_numbers(error: Error) -> Vec<u32> {
+        match error {
+            Error::SqlServerError { diagnostics } => {
+                diagnostics.errors.iter().map(|e| e.number).collect()
+            }
+            other => panic!("expected a SQL Server error, got {other:?}"),
+        }
+    }
+
+    /// Checks the connection answers its next request with that request's own
+    /// result, not a token the previous response left unread.
+    async fn assert_reusable(connection: &mut TdsClient) {
+        assert!(!connection.is_connection_dead());
+        connection
+            .execute("SELECT 2".to_string(), ())
+            .await
+            .unwrap();
+        let scalar = get_scalar_value(connection).await.unwrap();
+        assert!(matches!(scalar, Some(ColumnValues::Int(2))), "{scalar:?}");
+    }
+
+    fn int_param(value: i32) -> RpcParameter {
+        RpcParameter::new(
+            Some("@P1".into()),
+            StatusFlags::NONE,
+            SqlType::Int(Some(value)),
+        )
+    }
+
+    /// A procedure called as an RPC raises, then returns a row set: the drain
+    /// after the error reads the row set and the RPC's DONEPROC (#1220).
+    #[tokio::test]
+    async fn test_procedure_error_then_rowset_leaves_connection_reusable() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        execute_non_query(
+            &mut connection,
+            "CREATE PROCEDURE #RaiseThenSelect AS BEGIN RAISERROR('raised', 16, 1); SELECT 7 AS a; END"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let error = connection
+            .execute_stored_procedure("#RaiseThenSelect".to_string(), None, None, ())
+            .await
+            .unwrap_err();
+
+        assert_eq!(sql_error_numbers(error), [50000]);
+        assert_reusable(&mut connection).await;
+    }
+
+    /// `sp_prepexec` returns its `@handle` after a failed statement's
+    /// DONEINPROC, whether the error comes before or inside a row set. The
+    /// handle must be captured and run on re-execution (#1220).
+    #[tokio::test]
+    async fn test_failed_prepexec_captures_handle_for_reuse() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        for (sql, failing) in [
+            (
+                "IF @P1 = 0 RAISERROR('raised', 16, 1) ELSE SELECT @P1 AS a",
+                50000,
+            ),
+            ("SELECT 10 / @P1 AS a", 8134),
+        ] {
+            let mut statement = PreparedStatement::new(sql);
+            let mut orphaned = None;
+
+            let error = match connection
+                .execute_prepared(&mut statement, vec![int_param(0)], &mut orphaned, ())
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => connection.next_row().await.unwrap_err(),
+            };
+            assert_eq!(sql_error_numbers(error), [failing], "{sql}");
+            let id = statement.id().expect("the failed prepexec's handle");
+            assert_reusable(&mut connection).await;
+
+            let result = connection
+                .execute_prepared(&mut statement, vec![int_param(5)], &mut orphaned, ())
+                .await
+                .unwrap();
+            assert!(matches!(result, StatementResult::Rows), "{sql}");
+            assert_eq!(statement.id(), Some(id), "{sql}: re-prepared");
+            let expected = if failing == 8134 { 2 } else { 5 };
+            assert!(matches!(
+                connection.next_row().await.unwrap().as_deref(),
+                Some([ColumnValues::Int(value)]) if *value == expected
+            ));
+            connection.close_query().await.unwrap();
+            connection.unprepare(id, ()).await.unwrap();
+            assert_reusable(&mut connection).await;
+        }
+    }
+
+    /// A parameter-array batch whose middle set fails reports the error on
+    /// that set and reads every RPC's DONEPROC (#1220).
+    #[tokio::test]
+    async fn test_parameter_array_with_failing_set_leaves_connection_reusable() {
+        let mut connection = begin_connection(&build_tcp_datasource()).await;
+        let mut statement = PreparedStatement::new("SELECT 10 / @P1 AS a");
+        let mut orphaned = None;
+        let rows = [1, 0, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| Ok((index, vec![int_param(value)])));
+
+        let result = connection
+            .execute_prepared_batch(&mut statement, rows, &mut orphaned, ())
+            .await
+            .unwrap();
+
+        assert!(result.complete);
+        let sets: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let errors: Vec<_> = row.errors.iter().map(|e| e.number).collect();
+                (row.row_index, row.has_result_set, errors)
+            })
+            .collect();
+        assert_eq!(
+            sets,
+            [(0, true, vec![]), (1, true, vec![8134]), (2, true, vec![])]
+        );
+        assert_reusable(&mut connection).await;
+        connection
+            .unprepare(statement.id().unwrap(), ())
+            .await
+            .unwrap();
+    }
 }
