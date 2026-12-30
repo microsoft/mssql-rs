@@ -70,9 +70,10 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
 - A live test that creates a server object outside the session, such as a database, must keep
   every step before its cleanup fallible (`?`), with no panicking helpers or accessors (use
   `Row::try_get`, not `Row::get`), so a failure can't skip the drop.
-- For a method acting on a server object, test it live against an object created by the facade
-  and one created in T-SQL, in each transaction kind (facade, nested, T-SQL `BEGIN`, implicit),
-  and in its main use case, such as recovering after a failed statement.
+- For a method acting on a transaction-scoped named object, such as a savepoint, test it live
+  against an object created by the facade and one created in T-SQL, in each transaction kind
+  (facade, nested, T-SQL `BEGIN`, implicit), and in its main use case, such as recovering after
+  a failed statement.
 
 ## Validation
 
