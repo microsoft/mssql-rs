@@ -828,7 +828,10 @@ on; these guarantees were verified against msodbcsql's behavior.
   Manager and cold TLS initialization: a direct Rust call omits their stack cost.
   Keep native-stack concurrency tests intact rather than increasing worker stacks
   to mask an overflow. Use `small_stack_connect_test` with a release driver to
-  enforce the 128 KiB budget.
+  enforce the 128 KiB budget. Its stack use depends on the CPU: on AVX-512 agents,
+  Ubuntu 24.04's OpenSSL runs an AES-GCM routine with a ~1.6 KiB frame that AVX2
+  machines never reach. On a host without AVX-512, run the test binary under
+  Intel SDE (`sde64 -icx -- small_stack_connect_test`) to exercise that path.
 
 ## 11. Performance and FFI data movement
 

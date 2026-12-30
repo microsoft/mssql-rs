@@ -935,6 +935,27 @@ fn take_result_set_description_preserves_matching_classification_and_clears_clie
     assert!(mismatched.data_classification().is_none());
 }
 
+// Unboxed, the reconnect's connect future made this about 16 KiB on x64, on the
+// recovery path's application-thread stack.
+#[test]
+fn reconnect_future_holds_a_boxed_connect() {
+    use crate::connection::session_recovery::SessionStateTable;
+
+    const MAX: usize = 4096;
+    let context = ClientContext::default();
+    let snapshot = SessionStateTable::new().snapshot(None, None, None);
+    let size = std::mem::size_of_val(&reconnect_with_policy(
+        &context,
+        &snapshot,
+        Duration::ZERO,
+        None,
+    ));
+    assert!(
+        size <= MAX,
+        "reconnect_with_policy future is {size} B, expected <= {MAX} B"
+    );
+}
+
 #[tokio::test]
 async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budget() {
     use crate::connection::session_recovery::SessionStateTable;
