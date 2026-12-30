@@ -766,20 +766,29 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
         Execute(BatchErrorMode),
         PreparedBatch,
         BulkPreamble,
+        // A collected server ERROR must not replace the reset failure.
+        PreparedBatchAfterError,
+        BulkPreambleAfterError,
     }
     for entry in [
         Entry::Execute(BatchErrorMode::Abort),
         Entry::Execute(BatchErrorMode::Continue),
         Entry::PreparedBatch,
         Entry::BulkPreamble,
+        Entry::PreparedBatchAfterError,
+        Entry::BulkPreambleAfterError,
     ] {
         for next_request in [Next::Save, Next::DtcAddress] {
             let case = format!("{entry:?} {next_request:?}");
-            let tokens = [
-                tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE),
-                tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()),
-            ]
-            .concat();
+            let mut tokens = Vec::new();
+            if matches!(
+                entry,
+                Entry::PreparedBatchAfterError | Entry::BulkPreambleAfterError
+            ) {
+                tokens.extend(error_token_bytes(4815, 16, "bulk preamble"));
+            }
+            tokens.extend(tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE));
+            tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
             let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
             client.prepare_reset_connection(false);
             let statement_id = client.register_prepared_handle_for_test(42);
@@ -790,11 +799,11 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
                         .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
                         .await
                         .map(|_| ()),
-                    Entry::PreparedBatch => client
+                    Entry::PreparedBatch | Entry::PreparedBatchAfterError => client
                         .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
                         .await
                         .map(|_| ()),
-                    Entry::BulkPreamble => client
+                    Entry::BulkPreamble | Entry::BulkPreambleAfterError => client
                         .send_batch_and_consume_response("q".to_string(), None, None, None)
                         .await
                         .map(|_| ()),

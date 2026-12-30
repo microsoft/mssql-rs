@@ -389,14 +389,18 @@ impl TdsClient {
     /// `retire_after_failed_drain`); `get_dtc_address` would otherwise read it
     /// as its own reply. ERRORs collected before the failure are the request's
     /// outcome, so they outrank the drain failure, as in
-    /// `consume_transaction_response`.
+    /// `consume_transaction_response`. An unacknowledged reset is the
+    /// exception: it says the session state the request ran under is unknown,
+    /// which callers must be able to tell apart from a statement error.
     fn retire_failed_bulk_drain(
         &mut self,
         error: crate::error::Error,
         collected_errors: &mut Vec<SqlErrorInfo>,
     ) -> crate::error::Error {
         self.retire_after_failed_read(&error);
-        if collected_errors.is_empty() {
+        if collected_errors.is_empty()
+            || matches!(error, crate::error::Error::ConnectionResetNotAcknowledged)
+        {
             return error;
         }
         warn!(
