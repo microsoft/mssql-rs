@@ -1392,12 +1392,12 @@ fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> 
             plan.stmt = PreparedStatement::new(sql);
             plan.marker_count = marker_count;
         }
-        plan.escape_translation = Some(EscapeTranslation {
+        plan.escape_translation = Some(Box::new(EscapeTranslation {
             noscan,
             output_flags,
             returns_status,
             procedure,
-        });
+        }));
     }
     Ok(())
 }
@@ -1680,8 +1680,16 @@ fn stage_execution_claimed(
     // binding left off: the RETURNSTATUS token carries it. Data-at-execution
     // keeps the EXEC text path, which streams; only the builder knows whether
     // a value is streamed, so it decides.
-    let procedure_params = if procedure_candidate {
-        let params = unsafe {
+    // One expression yields the set so the common path destructures the
+    // builder's result in place, with no intermediate `Option` to move through.
+    let mut use_procedure = false;
+    let ParamsWithDae {
+        params,
+        dae_params,
+        tvp_row_counts,
+        fractional_truncated,
+    } = if procedure_candidate
+        && let positional = unsafe {
             build_positional_params(
                 &mut stmt_state,
                 marker_count,
@@ -1690,22 +1698,13 @@ fn stage_execution_claimed(
                 bind_offset,
                 "SQLExecute",
             )
-        }?;
-        params.dae_params.is_empty().then_some(params)
+        }?
+        && positional.dae_params.is_empty()
+    {
+        use_procedure = true;
+        positional
     } else {
-        None
-    };
-    let use_procedure = procedure_params.is_some();
-    let ParamsWithDae {
-        params,
-        dae_params,
-        tvp_row_counts,
-        fractional_truncated,
-    } = match procedure_params {
-        Some(params) => params,
-        None => {
-            unsafe { build_named_params(&mut stmt_state, marker_count, bind_offset, "SQLExecute") }?
-        }
+        unsafe { build_named_params(&mut stmt_state, marker_count, bind_offset, "SQLExecute") }?
     };
     select_prepared_route(&mut stmt_state, use_procedure);
     stmt_state.call_returns_status = use_procedure && returns_status;

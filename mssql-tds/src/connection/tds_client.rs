@@ -2126,7 +2126,7 @@ pub struct PreparedStatement {
     declaration: Option<Box<[ParameterName]>>,
     /// Set when the statement is one stored-procedure call prepared as an RPC
     /// (`sp_prepexecrpc`) rather than as `sql` text.
-    procedure: Option<String>,
+    procedure: Option<Box<str>>,
 }
 
 impl PreparedStatement {
@@ -2157,7 +2157,7 @@ impl PreparedStatement {
     /// not supported on this route.
     pub fn procedure(name: impl Into<String>, sql: impl Into<String>) -> Self {
         Self {
-            procedure: Some(name.into()),
+            procedure: Some(name.into().into_boxed_str()),
             ..Self::new(sql)
         }
     }
