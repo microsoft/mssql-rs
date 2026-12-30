@@ -335,6 +335,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   msodbcsql's truncation), does every other source type reaching that target match the reference
   driver too? Probe each untouched arm with the same boundary inputs against the reference driver,
   and either fix it, pin it, or track it with a work item.
+- **A multi-call delivery rule documented as if it held for every call.** When a diff documents
+  how a value behaves across calls (a truncating first read, then follow-ups), does each stated
+  rule name the call state it applies to, and does any general claim ("not returned in parts")
+  exclude the fallback paths that keep the older behavior? Cross each fallback path (null target,
+  declined client encoding) with each call state, and match every documented outcome to a test
+  that drives that exact call sequence.
+- **A generalized fast path whose gate moved into the helper.** When a diff widens a fast path to
+  more types or targets, does the caller still reject everything else before calling it, or does
+  the helper now run per value on workloads it never serves? Ask for an Ir-per-unit measurement
+  on an existing benchmark that reaches the dispatch but not the new path.
 
 - **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
   does each public entry point document its effective deadline and what an external timeout means
@@ -540,6 +550,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   removed target. Check installer output, READMEs, instructions, skills and prompts against
   the actual scope. When installer output lists targets, derive the expected list from the
   target set the behavior tests exercise rather than a literal.
+- **Partial comment edits can leave stale or duplicated lines.** Reread the entire edited
+  block, including unchanged lines. Does it describe each case in the code exactly once?
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
@@ -613,6 +625,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   sibling; before- and after-commit poll-then-drop tests across every framing variant,
   including direct drop without detaching; and a reset-on-entry test crossing each way
   the previous request ended with the next request's entry.
+- **Teardown can lose access to shared state.** Does every close, abort, drop and failure path
+  make its retirement decision before detaching? Remove each guard independently and check
+  shared state for active and idle work before a caller or destructor can mask the omission.
 - **Split per-entity atomic flags and shared aggregate counters can race into missed exits.**
   When a helper updates a per-entity `AtomicBool` and a shared counter (or packed count+epoch
   word) in separate unsynchronized steps, ask whether a concurrent clear or opposing toggle can
@@ -681,7 +696,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   deadline` — including when contention on a blocking session/state lock crosses the deadline or
   cancel/abort/retire/death arrives after an entry check; require checking expiration, cancellation,
   and liveness both at entry and under the lock before mutating accounting or writing, plus
-  regressions pinning zero bytes written and unskipped sequence.
+  regressions pinning zero bytes written and unskipped sequence. Also check that `timeout_at`
+  wrappers pass their absolute deadline down to commit (including pre-existing standalone
+  cancellation callers) and that atomic sends select cancellation first (`biased`); full test
+  shapes live in [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -712,10 +730,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and inline-dispatched paths, ask whether removing the direct charge, overcharging via
   `saturating_sub(2)`, or dropping the no-double-charge flag still passes every test; require exact
   post-call remaining-budget assertions on both paths starting from `budget >= 2` (plus `budget = 1`
-  yielding with self-wake on exhaustion) and independent falsification of all three mutants. For
-  retry loops, check that a
-  deadline stop is not reported as exhaustion — compare exact diagnostics before,
-  between, and during attempts against an exhausted control — and confirm the test fails
+  yielding with self-wake on exhaustion) and independent falsification of all three mutants. Also
+  check that mode-transition catch-up hooks charge the caller's remaining `&mut budget` (waking the
+  driver at zero) and that async in-memory queue/buffer reads and non-blocking enqueues participate
+  in `tokio::task::coop::poll_proceed` without nesting `RestoreOnPending` across inner Tokio I/O
+  (test shapes in [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). For
+  retry loops, check that a deadline stop is not reported as exhaustion — compare exact diagnostics
+  before, between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
 - **A test server must be a strict oracle by default in both directions, and every
   caller and exit must enforce it.** For each rule the spec puts on the peer (including
@@ -778,8 +799,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
-  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
-  one-byte-per-read tests span consecutive frames.
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads), that 3+ /
+  one-byte-per-read tests span consecutive frames, that test frame readers never
+  use `read_exact(...).ok()?` (which conflates truncated headers/payloads with clean
+  0-byte EOF under `is_none()` assertions), and that zero-write assertions never wrap
+  a strict frame reader in an outer short `timeout(...)` that drops a partially read
+  frame on an open stream and treats `Err(Elapsed)` as silence (bound only the wait
+  for byte 0, require completion once byte 0 arrives, and cover partial header/payload
+  controls with the stream kept open).
 - **Protocol state machines need atomic transitions, encapsulated state, invariant-preserving clamping, and full dark-launched coverage.**
   When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
@@ -907,6 +934,26 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   by `or`, check that each obligation binds only to its matching trigger rather than forcing
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
   an existing single-purpose skill or instruction.
+- **Multiplexed transport settlement, stamp-time admission, cancellation re-entry, and liveness**
+  (full rules and required test shapes in
+  [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):
+  - *Cancellation re-entry:* after a cancellation future commits and drops before acknowledgement,
+    do all cancellation and outbound send paths reject and retire rather than emitting a duplicate?
+  - *Cached liveness & per-session close:* do socket-free liveness checks observe driver-published
+    shared death before I/O, and do per-session peer-close sends mark only that handle dead?
+  - *Post-drain cleanliness & unvalidated withdrawals:* does every settlement, tail, pre-send, and
+    cancellation exit re-check every inbound buffer tier (preserving clean no-skip closes), guard
+    multi-packet validation state with an RAII drop guard, and retire the shared connection when an
+    unvalidated withdrawal fails, drops, or meets peer close?
+  - *Terminal tokens before framing tails:* is request completion recorded before awaiting the
+    framing tail across every accepted terminal token kind/status, with a drop guard during the
+    tail?
+  - *Stamp-time receive checks:* are pre-send receive-queue checks repeated where frames are stamped
+    (including bytes buffered in the stream reader once a header prefix names its frame), rolling
+    back start facts only on live-connection refusals and settling dropped queued senders as sent?
+- **Dark-launched mode guards and shared teardown contracts.** When a PR adds a dark-launched mode
+  claiming the existing path is unchanged, check every new guard/drain for a mode gate (tested in
+  both directions) and grep callers outside the diff for comments citing changed teardown ordering.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
   CLI calls bypass scripted teardown** (full pipeline rules in
   [`pipelines.instructions.md`](../../instructions/pipelines.instructions.md); timing
