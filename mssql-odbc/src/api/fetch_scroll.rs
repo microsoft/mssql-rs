@@ -41,7 +41,7 @@ use super::sqlstate::*;
 use crate::api::describe_col::odbc_sql_type;
 use crate::api::exec_common::post_claim_error;
 use crate::api::exec_common::{
-    RowDelivery, is_continued_statement_error, release_busy_if_row_exhausted,
+    ReleaseOutcome, RowDelivery, is_continued_statement_error, release_busy_if_row_exhausted,
 };
 use crate::api::get_data::{
     TextError, column_value_to_bytes, column_value_to_text, convert_typed_c,
@@ -97,6 +97,7 @@ impl BufferedGetDataRow {
             variant_bases: Vec::new(),
             consumed: 0,
             wire_deferred: false,
+            next_row_parked: false,
         });
         if row.values.len() != column_count {
             row.values.clear();
@@ -110,6 +111,7 @@ impl BufferedGetDataRow {
         }
         row.consumed = 0;
         row.wire_deferred = false;
+        row.next_row_parked = false;
         row
     }
 
@@ -1621,58 +1623,63 @@ fn fill_rowset(
     // desyncing the two would either double-post the row diagnostics or drop
     // them, and nothing would catch it.
     let mut output_rc = Ok(SQL_SUCCESS);
-    let (release_has_server_info, row_diags_posted, cancelled, array_failed) =
-        if fetch_error.is_some() {
-            let lease_return = if batch_continues {
-                LeaseReturn::KeepReservation
-            } else {
-                LeaseReturn::Release
-            };
-            if !dbc.return_lease(client, lease_return) {
-                return SQL_ERROR;
-            }
-            (false, false, false, false)
-        } else if peek_is_safe {
-            // Everything the rows produced goes in through the closure rather than
-            // being posted below: it all left the wire before anything the release
-            // peek finds, and posting it afterward would invert the order
-            // SQLGetDiagRec reports it in.
-            // msodbcsql leaves a row buffered here for SQLGetData on the wire, so
-            // it has not read the set's DONE yet.
-            let delivery = if buffered_get_data_row.is_some() {
-                RowDelivery::Buffered
-            } else if rows_filled > 0 {
-                RowDelivery::Read
-            } else {
-                RowDelivery::None
-            };
-            let Ok(outcome) =
-                release_busy_if_row_exhausted(dbc, stmt, statement_handle, client, delivery, |s| {
-                    post_row_diagnostics(s, &info_messages, worst)
-                })
-            else {
-                return SQL_ERROR;
-            };
-            // msodbcsql reads past a full rowset only once its bound columns are
-            // read; unbound rows, like a row left for SQLGetData, leave the
-            // outputs to the next fetch (measured on 18.07.0001). A binding
-            // past this result's last column is skipped by the fill loop and
-            // counts as unbound here too (measured with a column 2 binding left
-            // from a wider result).
-            let read_the_done = rows_filled < row_budget
-                || bindings.iter().any(|binding| {
-                    (1..=column_count).contains(&usize::from(binding.column_number))
-                });
-            if delivery != RowDelivery::Buffered && read_the_done && !outcome.2 {
-                output_rc = super::output_params::deliver_pending_output_params(stmt);
-            }
-            outcome
+    let ReleaseOutcome {
+        has_server_info: release_has_server_info,
+        preceding_ran: row_diags_posted,
+        cancelled,
+        array_failed,
+        next_row_parked,
+    } = if fetch_error.is_some() {
+        let lease_return = if batch_continues {
+            LeaseReturn::KeepReservation
         } else {
-            if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
-                return SQL_ERROR;
-            }
-            (false, false, false, false)
+            LeaseReturn::Release
         };
+        if !dbc.return_lease(client, lease_return) {
+            return SQL_ERROR;
+        }
+        ReleaseOutcome::default()
+    } else if peek_is_safe {
+        // Everything the rows produced goes in through the closure rather than
+        // being posted below: it all left the wire before anything the release
+        // peek finds, and posting it afterward would invert the order
+        // SQLGetDiagRec reports it in.
+        // msodbcsql leaves a row buffered here for SQLGetData on the wire, so
+        // it has not read the set's DONE yet.
+        let delivery = if buffered_get_data_row.is_some() {
+            RowDelivery::Buffered
+        } else if rows_filled > 0 {
+            RowDelivery::Read
+        } else {
+            RowDelivery::None
+        };
+        let Ok(outcome) =
+            release_busy_if_row_exhausted(dbc, stmt, statement_handle, client, delivery, |s| {
+                post_row_diagnostics(s, &info_messages, worst)
+            })
+        else {
+            return SQL_ERROR;
+        };
+        // msodbcsql reads past a full rowset only once its bound columns are
+        // read; unbound rows, like a row left for SQLGetData, leave the
+        // outputs to the next fetch (measured on 18.07.0001). A binding
+        // past this result's last column is skipped by the fill loop and
+        // counts as unbound here too (measured with a column 2 binding left
+        // from a wider result).
+        let read_the_done = rows_filled < row_budget
+            || bindings
+                .iter()
+                .any(|binding| (1..=column_count).contains(&usize::from(binding.column_number)));
+        if delivery != RowDelivery::Buffered && read_the_done && !outcome.cancelled {
+            output_rc = super::output_params::deliver_pending_output_params(stmt);
+        }
+        outcome
+    } else {
+        if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+            return SQL_ERROR;
+        }
+        ReleaseOutcome::default()
+    };
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLFetchScroll: stmt mutex poisoned recording rowset");
@@ -1757,7 +1764,8 @@ fn fill_rowset(
         // already consumed, so a following SQLGetData continues from there
         // rather than re-reading a column the fill loop took.
         stmt_state.begin_row();
-        if let Some(row) = buffered_get_data_row {
+        if let Some(mut row) = buffered_get_data_row {
+            row.next_row_parked = next_row_parked;
             stmt_state.buffered_get_data_row = Some(row);
         } else {
             stmt_state.current_row_last_col = last_column_read;
@@ -5280,6 +5288,7 @@ mod tests {
             variant_bases: vec![Some(TdsDataType::Int4)],
             consumed: 1,
             wire_deferred: true,
+            next_row_parked: false,
         });
         let mut row = BufferedGetDataRow::empty(&mut reusable, 24);
         let decimal = DecimalParts::new(true, 18, 4, 1_234_500);
@@ -6072,6 +6081,7 @@ mod tests {
                 variant_bases: vec![None; 8],
                 consumed: 0,
                 wire_deferred: false,
+                next_row_parked: false,
             });
         }
 

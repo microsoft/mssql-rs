@@ -202,6 +202,11 @@ impl ConnectionWire {
         self.lease.is_some()
     }
 
+    /// Claims made so far, a probe for whether a call touched the wire.
+    pub(crate) fn leases_issued(&self) -> u64 {
+        self.next_lease_id
+    }
+
     pub(crate) fn put_client_for_test(&mut self, client: TdsClient) {
         self.server_spid = None;
         self.client = Some(Box::new(client));
