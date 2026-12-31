@@ -119,6 +119,9 @@ pub(crate) struct VendorConnOverrides {
     /// Selected vector option, separate from the server's FEATUREEXTACK.
     pub(crate) vector_type_support: Option<mssql_tds::connection::client_context::VectorVersion>,
     pub(crate) server_spn: Option<String>,
+    /// `SQL_COPT_SS_ATTACHDBFILENAME` (1221). `Some("")` is an explicit NULL,
+    /// which suppresses the keyword like msodbcsql's flagged empty option.
+    pub(crate) attach_db_file: Option<String>,
     pub(crate) application_intent: Option<String>,
     pub(crate) authentication: AuthenticationAttr,
 }
