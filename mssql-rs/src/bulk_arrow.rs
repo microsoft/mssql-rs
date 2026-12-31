@@ -58,16 +58,17 @@ use mssql_tds::error::Error as TdsError;
 use mssql_tds::message::bulk_load::StreamingBulkLoadWriter;
 
 use crate::bulk::{
-    BulkCopyResult, BulkInsert, BulkLoadRow, DecimalScaleReduction, write_adapter_value,
+    BorrowedCell, BulkCopyResult, BulkInsert, BulkLoadRow, DecimalScaleReduction,
+    write_adapter_value,
 };
 use crate::error::{Error, Result};
 
 /// Days from 0001-01-01 (SQL Server DATE epoch) to 1970-01-01 (Arrow Date32 epoch).
 const ARROW_EPOCH_OFFSET_DAYS: i32 = 719_162;
 
-/// Per-row view into a `RecordBatch`. Implements [`BulkLoadRow`] by downcasting
-/// each column on every write — simple and correct; perf optimization can come
-/// later once the API has shaken out.
+/// Per-row view retaining the complete batch and its backing allocations.
+/// Eligible MAX cells borrow slices into the checked writer; other cells retain
+/// ready conversion. Awaiting each cell prevents next-cell/batch prefetch.
 struct ArrowBulkRow {
     batch: Arc<RecordBatch>,
     row_idx: usize,
@@ -93,6 +94,13 @@ impl BulkLoadRow for ArrowBulkRow {
         column_index: &mut usize,
     ) -> TdsResult<()> {
         for array in self.batch.columns() {
+            if let Some(cell) = arrow_borrowed_cell(array.as_ref(), self.row_idx)
+                .map_err(|error| TdsError::UsageError(error.to_string()))?
+                && cell.try_write(writer, *column_index).await?
+            {
+                *column_index += 1;
+                continue;
+            }
             let value = arrow_value_to_column_value(array.as_ref(), self.row_idx)
                 .map_err(|e| TdsError::UsageError(e.to_string()))?;
             write_adapter_value(
@@ -107,6 +115,40 @@ impl BulkLoadRow for ArrowBulkRow {
         Ok(())
     }
 }
+
+fn arrow_borrowed_cell(array: &dyn Array, idx: usize) -> Result<Option<BorrowedCell<'_>>> {
+    if idx >= array.len() {
+        return Err(usage(format!(
+            "Arrow row index {idx} is out of bounds for array length {}",
+            array.len()
+        )));
+    }
+    if array.is_null(idx) {
+        return Ok(None);
+    }
+    Ok(match array.data_type() {
+        DataType::Utf8 => Some(BorrowedCell::Text(
+            downcast::<StringArray>(array, "Utf8")?.value(idx),
+        )),
+        DataType::LargeUtf8 => Some(BorrowedCell::Text(
+            downcast::<LargeStringArray>(array, "LargeUtf8")?.value(idx),
+        )),
+        DataType::Binary => Some(BorrowedCell::Binary(
+            downcast::<BinaryArray>(array, "Binary")?.value(idx),
+        )),
+        DataType::LargeBinary => Some(BorrowedCell::Binary(
+            downcast::<LargeBinaryArray>(array, "LargeBinary")?.value(idx),
+        )),
+        DataType::FixedSizeBinary(_) => Some(BorrowedCell::Binary(
+            downcast::<FixedSizeBinaryArray>(array, "FixedSizeBinary")?.value(idx),
+        )),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+#[path = "bulk_arrow_borrowed_tests.rs"]
+mod borrowed_tests;
 
 /// Convert a single Arrow array cell at `idx` into a TDS [`ColumnValues`].
 ///
