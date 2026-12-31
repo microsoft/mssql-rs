@@ -359,7 +359,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retirement happens. A consumer whose collected server ERRORs are the request's outcome (the
   Abort-mode drain after a statement error in `advance_to_result_boundary`,
   `consume_transaction_response`, the bulk-load `consume_done_token`) returns them as the primary
-  error. A consumer whose ERRORs
+  error, except for a failure whose own site already dropped the stream, such as an
+  unacknowledged reset, whose error variant is kept (the bulk-load reader does this; the Abort
+  drain and `consume_transaction_response` do not yet, tracked in #1253). A consumer whose ERRORs
   would reach the caller only inside a successful result (a prepared-batch drain's per-set
   results, which retires before returning; `close_query` and the `Continue` walk via
   `abandon_failed_statement`, whose caller retires from the returned error type) returns the

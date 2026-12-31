@@ -388,10 +388,11 @@ impl TdsClient {
     /// rest of the response is unread, so the stream is dropped (see
     /// `retire_after_failed_drain`); `get_dtc_address` would otherwise read it
     /// as its own reply. ERRORs collected before the failure are the request's
-    /// outcome, so they outrank the drain failure, as in
-    /// `consume_transaction_response`. An unacknowledged reset is the
-    /// exception: it says the session state the request ran under is unknown,
-    /// which callers must be able to tell apart from a statement error.
+    /// outcome, so they outrank the drain failure, except for an
+    /// unacknowledged reset: it says the session state the request ran under is
+    /// unknown, which callers must be able to tell apart from a statement error.
+    /// `consume_transaction_response` applies the same ERROR precedence but
+    /// does not yet make that exception (#1253).
     fn retire_failed_bulk_drain(
         &mut self,
         error: crate::error::Error,
