@@ -406,9 +406,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `MC-SMP 3.1.4.4`): retire the shared connection and send no FIN. Test both the explicit send
   and the interrupted read with the peer withholding DONE_ATTN, asserting immediate release of the
   session, peer EOF with no FIN, and a sibling send that fails. `SmpSettlement::Close` alone also describes a dead session that is still
-  attached, so assert the release itself. Bound every client call in these tests, the sibling's
-  send included, and join every spawned peer under a timeout, so an assertion inside the peer fails
-  the test with its own message rather than as a later symptom. Falsify by
+  attached, so assert the release itself. Bound every client call in these tests, the setup
+  request's send and the sibling's send included, and join every spawned peer under a timeout, so
+  an assertion inside the peer fails the test with its own message rather than as a later symptom.
+  An EOF or no-FIN oracle must tell a closed stream from a silent open one: read with a helper
+  that returns nothing only at EOF and panics when its wait elapses, never one that also returns
+  nothing on timeout. Falsify by
   removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
@@ -593,7 +596,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the arm accepts (for a catch-all, every one of ROW, RETURNVALUE and RETURNSTATUS that has no
   dedicated arm before it, not only the kinds that prompted the fix), capture logs at `debug`,
   assert the returned error's full message (exact equality, not a prefix match) and that the log
-  names the variant without the value.
+  names the variant without the value, on every exit that logs the failure (including a warning
+  that reports it after collected server ERRORs). When a merge widens this rule, re-run the
+  sweep over the merged branch's own tests.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

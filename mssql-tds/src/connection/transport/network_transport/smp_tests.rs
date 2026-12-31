@@ -3548,10 +3548,13 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                 );
                 let (syn, _) = read_peer_frame(&mut server).await.unwrap();
                 assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
-                transport
-                    .send(&tabular_packet(b"request", true))
-                    .await
-                    .unwrap();
+                timeout(
+                    Duration::from_secs(1),
+                    transport.send(&tabular_packet(b"request", true)),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the request send hung"))
+                .expect(&case);
                 let peer = tokio::spawn(async move {
                     read_peer_frame(&mut server).await.unwrap();
                     let (_, attention) = read_peer_frame(&mut server).await.unwrap();
@@ -3566,20 +3569,28 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                     }
                     server
                 });
-                let result = if entry == "send_attention_with_timeout" {
-                    TdsTransport::send_attention_with_timeout(
-                        &mut transport,
-                        &ParserContext::None(()),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .map(|_| ())
-                } else {
-                    transport
-                        .receive_token(&ParserContext::None(()), None, Some(&cancelled_handle()))
+                let result = timeout(Duration::from_secs(60), async {
+                    if entry == "send_attention_with_timeout" {
+                        TdsTransport::send_attention_with_timeout(
+                            &mut transport,
+                            &ParserContext::None(()),
+                            Duration::from_secs(5),
+                        )
                         .await
                         .map(|_| ())
-                };
+                    } else {
+                        transport
+                            .receive_token(
+                                &ParserContext::None(()),
+                                None,
+                                Some(&cancelled_handle()),
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the cancellation hung"));
                 let err = result.unwrap_err();
                 let expected = match (entry, tail) {
                     ("send_attention_with_timeout", "missing") => {
@@ -3592,7 +3603,10 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                     _ => matches!(&err, OperationCancelledError(_)),
                 };
                 assert!(expected, "{case}: {err:?}");
-                let mut server = peer.await.unwrap();
+                let mut server = timeout(Duration::from_secs(5), peer)
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+                    .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
                 assert!(TdsTransport::connection_known_dead(&transport), "{case}");
                 assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
                 assert!(transport.smp_settlement().skips_response(), "{case}");
@@ -3648,10 +3662,13 @@ async fn an_unacknowledged_attention_releases_its_session_and_ends_the_connectio
         );
         let (syn, _) = read_peer_frame(&mut server).await.unwrap();
         assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
-        transport
-            .send(&tabular_packet(b"request", true))
-            .await
-            .unwrap();
+        timeout(
+            Duration::from_secs(1),
+            transport.send(&tabular_packet(b"request", true)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the request send hung"))
+        .expect(case);
         read_peer_frame(&mut server).await.unwrap();
         // The peer reads the ATTENTION and never acknowledges it.
         let peer = tokio::spawn(async move {
@@ -3692,7 +3709,9 @@ async fn an_unacknowledged_attention_releases_its_session_and_ends_the_connectio
             "{case}: session still attached"
         );
         assert!(mux.is_dead(), "{case}: the shared connection was left up");
-        let next = read_peer_frame_within(&mut server, Duration::from_secs(1)).await;
+        // `read_peer_frame` returns `None` only at EOF and panics if the stream
+        // stays open and silent, so a timeout cannot pass for the close.
+        let next = read_peer_frame(&mut server).await;
         assert!(
             next.is_none(),
             "{case}: expected EOF without a FIN, got {next:?}"

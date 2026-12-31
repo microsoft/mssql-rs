@@ -542,8 +542,10 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
         STATUS_VALUE.to_le_bytes().to_vec(),
     ]
     .concat();
+    const OUTPUT_VALUE: i32 = 618_273_945;
+    let return_value = tail_int_return_value_bytes(0, "@out", OUTPUT_VALUE);
     type Expected = fn(&crate::error::Error) -> bool;
-    let failures: [(&str, Vec<u8>, Expected); 3] = [
+    let failures: [(&str, Vec<u8>, Expected); 4] = [
         (
             "decode",
             packet_size_change("x"),
@@ -558,6 +560,11 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
             "unexpected token",
             return_status,
             |error| matches!(error, UsageError(m) if m == "Unexpected token while executing bulk load: ReturnStatus"),
+        ),
+        (
+            "unexpected return value",
+            return_value,
+            |error| matches!(error, UsageError(m) if m == "Unexpected token while executing bulk load: ReturnValue"),
         ),
     ];
     // Severity 20 marks the connection dead before the read gives up.
@@ -577,7 +584,7 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
 
                 let logs = tempfile::NamedTempFile::new().unwrap();
                 let subscriber = tracing_subscriber::fmt()
-                    .with_env_filter("off,mssql_tds=info")
+                    .with_env_filter("off,mssql_tds=debug")
                     .without_time()
                     .with_ansi(false)
                     .with_writer(logs.reopen().unwrap())
@@ -591,14 +598,21 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
                 // Logs name the token kind, never the token or its value.
                 assert!(
                     !logs.contains(&STATUS_VALUE.to_string())
-                        && !logs.contains("ReturnStatusToken"),
+                        && !logs.contains(&OUTPUT_VALUE.to_string())
+                        && !logs.contains("ReturnStatusToken")
+                        && !logs.contains("ReturnValueToken"),
                     "{case}: {logs}"
                 );
-                if *failure == "unexpected token" {
+                let variant = match *failure {
+                    "unexpected token" => Some("ReturnStatus"),
+                    "unexpected return value" => Some("ReturnValue"),
+                    _ => None,
+                };
+                if let Some(variant) = variant {
                     assert!(
                         logs.lines().any(|line| line.contains("INFO")
                             && line.contains("Unexpected token during bulk load")
-                            && line.contains("ReturnStatus")),
+                            && line.contains(&format!("token=\"{variant}\""))),
                         "{case}: {logs}"
                     );
                 }
@@ -613,11 +627,11 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
                             ))
                             .unwrap_or_else(|| panic!("{case}: {logs}"));
                         assert!(warning.contains("WARN"), "{case}: {warning}");
-                        if *failure == "unexpected token" {
+                        if let Some(variant) = variant {
                             assert!(
-                                warning.contains(
-                                    "Unexpected token while executing bulk load: ReturnStatus"
-                                ),
+                                warning.contains(&format!(
+                                    "Unexpected token while executing bulk load: {variant}"
+                                )),
                                 "{case}: {warning}"
                             );
                         }
