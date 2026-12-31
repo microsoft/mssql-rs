@@ -804,6 +804,7 @@ mod tests {
             &ipd_state,
             crate::handles::OdbcVersion::Odbc3_80,
             false,
+            crate::conversion::client_encoding::ClientEncoding::UTF8,
         )
     }
 
