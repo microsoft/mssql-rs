@@ -1123,7 +1123,10 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
     use tracing::instrument::WithSubscriber;
     #[derive(Debug, Clone, Copy)]
     enum Exit {
-        Decode,
+        // A token read or its side effect fails, at the top level or inside a
+        // row set: a malformed packet-size ENVCHANGE fails the read, a
+        // well-formed one the side effect.
+        Failure { in_row_set: bool, rejected: bool },
         UnexplainedDoneProc,
         UnexplainedDoneInProc,
         UnexplainedRowSetEnd,
@@ -1134,8 +1137,8 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
         let utf16 = MockReader::encode_utf16(value);
         [vec![(utf16.len() / 2) as u8], utf16].concat()
     };
-    let malformed_packet_size = {
-        let body = [vec![4u8], b_varchar("x"), b_varchar("4096")].concat();
+    let packet_size_change = |new_value: &str| {
+        let body = [vec![4u8], b_varchar(new_value), b_varchar("4096")].concat();
         [
             vec![TokenType::EnvChange as u8],
             (body.len() as u16).to_le_bytes().to_vec(),
@@ -1144,14 +1147,19 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
         .concat()
     };
     const UNEXPLAINED: &str = "Server reported an error for a batched RPC without an ERROR token";
-    for exit in [
-        Exit::Decode,
+    let failures = [(false, false), (false, true), (true, false), (true, true)].map(
+        |(in_row_set, rejected)| Exit::Failure {
+            in_row_set,
+            rejected,
+        },
+    );
+    for exit in failures.into_iter().chain([
         Exit::UnexplainedDoneProc,
         Exit::UnexplainedDoneInProc,
         Exit::UnexplainedRowSetEnd,
         Exit::MoreResultsThanSent,
         Exit::NoFinalDone,
-    ] {
+    ]) {
         // An unexplained DONE error is one with no ERROR in its own set.
         let current_errors: &[bool] = match exit {
             Exit::UnexplainedDoneProc
@@ -1183,10 +1191,21 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
                     DoneStatus::empty()
                 };
                 let expected_message = match exit {
-                    Exit::Decode => {
-                        tokens.extend_from_slice(&malformed_packet_size);
+                    Exit::Failure {
+                        in_row_set,
+                        rejected,
+                    } => {
+                        if in_row_set {
+                            tokens.extend(colmetadata_single_int_bytes("a"));
+                            tokens.extend(row_int_bytes(1));
+                        }
+                        tokens.extend(packet_size_change(if rejected { "8192" } else { "x" }));
                         tokens.extend(tail_done_bytes(TokenType::DoneProc, current_flag));
-                        "Invalid new packet size"
+                        if rejected {
+                            "packet_size change unexpected"
+                        } else {
+                            "Invalid new packet size"
+                        }
                     }
                     Exit::UnexplainedDoneProc => {
                         tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::ERROR));

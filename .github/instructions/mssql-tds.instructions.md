@@ -367,10 +367,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   results, which retires before returning; `close_query` and the `Continue` walk via
   `abandon_failed_statement`, whose caller retires from the returned error type) returns the
   drain failure and logs the discarded ERRORs at every exit that fails the batch (read and
-  side-effect failures, DONE-error rejections, count mismatches), counting every one discarded
-  (those already filed under completed parameter sets as well as the failing set's), without
-  changing each exit's recovery policy; test the count per exit with ERRORs in a completed set,
-  in the failing set, in both and in neither. Find the consumers by listing every production
+  side-effect failures, each at the top level and inside a nested row-set drain, DONE-error
+  rejections, count mismatches), counting every one discarded (those already filed under
+  completed parameter sets as well as the failing set's), without changing each exit's recovery
+  policy; test the count per exit with ERRORs in a completed set, in the failing set, in both and
+  in neither, driving read and side-effect failures separately (a malformed token fails the read,
+  a well-formed but rejected one the side effect) at each nesting level. Find the consumers by listing every production
   `next_response_token` and `receive_token` loop, not by name: a reader called something other
   than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
   ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the
