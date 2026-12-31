@@ -140,6 +140,11 @@ authenticated forwarding for each populated token. Absent, empty, or unresolved
 Azure `$(...)` token values are omitted, including their providers. No token
 values, lengths, or presence diagnostics are logged.
 
+The Rust distro matrix passes its `docker run` image as
+`DOCKER_CARGO_DISTRO_TEST_IMAGE`. For SLES15 only, the wrapper checks the local
+image after disk pruning and tries a missing image pull at most three times
+(120 seconds per attempt). It reuses cached images and never retries the tests.
+
 PR-only callers must not map feed secrets into their step environments. Shared
 PR/CI callers gate those mappings with
 `${{ if ne(variables['Build.Reason'], 'PullRequest') }}`; Cargo authentication and

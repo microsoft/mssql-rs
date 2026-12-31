@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Cargo credential forwarding contracts; no Docker daemon or feed access needed."""
+"""Docker wrapper contracts; no Docker daemon, registry, or feed access needed."""
 
 import os
 import re
@@ -24,6 +24,7 @@ _TOKENS = tuple(f"CARGO_REGISTRIES_{name}_TOKEN" for name in _REGISTRIES)
 _PROVIDERS = tuple(f"CARGO_REGISTRIES_{name}_CREDENTIAL_PROVIDER" for name in _REGISTRIES)
 _NON_PR_ENV = "${{ if ne(variables['Build.Reason'], 'PullRequest') }}"
 _ARGS = ("--rm", "-v", "workspace with spaces:/workspace", "test-image", "cargo", "check")
+_SLES_IMAGE = "registry.suse.com/suse/sle15"
 # Every container keeps Cargo's automatic cleanup off the registry mounted from the host.
 _NO_CACHE_CLEANUP = ("-e", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never")
 
@@ -50,10 +51,28 @@ for registry in MSSQL_RS_PUBLIC MSSQL_RS; do
     fi
   done
 done
+printf '%s\\n' "$1" >> docker-events
 case "$1" in
   info) printf '/mock-docker-root\\n' ;;
+  image)
+    case "$2" in
+      prune) printf '%s\\n' "$*" >> image-events; rm -f cached-image ;;
+      inspect) test -f cached-image && test "$(cat cached-image)" = "$3" ;;
+      *) exit 99 ;;
+    esac
+    ;;
+  pull)
+    attempt=$(grep -cx pull docker-events)
+    if (( attempt <= ${PULL_FAILURES:-0} )); then
+      exit "$PULL_STATUS"
+    fi
+    printf '%s\\n' "$2" > cached-image
+    ;;
   run)
     printf '%s\\0' "$@" > docker-args
+    if [[ -n "${DOCKER_TEST_EXPECT_IMAGE:-}" ]]; then
+      test -f cached-image && test "$(cat cached-image)" = "$DOCKER_TEST_EXPECT_IMAGE" || exit 98
+    fi
     exit "${DOCKER_RUN_EXIT:-0}"
     ;;
   *) echo "Unexpected Docker invocation" >&2; exit 99 ;;
@@ -63,25 +82,42 @@ esac
         newline="\n",
     )
     (bin_dir / "df").write_text(
-        "#!/bin/bash\nprintf 'Filesystem Blocks Used Available Use%% Mounted\\n"
-        "mock 100 10 90 10%% /\\n'\n",
+        "#!/bin/bash\nprintf 'Filesystem Blocks Used Available Use%% Mounted\\n'\n"
+        "printf 'mock 100 10 90 %s%% /\\n' \"${DISK_USED:-10}\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_dir / "timeout").write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$*" >> image-events\nshift 2\nexec "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_dir / "sleep").write_text(
+        '#!/bin/bash\nprintf "sleep %s\\n" "$*" >> image-events\n',
         encoding="utf-8",
         newline="\n",
     )
 
-    def run(values, script="bash .pipeline/scripts/docker-cargo-run.sh " + shlex.join(_ARGS)):
+    def run(values, script="bash .pipeline/scripts/docker-cargo-run.sh " + shlex.join(_ARGS),
+            *, expect_run=True):
+        test_inputs = (
+            "BUILD_REASON", "DOCKER_RUN_EXIT", "DOCKER_CARGO_DISTRO_TEST_IMAGE",
+            "DOCKER_TEST_EXPECT_IMAGE", "DISK_USED", "PULL_FAILURES", "PULL_STATUS",
+        )
         env = {
             key: value for key, value in os.environ.items()
-            if not key.startswith("CARGO_") and key not in ("BUILD_REASON", "DOCKER_RUN_EXIT")
+            if not key.startswith("CARGO_") and key not in test_inputs
         }
+        for path in ("docker-args", "docker-env", "docker-events", "image-events"):
+            (tmp_path / path).unlink(missing_ok=True)
         # Export inside Bash so WSL receives the same inputs as Git Bash/Linux.
-        setup = "unset " + " ".join((*_TOKENS, *_PROVIDERS, "BUILD_REASON", "DOCKER_RUN_EXIT")) + "; "
+        setup = "unset " + " ".join((*_TOKENS, *_PROVIDERS, *test_inputs)) + "; "
         setup += "".join(
             f"export {name}={shlex.quote(value)}; " for name, value in values.items()
         )
         # Keep quoting out of the Windows WSL launcher's command-line parser.
         (tmp_path / "invoke.sh").write_text(
-            setup + 'chmod +x bin/docker bin/df; export PATH="$PWD/bin:$PATH"; '
+            setup + 'chmod +x bin/*; export PATH="$PWD/bin:$PATH"; '
             + script + "\n",
             encoding="utf-8",
             newline="\n",
@@ -94,8 +130,9 @@ esac
             text=True,
             timeout=30,
         )
-        assert (tmp_path / "docker-args").exists(), result.stdout + result.stderr
-        args = (tmp_path / "docker-args").read_bytes().decode().split("\0")[:-1]
+        run_args = tmp_path / "docker-args"
+        assert run_args.exists() == expect_run, result.stdout + result.stderr
+        args = run_args.read_bytes().decode().split("\0")[:-1] if expect_run else []
         environment = tmp_path / "docker-env"
         captured_env = environment.read_bytes().decode() if environment.exists() else ""
         assert "CARGO_REGISTRIES_" not in result.stdout + result.stderr
@@ -173,6 +210,48 @@ def test_docker_failure_is_preserved(run_wrapper):
     assert result.returncode == 37
 
 
+@pytest.mark.parametrize(
+    "image,cached,used,failures,run_status,inspects,pulls,status",
+    [
+        (_SLES_IMAGE, True, 10, 0, 0, 1, 0, 0),
+        (_SLES_IMAGE, True, 82, 1, 0, 1, 2, 0),
+        (_SLES_IMAGE, False, 10, 3, 0, 1, 3, 124),
+        (f"{_SLES_IMAGE}:latest", False, 10, 0, 37, 1, 1, 37),
+        ("mcr.microsoft.com/azurelinux/base/core:3.0", False, 10, 0, 0, 0, 0, 0),
+    ],
+)
+def test_sles_pull_only_retries_setup(
+    run_wrapper, tmp_path, image, cached, used, failures, run_status, inspects, pulls, status,
+):
+    if cached:
+        (tmp_path / "cached-image").write_text(image + "\n", newline="\n")
+    values = {
+        "DOCKER_CARGO_DISTRO_TEST_IMAGE": image,
+        "DOCKER_TEST_EXPECT_IMAGE": image if inspects else "",
+        "DISK_USED": str(used),
+        "PULL_FAILURES": str(failures),
+        "PULL_STATUS": "124",
+        "DOCKER_RUN_EXIT": str(run_status),
+    }
+    command = 'bash .pipeline/scripts/docker-cargo-run.sh --rm "$DOCKER_CARGO_DISTRO_TEST_IMAGE" sles.sh'
+    result, args, _ = run_wrapper(values, command, expect_run=status != 124)
+    assert result.returncode == status, result.stdout + result.stderr
+    events = tmp_path / "image-events"
+    expected = ["image prune -af"] * (2 if used == 82 else 0)
+    expected += [f"--kill-after=5s 10s docker image inspect {image}"] * inspects
+    for i in range(pulls):
+        expected.append(f"--kill-after=5s 120s docker pull {image}")
+        if i < pulls - 1:
+            expected.append("sleep 5")
+    assert (events.read_text().splitlines() if events.exists() else []) == expected
+    calls = (tmp_path / "docker-events").read_text().splitlines()
+    assert calls.count("run") == (status != 124)
+    if status == 124:
+        assert f"Could not pull {image} after 3 attempts (exit 124)." in result.stderr
+    else:
+        assert args == ["run", *_NO_CACHE_CLEANUP, "--rm", image, "sles.sh"]
+
+
 def test_every_pipeline_registry_mount_disables_cache_cleanup():
     launch = re.compile(r"docker-cargo-run\.sh|\bdocker\s+run\b")
     checked = []
@@ -212,6 +291,40 @@ def wrapper_steps(value):
     elif isinstance(value, list):
         for child in value:
             yield from wrapper_steps(child)
+
+
+@pytest.mark.parametrize("mode", [None, "shared", "per-job"])
+def test_validation_distro_templates_use_the_same_sles_image_for_pull_and_run(mode):
+    stages = load_template("validation-stages.yml")["stages"]
+    stage = next(item for item in stages if item.get("stage") == ("Test_arm64" if mode else "Test_amd64"))
+    jobs = stage["jobs"]
+    template = "test-matrix-template.yml"
+    if mode:
+        selector = "${{ if eq(parameters.sqlInstanceMode, '" + mode + "') }}"
+        jobs = next(group[selector] for group in jobs if selector in group)
+        template = "test-matrix-template-arm64.yml"
+    params = next(job["parameters"] for job in jobs if job.get("template") == template)
+    sles = params["matrix"]["SLES15"] if not mode else next(
+        target for target in params["targets"] if target["name"] == "SLES15"
+    )
+    template_jobs = load_template(template)["jobs"]
+    if mode:
+        assert params["sqlInstanceMode"] == mode
+        template_jobs = next(group[selector] for group in template_jobs if selector in group)
+    if mode == "shared":
+        matrix = next(job["strategy"]["matrix"] for job in template_jobs if job.get("job") == "Test_Matrix_arm64")
+        target = matrix["${{ each target in parameters.targets }}"]["${{ target.name }}"]
+        assert (target["container"], target["entry"]) == ("${{ target.container }}", "${{ target.entry }}")
+    image = "${{ target.container }}" if mode == "per-job" else "$(container)"
+    entry = "${{ target.entry }}" if mode == "per-job" else "$(entry)"
+    assert (sles["container"], sles["entry"]) == (_SLES_IMAGE, "sles.sh")
+    steps = list(wrapper_steps(template_jobs))
+    assert len(steps) == 1
+    step = steps[0]
+    assert step["env"]["DOCKER_CARGO_DISTRO_TEST_IMAGE"] == image
+    assert step["script"].splitlines()[-1 if mode else -2].strip().endswith(
+        f'"$DOCKER_CARGO_DISTRO_TEST_IMAGE" /workspace/scripts/dockerentry/{entry}'
+    )
 
 
 @pytest.mark.parametrize(

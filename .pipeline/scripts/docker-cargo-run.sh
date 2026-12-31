@@ -50,6 +50,26 @@ DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "/va
 check_and_prune "root (/)" "/"
 check_and_prune "Docker data-root ($DOCKER_ROOT)" "$DOCKER_ROOT"
 
+# The distro test steps pass the same image reference to this check and to
+# docker run. Check after pruning so the image can't be evicted by this wrapper.
+image="${DOCKER_CARGO_DISTRO_TEST_IMAGE:-}"
+if [[ "${image%:latest}" == registry.suse.com/suse/sle15 ]] &&
+   ! timeout --kill-after=5s 10s docker image inspect "$image" >/dev/null 2>&1; then
+  for attempt in 1 2 3; do
+    if timeout --kill-after=5s 120s docker pull "$image"; then
+      break
+    else
+      status=$?
+    fi
+    if (( attempt == 3 )); then
+      echo "##[error]Could not pull $image after $attempt attempts (exit $status)." >&2
+      exit "$status"
+    fi
+    echo "##[warning]Pull of $image failed on attempt $attempt (exit $status); retrying." >&2
+    sleep 5
+  done
+fi
+
 # Each container's ~/.cargo/.global-cache comes from the image, dated when the image
 # ran `cargo install`. Once those dates are three months old, Cargo's automatic
 # cleanup in every container deletes the crates they name from the registry the

@@ -90,6 +90,126 @@ corepack() { echo "corepack:$*"; }
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(
+    "first,second,build,status",
+    [(0, 0, 0, 0), (61, 0, 0, 0), (61, 72, 0, 72), (0, 0, 56, 56)],
+)
+def test_native_js_build_only_retries_the_pinned_node_install(tmp_path, first, second, build, status):
+    template = yaml.safe_load((_TEMPLATES / "build-template.yml").read_text(encoding="utf-8"))
+    step = _find_step(template, "Build JS Integration")
+    (tmp_path / "mssql-js" / "lib" / "generated").mkdir(parents=True)
+    stubs = r"""
+export HOME="$PWD"
+fnm() {
+    echo "fnm:$*" >> "$HOME/trace"
+    case "$1" in
+        env|use) return 0 ;;
+        install)
+            if [ -f "$HOME/install-attempted" ]; then
+                return "$SECOND"
+            fi
+            touch "$HOME/install-attempted"
+            return "$FIRST"
+            ;;
+        *) return 99 ;;
+    esac
+}
+sleep() { echo "sleep:$*" >> "$HOME/trace"; }
+corepack() {
+    echo "corepack:$*" >> "$HOME/trace"
+    if [ "$*" = "yarn build" ]; then
+        return "$BUILD"
+    fi
+}
+"""
+    result = subprocess.run(
+        [_BASH, "-c", stubs + step["bash"]], cwd=tmp_path,
+        env={**os.environ, "FIRST": str(first), "SECOND": str(second), "BUILD": str(build)},
+        capture_output=True, text=True, timeout=30,
+    )
+    trace = ["fnm:env", "fnm:install 22.23.5"]
+    if first:
+        trace += ["sleep:5", "fnm:install 22.23.5"]
+        assert "fnm install 22.23.5 failed (exit 61); retrying once." in result.stdout
+    else:
+        assert "retrying" not in result.stdout
+    if not second:
+        trace += ["fnm:use 22.23.5", "corepack:yarn install --immutable", "corepack:yarn build"]
+        if not build:
+            trace += [
+                "corepack:yarn format:check",
+                "corepack:yarn buildapi",
+                "corepack:yarn exec ava __test__/unittests/dependency_tooling.spec.mjs",
+            ]
+    assert result.returncode == status, result.stdout + result.stderr
+    assert (tmp_path / "trace").read_text().splitlines() == trace
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(
+    "os_type,status,sdk_case",
+    [
+        ("MacOS", 0, "missing"),
+        ("MacOS", 57, "missing"),
+        ("MacOS", 57, "override"),
+        ("MacOS", 57, "unresolved"),
+        ("Linux", 57, "missing"),
+    ],
+)
+def test_clippy_failure_reports_the_macos_sdk_without_changing_status(tmp_path, os_type, status, sdk_case):
+    template = yaml.safe_load((_TEMPLATES / "build-template.yml").read_text(encoding="utf-8"))
+    selector = "${{ if and(eq(parameters.enableClippy, true), ne(parameters.osType, 'Windows')) }}"
+    step, = next(group[selector] for group in template["steps"] if selector in group)
+    script = step["script"].replace("${{ parameters.osType }}", os_type)
+    clippy = tmp_path / "scripts" / "bclippy.sh"
+    clippy.parent.mkdir()
+    clippy.write_text('#!/bin/bash\necho "clippy" >> trace\nexit "$CLIPPY_STATUS"\n', newline="\n")
+    header = "usr/include/sys/_pthread/_pthread_rwlock_t.h"
+    if sdk_case == "override":
+        path = tmp_path / "sdk override" / header
+        path.parent.mkdir(parents=True)
+        path.touch()
+    stubs = r"""
+unset SDKROOT
+case "$SDK_CASE" in
+    override) export SDKROOT="$PWD/sdk override" ;;
+    unresolved) export SDKROOT=unavailable ;;
+esac
+chmod +x ./scripts/bclippy.sh
+xcode-select() { echo "xcode-select:$*" >> trace; echo "/Applications/active/Developer"; }
+xcrun() {
+    echo "xcrun:$*" >> trace
+    if [ "$SDK_CASE" = unresolved ]; then return 42; fi
+    echo "$PWD/default-sdk"
+}
+"""
+    result = subprocess.run(
+        [_BASH, "-c", stubs + script], cwd=tmp_path,
+        env={**os.environ, "CLIPPY_STATUS": str(status), "SDK_CASE": sdk_case},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == status, result.stdout + result.stderr
+    trace = ["clippy"]
+    if status and os_type == "MacOS":
+        trace.append("xcode-select:-p")
+        assert "/Applications/active/Developer" in result.stdout
+        diagnostic = result.stdout.splitlines()[-1]
+        if sdk_case == "override":
+            assert diagnostic.startswith("macOS SDK header readable: ")
+            assert diagnostic.endswith(f"/sdk override/{header}")
+        elif sdk_case == "unresolved":
+            trace.append("xcrun:--sdk unavailable --show-sdk-path")
+            assert diagnostic == "##[warning]Could not resolve the macOS SDK path."
+        else:
+            trace.append("xcrun:--sdk macosx --show-sdk-path")
+            assert diagnostic.startswith("##[warning]macOS SDK header missing or unreadable: ")
+            assert diagnostic.endswith(f"/default-sdk/{header}")
+    else:
+        assert result.stdout == ""
+    assert (tmp_path / "trace").read_text().splitlines() == trace
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("status", [0, 1])
 def test_kerberos_configure_step_fails_when_setup_fails(tmp_path, status):
     step = _find_step(yaml.safe_load((_TEMPLATES / "kerberos-test-template.yml").read_text(encoding="utf-8")), "Configure Kerberos (once)")

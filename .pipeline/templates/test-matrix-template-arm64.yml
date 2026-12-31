@@ -155,11 +155,12 @@ jobs:
               -e "ARCHIVE_NAME=tdslib-nextest.tar.zst" \
               -e "TRUST_SERVER_CERTIFICATE=true" \
               --network testnet \
-              $(container) /workspace/scripts/dockerentry/$(entry)
+              "$DOCKER_CARGO_DISTRO_TEST_IMAGE" /workspace/scripts/dockerentry/$(entry)
           workingDirectory: "$(Build.SourcesDirectory)"
           displayName: Run docker test
           condition: succeeded()
           env:
+            DOCKER_CARGO_DISTRO_TEST_IMAGE: $(container)
             DB_HOST: $(DB_HOST)
             DB_PORT: $(DB_PORT)
             SQL_PASSWORD: $(SQL_PASSWORD)
@@ -269,11 +270,12 @@ jobs:
                 -e "ARCHIVE_NAME=tdslib-nextest.tar.zst" \
                 -e "TRUST_SERVER_CERTIFICATE=true" \
                 --network testnet \
-                ${{ target.container }} /workspace/scripts/dockerentry/${{ target.entry }}
+                "$DOCKER_CARGO_DISTRO_TEST_IMAGE" /workspace/scripts/dockerentry/${{ target.entry }}
             workingDirectory: "$(Build.SourcesDirectory)"
             displayName: Run docker test
             condition: succeeded()
             env:
+              DOCKER_CARGO_DISTRO_TEST_IMAGE: ${{ target.container }}
               DB_HOST: $(DB_HOST)
               DB_PORT: $(DB_PORT)
               SQL_PASSWORD: $(SQL_PASSWORD)

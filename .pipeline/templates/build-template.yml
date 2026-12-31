@@ -129,7 +129,31 @@ steps:
     retryCountOnTaskFailure: 3
 
 - ${{ if and(eq(parameters.enableClippy, true), ne(parameters.osType, 'Windows')) }}:
-  - script: ./scripts/bclippy.sh
+  - script: |
+      if ./scripts/bclippy.sh; then
+        exit 0
+      else
+        status=$?
+      fi
+      if [ '${{ parameters.osType }}' = MacOS ]; then
+        echo "Clippy failed with exit $status. macOS developer directory:"
+        xcode-select -p || true
+        case "${SDKROOT:-}" in
+          /*) sdk="$SDKROOT" ;;
+          *) sdk=$(xcrun --sdk "${SDKROOT:-macosx}" --show-sdk-path) || sdk="" ;;
+        esac
+        if [ -n "$sdk" ]; then
+          header="$sdk/usr/include/sys/_pthread/_pthread_rwlock_t.h"
+          if [ -r "$header" ]; then
+            echo "macOS SDK header readable: $header"
+          else
+            echo "##[warning]macOS SDK header missing or unreadable: $header"
+          fi
+        else
+          echo "##[warning]Could not resolve the macOS SDK path."
+        fi
+      fi
+      exit "$status"
     displayName: Rust Clippy Lint (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
@@ -461,8 +485,13 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm install 22.23.5 || exit $?
-      fnm use 22.23.5 || exit $?
+      node_version=22.23.5
+      fnm install "$node_version" || {
+        echo "##[warning]fnm install $node_version failed (exit $?); retrying once."
+        sleep 5
+        fnm install "$node_version"
+      }
+      fnm use "$node_version"
       cd mssql-js 
       pwd
       corepack yarn install --immutable
