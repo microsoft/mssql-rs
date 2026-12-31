@@ -1386,9 +1386,17 @@ impl TdsClient {
             || dirty_carrier_history
             || self.transport.as_network().is_some_and(|net| {
                 net.has_unapplied_attention_settlement()
-                    || (net.smp_settlement().skips_response() && !net.is_clean_peer_fin_refusal())
+                    || (net.smp_settlement().skips_response()
+                        && !net.is_clean_peer_fin_without_payload())
             });
         if skips_response {
+            if self
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::has_unscannable_smp_rx_payload)
+            {
+                return MarsClientCheckin::Retire;
+            }
             return MarsClientCheckin::Invalidate;
         }
         let is_child = self.mars_state.as_ref().is_some_and(|s| s.is_child_session);
@@ -1989,6 +1997,14 @@ impl TdsClient {
             self.reset_state = ResetAckState::Idle;
             if let Some(state) = self.mars_state.as_mut() {
                 state.reset_acked = true;
+                // The reset carrier's reply is verified; clear inbound carrier
+                // history and detach transport carrier tracking so a subsequent
+                // request on this checkout refused by clean peer `FIN` is not
+                // poisoned by Request 1's clean response bytes.
+                state.disposition.clear_inbound_for_clean_withdrawal();
+            }
+            if let Some(net) = self.transport.as_network_mut() {
+                net.set_carrier_disposition(None);
             }
         }
         self.recovery_context.session_state_table.reset();

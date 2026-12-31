@@ -387,6 +387,24 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   future and a future returning `Pending` then re-polled after crossing a sub-millisecond deadline,
   asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
   per-poll clock check.
+- Coordinate concurrent carrier-guard and child-disposal teardowns atomically across **both**
+  interleavings (disposal-first *and* guard-first) with unwind-safe RAII fail-closed guards, scope
+  inbound dirty-refusal tracking to each request start (`tracked_send_start_epoch`, detached once
+  a prior request verifies cleanly), apply the same open-SID unscannable-`io.rx`-prefix retirement
+  rule uniformly across reverse drop, explicit settlement, child disposal, and rejected-cache
+  disposal (while never over-retiring a contended `FinReceived` SID whose queue is scannable), and
+  treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across
+  refusal, cached disposal, withdrawal, and idle EOF. *Audit question:* can a guard that observed
+  `Open` release a reset barrier while disposal/invalidation is `InProgress`, can an unwinding
+  disposal guard re-arm a deferred carrier instead of retiring, can a non-reset start whose stale
+  `DATA` was drained before `FIN` freeze as clean, can Request 1's clean reply poison Request 2's
+  clean peer `FIN`, or can an open-SID `io.rx` prefix survive child-first disposal without an
+  active transaction? *Required test shape:* deterministic hook-synchronized disposal-first and
+  guard-first races plus `catch_unwind` disposal-panic fail-closed tests, non-reset consumed-before-`FIN`
+  and multi-request clean-first-reply tests, contended `FinReceived` probe tests, all-four-order
+  open-SID `io.rx`-prefix tests without an active transaction, and empty-`DATA` + `FIN` vs 1-byte
+  controls across cached `Client`/`Transport`, withdrawal, and idle EOF, falsifying each guard
+  independently.
 
 ## Testing & Validation
 

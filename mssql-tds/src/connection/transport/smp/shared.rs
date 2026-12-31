@@ -167,6 +167,8 @@ pub(crate) struct SmpSessionEntry {
     /// `2` = refused cleanly without writing wire bytes, `3` = refused dirty
     /// due to inbound payload bytes).
     tracked_send: Arc<AtomicU64>,
+    #[cfg(test)]
+    before_state_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -191,6 +193,28 @@ impl SmpSessionEntry {
             streaming: AtomicBool::new(false),
             streaming_lock: Mutex::new(()),
             tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
+            #[cfg(test)]
+            before_state_lock: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_state_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_state_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_state_lock(&self) {
+        let hook = self
+            .before_state_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 

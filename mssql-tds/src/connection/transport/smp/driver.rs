@@ -719,8 +719,12 @@ impl SmpDriver {
                     ..
                 } => {
                     if let Some(generation) = stamp_track {
-                        let _core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                        entry.finish_tracked_send(generation, true);
+                        let core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                        if core.tracked_send_saw_payload() {
+                            entry.finish_tracked_send_dirty(generation);
+                        } else {
+                            entry.finish_tracked_send(generation, true);
+                        }
                     }
                     if let Some(done_tx) = done_tx {
                         let _ = done_tx.send(Err(Error::ConnectionClosed(
@@ -1167,8 +1171,12 @@ impl SmpDriver {
                     ..
                 } => {
                     if let Some(generation) = stamp_track {
-                        let _core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                        entry.finish_tracked_send(generation, true);
+                        let core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                        if core.tracked_send_saw_payload() {
+                            entry.finish_tracked_send_dirty(generation);
+                        } else {
+                            entry.finish_tracked_send(generation, true);
+                        }
                     }
                     if let Some(done_tx) = done_tx {
                         let _ = done_tx.send(Err(self.shared.dead_error()));

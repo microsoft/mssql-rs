@@ -295,7 +295,7 @@ enum DisposalStage {
 #[derive(Debug, Default)]
 struct DispositionPhase {
     disposal: DisposalStage,
-    invalidated: bool,
+    invalidation: DisposalStage,
     deferred_rearm: Option<ResetConnectionMode>,
     /// Incremental scanner across dequeued SMP chunks so a `DONE_SRVERROR`
     /// split across two `DATA` frames (e.g. header split at byte 4 or split
@@ -329,6 +329,9 @@ pub(super) enum CarrierDropAction {
 ///   `InFlight -> Armed` release instead of waking siblings before invalidation;
 /// - `invalidate_skipped_response()` runs at most once per checkout;
 /// - pre-enqueue/dequeued dirty and fatal inbound data are visible on reverse drop.
+#[cfg(test)]
+type PauseHook = Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>;
+
 #[derive(Debug, Default)]
 pub(crate) struct MarsClientDisposition {
     /// Strictly a leaf mutex: never held while calling `MarsConnection` methods
@@ -337,7 +340,13 @@ pub(crate) struct MarsClientDisposition {
     dirty_inbound: AtomicBool,
     fatal_inbound: AtomicBool,
     #[cfg(test)]
-    pause_in_disposal: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    pause_in_disposal: Mutex<PauseHook>,
+    #[cfg(test)]
+    pause_after_open_in_guard: Mutex<PauseHook>,
+    #[cfg(test)]
+    pause_after_claim_invalidation: Mutex<PauseHook>,
+    #[cfg(test)]
+    panic_in_disposal: AtomicBool,
 }
 
 impl MarsClientDisposition {
@@ -366,28 +375,62 @@ impl MarsClientDisposition {
     pub(crate) fn finish_disposal(&self) -> Option<ResetConnectionMode> {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.disposal = DisposalStage::Done;
-        phase.deferred_rearm.take()
+        if phase.invalidation == DisposalStage::InProgress {
+            None
+        } else {
+            phase.deferred_rearm.take()
+        }
     }
 
     pub(crate) fn claim_invalidation(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        if phase.invalidated {
+        if phase.invalidation == DisposalStage::Open {
+            phase.invalidation = DisposalStage::InProgress;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn finish_invalidation(&self) -> Option<ResetConnectionMode> {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.invalidation = DisposalStage::Done;
+        if phase.disposal == DisposalStage::InProgress {
+            None
+        } else {
+            phase.deferred_rearm.take()
+        }
+    }
+
+    /// Atomically decides whether `ResetCarrierGuard::drop` may release
+    /// `ResetPhase::InFlight -> Armed(mode)` now. If either `disposal` or
+    /// `invalidation` is `InProgress` on another thread, hands off `mode` in
+    /// `deferred_rearm` and returns `false` so `InFlight` stays held until the
+    /// last in-progress finisher completes.
+    pub(super) fn try_release_rearm(&self, mode: ResetConnectionMode) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if phase.disposal == DisposalStage::InProgress
+            || phase.invalidation == DisposalStage::InProgress
+        {
+            phase.deferred_rearm = Some(mode);
             false
         } else {
-            phase.invalidated = true;
             true
         }
     }
 
     pub(super) fn on_carrier_guard_drop(&self, mode: ResetConnectionMode) -> CarrierDropAction {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if phase.disposal == DisposalStage::InProgress
+            || phase.invalidation == DisposalStage::InProgress
+        {
+            phase.deferred_rearm = Some(mode);
+            return CarrierDropAction::DeferredToDisposal;
+        }
         match phase.disposal {
             DisposalStage::Open => CarrierDropAction::CheckReverseDrop,
-            DisposalStage::InProgress => {
-                phase.deferred_rearm = Some(mode);
-                CarrierDropAction::DeferredToDisposal
-            }
             DisposalStage::Done => CarrierDropAction::DisposalFinished,
+            DisposalStage::InProgress => unreachable!("handled above"),
         }
     }
 
@@ -413,6 +456,68 @@ impl MarsClientDisposition {
         if let Some((entered, resume)) = hook {
             let _ = entered.send(());
             let _ = resume.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_open_in_guard_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_open_in_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_open_in_guard_for_test(&self) {
+        let hook = self
+            .pause_after_open_in_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_claim_invalidation_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_claim_invalidation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_claim_invalidation_for_test(&self) {
+        let hook = self
+            .pause_after_claim_invalidation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_panic_in_disposal_for_test(&self) {
+        self.panic_in_disposal.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_panic_in_disposal_for_test(&self) {
+        if self.panic_in_disposal.swap(false, Ordering::AcqRel) {
+            panic!("injected unwind mid-disposal");
         }
     }
 
@@ -620,28 +725,19 @@ impl Drop for ResetCarrierGuard {
                 if let Some((weak_session, disp)) = attached {
                     match disp.on_carrier_guard_drop(self.mode) {
                         CarrierDropAction::DeferredToDisposal => {
-                            // Disposal is actively running on another thread;
-                            // leave `ResetPhase::InFlight` held until
-                            // `finish_disposal` releases or retires it.
+                            // Disposal or invalidation is actively running on another
+                            // thread; leave `ResetPhase::InFlight` held until the
+                            // finisher releases or retires it.
                             return;
                         }
                         CarrierDropAction::DisposalFinished => {}
                         CarrierDropAction::CheckReverseDrop => {
+                            #[cfg(test)]
+                            disp.maybe_pause_after_open_in_guard_for_test();
                             let session = weak_session.as_ref().and_then(std::sync::Weak::upgrade);
-                            let rx_dirty_or_unscannable = session.as_ref().is_some_and(|s| {
-                                match s.mux_rx_holds_payload() {
-                                    Some(true) => true,
-                                    Some(false) => false,
-                                    // Contended/unverifiable `io.rx` cannot prove cleanliness
-                                    // while the session is still open; a peer-closed clean
-                                    // `FIN` with zero queued payload bytes cannot receive `DATA`.
-                                    None => {
-                                        !(s.state()
-                                            == crate::connection::transport::smp::SmpSessionState::FinReceived
-                                            && !s.has_queued_recv_bytes())
-                                    }
-                                }
-                            });
+                            let rx_dirty_or_unscannable = session
+                                .as_deref()
+                                .is_some_and(crate::connection::transport::smp::SmpSession::has_unscannable_rx_payload);
                             let refused_dirty = self.was_refused_dirty();
                             let dirty = disp.is_dirty_inbound()
                                 || refused_dirty
@@ -662,11 +758,41 @@ impl Drop for ResetCarrierGuard {
                                     return;
                                 }
                                 if disp.claim_invalidation() {
+                                    struct FinishInv<'a> {
+                                        mars: &'a MarsConnection,
+                                        disp: &'a MarsClientDisposition,
+                                        completed: bool,
+                                    }
+                                    impl Drop for FinishInv<'_> {
+                                        fn drop(&mut self) {
+                                            if !self.completed {
+                                                self.mars.mark_unrecoverable();
+                                                let _ = self.disp.finish_invalidation();
+                                                return;
+                                            }
+                                            if let Some(mode) = self.disp.finish_invalidation() {
+                                                self.mars.release_deferred_rearm(mode);
+                                            }
+                                        }
+                                    }
+                                    let mut finish_inv = FinishInv {
+                                        mars: &self.mars,
+                                        disp: &disp,
+                                        completed: false,
+                                    };
                                     self.mars.invalidate_skipped_response();
+                                    finish_inv.completed = true;
                                 }
                                 if self.mars.is_dead() {
                                     return;
                                 }
+                            }
+                            // Atomically re-check `phase` right before releasing `InFlight`:
+                            // if child disposal or invalidation entered `InProgress` while we
+                            // were inspecting `dirty`, hand off barrier release instead of
+                            // waking siblings ahead of retirement.
+                            if !disp.try_release_rearm(self.mode) {
+                                return;
                             }
                         }
                     }
@@ -704,6 +830,7 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
         .as_ref()
         .is_some_and(ResetCarrierGuard::was_refused_unstamped)
     {
+        client.reconcile_mars_refused_start();
         if guard
             .as_ref()
             .is_some_and(ResetCarrierGuard::was_refused_dirty)
@@ -1333,13 +1460,13 @@ impl CachedMarsSession {
         }
     }
 
-    pub(super) fn is_clean_peer_fin_refusal(&self) -> bool {
+    pub(super) fn is_clean_peer_fin_without_payload(&self) -> bool {
         match self {
             Self::Client(client) => client
                 .transport
                 .as_network()
-                .is_some_and(NetworkTransport::is_clean_peer_fin_refusal),
-            Self::Transport(net) => net.is_clean_peer_fin_refusal(),
+                .is_some_and(NetworkTransport::is_clean_peer_fin_without_payload),
+            Self::Transport(net) => net.is_clean_peer_fin_without_payload(),
         }
     }
 
@@ -1360,6 +1487,16 @@ impl CachedMarsSession {
                 .as_network()
                 .is_some_and(NetworkTransport::unread_has_fatal_error),
             Self::Transport(net) => net.unread_has_fatal_error(),
+        }
+    }
+
+    pub(super) fn has_unscannable_rx_payload(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::has_unscannable_smp_rx_payload),
+            Self::Transport(net) => net.has_unscannable_smp_rx_payload(),
         }
     }
 

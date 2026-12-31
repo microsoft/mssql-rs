@@ -959,11 +959,12 @@ pub(crate) fn dispatch_frame(
                 let outcome = core.on_recv_fin(&header)?;
                 // Once peer FIN transitions `state` out of `Established`, any
                 // still-pending queued tracked send can never be stamped; mark
-                // it refused now under `entry.core` lock (recording dirty only
-                // when non-empty peer `DATA` payload bytes arrived before `FIN`,
-                // ignoring zero-byte `DATA` frames per MC-SMP 2.2.5) while
-                // leaving any stamped send intact.
-                entry.refuse_pending_tracked_send_with_dirty(core.has_queued_recv_bytes());
+                // it refused now under `entry.core` lock (recording dirty when
+                // non-empty peer `DATA` payload bytes are queued or were
+                // already dequeued since the start was queued, ignoring
+                // zero-byte `DATA` frames per MC-SMP 2.2.5) while leaving any
+                // stamped send intact.
+                entry.refuse_pending_tracked_send_with_dirty(core.tracked_send_saw_payload());
                 outcome
             }
             SmpFlags::Syn => unreachable!("handled above"),

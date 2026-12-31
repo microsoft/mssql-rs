@@ -1058,21 +1058,28 @@ impl NetworkTransport {
         self.reconcile_refused_reset();
     }
 
-    /// True when this `[MC-SMP]` transport is marked dead solely because a
-    /// request start was confirmed refused without writing wire bytes on a
-    /// clean peer `FIN` (`ended_by_peer()`, zero unread/unframed bytes, no
-    /// dirty/fatal inbound history, and no active request or attention
-    /// settlement), so dropping it skips no server response tokens.
-    pub(crate) fn is_clean_peer_fin_refusal(&self) -> bool {
+    /// True when this `[MC-SMP]` session was closed cleanly by the peer
+    /// (`FinReceived`) with zero skipped response bytes — either:
+    /// - `!self.known_dead` (a clean idle/cached/withdrawn session that received
+    ///   `FIN`, possibly preceded only by zero-length `DATA` frames per
+    ///   `MC-SMP 2.2.5`), or
+    /// - `self.known_dead && (self.smp_request.ended_cleanly || smp.refused_start_clean)`
+    ///   (marked dead solely by clean settlement or a confirmed zero-byte
+    ///   request-start refusal on clean peer `FIN`),
+    ///
+    /// with no active request, withdrawal, unread/unframed bytes, or dirty/fatal
+    /// carrier history.
+    pub(crate) fn is_clean_peer_fin_without_payload(&self) -> bool {
         let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
             return false;
         };
         // Check `FinReceived && !has_queued_recv_bytes()` rather than
         // `ended_by_peer()` so zero-byte `DATA` frames (`MC-SMP 2.2.5`) queued
-        // ahead of `FIN` do not falsely classify a clean refusal as dirty.
+        // ahead of `FIN` do not falsely classify a clean peer closure as dirty.
         if smp.session.is_dead()
             || smp.session.state() != SmpSessionState::FinReceived
             || smp.session.has_queued_recv_bytes()
+            || smp.session.has_unscannable_rx_payload()
         {
             return false;
         }
@@ -1089,7 +1096,10 @@ impl NetworkTransport {
         let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
             || self.attention_settlement.is_some();
         let unframed = self.has_unframed_smp_bytes();
-        smp.refused_start_clean && !unread && !unframed
+        if unread || unframed {
+            return false;
+        }
+        !self.known_dead || self.smp_request.ended_cleanly || smp.refused_start_clean
     }
 
     /// True when this `[MC-SMP]` transport holds unread/unframed inbound bytes,
@@ -1273,6 +1283,12 @@ impl NetworkTransport {
             }
             scanner.found
         })
+    }
+
+    /// See [`SmpSession::has_unscannable_rx_payload`].
+    pub(crate) fn has_unscannable_smp_rx_payload(&self) -> bool {
+        self.smp_session()
+            .is_some_and(SmpSession::has_unscannable_rx_payload)
     }
 
     /// Whether unread buffered or queued state on this transport carries a

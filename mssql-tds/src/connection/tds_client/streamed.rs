@@ -913,11 +913,24 @@ impl TdsClient {
             }
         }
 
-        if !matches!(
-            net.smp_settlement(),
-            SmpSettlement::Clean | SmpSettlement::Ended
-        ) || guard.client.transport.connection_known_dead()
-        {
+        // The withdrawal reply `[INFO*] DONE(DONE_ERROR)` has been validated
+        // through EOM; clear inbound history recorded from reading that reply
+        // before `is_clean_peer_fin_without_payload` evaluates any trailing
+        // zero-length `DATA` + `FIN` (`MC-SMP 2.2.5`). Any subsequent failure
+        // still retires `mars` unconditionally via `MarsWithdrawalGuard::drop`.
+        if let Some(disp) = guard.client.mars_disposition() {
+            disp.clear_inbound_for_clean_withdrawal();
+        }
+        let Some(net) = guard.client.transport.as_network() else {
+            return Withdrawal::Failed(crate::error::Error::ProtocolError(
+                "MARS withdrawal requires an SMP network transport".to_string(),
+            ));
+        };
+        let settlement = net.smp_settlement();
+        let clean_post_withdrawal =
+            matches!(settlement, SmpSettlement::Clean | SmpSettlement::Ended)
+                || (settlement == SmpSettlement::Close && net.is_clean_peer_fin_without_payload());
+        if !clean_post_withdrawal || guard.client.transport.connection_known_dead() {
             return Withdrawal::Failed(crate::error::Error::ProtocolError(
                 "MARS withdrawal answer left trailing or unsettled session state; retiring shared connection"
                     .to_string(),
@@ -934,9 +947,6 @@ impl TdsClient {
         }
 
         guard.completed = true;
-        if let Some(disp) = guard.client.mars_disposition() {
-            disp.clear_inbound_for_clean_withdrawal();
-        }
         drop(guard);
         if hand_back_reset {
             self.hand_back_withdrawn_mars_reset();

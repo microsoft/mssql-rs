@@ -465,6 +465,8 @@ impl SmpSession {
     }
 
     pub(crate) fn state(&self) -> SmpSessionState {
+        #[cfg(test)]
+        self.entry.run_before_state_lock();
         self.entry
             .core
             .lock()
@@ -514,6 +516,26 @@ impl SmpSession {
     /// Returns `None` when the I/O cell is contended or torn down.
     pub(crate) fn mux_rx_holds_payload(&self) -> Option<bool> {
         super::io::probe_rx_holds_payload_for(&self.mux.io, &self.mux.shared, self.entry.sid)
+    }
+
+    /// True when undispatched bytes in `io.rx` cannot be ruled out as an
+    /// unscannable inbound payload (potentially carrying fatal `DONE_SRVERROR`)
+    /// for this session: an actual `DATA` prefix (`Some(true)`), or a contended
+    /// I/O cell (`None`) while the session is still open (`!FinReceived`). Once
+    /// `FinReceived`, `MC-SMP 3.1.5.1.3` forbids further `DATA` for this SID,
+    /// so `recv_queue` and the incremental scanner are complete even under
+    /// contention.
+    pub(crate) fn has_unscannable_rx_payload(&self) -> bool {
+        match self.mux_rx_holds_payload() {
+            Some(true) => true,
+            Some(false) => false,
+            None => self.state() != SmpSessionState::FinReceived,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_state_lock_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.entry.set_before_state_lock(hook);
     }
 
     /// Inspects queued inbound `DATA` payloads when the peer has already closed
@@ -866,7 +888,10 @@ impl SmpSession {
             (None, None)
         };
         let require_drained_epoch = require_drained.then(|| core.recv_payload_epoch());
-        let stamp_track = track_stamp_refusal.then(|| self.entry.begin_tracked_send());
+        let stamp_track = track_stamp_refusal.then(|| {
+            core.note_tracked_send_epoch();
+            self.entry.begin_tracked_send()
+        });
         let cmd = SmpDriverCmd::Data {
             entry: Arc::clone(&self.entry),
             frame,

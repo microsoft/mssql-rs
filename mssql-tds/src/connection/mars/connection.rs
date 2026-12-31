@@ -578,9 +578,16 @@ impl MarsConnection {
         }
         match entry.smp_settlement() {
             SmpSettlement::Clean | SmpSettlement::Ended | SmpSettlement::Tail => drop(entry),
-            SmpSettlement::Close if entry.is_clean_peer_fin_refusal() => drop(entry),
+            SmpSettlement::Close if entry.is_clean_peer_fin_without_payload() => drop(entry),
             SmpSettlement::Discard | SmpSettlement::Close => {
-                self.invalidate_skipped_response();
+                if entry.has_unscannable_rx_payload() {
+                    entry.retire_if_request_may_be_active(
+                        "cached session rejected with unscannable inbound SMP prefix",
+                    );
+                    self.mark_unrecoverable();
+                } else {
+                    self.invalidate_skipped_response();
+                }
                 drop(entry);
             }
             SmpSettlement::Withdrawal | SmpSettlement::Attention | SmpSettlement::Unsettleable => {
@@ -589,6 +596,17 @@ impl MarsConnection {
                 drop(entry);
             }
         }
+    }
+
+    pub(super) fn release_deferred_rearm(&self, mode: ResetConnectionMode) {
+        if let ConnectionLifecycleState::Live {
+            reset: reset @ ResetPhase::InFlight(_),
+            ..
+        } = &mut *self.lifecycle.lock()
+        {
+            *reset = ResetPhase::Armed(mode);
+        }
+        self.reset_notify.notify_waiters();
     }
 
     /// Runs strictly once-only non-caching disposition on a MARS child
@@ -605,30 +623,36 @@ impl MarsConnection {
         struct FinishDisposal<'a> {
             mars: &'a MarsConnection,
             disposition: Option<Arc<super::MarsClientDisposition>>,
+            completed: bool,
         }
         impl Drop for FinishDisposal<'_> {
             fn drop(&mut self) {
+                if !self.completed {
+                    // An unwind interrupted disposal before invalidation or
+                    // retirement completed: fail closed *before* clearing
+                    // `InProgress` and discard any deferred carrier re-arm.
+                    self.mars.mark_unrecoverable();
+                    if let Some(disp) = self.disposition.as_ref() {
+                        let _ = disp.finish_disposal();
+                    }
+                    return;
+                }
                 if let Some(disp) = self.disposition.as_ref()
                     && let Some(mode) = disp.finish_disposal()
                 {
-                    if let ConnectionLifecycleState::Live {
-                        reset: reset @ ResetPhase::InFlight(_),
-                        ..
-                    } = &mut *self.mars.lifecycle.lock()
-                    {
-                        *reset = ResetPhase::Armed(mode);
-                    }
-                    self.mars.reset_notify.notify_waiters();
+                    self.mars.release_deferred_rearm(mode);
                 }
             }
         }
-        let finish = FinishDisposal {
+        let mut finish = FinishDisposal {
             mars: self,
             disposition,
+            completed: false,
         };
         #[cfg(test)]
         if let Some(disp) = finish.disposition.as_ref() {
             disp.maybe_pause_in_disposal_for_test();
+            disp.maybe_panic_in_disposal_for_test();
         }
         client.reconcile_mars_refused_start();
         let recycled = match client.classify_for_mars_cache() {
@@ -640,7 +664,38 @@ impl MarsConnection {
                 // taking `spare_settings` or completing any deferred reset
                 // barrier release so retirement never parks on `spare_settings`.
                 if client.claim_mars_invalidation() {
+                    struct FinishInv<'a> {
+                        mars: &'a MarsConnection,
+                        disp: Option<&'a super::MarsClientDisposition>,
+                        completed: bool,
+                    }
+                    impl Drop for FinishInv<'_> {
+                        fn drop(&mut self) {
+                            if !self.completed {
+                                self.mars.mark_unrecoverable();
+                                if let Some(d) = self.disp {
+                                    let _ = d.finish_invalidation();
+                                }
+                                return;
+                            }
+                            if let Some(d) = self.disp
+                                && let Some(mode) = d.finish_invalidation()
+                            {
+                                self.mars.release_deferred_rearm(mode);
+                            }
+                        }
+                    }
+                    let mut finish_inv = FinishInv {
+                        mars: self,
+                        disp: finish.disposition.as_deref(),
+                        completed: false,
+                    };
+                    #[cfg(test)]
+                    if let Some(disp) = finish.disposition.as_ref() {
+                        disp.maybe_pause_after_claim_invalidation_for_test();
+                    }
                     self.invalidate_skipped_response();
+                    finish_inv.completed = true;
                 }
                 Some(client.negotiated_settings.take())
             }
@@ -654,6 +709,7 @@ impl MarsConnection {
         };
         // Mark disposal `Done` and release any deferred `InFlight -> Armed`
         // handoff strictly AFTER invalidation/retirement completed.
+        finish.completed = true;
         drop(finish);
         if let Some(ns) = recycled {
             self.recycle_session_settings(ns);
