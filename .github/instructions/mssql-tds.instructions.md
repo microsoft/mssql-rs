@@ -397,10 +397,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   end-of-message packets. Require the error the reader's precedence requires (the original
   cancellation, or a server ERROR collected before it where collected ERRORs are the outcome),
   the connection live, recovery armed, and a follow-up reading its own reply. For each synchronous protocol reject with unread data, assert that the stream closed
-  (peer EOF) and that recovery is disarmed. On `[MC-SMP]`, an unsettled ATTENTION must release
-  its session: assert that the transport holds no session, that a FIN for it reaches the peer
-  while the transport is still alive, and that a sibling session can still send.
-  `SmpSettlement::Close` alone also describes a dead session that is still attached. Falsify by
+  (peer EOF) and that recovery is disarmed. On `[MC-SMP]`, a session's failure must end it in a
+  way that matches whether its request may still run (`retire_if_request_may_be_active`). If
+  DONE_ATTN arrived and only its framing tail failed, the request is over: the transport releases
+  the session, a FIN for it reaches the peer while the transport is still alive, and a sibling
+  session can still send. If the ATTENTION was never acknowledged, the request may still run, and
+  a FIN can put the whole connection in the kill state (`docs/protocols/spec-ambiguities.md`,
+  `MC-SMP 3.1.4.4`): retire the shared connection and send no FIN, asserting that the peer sees
+  EOF and no FIN. `SmpSettlement::Close` alone also describes a dead session that is still
+  attached, so assert the release itself. Bound every client call in these tests, the sibling's
+  send included. Falsify by
   removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at

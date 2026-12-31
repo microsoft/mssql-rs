@@ -3616,8 +3616,13 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                     }
                 }
                 let ping = tabular_packet(b"sib", true);
-                sibling.send(&ping).await.expect(&case);
-                let (header, payload) = read_peer_frame(&mut server).await.expect(&case);
+                timeout(Duration::from_secs(1), sibling.send(&ping))
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the sibling's send hung"))
+                    .expect(&case);
+                let (header, payload) = read_peer_frame_within(&mut server, Duration::from_secs(1))
+                    .await
+                    .unwrap_or_else(|| panic!("{case}: the sibling's frame never arrived"));
                 assert_eq!(
                     (header.flags, header.sid, payload),
                     (SmpFlags::Data, sibling_sid, ping),
