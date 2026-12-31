@@ -387,24 +387,35 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   future and a future returning `Pending` then re-polled after crossing a sub-millisecond deadline,
   asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
   per-poll clock check.
-- Coordinate concurrent carrier-guard and child-disposal teardowns atomically across **both**
-  interleavings (disposal-first *and* guard-first) with unwind-safe RAII fail-closed guards, scope
-  inbound dirty-refusal tracking to each request start (`tracked_send_start_epoch`, detached once
-  a prior request verifies cleanly), apply the same open-SID unscannable-`io.rx`-prefix retirement
-  rule uniformly across reverse drop, explicit settlement, child disposal, and rejected-cache
-  disposal (while never over-retiring a contended `FinReceived` SID whose queue is scannable), and
-  treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across
-  refusal, cached disposal, withdrawal, and idle EOF. *Audit question:* can a guard that observed
-  `Open` release a reset barrier while disposal/invalidation is `InProgress`, can an unwinding
-  disposal guard re-arm a deferred carrier instead of retiring, can a non-reset start whose stale
-  `DATA` was drained before `FIN` freeze as clean, can Request 1's clean reply poison Request 2's
-  clean peer `FIN`, or can an open-SID `io.rx` prefix survive child-first disposal without an
-  active transaction? *Required test shape:* deterministic hook-synchronized disposal-first and
-  guard-first races plus `catch_unwind` disposal-panic fail-closed tests, non-reset consumed-before-`FIN`
-  and multi-request clean-first-reply tests, contended `FinReceived` probe tests, all-four-order
-  open-SID `io.rx`-prefix tests without an active transaction, and empty-`DATA` + `FIN` vs 1-byte
-  controls across cached `Client`/`Transport`, withdrawal, and idle EOF, falsifying each guard
-  independently.
+- Coordinate concurrent carrier-guard and child-disposal teardowns atomically under the strict
+  `lifecycle -> phase` lock order across **both** interleavings (disposal-first *and* guard-first,
+  including late disposal claims before `lifecycle`) with unwind-safe RAII fail-closed guards,
+  classify each disposed client strictly once (passing the verdict into disposal so transient
+  I/O-cell contention cannot re-classify `Retire` to `Invalidate` and strand `InFlight`), scope
+  inbound dirty-refusal and incremental fatal-error tracking to each request start
+  (`tracked_send_start_epoch` + persisted incremental scanner continued across `recv_queue` on both
+  reset and non-reset starts, consulting the tracked handle's dirty bit on awaited
+  `ConnectionClosed` refusals before clearing rollback state, and detached once a prior request
+  verifies cleanly), retire confirmed
+  same-SID `io.rx` prefixes (`Some(true)`) even on clean/no-send/cache-eviction paths while
+  applying open-SID contended-`None` fail-closed uniformly across reverse drop, explicit
+  settlement, child disposal, and rejected-cache disposal (never over-retiring clean sessions or
+  contended `FinReceived` sessions), and treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero
+  skipped bytes consistently across refusal, cached disposal, `settle_smp_session` no-skip
+  provenance, withdrawal, and idle EOF. *Audit question:* can a guard release a reset barrier while
+  disposal/invalidation is `InProgress` (including after a late disposal claim before `lifecycle`),
+  can double classification downgrade `Retire` to `Invalidate` and strand `InFlight`, can an
+  unwinding disposal guard re-arm a deferred carrier, can a no-send child or cached eviction skip a
+  confirmed same-SID `io.rx` prefix, can a non-reset start or child-first disposal drop a consumed
+  or packet-split `DONE_SRVERROR` before `FIN`, or can `settle_smp_session` drop no-skip provenance
+  on zero-length `DATA` + `FIN`? *Required test shape:* deterministic hook-synchronized
+  disposal-first, guard-first, late-claim, double-classification, and `catch_unwind` disposal-panic
+  tests, no-send and cache-eviction same-SID vs sibling `io.rx`-prefix tests, non-reset and
+  child-first consumed/packet-split `DONE_SRVERROR` tests, queued multi-request clean-first-reply
+  tests, contended `FinReceived` probe tests, all-four-order open-SID `io.rx`-prefix tests with
+  bounded timeouts, and empty-`DATA` + `FIN` vs `Attention`/1-byte controls across cached
+  `Client`/`Transport`, `settle_smp_session` -> `checkin_session`, withdrawal, and idle EOF,
+  falsifying each guard independently.
 
 ## Testing & Validation
 

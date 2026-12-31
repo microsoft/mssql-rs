@@ -76,6 +76,12 @@ pub(super) struct SmpTransportIo {
     /// confirmed refused without writing wire bytes (awaited or reconciled
     /// after future drop).
     refused_start_clean: bool,
+    /// Incremental `DONE_SRVERROR` scanner scoped to a pending/refused start
+    /// without an attached reset `carrier_disposition` (fed only while
+    /// `refused_start_rollback.is_some()` or `chunk.pre_stamp`, zero cost on
+    /// steady-state reads) so non-reset checkouts detect consumed or
+    /// packet-split fatal replies before `FIN`.
+    refused_start_fatal_scanner: Option<UnframedTdsServerErrorScanner>,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
 }
@@ -147,6 +153,7 @@ impl SmpTransportIo {
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
+            refused_start_fatal_scanner: _,
             unended_packets: _,
         } = self;
         if !has_pending_bytes {
@@ -171,6 +178,7 @@ impl SmpTransportIo {
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
+            refused_start_fatal_scanner: _,
             unended_packets: _,
         } = self;
         *message_pre_stamp = false;
@@ -193,10 +201,14 @@ impl SmpTransportIo {
         if self.pending_offset == self.pending.len() {
             match self.session.poll_recv_chunk_with_budget(cx, wait, budget) {
                 Poll::Ready(Ok(Some(chunk))) => {
-                    if !chunk.payload.is_empty()
-                        && let Some(disp) = self.carrier_disposition.as_ref()
-                    {
-                        disp.feed_inbound_chunk(&chunk.payload);
+                    if !chunk.payload.is_empty() {
+                        if let Some(disp) = self.carrier_disposition.as_ref() {
+                            disp.feed_inbound_chunk(&chunk.payload);
+                        } else if self.refused_start_rollback.is_some() || chunk.pre_stamp {
+                            self.refused_start_fatal_scanner
+                                .get_or_insert_default()
+                                .feed(&chunk.payload);
+                        }
                     }
                     self.pending = chunk.payload;
                     self.pending_offset = 0;
@@ -765,6 +777,7 @@ impl NetworkTransport {
             carrier_disposition,
             refused_start_rollback,
             refused_start_clean,
+            refused_start_fatal_scanner,
             ..
         } = smp.as_mut();
         let packet = CommittedPacket::from_bytes(data);
@@ -807,6 +820,9 @@ impl NetworkTransport {
                 },
                 |stamp_track| {
                     *refused_start_clean = false;
+                    if message_start {
+                        *refused_start_fatal_scanner = None;
+                    }
                     *refused_start_rollback = if message_start {
                         stamp_track.clone().map(|track| RefusedStartRollback {
                             track,
@@ -831,6 +847,7 @@ impl NetworkTransport {
             Ok(waited_for_peer) => {
                 *refused_start_rollback = None;
                 *refused_start_clean = false;
+                *refused_start_fatal_scanner = None;
                 self.smp_request.window_bound = waited_for_peer && !packet.is_eom;
                 Ok(())
             }
@@ -853,11 +870,15 @@ impl NetworkTransport {
                             | crate::error::Error::ConnectionClosed(_)
                     );
                 if refused {
+                    let track_dirty = refused_start_rollback
+                        .as_ref()
+                        .is_some_and(|rb| rb.track.was_refused_dirty());
                     let dirty = matches!(err, crate::error::Error::ProtocolError(_))
+                        || track_dirty
                         || carrier_disposition
                             .as_ref()
                             .is_some_and(|d| d.is_dirty_inbound() || d.is_fatal_inbound());
-                    if matches!(err, crate::error::Error::ProtocolError(_))
+                    if (matches!(err, crate::error::Error::ProtocolError(_)) || track_dirty)
                         && let Some(disp) = carrier_disposition.as_ref()
                     {
                         disp.mark_dirty_inbound();
@@ -948,6 +969,7 @@ impl NetworkTransport {
                 carrier_disposition: None,
                 refused_start_rollback: None,
                 refused_start_clean: false,
+                refused_start_fatal_scanner: None,
                 unended_packets: 0,
             }))),
             None,
@@ -1253,13 +1275,43 @@ impl NetworkTransport {
             .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
     }
 
+    /// Clears any scoped non-reset refused-start fatal scanner before caching
+    /// this session for reuse.
+    pub(crate) fn clear_refused_start_fatal_scanner(&mut self) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.refused_start_fatal_scanner = None;
+        }
+    }
+
     /// Scans queued inbound `[MC-SMP]` frames (in `Established` or `FinReceived`
-    /// state) for any complete `EOM` message ending in `DONE_SRVERROR`.
+    /// state) for any complete `EOM` message ending in `DONE_SRVERROR`,
+    /// continuing any scoped refused-start incremental scanner across
+    /// `recv_queue` so packet-split or already-consumed fatal replies before
+    /// `FIN` on non-reset checkouts are preserved.
     fn unframed_smp_message_has_server_error(&self) -> bool {
         let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
             return false;
         };
+        if smp
+            .refused_start_fatal_scanner
+            .as_ref()
+            .is_some_and(|s| s.found)
+        {
+            return true;
+        }
         smp.session.inspect_recv_queue(|recv_queue| {
+            if let Some(persisted) = smp.refused_start_fatal_scanner.as_ref() {
+                let mut continued = persisted.clone();
+                for frame in recv_queue {
+                    continued.feed(frame);
+                    if continued.found || continued.malformed {
+                        break;
+                    }
+                }
+                if continued.found {
+                    return true;
+                }
+            }
             let seed =
                 if !self.tds_read_buffer.end_of_message && self.tds_read_buffer.buffer_length > 0 {
                     &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length]
@@ -1283,6 +1335,12 @@ impl NetworkTransport {
             }
             scanner.found
         })
+    }
+
+    /// See [`SmpSession::has_confirmed_rx_payload`].
+    pub(crate) fn has_confirmed_smp_rx_payload(&self) -> bool {
+        self.smp_session()
+            .is_some_and(SmpSession::has_confirmed_rx_payload)
     }
 
     /// See [`SmpSession::has_unscannable_rx_payload`].
@@ -1425,7 +1483,11 @@ impl NetworkTransport {
                 SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
                 SmpSettlement::Tail => SmpSettlement::Tail,
                 _ if self.smp_request.withdrawal_owed => SmpSettlement::Unsettleable,
-                SmpSettlement::Close if self.smp_request.ended_cleanly => SmpSettlement::Ended,
+                SmpSettlement::Close
+                    if self.smp_request.ended_cleanly && session.ended_by_peer() =>
+                {
+                    SmpSettlement::Ended
+                }
                 _ => SmpSettlement::Close,
             },
             SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
@@ -1606,14 +1668,20 @@ impl NetworkTransport {
             None => result,
         };
         if result.is_err() {
-            // Preserve `Ended` (`skips_response() == false`) across
-            // `set_known_dead()` when the peer closed cleanly and settlement
-            // skipped no response tokens (pre-drain `Ended`, or `Clean` /
-            // `Tail` / `Withdrawal` draining cleanly to `Ended`).
-            if !discarded_attention_settlement
-                && !initial.skips_response()
-                && (initial == SmpSettlement::Ended || post == Some(SmpSettlement::Ended))
-            {
+            // Preserve no-skip provenance (`ended_cleanly = true`) across
+            // `set_known_dead()` when the peer closed cleanly with zero skipped
+            // response bytes: pre-drain `Ended` / payload-free clean `Close`
+            // (e.g. idle cached session with zero-byte `DATA` per `MC-SMP 2.2.5`
+            // + `FIN`), or `Clean` / `Tail` / `Withdrawal` draining cleanly to
+            // `Ended` or payload-free clean `Close`. Strictly excludes
+            // `Attention`, `Discard`, invalid tails, and non-empty skipped bytes.
+            let pre_clean_fin = initial == SmpSettlement::Ended
+                || (initial == SmpSettlement::Close && self.is_clean_peer_fin_without_payload());
+            let post_clean_fin = !initial.skips_response()
+                && (post == Some(SmpSettlement::Ended)
+                    || (post == Some(SmpSettlement::Close)
+                        && self.is_clean_peer_fin_without_payload()));
+            if !discarded_attention_settlement && (pre_clean_fin || post_clean_fin) {
                 self.smp_request.ended_cleanly = true;
             }
             self.set_known_dead();
@@ -1739,7 +1807,14 @@ impl NetworkTransport {
             self.send_settling(&terminator, deadline, "sending the withdrawal packet")
                 .await?;
         }
-        self.drain_unparsed(deadline, UnparsedEnd::Withdrawal).await
+        self.drain_unparsed(deadline, UnparsedEnd::Withdrawal)
+            .await?;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref()
+            && let Some(disp) = smp.carrier_disposition.as_ref()
+        {
+            disp.clear_inbound_for_clean_withdrawal();
+        }
+        Ok(())
     }
 
     /// Cancels a request that may still be running with ATTENTION (`MS-TDS

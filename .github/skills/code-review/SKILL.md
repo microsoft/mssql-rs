@@ -891,28 +891,35 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `active_requests` ahead of an unread EOF behind a held I/O lock, and that dequeued stale data in
   `SmpTransportIo::pending` / `tds_read_buffer` is tracked for reverse-order carrier drops. Also
   check that concurrent child disposal separates `InProgress` from `Done` (handing off any
-  concurrent carrier-guard `InFlight -> Armed` release to `finish_disposal` and running
-  invalidation/retirement before `spare_settings` recycling) — testing **both** interleavings
-  (disposal-first *and* guard-first, where the guard reads `Open` before disposal claims
-  `InProgress`/`invalidation` and must atomically re-check before releasing `InFlight`) and
+  concurrent carrier-guard `InFlight -> Armed` release to `finish_disposal` atomically under
+  `lifecycle -> phase` and running invalidation/retirement before `spare_settings` recycling) —
+  testing **both** interleavings (disposal-first *and* guard-first, including late disposal claims
+  arriving while the guard waits to acquire `lifecycle`), classifying a disposed client strictly
+  once (never re-classifying across transient I/O-cell contention and stranding `InFlight`), and
   verifying RAII disposal guards fail closed on unwind instead of re-arming a deferred carrier.
 - **Never bypass `SmpReadCell` `ReleaseNotice` with raw `try_lock_io()`, never reset fatal scanners per chunk, never ignore dirty inbound history on clean-`FIN` exemptions, and always check the final deadline *after* lock-taking settlement checks.**
-  Audit any new inline `io.rx` probe for `lock_for_inline` + `ReleaseNotice` (treating contended
-  `None` fail-closed on open `!FinReceived` sessions while scanning `recv_queue` + incremental
-  scanner on already peer-closed `FinReceived` sessions without over-retiring, and applying the
-  same open-SID unscannable-`io.rx`-prefix retirement rule uniformly across reverse drop,
-  explicit carrier settlement, child-first disposal, and rejected-cache disposal); check that
-  split `DONE_SRVERROR` frames across dequeued chunks and `recv_queue` share one incremental
-  scanner (covering both both-chunks-dequeued and first-dequeued/second-queued suffix legs);
-  check that a consumed pre-stamp rollback reply cannot qualify as a clean zero-`DATA` `FIN`
-  refusal on either reset or non-reset starts (recording a per-start `recv_payload_epoch` at
-  enqueue so `SmpFlags::Fin` detects already-drained stale `DATA`, while resetting carrier
-  inbound history once a prior request completes cleanly so multi-request checkouts are not
-  poisoned by Request 1's clean reply); check that zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN`
-  is treated as zero skipped response bytes consistently across pending-start refusal, cached
-  `Client`/`Transport` disposal, clean withdrawal, and idle EOF recovery eligibility; and check
-  that withdrawal's final exact deadline check sits *after* `smp_settlement()` immediately before
-  disarming the guard (verified with deterministic pre-lock hooks, never `sleep`).
+  Audit any new inline `io.rx` probe for `lock_for_inline` + `ReleaseNotice` (retiring confirmed
+  same-SID `Some(true)` prefixes even on clean no-send disposal/check-in/cache-eviction without
+  over-retiring clean sessions on contended `None`, treating contended `None` fail-closed on dirty
+  open `!FinReceived` sessions while scanning `recv_queue` + incremental scanner on already
+  peer-closed `FinReceived` sessions without over-retiring, and applying the same rule uniformly
+  across reverse drop, explicit carrier settlement, child-first disposal, and rejected-cache
+  disposal); check that split `DONE_SRVERROR` frames across dequeued chunks, compacted TDS packet
+  buffers, and `recv_queue` continue one persisted incremental scanner on both reset and non-reset
+  starts across child-first and reverse-drop orders (covering both both-chunks-dequeued and
+  first-dequeued/second-queued suffix legs); check that a consumed pre-stamp rollback reply cannot
+  qualify as a clean zero-`DATA` `FIN` refusal on either reset or non-reset starts (recording a
+  per-start `recv_payload_epoch` at enqueue so `SmpFlags::Fin` detects already-drained stale
+  `DATA`, consulting the tracked handle's dirty bit on awaited `ConnectionClosed` refusals before
+  discarding the rollback tracker, and resetting carrier inbound history once a prior request
+  completes cleanly so multi-request checkouts are not poisoned by Request 1's clean reply); check
+  that peer-`FIN`
+  refusal classification uses `has_queued_recv_bytes()` rather than `has_recv_data()` and treats
+  zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped response bytes consistently across
+  pending-start refusal, cached `Client`/`Transport` disposal, low-level `settle_smp_session`
+  no-skip provenance (`ended_cleanly`), clean withdrawal, and idle EOF recovery eligibility; and
+  check that withdrawal's final exact deadline check sits *after* `smp_settlement()` immediately
+  before disarming the guard (verified with deterministic pre-lock hooks, never `sleep`).
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

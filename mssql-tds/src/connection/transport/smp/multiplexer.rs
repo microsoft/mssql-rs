@@ -518,6 +518,15 @@ impl SmpSession {
         super::io::probe_rx_holds_payload_for(&self.mux.io, &self.mux.shared, self.entry.sid)
     }
 
+    /// True when the multiplexer's undispatched read buffer (`io.rx`) is
+    /// confirmed to hold a non-empty SMP `DATA` header/payload prefix for this
+    /// session (`Some(true)`). Returns `false` when `io.rx` holds no bytes for
+    /// this SID or when the I/O cell is contended (`None`), so clean concurrent
+    /// check-ins are never falsely retired by busy siblings.
+    pub(crate) fn has_confirmed_rx_payload(&self) -> bool {
+        self.mux_rx_holds_payload() == Some(true)
+    }
+
     /// True when undispatched bytes in `io.rx` cannot be ruled out as an
     /// unscannable inbound payload (potentially carrying fatal `DONE_SRVERROR`)
     /// for this session: an actual `DATA` prefix (`Some(true)`), or a contended

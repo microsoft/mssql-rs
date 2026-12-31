@@ -1355,17 +1355,22 @@ impl TdsClient {
             .mars_state
             .as_ref()
             .filter(|s| !s.reset_acked && !s.reset_withdrawn);
-        let fatal_carrier_history =
-            unverified_carrier_history.is_some_and(|s| s.disposition.is_fatal_inbound());
+        let fatal_carrier_history = unverified_carrier_history.is_some_and(|s| {
+            let session = self
+                .transport
+                .as_network()
+                .and_then(NetworkTransport::smp_session_weak)
+                .and_then(|w| w.upgrade());
+            s.disposition.has_fatal_including_queue(session.as_deref())
+        });
         let dirty_carrier_history =
             unverified_carrier_history.is_some_and(|s| s.disposition.is_dirty_inbound());
         if self.transaction_response_pending
             || matches!(self.reset_state, ResetAckState::AwaitingAck)
             || fatal_carrier_history
-            || self
-                .transport
-                .as_network()
-                .is_some_and(NetworkTransport::unread_has_fatal_error)
+            || self.transport.as_network().is_some_and(|net| {
+                net.unread_has_fatal_error() || net.has_confirmed_smp_rx_payload()
+            })
             || matches!(
                 settlement,
                 Some(

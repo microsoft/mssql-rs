@@ -570,8 +570,10 @@ impl MarsConnection {
     /// refusals intact.
     fn dispose_rejected_cached_session(&self, mut entry: CachedMarsSession) {
         entry.reconcile_refused_start();
-        if entry.has_unread_fatal_error() {
-            entry.retire_if_request_may_be_active("cached session holds fatal unread server error");
+        if entry.has_unread_fatal_error() || entry.has_confirmed_rx_payload() {
+            entry.retire_if_request_may_be_active(
+                "cached session holds fatal or unscannable inbound SMP payload",
+            );
             self.mark_unrecoverable();
             drop(entry);
             return;
@@ -598,15 +600,52 @@ impl MarsConnection {
         }
     }
 
-    pub(super) fn release_deferred_rearm(&self, mode: ResetConnectionMode) {
-        if let ConnectionLifecycleState::Live {
-            reset: reset @ ResetPhase::InFlight(_),
-            ..
-        } = &mut *self.lifecycle.lock()
-        {
-            *reset = ResetPhase::Armed(mode);
+    /// Atomically finishes disposal under `lifecycle -> phase` and releases any
+    /// deferred `ResetPhase::InFlight -> Armed` handoff if the connection is
+    /// still `Live`.
+    pub(super) fn finish_disposal_and_rearm(&self, disp: &super::MarsClientDisposition) {
+        let should_notify = {
+            let mut lc = self.lifecycle.lock();
+            if let Some(mode) = disp.finish_disposal() {
+                if let ConnectionLifecycleState::Live {
+                    reset: reset @ ResetPhase::InFlight(_),
+                    ..
+                } = &mut *lc
+                {
+                    *reset = ResetPhase::Armed(mode);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.reset_notify.notify_waiters();
         }
-        self.reset_notify.notify_waiters();
+    }
+
+    /// Atomically finishes invalidation under `lifecycle -> phase` and releases
+    /// any deferred `ResetPhase::InFlight -> Armed` handoff if the connection
+    /// is still `Live`.
+    pub(super) fn finish_invalidation_and_rearm(&self, disp: &super::MarsClientDisposition) {
+        let should_notify = {
+            let mut lc = self.lifecycle.lock();
+            if let Some(mode) = disp.finish_invalidation() {
+                if let ConnectionLifecycleState::Live {
+                    reset: reset @ ResetPhase::InFlight(_),
+                    ..
+                } = &mut *lc
+                {
+                    *reset = ResetPhase::Armed(mode);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.reset_notify.notify_waiters();
+        }
     }
 
     /// Runs strictly once-only non-caching disposition on a MARS child
@@ -616,6 +655,19 @@ impl MarsConnection {
     /// aborting the shared multiplexer *before* transport drop on
     /// [`MarsClientCheckin::Retire`] so zero `FIN` can race abort.
     pub(crate) fn dispose_non_clean_client(&self, client: &mut TdsClient) {
+        self.dispose_classified_client(client, None);
+    }
+
+    /// Executes once-only non-caching disposition using an already-computed
+    /// [`MarsClientCheckin`] verdict when the caller classified `client`
+    /// beforehand (avoiding double classification across transient I/O-cell
+    /// contention), or reconciles and classifies once when `preclassified` is
+    /// `None`.
+    pub(super) fn dispose_classified_client(
+        &self,
+        client: &mut TdsClient,
+        preclassified: Option<MarsClientCheckin>,
+    ) {
         if !client.claim_mars_disposal() {
             return;
         }
@@ -637,10 +689,8 @@ impl MarsConnection {
                     }
                     return;
                 }
-                if let Some(disp) = self.disposition.as_ref()
-                    && let Some(mode) = disp.finish_disposal()
-                {
-                    self.mars.release_deferred_rearm(mode);
+                if let Some(disp) = self.disposition.as_ref() {
+                    self.mars.finish_disposal_and_rearm(disp);
                 }
             }
         }
@@ -654,8 +704,14 @@ impl MarsConnection {
             disp.maybe_pause_in_disposal_for_test();
             disp.maybe_panic_in_disposal_for_test();
         }
-        client.reconcile_mars_refused_start();
-        let recycled = match client.classify_for_mars_cache() {
+        let verdict = match preclassified {
+            Some(verdict) => verdict,
+            None => {
+                client.reconcile_mars_refused_start();
+                client.classify_for_mars_cache()
+            }
+        };
+        let recycled = match verdict {
             MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
                 Some(client.negotiated_settings.take())
             }
@@ -678,10 +734,8 @@ impl MarsConnection {
                                 }
                                 return;
                             }
-                            if let Some(d) = self.disp
-                                && let Some(mode) = d.finish_invalidation()
-                            {
-                                self.mars.release_deferred_rearm(mode);
+                            if let Some(d) = self.disp {
+                                self.mars.finish_invalidation_and_rearm(d);
                             }
                         }
                     }
@@ -798,7 +852,9 @@ impl MarsConnection {
     /// Call before dropping [`ActiveRequestToken`].
     pub(crate) fn checkin_session(&self, mut transport: NetworkTransport) {
         transport.reconcile_refused_start();
-        if transport.smp_settlement() == SmpSettlement::Clean {
+        if transport.smp_settlement() == SmpSettlement::Clean
+            && !transport.has_confirmed_smp_rx_payload()
+        {
             let rejected = {
                 let lc = self.lifecycle.lock();
                 if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
@@ -817,7 +873,7 @@ impl MarsConnection {
 
     /// Validates client and transport cleanliness before clearing per-command
     /// state and caching; non-clean clients disarm their drop backlink and run
-    /// [`Self::dispose_non_clean_client`] explicitly before dropping `client`
+    /// [`Self::dispose_classified_client`] explicitly before dropping `client`
     /// so `Retire` always aborts the multiplexer before transport drop. Call
     /// before dropping [`ActiveRequestToken`].
     pub(super) fn checkin_client(&self, mut client: Box<TdsClient>) {
@@ -830,9 +886,10 @@ impl MarsConnection {
             lock_unpoisoned(&self.shared_env).record_case_sensitive_collation();
         }
         client.reconcile_mars_refused_start();
-        if client.classify_for_mars_cache() != MarsClientCheckin::Clean {
+        let verdict = client.classify_for_mars_cache();
+        if verdict != MarsClientCheckin::Clean {
             client.disarm_mars_drop();
-            self.dispose_non_clean_client(&mut client);
+            self.dispose_classified_client(&mut client, Some(verdict));
             drop(client);
             return;
         }
