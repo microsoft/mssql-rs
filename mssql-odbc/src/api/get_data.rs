@@ -19,7 +19,9 @@ use super::odbc_types::{
 use super::sqlstate::*;
 use crate::api::describe_col::odbc_sql_type;
 use crate::api::exec_common::post_claim_error;
-use crate::api::exec_common::{finish_cancelled_cursor, release_busy_if_row_exhausted};
+use crate::api::exec_common::{
+    ReleaseOutcome, finish_cancelled_cursor, release_busy_if_row_exhausted,
+};
 use crate::api::fetch_scroll::{
     RowOutcome, deliver_number_text, element_stride, typed_plp_chunk_fits, write_number_text,
 };
@@ -552,6 +554,12 @@ fn sql_get_data_operation(
             for value in row.values.iter_mut().take(row.consumed) {
                 *value = None;
             }
+            // A fetch parks the next row only after capturing every column, and
+            // the wire cursor is then on that next row.
+            debug_assert!(
+                !row.next_row_parked,
+                "deferred slot in a parked-row capture"
+            );
             row.wire_deferred = true;
         }
         try_complete_buffered_plp = target_type == SQL_C_WCHAR
@@ -1043,11 +1051,14 @@ fn finish_get_data(
     let ready = stmt_state.current_row_last_col == col_index
         && col_index == stmt_state.column_metadata.len()
         && stmt_state.active_plp.is_none();
+    let mut next_row_parked = false;
     // A buffered fetch deferred the set's completion; msodbcsql reads its DONE
     // once SQLGetData reaches the last column, unless an ERROR token follows
     // the row, which it leaves for the next fetch (measured on 18.6.2.1).
     let deferred_array_update = if ready {
-        stmt_state.spare_get_data_row = stmt_state.buffered_get_data_row.take();
+        let row = stmt_state.buffered_get_data_row.take();
+        next_row_parked = row.as_ref().is_some_and(|row| row.next_row_parked);
+        stmt_state.spare_get_data_row = row;
         if stmt_state
             .deferred_array_update
             .as_ref()
@@ -1075,6 +1086,13 @@ fn finish_get_data(
             }
         }
     };
+    // The fetch's own release peek already parked the next row, and a buffered
+    // row is read without the wire, so peeking again would only re-park it.
+    // Every path that could touch the wire in between (fetch, close, cancel,
+    // SQLMoreResults) drops the buffered row, and the flag with it.
+    if next_row_parked {
+        return rc;
+    }
 
     let dbc = stmt.parent_dbc();
     let Ok(mut dbc_state) = dbc.inner.lock() else {
@@ -1093,14 +1111,19 @@ fn finish_get_data(
     // A row's column was genuinely captured to reach this point (`ready`
     // requires it), so a row was always delivered here — unlike
     // `fetch_scroll.rs`'s zero-row fetch case.
-    let Ok((has_server_info, _, cancelled, _)) = release_busy_if_row_exhausted(
+    let Ok(ReleaseOutcome {
+        has_server_info,
+        cancelled,
+        ..
+    }) = release_busy_if_row_exhausted(
         dbc,
         stmt,
         statement_handle,
         client,
         super::exec_common::RowDelivery::Read,
         |_| false,
-    ) else {
+    )
+    else {
         return SQL_ERROR;
     };
     if cancelled {
@@ -6985,6 +7008,7 @@ mod tests {
             values: values.into_iter().map(Some).collect(),
             consumed: 0,
             wire_deferred: false,
+            next_row_parked: false,
         });
     }
 
@@ -7003,6 +7027,7 @@ mod tests {
             values: vec![Some(ColumnValues::String(value))],
             consumed: 0,
             wire_deferred: false,
+            next_row_parked: false,
         });
     }
 
@@ -7019,6 +7044,7 @@ mod tests {
                 variant_bases: vec![None, None],
                 consumed: 0,
                 wire_deferred: false,
+                next_row_parked: false,
             });
         }
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -11157,6 +11183,189 @@ mod tests {
         assert!(!stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
 
+    fn leases_issued(h: &TestHandles) -> u64 {
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner.lock().unwrap().wire.leases_issued()
+    }
+
+    fn get_int(statement: SqlHandle, column: SqlUSmallInt) -> (SqlReturn, i32) {
+        let mut value = 0_i32;
+        let mut indicator = 0;
+        let rc = unsafe {
+            sql_get_data(
+                statement,
+                column,
+                SQL_C_SLONG,
+                (&mut value as *mut i32).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        (rc, value)
+    }
+
+    fn stmt_with_int_rowsets(h: &TestHandles, rowsets: Vec<Vec<Vec<i32>>>) {
+        h.mark_dbc_connected();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(int_columns(rowsets[0][0].len()));
+        }
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client =
+            mssql_tds::test_client_support::tds_client_from_int_rowsets_with_trailing_tokens(
+                rowsets,
+                Vec::new(),
+            );
+        dbc.runtime
+            .block_on(client.execute("SELECT int rows".to_string(), ()))
+            .unwrap();
+        let mut state = dbc.inner.lock().unwrap();
+        state.wire.put_client_for_test(client);
+        state.wire.set_owner_for_test(Some(h.stmt));
+    }
+
+    /// The fetch's release peek parked row 2, so the last `SQLGetData` of row 1
+    /// has nothing to release and must not claim the wire to find that out.
+    #[test]
+    fn last_get_data_skips_the_wire_when_the_fetch_parked_the_next_row() {
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_with_int_rowsets(&h, vec![vec![vec![1, 2], vec![3, 4]]]);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        let after_fetch = leases_issued(&h);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 1));
+        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 2));
+        assert_eq!(leases_issued(&h), after_fetch);
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt)
+        );
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 3));
+        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 4));
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_NO_DATA);
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+    }
+
+    /// Row 2 reuses row 1's storage, whose successor was parked. Its own fetch
+    /// found the result set's DONE instead, and the batch continues, so the
+    /// last `SQLGetData` keeps the wire path msodbcsql reads that DONE on.
+    #[test]
+    fn last_get_data_claims_the_wire_when_the_fetch_reached_the_result_end() {
+        let h = TestHandles::with_env_dbc_stmt();
+        stmt_with_int_rowsets(&h, vec![vec![vec![1, 2], vec![3, 4]], vec![vec![5, 6]]]);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 1));
+        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 2));
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        let after_fetch = leases_issued(&h);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 3));
+        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 4));
+        assert_eq!(leases_issued(&h), after_fetch + 1);
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt),
+            "the second result set keeps the connection busy"
+        );
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_NO_DATA);
+        assert_eq!(
+            unsafe { crate::api::more_results::sql_more_results(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 5));
+        assert_eq!(get_int(h.stmt, 2), (SQL_SUCCESS, 6));
+    }
+
+    /// The `getdata/rowwise_*_c16_mixed_lob` shape: a trailing `nvarchar(max)`
+    /// that fits the fetch's 256-byte buffer is captured and the fetch peeks
+    /// past the row; one that does not stays on the wire, the fetch cannot
+    /// peek, and only the last `SQLGetData` can release the connection.
+    #[test]
+    fn last_get_data_releases_after_a_fetch_that_left_long_data_on_the_wire() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let short: Vec<u16> = "hi".encode_utf16().collect();
+        let long: Vec<u16> = "A".repeat(200).encode_utf16().collect();
+        let response = QueryResponse::new(
+            vec![
+                ColumnDefinition::new("id", SqlDataType::Int),
+                ColumnDefinition::new("lob", SqlDataType::NVarCharMax),
+            ],
+            vec![
+                Row::new(vec![
+                    ColumnValue::Int(1),
+                    ColumnValue::NVarCharMax(vec![short.clone()]),
+                ]),
+                Row::new(vec![
+                    ColumnValue::Int(2),
+                    ColumnValue::NVarCharMax(vec![long.clone()]),
+                ]),
+            ],
+        );
+        let _server = crate::test_support::connect_mock_server(dbc, "SELECT c16 rows", response);
+        let sql: Vec<u16> = "SELECT c16 rows\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into())
+            },
+            SQL_SUCCESS
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let get_lob = |expected: &[u16]| {
+            let mut buffer = [0_u16; 512];
+            let mut indicator = 0;
+            let rc = unsafe {
+                sql_get_data(
+                    h.stmt,
+                    2,
+                    SQL_C_WCHAR,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(&buffer) as SqlLen,
+                    &mut indicator,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            assert_eq!(indicator, size_of_val(expected) as SqlLen);
+            assert_eq!(&buffer[..expected.len()], expected);
+        };
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        let after_fetch = leases_issued(&h);
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 1));
+        get_lob(&short);
+        assert_eq!(leases_issued(&h), after_fetch);
+
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+        assert!(
+            stmt.inner
+                .lock()
+                .unwrap()
+                .buffered_get_data_row
+                .as_ref()
+                .is_some_and(|row| row.values[1].is_none()),
+            "the long value must stay on the wire for this test to reach the slow path"
+        );
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt)
+        );
+        assert_eq!(get_int(h.stmt, 1), (SQL_SUCCESS, 2));
+        get_lob(&long);
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+        assert!(stmt.inner.lock().unwrap().result_set_exhausted);
+    }
+
     #[test]
     fn narrow_counting_flushes_source_held_before_an_empty_final_chunk() {
         let mut decoder =
@@ -13562,6 +13771,7 @@ mod tests {
                     variant_bases: vec![None; 2],
                     consumed: 0,
                     wire_deferred: false,
+                    next_row_parked: false,
                 });
             }
             let mut output = [0xcc; 8];
