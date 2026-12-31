@@ -741,7 +741,8 @@ impl TdsClient {
         let saved_timeout = self.remaining_request_timeout.replace(budget);
         let saved_cancel = self.cancel_handle.take();
         let drained = if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, self.drain_stream()).await {
+            match tokio::time::timeout_at(deadline, self.drain_stream_flagging_done_errors()).await
+            {
                 Ok(result) => result,
                 Err(_) => {
                     self.mark_failed_request_dead();
@@ -753,18 +754,44 @@ impl TdsClient {
                 }
             }
         } else {
-            self.drain_stream().await
+            self.drain_stream_flagging_done_errors().await
         };
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
         match drained {
-            Ok(_) => {
-                if hand_back_reset && !self.transport.connection_known_dead() {
-                    self.hand_back_withdrawn_mars_reset();
+            Ok(drained) => {
+                if let Some(mars) = self.mars.clone() {
+                    // Per `docs/protocols/spec-ambiguities.md` (`MS-TDS 2.2.1.7`),
+                    // only `[INFO*] DONE(DONE_ERROR)` leaves connection-wide state
+                    // unchanged; `ENVCHANGE` (e.g. rollback 10), `SESSIONSTATE`,
+                    // `ERROR` (e.g. 4002), or severe/unexpected `DONE` tokens fail
+                    // closed and retire the shared MARS connection without handing
+                    // back any carried reset.
+                    let clean_withdrawal = !drained.saw_unexpected_for_withdrawal
+                        && drained.errors.is_empty()
+                        && drained.saw_error_done
+                        && !self.transport.connection_known_dead();
+                    if !clean_withdrawal {
+                        self.transport.mark_known_dead();
+                        mars.mark_unrecoverable();
+                        return Withdrawal::Failed(crate::error::Error::ProtocolError(
+                            "MARS withdrawal answer carried state-mutating or unexpected tokens; retiring shared connection"
+                                .to_string(),
+                        ));
+                    }
+                    if hand_back_reset {
+                        self.hand_back_withdrawn_mars_reset();
+                    }
                 }
                 Withdrawal::Done
             }
-            Err(error) => Withdrawal::Failed(error),
+            Err(error) => {
+                if let Some(mars) = self.mars.clone() {
+                    self.transport.mark_known_dead();
+                    mars.mark_unrecoverable();
+                }
+                Withdrawal::Failed(error)
+            }
         }
     }
 

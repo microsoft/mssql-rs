@@ -10,6 +10,7 @@ use crate::connection::transport::any_transport::AnyTransport;
 use crate::connection::transport::network_transport::{
     NetworkTransport, SmpSettlement, SmpTransportTemplate,
 };
+use crate::connection::transport::smp::shared::TrackedSendHandle;
 use crate::connection_provider::tds_connection_provider::ConnectionParts;
 use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
 use crate::datatypes::encoder::GenericEncoder;
@@ -710,7 +711,7 @@ pub(crate) enum MarsClientCheckin {
 }
 
 /// Per-client MARS bookkeeping, boxed inside [`TdsClient`] so non-MARS clients
-/// pay zero heap or inline-state overhead.
+/// pay zero heap allocation and only an `Option<Box<_>>` pointer inline.
 #[derive(Debug)]
 struct MarsClientState {
     is_child_session: bool,
@@ -1121,14 +1122,34 @@ pub(crate) async fn reconnect_with_policy(
 
 impl Drop for TdsClient {
     fn drop(&mut self) {
-        let Some(mars) = self.mars.clone() else {
+        let Some(mars) = self.mars.take() else {
             return;
         };
         let Some(state) = self.mars_state.as_ref() else {
             return;
         };
-        if state.is_child_session {
-            mars.recycle_session_settings(self.negotiated_settings.take());
+        if !state.is_child_session {
+            return;
+        }
+        match self.classify_for_mars_cache() {
+            MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
+                mars.recycle_session_settings(self.negotiated_settings.take());
+            }
+            MarsClientCheckin::Invalidate => {
+                mars.recycle_session_settings(self.negotiated_settings.take());
+                mars.invalidate_skipped_response();
+            }
+            MarsClientCheckin::Retire => {
+                // Mark transport retired and abort the multiplexer BEFORE Rust
+                // drops `self.transport`, so `SmpSession::drop` sees a dead mux
+                // and cannot enqueue a `FIN` even when client-only state
+                // (`transaction_response_pending` / `AwaitingAck`) triggered
+                // retirement on a clean/tail transport.
+                if let Some(net) = self.transport.as_network() {
+                    net.retire_if_request_may_be_active("child client dropped unsettled");
+                }
+                mars.mark_unrecoverable();
+            }
         }
     }
 }
@@ -1256,7 +1277,7 @@ impl TdsClient {
     pub(crate) fn arm_mars_reset_carrier(
         &mut self,
         mode: ResetConnectionMode,
-        on_reset_enqueued: Arc<dyn Fn() + Send + Sync>,
+        on_reset_enqueued: Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>,
     ) {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_acked = false;
@@ -1266,6 +1287,12 @@ impl TdsClient {
         self.reset_state = ResetAckState::Armed(mode);
         if let Some(net) = self.transport.as_network_mut() {
             net.set_on_reset_enqueued(Some(on_reset_enqueued));
+        }
+    }
+
+    pub(crate) fn clear_mars_refused_reset_state(&mut self) {
+        if matches!(self.reset_state, ResetAckState::Armed(_)) {
+            self.reset_state = ResetAckState::Idle;
         }
     }
 
@@ -1339,10 +1366,6 @@ impl TdsClient {
         } else {
             MarsClientCheckin::Reject
         }
-    }
-
-    pub(crate) fn detach_mars_backlink(&mut self) {
-        self.mars = None;
     }
 
     /// Resets per-command state and breaks the `Arc<MarsConnection>` back-link.

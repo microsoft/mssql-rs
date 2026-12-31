@@ -60,6 +60,19 @@ impl Drop for SmpMultiplexer {
     }
 }
 
+/// Result of a synchronous non-blocking reuse/liveness probe on [`SmpMultiplexer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReuseProbe {
+    /// Stream is alive and drained to a clean frame boundary (`WouldBlock`).
+    Clean,
+    /// Stream is alive, but inline drain could not finish now (busy, out of
+    /// cooperative/frame budget, or partial frame buffered).
+    Busy,
+    /// Stream is dead or already observed EOF/error; the driver task has been
+    /// woken to publish the physical failure.
+    Stopped,
+}
+
 impl SmpMultiplexer {
     /// Starts the background full-duplex [`SmpDriver`] owning `stream`. Sessions
     /// advertise `recv_window.base` packets of receive credit and grow towards
@@ -151,27 +164,41 @@ impl SmpMultiplexer {
         self.shared.idle_catch_up_pending()
     }
 
-    /// Before a cached session is reused: synchronously drains frames currently
-    /// readable from the stream and probes OS-level transport EOF/RST via
-    /// [`Stream::is_connection_dead`], so dead sockets and already-readable peer
-    /// `FIN` frames are detected before reuse. Returns `true` only when the
-    /// transport is alive and a synchronous inline read drained `rx` to a clean
-    /// frame boundary (`WouldBlock`); returns `false` when the transport is dead,
-    /// stopped, busy, has a partial frame buffered, or exceeded one inline read
-    /// budget.
+    /// Synchronously drains frames currently readable from the stream and probes
+    /// OS-level transport EOF/RST via [`Stream::is_connection_dead`], so dead
+    /// sockets and already-readable peer `FIN` frames are detected before reuse
+    /// or idle admission.
+    ///
+    /// Distinguishes a clean frame boundary ([`ReuseProbe::Clean`]) and a
+    /// live-but-busy stream ([`ReuseProbe::Busy`], including partial frames or
+    /// inline read budget exhaustion) from a dead or EOF stream
+    /// ([`ReuseProbe::Stopped`], where `io.fatal` was recorded and the driver
+    /// task woken to publish failure).
     ///
     /// On a `current_thread` Tokio runtime where `block_on` has not yet turned
     /// the I/O driver, this check rejects OS-level EOF/RST immediately via
     /// `is_connection_dead()`; callers that also need a fresh reactor turn to
     /// surface peer `FIN` frames that arrived while outside `block_on` should
     /// await [`Self::see_arrived`].
-    pub(crate) fn saw_arrived(&self) -> bool {
+    pub(crate) fn probe_arrived(&self) -> ReuseProbe {
         if self.is_dead() {
-            return false;
+            return ReuseProbe::Stopped;
         }
         let mut budget = MAX_INLINE_FRAMES;
-        read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget)
-            == InlineRead::WouldBlock
+        match read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget) {
+            InlineRead::WouldBlock => ReuseProbe::Clean,
+            InlineRead::Stopped => ReuseProbe::Stopped,
+            InlineRead::Busy
+            | InlineRead::Budget
+            | InlineRead::Incomplete
+            | InlineRead::OwnData => ReuseProbe::Busy,
+        }
+    }
+
+    /// Returns `true` only when [`Self::probe_arrived`] finds the stream alive
+    /// and drained to a clean frame boundary.
+    pub(crate) fn saw_arrived(&self) -> bool {
+        self.probe_arrived() == ReuseProbe::Clean
     }
 
     /// Waits until a read pass that started after this call found the stream

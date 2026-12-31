@@ -612,3 +612,36 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* drive a baseline eligible/spent session through real local-first and
   peer-first close transitions, assert both predicates return `false` in every non-open state,
   and falsify by dropping each lifecycle guard independently.
+- Release mutex guards before invoking callbacks, teardown hooks, or dropping owned resources,
+  and transition terminal invalidation state atomically under one lock acquisition: never chain a
+  hook-triggering call onto a temporary `MutexGuard` (`Arc::clone(&lock(&m)).op()`), never pop
+  owned resources in a `while let` / `if let` scrutinee whose temporary guard survives through the
+  body (`drop(entry)`), never release the lifecycle lock between observing a fatal condition
+  (such as skipped tokens during an active transaction) and transitioning to the terminal state,
+  and always abort a shared multiplexer *before* dropping a retired session client or transport so
+  no `FIN` can race abort even when retirement came from client-only state. *Audit question:* can
+  a temporary `MutexGuard` stay locked across a callback or resource `Drop`, can a concurrent
+  admission win a release-and-reacquire gap during invalidation, or can dropping a retired client
+  enqueue `FIN` before the multiplexer aborts? *Required test shape:* hold the outer lock while a
+  second thread calls the callback-triggering helper and assert inner `try_lock()` succeeds (plus
+  a bounded concurrent barrier race), attach a `Drop` probe asserting the cache mutex is unlocked
+  during stale-entry drop, hold a downstream lock inside invalidation to prove the lifecycle lock
+  is never released while live, and assert zero `FIN` frames on client-state-only retirement.
+- Reconcile multiplexed carrier guards, direct child drops, parsed withdrawals, and idle
+  admission EOF probes consistently with transport settlement: carry each queued reset frame's
+  refusal handle into the shared carrier guard so confirmed zero-byte stamp/peer-close refusal
+  re-arms while `Pending` and stamped outcomes remain fail-closed; enforce the same `[INFO*]
+  DONE(DONE_ERROR)`-only clean-answer rule on parsed multiplexed withdrawals as unparsed ones; run
+  the same non-caching dirty-disposition path on direct attached-child `Drop` and on rejected/stale
+  cache entries as explicit check-in; and probe idle multiplexed transports with a 3-way
+  `Clean`/`Busy`/`Stopped` result *before* incrementing active-request counts (and refuse new
+  session opens on `Stopped`) so unread peer EOF on `current_thread` preserves idle recovery.
+  *Audit question:* does a confirmed zero-byte reset refusal, a direct child `Drop` after an EOM
+  with unread tokens, a dirty cached entry, a state-mutating parsed withdrawal, or an epoch-0 idle
+  EOF bypass shared-state reconciliation or turn an idle disconnect unrecoverable? *Required test
+  shape:* test confirmed stamp/FIN refusal vs. `Pending`/stamped controls across reset modes,
+  compare direct child `Drop` vs. explicit check-in after counted `DONE_MORE` + unread `ENVCHANGE`
+  + final `DONE` (with and without an active transaction), feed unsolicited `DATA` to an idle
+  cached session, drive parsed withdrawals with `ENVCHANGE 10 + SESSIONSTATE + DONE_ERROR` vs.
+  plain `DONE_ERROR`, and drop an idle peer on `current_thread` before yielding at epoch 0 and
+  after catch-up (with a busy-live control).

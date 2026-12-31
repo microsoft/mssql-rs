@@ -156,23 +156,26 @@ replies, `withdrawn_smp_session_with_peer_fin_retires_shared_connection`,
 ## MS-TDS 2.2.3.1.2 — Server replies before a multi-packet request's `EOM` packet
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.3.1.2` defines `EOM` (`0x01`) as marking the
-last packet of a message, and `2.2.1.7` covers interrupting an in-progress message with
-`IGNORE | EOM` or `ATTENTION`. The spec does not state whether SQL Server can emit an early
-response packet while the client is still transmitting a multi-packet request before `EOM`.
+last packet of a message, while `2.2.1.7` distinguishes withdrawing an incomplete in-progress
+message with `IGNORE | EOM` from cancelling a complete/running request with `ATTENTION`. The spec
+does not state whether SQL Server can emit an early response packet while the client is still
+transmitting a multi-packet request before `EOM`.
 
-**What really happens.** On live SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, TDS 7.4
-plaintext), `0/428` multi-packet requests and `0/17` further runs (`3` sibling rollbacks, `12`
-`KILL`s, `2` batches over `65,536` packets) produced any reply packet before `EOM`. Issuing
-`ATTENTION` was answered `16/16` times in `~0.3 ms`.
+**What really happens.** On the sampled live server — SQL Server 2025 LocalDB (`17.0.4025.3`,
+named pipe, TDS 7.4 plaintext) — `0/428` multi-packet requests and `0/17` further runs (`3`
+sibling rollbacks, `12` `KILL`s, `2` batches over `65,536` packets) produced any reply packet
+before `EOM`; `ATTENTION` on a complete/running request was answered `16/16` times in `~0.3 ms`.
+(Behavior on other SQL Server versions or transports was not probed in this sample.)
 
 **Resolution (what we do).** `NetworkTransport::open_session_settlement` treats any unread or
 unframed inbound bytes while `smp_request.mid_message` is true as `SmpSettlement::Unsettleable`
-rather than a normal withdrawal, because SQL Server does not answer a request before `EOM`. As a
-defensive guard against an early continuation reply, `NetworkTransport::send_smp_until` still
-exempts continuation packets (`mid_message`) and `ATTENTION` from the empty-receive-queue check,
-and `SmpSession::poll_recv_chunk_with_budget` tags `RecvChunk::pre_stamp` at dequeue time rather
-than enqueue time so a defensive early reply read after the continuation commits is not
-misclassified as stale.
+rather than a normal withdrawal, because an early reply before `EOM` was never observed on the
+sampled server and leaves session framing ambiguous. As a defensive guard in case a peer ever
+emits an early reply before `EOM`, `NetworkTransport::send_smp_until` still exempts continuation
+packets (`mid_message`) and `ATTENTION` from the empty-receive-queue check, and
+`SmpSession::poll_recv_chunk_with_budget` tags `RecvChunk::pre_stamp` at dequeue time rather than
+enqueue time so a defensive early reply read after the continuation commits is not misclassified
+as stale.
 
 **Authoritative source.** Live SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, TDS 7.4
 plaintext): empirical multi-packet early-reply probe (`0/428` requests + `0/17` extra runs with
@@ -182,7 +185,8 @@ acks in `~0.3 ms`).
 **Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs`
 (`open_session_settlement`, `send_smp_until`, `frame_previous_response`) +
 `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
-(`queued_response_data_refuses_neither_a_continuation_nor_an_attention`,
+(`settle_smp_session_rejects_post_drain_ended_and_unframed_across_arms`,
+`queued_response_data_refuses_neither_a_continuation_nor_an_attention`,
 `pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_reply`).
 
 ## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling

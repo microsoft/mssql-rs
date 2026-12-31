@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 
 use crate::connection::tds_client::{StatementId, TdsClient};
 use crate::connection::transport::network_transport::NetworkTransport;
+use crate::connection::transport::smp::shared::TrackedSendHandle;
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
 use crate::handler::handler_factory::NegotiatedSettings;
@@ -88,6 +89,8 @@ pub(crate) struct Lifecycle {
     /// so an environment change is judged entirely before or after any
     /// admission (see [`RequestInterval`]).
     admissions: AtomicU64,
+    #[cfg(test)]
+    lock_count: AtomicU64,
 }
 
 impl Lifecycle {
@@ -96,14 +99,24 @@ impl Lifecycle {
             generation: AtomicU64::new(state.generation()),
             state: Mutex::new(state),
             admissions: AtomicU64::new(0),
+            #[cfg(test)]
+            lock_count: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn lock(&self) -> LifecycleGuard<'_> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.lock_count.fetch_add(1, Ordering::Relaxed);
         LifecycleGuard {
-            state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            state,
             generation: &self.generation,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_count_for_test(&self) -> u64 {
+        self.lock_count.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -259,12 +272,17 @@ impl Drop for ActiveRequestToken {
 
 /// RAII guard for the single carrier of `RESETCONNECTION` /
 /// `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`): re-arms if dropped before
-/// `SmpDriver` commit (`!dispatched`), or fails closed (`BrokenUnrecoverable`)
-/// if dropped after commit without `ResetConnection` `ENVCHANGE` (type 18).
+/// `SmpDriver` commit (`!dispatched`) or after confirmed zero-byte stamp/FIN
+/// refusal (`TrackedSendHandle::was_refused()`), and fails closed
+/// (`BrokenUnrecoverable`) if still `Pending` or written without
+/// `ResetConnection` `ENVCHANGE` (type 18).
 pub(crate) struct ResetCarrierGuard {
     pub(super) mars: Arc<MarsConnection>,
     pub(super) mode: ResetConnectionMode,
     pub(super) dispatched: Arc<AtomicBool>,
+    /// Leaf mutex storing the queued send's refusal handle (`None` for inline
+    /// writes or before enqueue); never held while acquiring another lock.
+    pub(super) stamp_track: Arc<Mutex<Option<TrackedSendHandle>>>,
     pub(super) acknowledged: bool,
 }
 
@@ -283,9 +301,26 @@ impl ResetCarrierGuard {
         self.mode
     }
 
-    pub(crate) fn dispatched_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+    pub(crate) fn dispatched_hook(&self) -> Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync> {
         let flag = Arc::clone(&self.dispatched);
-        Arc::new(move || flag.store(true, Ordering::Release))
+        let track = Arc::clone(&self.stamp_track);
+        Arc::new(move |handle| {
+            *track.lock().unwrap_or_else(PoisonError::into_inner) = handle;
+            flag.store(true, Ordering::Release);
+        })
+    }
+
+    /// True iff this carrier's reset frame was queued to `SmpDriver` and then
+    /// definitively refused with zero wire bytes written.
+    pub(super) fn was_refused_unstamped(&self) -> bool {
+        if !self.dispatched.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self
+            .stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().is_some_and(TrackedSendHandle::was_refused)
     }
 
     pub(crate) fn mark_acknowledged(&mut self) {
@@ -304,7 +339,7 @@ impl ResetCarrierGuard {
     }
 
     /// Re-arms the reset after the server discarded the carrying message whole
-    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`).
+    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`) or after a confirmed zero-byte refusal.
     pub(crate) fn release_withdrawn(self) {
         if !self.acknowledged {
             self.dispatched.store(false, Ordering::Release);
@@ -317,7 +352,7 @@ impl Drop for ResetCarrierGuard {
         if self.acknowledged {
             return;
         }
-        if !self.dispatched.load(Ordering::Acquire) {
+        if !self.dispatched.load(Ordering::Acquire) || self.was_refused_unstamped() {
             if let ConnectionLifecycleState::Live {
                 reset: reset @ ResetPhase::InFlight(_),
                 ..
@@ -342,10 +377,19 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
         if let Some(guard) = guard.take() {
             guard.release_withdrawn();
         }
-    } else if client.mars_reset_was_acknowledged()
-        && let Some(guard) = guard.as_mut()
+    } else if client.mars_reset_was_acknowledged() {
+        if let Some(guard) = guard.as_mut() {
+            guard.mark_acknowledged();
+        }
+    } else if guard
+        .as_ref()
+        .is_some_and(ResetCarrierGuard::was_refused_unstamped)
     {
-        guard.mark_acknowledged();
+        let _ = client.transport.as_writer().take_settled_reset_dispatched();
+        client.clear_mars_refused_reset_state();
+        if let Some(guard) = guard.take() {
+            guard.release_withdrawn();
+        }
     }
 }
 
@@ -911,14 +955,32 @@ pub(super) enum CachedMarsSession {
 }
 
 impl CachedMarsSession {
-    pub(super) fn is_smp_clean(&self) -> bool {
+    pub(super) fn smp_settlement(
+        &self,
+    ) -> crate::connection::transport::network_transport::SmpSettlement {
         match self {
-            Self::Client(client) => client
-                .transport
-                .as_network()
-                .is_some_and(NetworkTransport::is_smp_clean),
-            Self::Transport(net) => net.is_smp_clean(),
+            Self::Client(client) => client.transport.as_network().map_or(
+                crate::connection::transport::network_transport::SmpSettlement::Close,
+                NetworkTransport::smp_settlement,
+            ),
+            Self::Transport(net) => net.smp_settlement(),
         }
+    }
+
+    pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
+        match self {
+            Self::Client(client) => {
+                if let Some(net) = client.transport.as_network() {
+                    net.retire_if_request_may_be_active(cause);
+                }
+            }
+            Self::Transport(net) => net.retire_if_request_may_be_active(cause),
+        }
+    }
+
+    pub(super) fn is_smp_clean(&self) -> bool {
+        self.smp_settlement()
+            == crate::connection::transport::network_transport::SmpSettlement::Clean
     }
 
     pub(super) fn granted_growth(&self) -> u32 {

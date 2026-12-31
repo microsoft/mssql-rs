@@ -58,10 +58,11 @@ pub(super) struct SmpTransportIo {
     framed_pre_stamp: bool,
     /// Optional hook fired synchronously whenever a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
-    /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
-    /// request's first packet when it stamps it; the send then fails and the
-    /// transport is dead, so a call means queued, not written.
-    on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// until `set_on_reset_enqueued` clears it. Receives `Some(handle)` for
+    /// queued frames so callers can distinguish confirmed zero-byte stamp/FIN
+    /// refusal (`handle.was_refused()`) from pending or stamped frames (`None`
+    /// when written inline).
+    on_reset_enqueued: Option<Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
 }
@@ -334,7 +335,7 @@ impl SmpRequestFacts {
         reset_stamp_track: &mut Option<TrackedSendHandle>,
         stamp_track: Option<TrackedSendHandle>,
         session: &SmpSession,
-        reset_hook: Option<&Arc<dyn Fn() + Send + Sync>>,
+        reset_hook: Option<&Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
     ) {
         self.send_committed = true;
         if !self.mid_message {
@@ -366,9 +367,9 @@ impl SmpRequestFacts {
         }
         if packet.carries_reset {
             *reset_dispatched = true;
-            *reset_stamp_track = stamp_track;
+            *reset_stamp_track = stamp_track.clone();
             if let Some(cb) = reset_hook {
-                cb();
+                cb(stamp_track);
             }
         }
     }
@@ -829,7 +830,10 @@ impl NetworkTransport {
     /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`:
     /// queued, not necessarily written (see `SmpTransportIo::on_reset_enqueued`).
     #[allow(dead_code)]
-    pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub(crate) fn set_on_reset_enqueued(
+        &mut self,
+        hook: Option<Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
+    ) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.on_reset_enqueued = hook;
         }
@@ -1040,7 +1044,7 @@ impl NetworkTransport {
     /// admission once the session is gone.
     #[cold]
     #[inline(never)]
-    pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
+    pub(crate) fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
             return;
         };

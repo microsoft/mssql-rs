@@ -1360,7 +1360,7 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
     let seed_session_state = |transport: &mut NetworkTransport| -> Arc<AtomicUsize> {
         let hook_hits = Arc::new(AtomicUsize::new(0));
         let hook_hits_clone = Arc::clone(&hook_hits);
-        transport.set_on_reset_enqueued(Some(Arc::new(move || {
+        transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
             hook_hits_clone.fetch_add(1, Ordering::SeqCst);
         })));
         transport.set_reset_mode(ResetConnectionMode::Reset);
@@ -2461,13 +2461,20 @@ async fn sessions_holding_part_of_a_message_are_not_cached_and_retire_without_fi
 
     let mut flags = Vec::new();
     loop {
-        let mut raw = [0u8; SMP_HEADER_SIZE];
-        let read = tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+        let mut first = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), server.read(&mut first))
             .await
-            .expect("the retired connection ends its stream");
-        if read.is_err() {
+            .expect("the retired connection ends its stream")
+            .unwrap();
+        if n == 0 {
             break;
         }
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        raw[0] = first[0];
+        server
+            .read_exact(&mut raw[1..])
+            .await
+            .expect("no truncated SMP header before EOF");
         let header = SmpHeader::decode(&raw).unwrap();
         let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
         server.read_exact(&mut payload).await.unwrap();

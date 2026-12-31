@@ -845,6 +845,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
   rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
   require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.
+- **Temporary `MutexGuard` lifetimes, release-and-reacquire TOCTOU gaps, and asymmetric child teardown silently break multiplexed invariants.**
+  In any multiplexed connection or session pool, check whether a chained call
+  (`Arc::clone(&lock(&m)).op()`) or `while let` / `if let` scrutinee keeps a temporary
+  `MutexGuard` alive across a synchronous callback or resource `Drop`, whether an active-txn
+  invalidation releases and reacquires the lifecycle lock while still live, whether a client-only
+  retirement drops its transport before aborting the multiplexer (allowing `FIN` to race abort),
+  whether direct attached-child `Drop` or stale/rejected cache disposal skips shared invalidation,
+  whether an enqueue-time reset carrier hook lacks the queued send's refusal handle (turning a
+  confirmed zero-byte refusal into connection retirement), whether a parsed multiplexed withdrawal
+  accepts `ENVCHANGE`/`SESSIONSTATE`/`ERROR` without retiring, and whether idle admission on
+  `current_thread` fails to distinguish `Stopped` (EOF) from `Busy` before incrementing active
+  counts. Require deterministic hook-synchronized contention tests (never bare `sleep` races) and
+  falsify each guard independently.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

@@ -4144,7 +4144,7 @@ async fn smp_transport_helpers_and_error_guards() {
     // not on plain packets, and stops after being cleared.
     let hook_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hook_hits);
-    transport.set_on_reset_enqueued(Some(Arc::new(move || {
+    transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
         hits_clone.fetch_add(1, Ordering::SeqCst);
     })));
     transport.begin_packet_send();
@@ -6598,7 +6598,7 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
         transport.smp_request.awaiting_bulk_load = case == "bulk load data";
         let hook_hits = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&hook_hits);
-        transport.set_on_reset_enqueued(Some(Arc::new(move || {
+        transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
         })));
         // Stamped and being written, so the request waits behind it in the queue.
