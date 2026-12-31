@@ -1347,8 +1347,10 @@ impl TdsClient {
 
     /// Whether any buffered, parked, or queued unread data on this client
     /// carries a fatal server error (`DONE_SRVERROR` or class-20+ `ERROR`),
-    /// including a verified post-`COLMETADATA`/post-`ROW` token boundary where
-    /// `inbound_fatal_scanner`'s raw prefix walker stopped at `0x81`.
+    /// including verified token boundaries recorded by `NetworkTransport`
+    /// (post-`COLMETADATA`, post-`ROW`, post-`DONE(MORE)`, and exact non-EOM
+    /// packet boundaries) where `inbound_fatal_scanner`'s raw prefix walker
+    /// stopped at `0x81`.
     pub(crate) fn has_unread_fatal_error(&self) -> bool {
         let parked_fatal = self.parked_token.as_deref().is_some_and(|tok| match tok {
             Tokens::Error(err) => err.severity >= FATAL_ERROR_SEVERITY,
@@ -1360,14 +1362,8 @@ impl TdsClient {
         if parked_fatal {
             return true;
         }
-        let at_verified_post_colmetadata_boundary = self.current_metadata.is_some()
-            && !self.current_result_set_has_been_read_till_end
-            && matches!(self.active_row_read_state, ActiveRowReadState::Idle)
-            && !self.row_already_positioned;
         self.transport.as_network().is_some_and(|net| {
-            net.unread_has_fatal_error()
-                || (at_verified_post_colmetadata_boundary
-                    && net.unread_from_token_boundary_has_fatal_error())
+            net.unread_has_fatal_error() || net.unread_from_token_boundary_has_fatal_error()
         })
     }
 

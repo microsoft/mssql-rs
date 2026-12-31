@@ -378,10 +378,11 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
-    /// Set while `SmpIo::rx` holds undispatched inbound bytes, so even a
-    /// direct `abort()` or contended `SmpDriver::drop` preserves truncated-frame
-    /// evidence before invoking the physical-failure hook.
-    rx_non_empty: AtomicBool,
+    /// Set once `fire_physical_failure_hook` has taken the one-shot callback,
+    /// so `set_on_physical_failure` registered while terminal hook execution is
+    /// deferred to an active `SmpReadCell` holder still observes exact post-read
+    /// `truncated_rx_on_failure` instead of firing early.
+    hook_fired: AtomicBool,
     /// Set before publishing physical transport failure when `io.rx` still held
     /// undispatched/truncated bytes (an incomplete SMP header or `DATA` frame),
     /// disqualifying idle session recovery (`BrokenIdle`).
@@ -441,7 +442,7 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
-            rx_non_empty: AtomicBool::new(false),
+            hook_fired: AtomicBool::new(false),
             truncated_rx_on_failure: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -457,14 +458,6 @@ impl SmpShared {
 
     pub(crate) fn wake_driver(&self) {
         self.driver_waker.wake();
-    }
-
-    pub(crate) fn set_rx_non_empty(&self, non_empty: bool) {
-        self.rx_non_empty.store(non_empty, Ordering::Release);
-    }
-
-    pub(crate) fn rx_non_empty(&self) -> bool {
-        self.rx_non_empty.load(Ordering::Acquire)
     }
 
     pub(crate) fn note_truncated_rx_on_failure(&self) {
@@ -749,9 +742,10 @@ impl SmpShared {
             .on_physical_failure
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // `mark_dead` publishes `dead` before it takes the hook under this lock, so
-        // the hook runs exactly once: there, or here.
-        if !self.dead.load(Ordering::Acquire) {
+        // `fire_physical_failure_hook` sets `hook_fired` under this lock before
+        // taking the hook, so the hook runs strictly once — and never before a
+        // deferred `SmpReadCell` holder finishes observing `io.rx`.
+        if !self.hook_fired.load(Ordering::Acquire) {
             *slot = Some(Box::new(hook));
             return;
         }
@@ -803,6 +797,34 @@ impl SmpShared {
             })
     }
 
+    /// Invokes any registered physical-failure hook strictly once.
+    pub(crate) fn fire_physical_failure_hook(&self) {
+        let hook = {
+            let mut slot = self
+                .on_physical_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.hook_fired.store(true, Ordering::Release);
+            slot.take()
+        };
+        if let Some(hook) = hook {
+            hook(&|| self.retire_requested());
+        }
+    }
+
+    /// Wakes every session reader, send-window waiter, and catch-up waiter.
+    pub(crate) fn wake_all_waiters(&self) {
+        let entries: Vec<Arc<SmpSessionEntry>> = {
+            let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            table.entries.values().cloned().collect()
+        };
+        for entry in entries {
+            entry.recv_waker.wake();
+            entry.send_window_notify.notify_waiters();
+        }
+        self.caught_up_notify.notify_waiters();
+    }
+
     /// Marks the physical SMP transport dead, invokes any registered failure
     /// hook once, and wakes every session reader and writer.
     ///
@@ -811,6 +833,25 @@ impl SmpShared {
     /// of stream, a write error). The hook does not take that from the error: its
     /// probe still answers a retirement requested after the failure is published.
     pub(crate) fn mark_dead(&self, error: FatalSmpError) {
+        self.mark_dead_with_cell(error, None);
+    }
+
+    /// As [`Self::mark_dead`], synchronizing `truncated_rx_on_failure` and
+    /// one-shot physical-failure hook execution with `cell`:
+    /// - When `cell` is uncontended, sets `io.stopped = true` and observes
+    ///   exact `!io.rx().is_empty()` under the cell lock before releasing it
+    ///   and firing the hook (closing the window between inspection and
+    ///   publication and preventing new reads from starting).
+    /// - When `cell` is held by an active driver or inline reader/writer,
+    ///   defers the one-shot hook via a `SeqCst` Dekker handshake so the
+    ///   holder's `SmpIoGuard::drop` observes exact post-read `!io.rx().is_empty()`
+    ///   (preserving `BrokenIdle` for empty-cell contention while retiring any
+    ///   in-flight partial read into `BrokenUnrecoverable`).
+    pub(crate) fn mark_dead_with_cell(
+        &self,
+        error: FatalSmpError,
+        cell: Option<&crate::connection::transport::smp::io::SmpReadCell>,
+    ) {
         let error = if self.retire_requested() {
             FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
         } else {
@@ -823,25 +864,13 @@ impl SmpShared {
 
         let was_dead = self.dead.swap(true, Ordering::AcqRel);
         if !was_dead {
-            let hook = self
-                .on_physical_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(hook) = hook {
-                hook(&|| self.retire_requested());
+            match cell {
+                None => self.fire_physical_failure_hook(),
+                Some(cell) => cell.publish_terminal_hook(self),
             }
         }
 
-        let entries: Vec<Arc<SmpSessionEntry>> = {
-            let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            table.entries.values().cloned().collect()
-        };
-        for entry in entries {
-            entry.recv_waker.wake();
-            entry.send_window_notify.notify_waiters();
-        }
-        self.caught_up_notify.notify_waiters();
+        self.wake_all_waiters();
     }
 
     /// Allocates a unique SID, inserts its session entry, and runs `enqueue_syn`

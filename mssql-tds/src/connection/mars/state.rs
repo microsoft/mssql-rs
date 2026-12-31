@@ -1804,9 +1804,9 @@ impl MarsSessionCache {
         }
     }
 
-    /// As [`Self::push`], returning a typed [`CachePushOutcome`] so a confirmed
-    /// same-SID `io.rx` prefix or known-fatal session retires immediately
-    /// unlocked without re-probing.
+    /// Caches a clean transport, returning a typed [`CachePushOutcome`] so a
+    /// confirmed same-SID `io.rx` prefix or known-fatal session retires
+    /// immediately unlocked without re-probing.
     pub(super) fn push_with_outcome(
         &mut self,
         mut transport: NetworkTransport,
@@ -1854,9 +1854,9 @@ impl MarsSessionCache {
         }
     }
 
-    /// As [`Self::push_clean_client`], returning a typed [`CachePushOutcome`]
-    /// so a confirmed same-SID `io.rx` prefix or known-fatal session retires
-    /// immediately unlocked without re-probing.
+    /// Caches a clean, already-reset child [`TdsClient`], returning a typed
+    /// [`CachePushOutcome`] so a confirmed same-SID `io.rx` prefix or
+    /// known-fatal session retires immediately unlocked without re-probing.
     pub(super) fn push_clean_client_with_outcome(
         &mut self,
         mut client: Box<TdsClient>,

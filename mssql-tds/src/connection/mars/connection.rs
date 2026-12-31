@@ -107,6 +107,8 @@ pub(crate) struct MarsConnection {
     #[cfg(test)]
     pub(super) after_checkin_session_rx_probe_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    pub(super) before_session_cache_lock_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     pub(super) after_cache_push_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -156,6 +158,8 @@ impl MarsConnection {
             before_lifecycle_lock_for_test: Mutex::new(None),
             #[cfg(test)]
             after_checkin_session_rx_probe_for_test: Mutex::new(None),
+            #[cfg(test)]
+            before_session_cache_lock_for_test: Mutex::new(None),
             #[cfg(test)]
             after_cache_push_for_test: Mutex::new(None),
         });
@@ -884,21 +888,84 @@ impl MarsConnection {
         }
     }
 
-    fn handle_cache_push_outcome(&self, outcome: CachePushOutcome) {
+    /// Pushes an entry into `session_cache` under an active `lifecycle` lock
+    /// and, whenever the inner push observes `CachePushOutcome::Retire`,
+    /// publishes `BrokenUnrecoverable` and detaches cached sessions *before*
+    /// releasing `lifecycle` so no concurrent sibling admission can slip through
+    /// on a known-bad multiplexer (aborting and dropping outside all locks).
+    fn finish_cache_push<T>(
+        &self,
+        item: T,
+        push: impl FnOnce(&mut MarsSessionCache, T) -> CachePushOutcome,
+        fallback_entry: impl FnOnce(T) -> CachePushOutcome,
+    ) {
+        enum DeferredAction {
+            None,
+            Retire {
+                entry: CachedMarsSession,
+                cached: Vec<CachedMarsSession>,
+                mux: Arc<SmpMultiplexer>,
+            },
+            Dispose {
+                entry: CachedMarsSession,
+                rx_probe: Option<Option<Option<bool>>>,
+            },
+        }
+
+        let action = {
+            let mut lc = self.lifecycle.lock();
+            if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
+                #[cfg(test)]
+                if let Some(hook) = lock_unpoisoned(&self.before_session_cache_lock_for_test).take()
+                {
+                    hook();
+                }
+                let mut cache = lock_unpoisoned(&self.session_cache);
+                match push(&mut cache, item) {
+                    CachePushOutcome::Admitted => DeferredAction::None,
+                    CachePushOutcome::Retire(entry) => {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        let cached = cache.clear();
+                        let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        DeferredAction::Retire { entry, cached, mux }
+                    }
+                    CachePushOutcome::Dispose { entry, rx_probe } => {
+                        DeferredAction::Dispose { entry, rx_probe }
+                    }
+                }
+            } else {
+                match fallback_entry(item) {
+                    CachePushOutcome::Admitted => DeferredAction::None,
+                    CachePushOutcome::Retire(entry) => {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        let cached = lock_unpoisoned(&self.session_cache).clear();
+                        let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        DeferredAction::Retire { entry, cached, mux }
+                    }
+                    CachePushOutcome::Dispose { entry, rx_probe } => {
+                        DeferredAction::Dispose { entry, rx_probe }
+                    }
+                }
+            }
+        };
+
         #[cfg(test)]
         if let Some(hook) = lock_unpoisoned(&self.after_cache_push_for_test).take() {
             hook();
         }
-        match outcome {
-            CachePushOutcome::Admitted => {}
-            CachePushOutcome::Retire(entry) => {
+        match action {
+            DeferredAction::None => {}
+            DeferredAction::Retire { entry, cached, mux } => {
                 entry.retire_if_request_may_be_active(
                     "checked-in session holds fatal or confirmed inbound SMP prefix",
                 );
-                self.mark_unrecoverable();
+                mux.abort();
+                drop(cached);
                 drop(entry);
+                self.reset_notify.notify_waiters();
+                self.idle_notify.notify_waiters();
             }
-            CachePushOutcome::Dispose { entry, rx_probe } => {
+            DeferredAction::Dispose { entry, rx_probe } => {
                 self.dispose_rejected_cached_session_with_probe(entry, rx_probe);
             }
         }
@@ -915,7 +982,10 @@ impl MarsConnection {
         if let Some(hook) = lock_unpoisoned(&self.after_checkin_session_rx_probe_for_test).take() {
             hook();
         }
-        if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
+        if transport.unread_has_fatal_error()
+            || transport.unread_from_token_boundary_has_fatal_error()
+            || rx_probe == Some(Some(true))
+        {
             transport.retire_if_request_may_be_active(
                 "checked-in session holds fatal or confirmed inbound SMP prefix",
             );
@@ -924,18 +994,14 @@ impl MarsConnection {
             return;
         }
         if transport.smp_settlement() == SmpSettlement::Clean {
-            let outcome = {
-                let lc = self.lifecycle.lock();
-                if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
-                    lock_unpoisoned(&self.session_cache).push_with_outcome(transport)
-                } else {
-                    CachePushOutcome::Dispose {
-                        entry: CachedMarsSession::Transport(transport),
-                        rx_probe: Some(rx_probe),
-                    }
-                }
-            };
-            self.handle_cache_push_outcome(outcome);
+            self.finish_cache_push(
+                transport,
+                MarsSessionCache::push_with_outcome,
+                |transport| CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Transport(transport),
+                    rx_probe: Some(rx_probe),
+                },
+            );
         } else {
             self.dispose_rejected_cached_session_with_probe(
                 CachedMarsSession::Transport(transport),
@@ -973,18 +1039,14 @@ impl MarsConnection {
             return;
         }
         client.prepare_for_mars_cache();
-        let outcome = {
-            let lc = self.lifecycle.lock();
-            if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
-                lock_unpoisoned(&self.session_cache).push_clean_client_with_outcome(client)
-            } else {
-                CachePushOutcome::Dispose {
-                    entry: CachedMarsSession::Client(client),
-                    rx_probe: None,
-                }
-            }
-        };
-        self.handle_cache_push_outcome(outcome);
+        self.finish_cache_push(
+            client,
+            MarsSessionCache::push_clean_client_with_outcome,
+            |client| CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Client(client),
+                rx_probe: None,
+            },
+        );
         finish.completed = true;
         drop(finish);
     }

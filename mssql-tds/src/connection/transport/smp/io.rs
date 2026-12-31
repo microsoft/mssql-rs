@@ -67,10 +67,74 @@ pub(crate) struct SmpReadCell {
     io: Mutex<SmpIo>,
     /// The driver task found the cell busy and waits for its holder to release it.
     task_wanted: AtomicBool,
+    /// Terminal publication (`abort` or `SmpDriver::drop`) found the cell held
+    /// by an active holder and deferred firing `SmpShared`'s one-shot failure
+    /// hook until the holder finishes its read, observes exact `!io.rx.is_empty()`,
+    /// and releases the lock.
+    terminal_hook_deferred: AtomicBool,
+    /// Back-reference to `SmpShared` so any `SmpIoGuard` holder (driver, inline
+    /// reader/writer, or test) can publish a deferred terminal hook on drop.
+    shared: Option<Weak<SmpShared>>,
     /// Cached from [`Stream::delimits_writes`]: when `true` (TLS records or
     /// named-pipe messages), SQL Server reads each write on its own (`MC-SMP 2.1`),
     /// so queued frames are never coalesced across writes.
     delimits_writes: bool,
+}
+
+/// Guard over [`SmpReadCell`]'s [`SmpIo`]. On drop, observes exact
+/// `!io.rx.is_empty()` while still holding the mutex, releases the mutex, and
+/// completes any deferred terminal failure-hook publication via the `SeqCst`
+/// Dekker handshake paired with [`SmpReadCell::publish_terminal_hook`].
+pub(crate) struct SmpIoGuard<'a> {
+    io: Option<MutexGuard<'a, SmpIo>>,
+    cell: &'a SmpReadCell,
+}
+
+impl std::ops::Deref for SmpIoGuard<'_> {
+    type Target = SmpIo;
+
+    fn deref(&self) -> &Self::Target {
+        self.io.as_ref().expect("SmpIoGuard active until Drop")
+    }
+}
+
+impl std::ops::DerefMut for SmpIoGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.io.as_mut().expect("SmpIoGuard active until Drop")
+    }
+}
+
+impl Drop for SmpIoGuard<'_> {
+    fn drop(&mut self) {
+        let rx_non_empty = self.io.as_mut().is_some_and(|io| {
+            if self.cell.terminal_hook_deferred.load(Ordering::Acquire)
+                || self
+                    .cell
+                    .shared
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|s| s.is_dead())
+            {
+                io.stopped = true;
+            }
+            !io.rx.is_empty()
+        });
+        // Release the I/O mutex before firing any deferred failure hook.
+        drop(self.io.take());
+        fence(Ordering::SeqCst);
+        if self
+            .cell
+            .terminal_hook_deferred
+            .swap(false, Ordering::AcqRel)
+            && let Some(shared) = self.cell.shared.as_ref().and_then(Weak::upgrade)
+        {
+            if rx_non_empty {
+                shared.note_truncated_rx_on_failure();
+            }
+            shared.fire_physical_failure_hook();
+            shared.wake_all_waiters();
+        }
+    }
 }
 
 pub(crate) struct SmpIo {
@@ -142,7 +206,16 @@ fn try_lock_io(io: &Mutex<SmpIo>) -> Option<MutexGuard<'_, SmpIo>> {
 }
 
 impl SmpReadCell {
+    #[cfg(test)]
     pub(crate) fn new(stream: Box<dyn Stream>) -> Self {
+        Self::new_inner(stream, None)
+    }
+
+    pub(crate) fn with_shared(stream: Box<dyn Stream>, shared: Weak<SmpShared>) -> Self {
+        Self::new_inner(stream, Some(shared))
+    }
+
+    fn new_inner(stream: Box<dyn Stream>, shared: Option<Weak<SmpShared>>) -> Self {
         let delimits_writes = stream.delimits_writes();
         Self {
             io: Mutex::new(SmpIo {
@@ -156,7 +229,41 @@ impl SmpReadCell {
                 coalesce_buf: Vec::new(),
             }),
             task_wanted: AtomicBool::new(false),
+            terminal_hook_deferred: AtomicBool::new(false),
+            shared,
             delimits_writes,
+        }
+    }
+
+    /// Raw non-blocking mutex lock used only inside terminal publication and
+    /// driver teardown (never fires a recursive deferred hook on drop).
+    pub(crate) fn try_lock_raw_io(&self) -> Option<MutexGuard<'_, SmpIo>> {
+        try_lock_io(&self.io)
+    }
+
+    /// Synchronizes terminal failure-hook publication with any active holder of
+    /// this cell (paired with [`SmpIoGuard::drop`]).
+    pub(crate) fn publish_terminal_hook(&self, shared: &SmpShared) {
+        if let Some(mut io) = self.try_lock_raw_io() {
+            io.stopped = true;
+            if !io.rx.is_empty() {
+                shared.note_truncated_rx_on_failure();
+            }
+            drop(io);
+            shared.fire_physical_failure_hook();
+            return;
+        }
+        self.terminal_hook_deferred.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if let Some(mut io) = self.try_lock_raw_io() {
+            io.stopped = true;
+            if !io.rx.is_empty() {
+                shared.note_truncated_rx_on_failure();
+            }
+            drop(io);
+            if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
+                shared.fire_physical_failure_hook();
+            }
         }
     }
 
@@ -172,19 +279,25 @@ impl SmpReadCell {
         !self.delimits_writes
     }
 
-    /// Non-blocking lock without setting `task_wanted` (used during driver drop).
-    pub(crate) fn try_lock_io(&self) -> Option<MutexGuard<'_, SmpIo>> {
-        try_lock_io(&self.io)
+    /// Non-blocking lock without setting `task_wanted`.
+    pub(crate) fn try_lock_io(&self) -> Option<SmpIoGuard<'_>> {
+        try_lock_io(&self.io).map(|io| SmpIoGuard {
+            io: Some(io),
+            cell: self,
+        })
     }
 
     /// The driver task's acquisition. On contention it asks the holder to wake the
     /// task and returns `None`. Its want stays set until it acquires the cell,
     /// and session readers and writers leave the cell to it meanwhile
     /// ([`lock_for_inline`]), so they cannot starve it of the stream.
-    pub(crate) fn lock_for_driver(&self) -> Option<MutexGuard<'_, SmpIo>> {
+    pub(crate) fn lock_for_driver(&self) -> Option<SmpIoGuard<'_>> {
         if let Some(io) = try_lock_io(&self.io) {
             self.task_wanted.store(false, Ordering::Relaxed);
-            return Some(io);
+            return Some(SmpIoGuard {
+                io: Some(io),
+                cell: self,
+            });
         }
         self.task_wanted.store(true, Ordering::Relaxed);
         // Pairs with the fence in `ReleaseNotice::drop`: either this retry sees the
@@ -194,7 +307,10 @@ impl SmpReadCell {
         tests::run_before_driver_retry();
         let io = try_lock_io(&self.io)?;
         self.task_wanted.store(false, Ordering::Relaxed);
-        Some(io)
+        Some(SmpIoGuard {
+            io: Some(io),
+            cell: self,
+        })
     }
 
     /// Where the next inbound byte is or will be read to, for tests of how the
@@ -211,8 +327,12 @@ impl SmpReadCell {
     /// Blocking lock of the stream cell for tests that simulate a held stream
     /// or inspect mid-write/fatal state.
     #[cfg(test)]
-    pub(crate) fn lock_io(&self) -> MutexGuard<'_, SmpIo> {
-        self.io.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn lock_io(&self) -> SmpIoGuard<'_> {
+        let io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+        SmpIoGuard {
+            io: Some(io),
+            cell: self,
+        }
     }
 
     #[cfg(test)]
@@ -228,11 +348,11 @@ impl SmpReadCell {
 
 /// A session reader's or writer's acquisition: none while the driver task wants
 /// the cell.
-fn lock_for_inline(cell: &SmpReadCell) -> Option<MutexGuard<'_, SmpIo>> {
+fn lock_for_inline(cell: &SmpReadCell) -> Option<SmpIoGuard<'_>> {
     if cell.task_wanted.load(Ordering::Relaxed) {
         return None;
     }
-    try_lock_io(&cell.io)
+    cell.try_lock_io()
 }
 
 /// Wakes the driver task if it found the cell busy, once the holder released it.
@@ -251,9 +371,10 @@ impl Drop for ReleaseNotice<'_> {
 }
 
 /// The cell as held by a session reader or writer. Fields drop in declaration
-/// order, so the lock is released before the driver task is told.
+/// order, so the lock is released (and any deferred terminal hook runs) before
+/// the driver task is told.
 struct InlineIo<'a> {
-    io: MutexGuard<'a, SmpIo>,
+    io: SmpIoGuard<'a>,
     _notice: ReleaseNotice<'a>,
 }
 
@@ -423,13 +544,11 @@ fn read_held(
                     {
                         io.rx.advance(SMP_HEADER_SIZE);
                         let payload = io.rx.split_to(header.payload_len()).freeze();
-                        shared.set_rx_non_empty(!io.rx.is_empty());
                         dispatch_frame(shared, header, FramePayload::Taken(payload), own)
                     } else {
                         let payload = FramePayload::Buffered(&io.rx[SMP_HEADER_SIZE..frame_len]);
                         let dispatched = dispatch_frame(shared, header, payload, own);
                         io.rx.advance(frame_len);
-                        shared.set_rx_non_empty(!io.rx.is_empty());
                         dispatched
                     };
                     match dispatched {
@@ -454,6 +573,9 @@ fn read_held(
         if own_ready {
             return InlineRead::OwnData;
         }
+        if io.stopped || shared.is_dead() {
+            return InlineRead::Stopped;
+        }
         if *budget == 0 {
             return InlineRead::Budget;
         }
@@ -467,7 +589,6 @@ fn read_held(
                 return InlineRead::Stopped;
             }
             Poll::Ready(Ok(_)) => {
-                shared.set_rx_non_empty(!io.rx.is_empty());
                 read_pending_charge = true;
             }
             Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {

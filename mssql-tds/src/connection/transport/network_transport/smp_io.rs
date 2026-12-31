@@ -76,6 +76,14 @@ pub(super) struct SmpTransportIo {
     /// confirmed refused without writing wire bytes (awaited or reconciled
     /// after future drop).
     refused_start_clean: bool,
+    /// True only immediately after a completed `NetworkTransport` token or
+    /// whole-row parse (`receive_token`, `receive_row_into`, `receive_row_header`,
+    /// `resume_row_into`, or last-column buffered decode). Cleared *before*
+    /// entering every read/await, reset, discard, drain, or new request start so
+    /// an externally dropped partial read (such as `read_row_column`) never
+    /// looks aligned, while exact non-EOM packet boundaries (`buffer_length == 0
+    /// && !end_of_message`) and post-`DONE(MORE)` boundaries remain verified.
+    at_verified_token_boundary: bool,
     /// Continuous per-session incremental fatal scanner (`DONE_SRVERROR` at EOM
     /// and self-delimiting message-prefix class-20+ `ERROR` tokens) fed every
     /// non-empty chunk dequeued by [`Self::poll_read`] from byte 0 of the
@@ -159,9 +167,11 @@ impl SmpTransportIo {
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
+            at_verified_token_boundary,
             inbound_fatal_scanner: _,
             unended_packets: _,
         } = self;
+        *at_verified_token_boundary = false;
         if !has_pending_bytes {
             *working_pre_stamp = false;
             *last_read_pre_stamp = false;
@@ -184,9 +194,11 @@ impl SmpTransportIo {
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
+            at_verified_token_boundary,
             inbound_fatal_scanner: _,
             unended_packets: _,
         } = self;
+        *at_verified_token_boundary = false;
         *message_pre_stamp = false;
         *framed_pre_stamp = false;
     }
@@ -691,7 +703,7 @@ impl UnframedTdsServerErrorScanner {
                             kind: ReadLenKind::EnvChange,
                             lo: None,
                         },
-                        // MS-TDS 2.2.7.13 INFO, 2.2.7.16 ORDER, 2.2.7.22 SSPI,
+                        // MS-TDS 2.2.7.13 INFO, 2.2.7.17 ORDER, 2.2.7.22 SSPI,
                         // 2.2.7.14 LOGINACK, 2.2.7.23 TABNAME, 2.2.7.3 COLINFO
                         0xAB | 0xA9 | 0xED | 0xAD | 0xA4 | 0xA5 => PrefixTokenState::ReadLen {
                             kind: ReadLenKind::PlainU16,
@@ -702,7 +714,7 @@ impl UnframedTdsServerErrorScanner {
                             buf: [0; 4],
                             read: 0,
                         },
-                        // MS-TDS 2.2.7.18 RETURNSTATUS (4 bytes) / 2.2.7.15 OFFSET (4 bytes)
+                        // MS-TDS 2.2.7.18 RETURNSTATUS (4 bytes) / 2.2.7.16 OFFSET (4 bytes)
                         0x79 | 0x78 => PrefixTokenState::SkipBytes {
                             remaining: 4,
                             fatal_on_complete: false,
@@ -1172,6 +1184,7 @@ impl NetworkTransport {
             carrier_disposition,
             refused_start_rollback,
             refused_start_clean,
+            at_verified_token_boundary,
             ..
         } = smp.as_mut();
         let packet = CommittedPacket::from_bytes(data);
@@ -1188,6 +1201,9 @@ impl NetworkTransport {
         // A new request's first packet: response data queued meanwhile
         // would be read as its response (see `frame_previous_response`).
         let message_start = !self.smp_request.mid_message && !is_attention;
+        if message_start {
+            *at_verified_token_boundary = false;
+        }
         let start_epoch = message_start.then(|| session.recv_payload_epoch());
         let before = (
             self.smp_request,
@@ -1370,6 +1386,7 @@ impl NetworkTransport {
                 carrier_disposition: None,
                 refused_start_rollback: None,
                 refused_start_clean: false,
+                at_verified_token_boundary: false,
                 inbound_fatal_scanner: UnframedTdsServerErrorScanner::default(),
                 unended_packets: 0,
             }))),
@@ -1719,10 +1736,18 @@ impl NetworkTransport {
         )
     }
 
+    /// Updates verified token-boundary provenance for `[MC-SMP]` transports.
+    pub(super) fn set_smp_verified_token_boundary(&mut self, verified: bool) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.at_verified_token_boundary = verified;
+        }
+    }
+
     /// Resets the continuous inbound fatal scanner before caching a verified
     /// clean idle session for reuse.
     pub(crate) fn reset_inbound_fatal_scanner(&mut self) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.at_verified_token_boundary = false;
             smp.inbound_fatal_scanner = UnframedTdsServerErrorScanner::default();
         }
     }
@@ -1751,20 +1776,28 @@ impl NetworkTransport {
         })
     }
 
-    /// Scans unread TDS bytes starting from a **verified token boundary** in
-    /// `tds_read_buffer` (such as immediately after `execute()` parsed
-    /// `COLMETADATA` and stopped before reading rows, when `buffer_length > 0`)
-    /// through any remaining packets in `pending_bytes`, `smp.pending`, and
-    /// `session.recv_queue`, detecting structurally valid class-20+ `ERROR` or
-    /// `DONE_SRVERROR` tokens while stopping immediately on `ROW`/`NBCROW` so
-    /// row column payloads can never false-positive.
+    /// Scans unread TDS bytes starting from a **verified token boundary**
+    /// recorded by `NetworkTransport` (`receive_token`, completed whole-row
+    /// decode, or post-`DONE(MORE)` boundary) — including when a non-EOM packet
+    /// ended right at the token boundary and `consume_bytes` reset
+    /// `buffer_length` to `0` (`!end_of_message`) — through `pending_bytes`,
+    /// `smp.pending`, and `session.recv_queue`. Stops immediately on
+    /// `ROW`/`NBCROW` (`0xD1`/`0xD2`) so row column payloads can never
+    /// false-positive, and returns `false` whenever an externally dropped
+    /// partial read cleared `at_verified_token_boundary`.
     pub(crate) fn unread_from_token_boundary_has_fatal_error(&self) -> bool {
-        if self.tds_read_buffer.buffer_length == 0 {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        if !smp.at_verified_token_boundary {
+            return false;
+        }
+        let rem_start = self.tds_read_buffer.buffer_position;
+        let rem_end = self.tds_read_buffer.buffer_length;
+        if rem_start == rem_end && self.tds_read_buffer.end_of_message {
             return false;
         }
         let mut scanner = UnframedTdsServerErrorScanner::default();
-        let rem_start = self.tds_read_buffer.buffer_position;
-        let rem_end = self.tds_read_buffer.buffer_length;
         if rem_start < rem_end {
             let rem = &self.tds_read_buffer.working_buffer[rem_start..rem_end];
             push_trailing_bytes(&mut scanner.last, &mut scanner.last_len, rem);
@@ -1777,8 +1810,8 @@ impl NetworkTransport {
             scanner.check_eom();
             return scanner.found;
         }
-        // `!end_of_message`: continue across any unframed subsequent TDS packets
-        // in `pending_bytes`, `smp.pending`, and `session.recv_queue`.
+        // `!end_of_message`: scan unframed continuation packets even when
+        // `consume_bytes` reset `buffer_length` to `0` at an exact packet boundary.
         if self.tds_read_buffer.pending_bytes > 0 {
             let start = self.tds_read_buffer.pending_bytes_offset;
             let end = start + self.tds_read_buffer.pending_bytes;
@@ -1787,22 +1820,20 @@ impl NetworkTransport {
                 return scanner.found;
             }
         }
-        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
-            if smp.pending_offset < smp.pending.len() {
-                scanner.feed(&smp.pending[smp.pending_offset..]);
+        if smp.pending_offset < smp.pending.len() {
+            scanner.feed(&smp.pending[smp.pending_offset..]);
+            if scanner.found || scanner.malformed {
+                return scanner.found;
+            }
+        }
+        smp.session.inspect_recv_queue(|recv_queue| {
+            for frame in recv_queue {
+                scanner.feed(frame);
                 if scanner.found || scanner.malformed {
-                    return scanner.found;
+                    break;
                 }
             }
-            smp.session.inspect_recv_queue(|recv_queue| {
-                for frame in recv_queue {
-                    scanner.feed(frame);
-                    if scanner.found || scanner.malformed {
-                        break;
-                    }
-                }
-            });
-        }
+        });
         scanner.found
     }
 
@@ -2154,7 +2185,9 @@ impl NetworkTransport {
     /// connection if a fatal server error or `DONE_SRVERROR` was unread.
     #[allow(dead_code)]
     pub(crate) fn discard_unread(&mut self) {
-        let fatal = self.unread_has_fatal_error();
+        let fatal =
+            self.unread_has_fatal_error() || self.unread_from_token_boundary_has_fatal_error();
+        self.set_smp_verified_token_boundary(false);
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
         if fatal {
@@ -2379,6 +2412,7 @@ impl NetworkTransport {
 
         // A withdrawal's answer is checked whole; INFO tokens and a DONE stay far
         // below this.
+        self.set_smp_verified_token_boundary(false);
         const MAX_WITHDRAWAL_ANSWER: usize = 8 * 1024;
         if end != UnparsedEnd::AttentionAck && self.tds_read_buffer.get_remaining_byte_count() > 0 {
             return Err(crate::error::Error::ProtocolError(
