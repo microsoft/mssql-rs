@@ -1351,8 +1351,17 @@ impl TdsClient {
             .transport
             .as_network()
             .map(NetworkTransport::smp_settlement);
+        let unverified_carrier_history = self
+            .mars_state
+            .as_ref()
+            .filter(|s| !s.reset_acked && !s.reset_withdrawn);
+        let fatal_carrier_history =
+            unverified_carrier_history.is_some_and(|s| s.disposition.is_fatal_inbound());
+        let dirty_carrier_history =
+            unverified_carrier_history.is_some_and(|s| s.disposition.is_dirty_inbound());
         if self.transaction_response_pending
             || matches!(self.reset_state, ResetAckState::AwaitingAck)
+            || fatal_carrier_history
             || self
                 .transport
                 .as_network()
@@ -1374,6 +1383,7 @@ impl TdsClient {
             || self.parked_token.is_some()
             || self.statement_error_completion_pending
             || self.failed_statement_done_pending
+            || dirty_carrier_history
             || self.transport.as_network().is_some_and(|net| {
                 net.has_unapplied_attention_settlement()
                     || (net.smp_settlement().skips_response() && !net.is_clean_peer_fin_refusal())

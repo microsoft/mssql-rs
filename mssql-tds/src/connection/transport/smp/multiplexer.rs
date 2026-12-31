@@ -509,15 +509,11 @@ impl SmpSession {
 
     /// Non-blocking check for whether the multiplexer's undispatched read
     /// buffer (`io.rx`) currently holds a `DATA` header/payload prefix for this
-    /// session (`holds_payload_for`).
-    pub(crate) fn mux_rx_holds_payload(&self) -> bool {
-        let Some(cell) = self.mux.io.upgrade() else {
-            return false;
-        };
-        let Some(io) = cell.try_lock_io() else {
-            return false;
-        };
-        super::io::holds_payload_for(io.rx(), self.entry.sid)
+    /// session (`holds_payload_for`), using `lock_for_inline` + `ReleaseNotice`
+    /// so `SmpDriver` is always woken if `task_wanted` was set during the probe.
+    /// Returns `None` when the I/O cell is contended or torn down.
+    pub(crate) fn mux_rx_holds_payload(&self) -> Option<bool> {
+        super::io::probe_rx_holds_payload_for(&self.mux.io, &self.mux.shared, self.entry.sid)
     }
 
     /// Inspects queued inbound `DATA` payloads when the peer has already closed

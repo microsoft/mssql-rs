@@ -301,6 +301,34 @@ pub(crate) fn read_inline(
     read_inline_inner(cell, shared, driver, own, budget, false)
 }
 
+/// Non-blocking check for whether the driver's inbound read buffer (`rx`)
+/// currently holds a `DATA` header/payload prefix for `sid`, participating
+/// properly in `lock_for_inline` + `ReleaseNotice` so `SmpDriver` is never
+/// left parked with `task_wanted = true`.
+///
+/// Returns `Some(true)` if `rx` holds a prefix for `sid`, `Some(false)` if
+/// clean, or `None` if the cell is contended (`task_wanted` or held by driver)
+/// or already torn down.
+pub(crate) fn probe_rx_holds_payload_for(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    sid: u16,
+) -> Option<bool> {
+    let cell = cell.upgrade()?;
+    let io = lock_for_inline(&cell)?;
+    let held = InlineIo {
+        io,
+        _notice: ReleaseNotice {
+            cell: &cell,
+            shared,
+        },
+    };
+    let holds = holds_payload_for(held.io.rx(), sid);
+    #[cfg(test)]
+    tests::run_before_probe_rx_unlock();
+    Some(holds)
+}
+
 /// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
 /// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
 /// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
@@ -931,9 +959,11 @@ pub(crate) fn dispatch_frame(
                 let outcome = core.on_recv_fin(&header)?;
                 // Once peer FIN transitions `state` out of `Established`, any
                 // still-pending queued tracked send can never be stamped; mark
-                // it refused now under `entry.core` lock (recording dirty when
-                // peer DATA arrived before FIN) while leaving any stamped send intact.
-                entry.refuse_pending_tracked_send_with_dirty(core.has_recv_data());
+                // it refused now under `entry.core` lock (recording dirty only
+                // when non-empty peer `DATA` payload bytes arrived before `FIN`,
+                // ignoring zero-byte `DATA` frames per MC-SMP 2.2.5) while
+                // leaving any stamped send intact.
+                entry.refuse_pending_tracked_send_with_dirty(core.has_queued_recv_bytes());
                 outcome
             }
             SmpFlags::Syn => unreachable!("handled above"),
@@ -986,6 +1016,18 @@ mod tests {
         static BEFORE_DRIVER_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_ACK_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_PROBE_RX_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    fn set_before_probe_rx_unlock(hook: impl FnOnce() + 'static) {
+        BEFORE_PROBE_RX_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_probe_rx_unlock() {
+        let hook = BEFORE_PROBE_RX_UNLOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn set_before_driver_retry(hook: impl FnOnce() + 'static) {
@@ -3180,5 +3222,52 @@ mod tests {
             assert_eq!(log.write_calls, 0);
             assert!(log.written.is_empty());
         }
+    }
+
+    #[test]
+    fn probe_rx_holds_payload_for_wakes_driver_via_release_notice_and_defers_on_task_wanted() {
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (stream, _) = MockStream::new(false);
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let shared = Arc::new(SmpShared::new());
+        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let cx = Context::from_waker(&waker);
+        let _ = shared.poll_abort_requested(&cx);
+
+        // 1. While `probe_rx_holds_payload_for` holds the cell, driver contention
+        // (`lock_for_driver()`) fails both try-locks and sets `task_wanted = true`.
+        // Dropping `InlineIo` must unlock FIRST and wake the driver via `ReleaseNotice`.
+        let cell_for_hook = Arc::clone(&cell);
+        set_before_probe_rx_unlock(move || {
+            assert!(
+                cell_for_hook.lock_for_driver().is_none(),
+                "driver must see contended cell and set task_wanted"
+            );
+            assert!(cell_for_hook.is_task_wanted());
+        });
+        let weak = Arc::downgrade(&cell);
+        assert_eq!(probe_rx_holds_payload_for(&weak, &shared, 0), Some(false));
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "ReleaseNotice must wake SmpDriver once probe unlocks"
+        );
+        // Driver can immediately acquire the cell now with no follow-up command.
+        assert!(cell.lock_for_driver().is_some());
+        assert!(!cell.is_task_wanted());
+
+        // 2. When `task_wanted` is already set, `probe_rx_holds_payload_for`
+        // defers to the driver (`lock_for_inline` -> `None`) rather than starving it.
+        cell.set_task_wanted(true);
+        assert_eq!(probe_rx_holds_payload_for(&weak, &shared, 0), None);
     }
 }

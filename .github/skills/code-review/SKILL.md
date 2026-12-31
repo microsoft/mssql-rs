@@ -889,7 +889,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   skipping solely by the 2-byte outer length. Also check that idle admission routes
   `ReuseProbe::Busy` through bounded catch-up outside `lifecycle` rather than incrementing
   `active_requests` ahead of an unread EOF behind a held I/O lock, and that dequeued stale data in
-  `SmpTransportIo::pending` / `tds_read_buffer` is tracked for reverse-order carrier drops.
+  `SmpTransportIo::pending` / `tds_read_buffer` is tracked for reverse-order carrier drops. Also
+  check that concurrent child disposal separates `InProgress` from `Done` (handing off any
+  concurrent carrier-guard `InFlight -> Armed` release to `finish_disposal` and running
+  invalidation/retirement before `spare_settings` recycling).
+- **Never bypass `SmpReadCell` `ReleaseNotice` with raw `try_lock_io()`, never reset fatal scanners per chunk, never ignore dirty inbound history on clean-`FIN` exemptions, and always check the final deadline *after* lock-taking settlement checks.**
+  Audit any new inline `io.rx` probe for `lock_for_inline` + `ReleaseNotice` (and conservative
+  handling of contended `None`); check that split `DONE_SRVERROR` frames across dequeued chunks and
+  `recv_queue` share one incremental scanner; check that a consumed pre-stamp rollback reply cannot
+  qualify as a clean zero-`DATA` `FIN` refusal; check that peer-`FIN` refusal classification uses
+  `has_queued_recv_bytes()` rather than `has_recv_data()` so zero-length `DATA` (`MC-SMP 2.2.5`) +
+  `FIN` does not falsely retire an active transaction; and check that withdrawal's final exact
+  deadline check sits *after* `smp_settlement()` immediately before disarming the guard.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

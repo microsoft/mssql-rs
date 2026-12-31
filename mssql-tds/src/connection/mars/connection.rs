@@ -601,23 +601,62 @@ impl MarsConnection {
         if !client.claim_mars_disposal() {
             return;
         }
+        let disposition = client.mars_disposition();
+        struct FinishDisposal<'a> {
+            mars: &'a MarsConnection,
+            disposition: Option<Arc<super::MarsClientDisposition>>,
+        }
+        impl Drop for FinishDisposal<'_> {
+            fn drop(&mut self) {
+                if let Some(disp) = self.disposition.as_ref()
+                    && let Some(mode) = disp.finish_disposal()
+                {
+                    if let ConnectionLifecycleState::Live {
+                        reset: reset @ ResetPhase::InFlight(_),
+                        ..
+                    } = &mut *self.mars.lifecycle.lock()
+                    {
+                        *reset = ResetPhase::Armed(mode);
+                    }
+                    self.mars.reset_notify.notify_waiters();
+                }
+            }
+        }
+        let finish = FinishDisposal {
+            mars: self,
+            disposition,
+        };
+        #[cfg(test)]
+        if let Some(disp) = finish.disposition.as_ref() {
+            disp.maybe_pause_in_disposal_for_test();
+        }
         client.reconcile_mars_refused_start();
-        match client.classify_for_mars_cache() {
+        let recycled = match client.classify_for_mars_cache() {
             MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
-                self.recycle_session_settings(client.negotiated_settings.take());
+                Some(client.negotiated_settings.take())
             }
             MarsClientCheckin::Invalidate => {
-                self.recycle_session_settings(client.negotiated_settings.take());
+                // Run shared invalidation / active-txn retirement *before*
+                // taking `spare_settings` or completing any deferred reset
+                // barrier release so retirement never parks on `spare_settings`.
                 if client.claim_mars_invalidation() {
                     self.invalidate_skipped_response();
                 }
+                Some(client.negotiated_settings.take())
             }
             MarsClientCheckin::Retire => {
                 if let Some(net) = client.transport.as_network() {
                     net.retire_if_request_may_be_active("child client dropped unsettled");
                 }
                 self.mark_unrecoverable();
+                None
             }
+        };
+        // Mark disposal `Done` and release any deferred `InFlight -> Armed`
+        // handoff strictly AFTER invalidation/retirement completed.
+        drop(finish);
+        if let Some(ns) = recycled {
+            self.recycle_session_settings(ns);
         }
     }
 

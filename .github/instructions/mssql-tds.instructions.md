@@ -710,3 +710,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   lock, drop the peer, assert idle admission parks in catch-up with `active_requests == 0`, release
   the lock, and assert `BrokenIdle` is preserved (alongside a live-peer control that admits cleanly
   once the lock releases).
+- Separate `InProgress` from `Done` in shared per-checkout carrier disposition state and run
+  invalidation/retirement *before* recycling `spare_settings`: a concurrent carrier-guard drop that
+  observes `InProgress` must hand off its `InFlight -> Armed` release to the disposal finisher
+  rather than treating claim-time `disposed` as completion and waking siblings ahead of retirement.
+  *Audit question:* can a concurrent carrier-guard drop release `ResetPhase::InFlight` while child
+  disposal has claimed ownership but not yet finished invalidation/retirement? *Required test
+  shape:* deterministically pause child disposal right after claiming `InProgress`, drop the
+  carrier guard on another thread, assert waiting siblings stay parked, then resume disposal and
+  assert dirty refusal yields `ConnectionClosed` while a clean-`FIN` control completes the deferred
+  re-arm with the active transaction preserved.
+- Maintain one incremental fatal-error scanner across dequeued SMP chunks and remaining
+  `session.recv_queue` frames, consult dirty/fatal inbound history before granting a clean-`FIN`
+  no-skip exemption (even after the child consumed the stale reply), acquire `SmpReadCell` in every
+  production inline probe via `lock_for_inline` + `ReleaseNotice` (never raw `try_lock_io()`, and
+  treat contended/unverifiable `io.rx` conservatively on open sessions), and place the final exact
+  withdrawal deadline check *after* `smp_settlement()` (which acquires `entry.core`) immediately
+  before disarming the withdrawal guard. *Audit question:* can a split `DONE_SRVERROR` across two
+  `DATA` frames, a consumed pre-stamp rollback reply, a raw `try_lock_io()` skipping
+  `ReleaseNotice`, or `entry.core` contention inside `smp_settlement()` leak stale state or drop a
+  driver wake? *Required test shape:* split `DONE_SRVERROR` at byte 4 and mid-`DONE` across two
+  `DATA` frames before reverse guard drop; fully consume a pre-stamp rollback + `FIN` reply before
+  teardown across all orders vs. empty clean `FIN`; force `lock_for_driver()` contention inside the
+  `io.rx` probe and assert `ReleaseNotice` wakes the driver; and hold `entry.core` across the
+  withdrawal deadline between post-EOM probe and `smp_settlement()`. Also check
+  `has_queued_recv_bytes()` rather than `has_recv_data()` when classifying dirty peer-`FIN`
+  refusals so zero-length `DATA` frames (`MC-SMP 2.2.5`) followed by `FIN` do not falsely retire
+  an active transaction; pin with an empty-`DATA` + `FIN` refusal test across teardown orders.

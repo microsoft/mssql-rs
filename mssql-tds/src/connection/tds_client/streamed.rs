@@ -913,13 +913,6 @@ impl TdsClient {
             }
         }
 
-        if tokio::time::Instant::now() >= effective_deadline {
-            return Withdrawal::Failed(crate::error::Error::TimeoutError(
-                crate::error::TimeoutErrorType::String(
-                    "Timed out draining an ignored request".to_string(),
-                ),
-            ));
-        }
         if !matches!(
             net.smp_settlement(),
             SmpSettlement::Clean | SmpSettlement::Ended
@@ -930,8 +923,20 @@ impl TdsClient {
                     .to_string(),
             ));
         }
+        // Check exact deadline *after* `net.smp_settlement()` (which acquires
+        // `entry.core`) immediately before disarming `MarsWithdrawalGuard`.
+        if tokio::time::Instant::now() >= effective_deadline {
+            return Withdrawal::Failed(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String(
+                    "Timed out draining an ignored request".to_string(),
+                ),
+            ));
+        }
 
         guard.completed = true;
+        if let Some(disp) = guard.client.mars_disposition() {
+            disp.clear_inbound_for_clean_withdrawal();
+        }
         drop(guard);
         if hand_back_reset {
             self.hand_back_withdrawn_mars_reset();

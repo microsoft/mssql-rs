@@ -164,7 +164,8 @@ pub(crate) struct SmpSessionEntry {
     /// Stamp outcome of the latest queued `DATA` frame that opted into refusal
     /// tracking (`SendOptions::track_stamp_refusal`), packed as
     /// `(generation << 2) | status` (`0` = none/stamped, `1` = pending,
-    /// `2` = refused without writing any wire bytes).
+    /// `2` = refused cleanly without writing wire bytes, `3` = refused dirty
+    /// due to inbound payload bytes).
     tracked_send: Arc<AtomicU64>,
 }
 

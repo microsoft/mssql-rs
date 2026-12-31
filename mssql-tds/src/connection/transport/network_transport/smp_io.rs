@@ -196,12 +196,7 @@ impl SmpTransportIo {
                     if !chunk.payload.is_empty()
                         && let Some(disp) = self.carrier_disposition.as_ref()
                     {
-                        disp.mark_dirty_inbound();
-                        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
-                        scanner.feed(&chunk.payload);
-                        if scanner.found {
-                            disp.mark_fatal_inbound();
-                        }
+                        disp.feed_inbound_chunk(&chunk.payload);
                     }
                     self.pending = chunk.payload;
                     self.pending_offset = 0;
@@ -528,19 +523,26 @@ fn trailing_done_status(bytes: &[u8]) -> Option<DoneStatus> {
 /// Walks unframed TDS tabular packets across discontiguous inbound chunks
 /// (without allocating) and checks whether any complete `EOM` message ends in
 /// a 13-byte `DONE`-family token carrying `DONE_SRVERROR` (`MS-TDS 2.2.7.6`).
-struct UnframedTdsServerErrorScanner {
+#[derive(Debug, Clone)]
+pub(crate) struct UnframedTdsServerErrorScanner {
     header: [u8; PacketWriter::PACKET_HEADER_SIZE],
     header_len: usize,
     payload_remaining: usize,
     packet_eom: bool,
     last: [u8; DONE_TOKEN_LEN],
     last_len: usize,
-    found: bool,
-    malformed: bool,
+    pub(crate) found: bool,
+    pub(crate) malformed: bool,
+}
+
+impl Default for UnframedTdsServerErrorScanner {
+    fn default() -> Self {
+        Self::new(&[])
+    }
 }
 
 impl UnframedTdsServerErrorScanner {
-    fn new(prior_non_eom_payload: &[u8]) -> Self {
+    pub(crate) fn new(prior_non_eom_payload: &[u8]) -> Self {
         let mut scanner = Self {
             header: [0u8; PacketWriter::PACKET_HEADER_SIZE],
             header_len: 0,
@@ -568,7 +570,7 @@ impl UnframedTdsServerErrorScanner {
         self.last_len = 0;
     }
 
-    fn feed(&mut self, mut chunk: &[u8]) {
+    pub(crate) fn feed(&mut self, mut chunk: &[u8]) {
         if self.found || self.malformed {
             return;
         }
@@ -851,6 +853,10 @@ impl NetworkTransport {
                             | crate::error::Error::ConnectionClosed(_)
                     );
                 if refused {
+                    let dirty = matches!(err, crate::error::Error::ProtocolError(_))
+                        || carrier_disposition
+                            .as_ref()
+                            .is_some_and(|d| d.is_dirty_inbound() || d.is_fatal_inbound());
                     if matches!(err, crate::error::Error::ProtocolError(_))
                         && let Some(disp) = carrier_disposition.as_ref()
                     {
@@ -863,7 +869,7 @@ impl NetworkTransport {
                     ) = before;
                     self.smp_request.send_committed = false;
                     *refused_start_rollback = None;
-                    *refused_start_clean = !before_active;
+                    *refused_start_clean = !before_active && !dirty;
                 }
                 if session.is_dead()
                     || refused
@@ -1029,7 +1035,17 @@ impl NetworkTransport {
                 .is_some_and(|rb| rb.track.was_refused())
         {
             let rb = smp.refused_start_rollback.take().expect("checked above");
-            smp.refused_start_clean = !rb.prior_active;
+            let dirty = rb.track.was_refused_dirty()
+                || smp
+                    .carrier_disposition
+                    .as_ref()
+                    .is_some_and(|d| d.is_dirty_inbound() || d.is_fatal_inbound());
+            if rb.track.was_refused_dirty()
+                && let Some(disp) = smp.carrier_disposition.as_ref()
+            {
+                disp.mark_dirty_inbound();
+            }
+            smp.refused_start_clean = !rb.prior_active && !dirty;
             Some(rb.prior_request)
         } else {
             None
@@ -1045,13 +1061,26 @@ impl NetworkTransport {
     /// True when this `[MC-SMP]` transport is marked dead solely because a
     /// request start was confirmed refused without writing wire bytes on a
     /// clean peer `FIN` (`ended_by_peer()`, zero unread/unframed bytes, no
-    /// active request or attention settlement), so dropping it skips no server
-    /// response tokens.
+    /// dirty/fatal inbound history, and no active request or attention
+    /// settlement), so dropping it skips no server response tokens.
     pub(crate) fn is_clean_peer_fin_refusal(&self) -> bool {
         let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
             return false;
         };
-        if smp.session.is_dead() || !smp.session.ended_by_peer() {
+        // Check `FinReceived && !has_queued_recv_bytes()` rather than
+        // `ended_by_peer()` so zero-byte `DATA` frames (`MC-SMP 2.2.5`) queued
+        // ahead of `FIN` do not falsely classify a clean refusal as dirty.
+        if smp.session.is_dead()
+            || smp.session.state() != SmpSessionState::FinReceived
+            || smp.session.has_queued_recv_bytes()
+        {
+            return false;
+        }
+        if smp
+            .carrier_disposition
+            .as_ref()
+            .is_some_and(|d| d.is_dirty_inbound() || d.is_fatal_inbound())
+        {
             return false;
         }
         if self.smp_request_may_be_active() || self.smp_request.withdrawal_owed {
@@ -1236,22 +1265,6 @@ impl NetworkTransport {
             if smp.pending_offset < smp.pending.len() {
                 scanner.feed(&smp.pending[smp.pending_offset..]);
             }
-            for frame in recv_queue {
-                scanner.feed(frame);
-                if scanner.found || scanner.malformed {
-                    break;
-                }
-            }
-            scanner.found
-        })
-    }
-
-    /// Scans an `[MC-SMP]` session's queued inbound frames directly for any
-    /// complete `EOM` message ending in `DONE_SRVERROR` (used when a carrier
-    /// guard drops before its attached `TdsClient`).
-    pub(crate) fn queued_session_has_server_error(session: &SmpSession) -> bool {
-        session.inspect_recv_queue(|recv_queue| {
-            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
             for frame in recv_queue {
                 scanner.feed(frame);
                 if scanner.found || scanner.malformed {
