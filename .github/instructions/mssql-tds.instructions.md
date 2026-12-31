@@ -477,12 +477,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and the connection stays usable,
   so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives.
-- Protocol errors and logs name an unexpected token by `TdsClient::token_variant_name`, never
-  `{token:?}`: ROW, RETURNVALUE and RETURNSTATUS Debug output carries application values.
-  *Audit question:* can a `ProtocolError` or `warn!` built from a token format its payload?
-  *Required test shape:* drive the path with a distinctive token value, capture warn logs and the
-  returned error, assert the returned error's full message (exact equality, not a prefix match)
-  and that the log names the variant without the value.
+- Protocol errors and logs name a ROW, RETURNVALUE or RETURNSTATUS token by
+  `TdsClient::token_variant_name`, never by Debug: not `{token:?}`, and not the payload a match
+  arm binds, in either field form (`?return_status`, or `?other` when the catch-all can receive
+  one) or format-string form (`"...: {:?}", return_status`), at any log level.
+  Their Debug output carries application values. Server diagnostics (`?error_token`,
+  `?info_token`, `?env_change`, `?done`) are outside this rule.
+  *Audit question:* can a `ProtocolError`, `UsageError` or any tracing macro (`info!`/`debug!`
+  included, and in drains that skip tokens) format a ROW, RETURNVALUE or RETURNSTATUS value?
+  Sweep every match arm that binds one of these tokens, not a text pattern: a grep for one
+  formatting form misses the other.
+  *Required test shape:* drive the path with a distinctive token value of each value-bearing kind
+  the arm accepts (for a catch-all, every one of ROW, RETURNVALUE and RETURNSTATUS that has no
+  dedicated arm before it, not only the kinds that prompted the fix), capture logs at `debug`,
+  assert the returned error's full message (exact equality, not a prefix match) and that the log
+  names the variant without the value.
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.
