@@ -551,6 +551,11 @@ To bring up a local SQL Server in Docker:
 | `ODBC_TEST_CONNSTR` | No | *(none)* | Full connection string (overrides all above) |
 | `ODBC_TEST_TRUST_CERT` | No | `Yes` | Trust server certificate (`Yes`/`No`) |
 
+`AttributesTest.AttachDbFileNameAttributeOutranksTheKeyword` requires generated
+DSN-less settings and a login in `sysadmin` or `dbcreator`. It creates a uniquely
+named database, detaches and reattaches its server-side MDF, verifies the data,
+and drops the database on cleanup. No external MDF fixture is required.
+
 ## Writing a New Test
 
 ### 1. Create the test source file
