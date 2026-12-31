@@ -2079,7 +2079,11 @@ msodbcsql build is measured.
     streamed and rejected. The byte is also dropped from `SQL_C_WCHAR` input
     converted to `varchar` or `text`. A `json` parameter fails the closing
     `SQLParamData` with `22026`.
-    Measured against msodbcsql on SQL Server 2022 and 2025 LocalDB. Pinned by
+    Measured on SQL Server 2022 and 2025 LocalDB against a msodbcsql build
+    with the fixes for bugs 50590 and 50982 (`SQL_DRIVER_VER` `18.07.0002`),
+    which warns as described, and against 18.7.1.1 (`18.07.0001`), which
+    predates them and drops the byte without the warning, as CI's reference
+    18.6.2.1 also does. Pinned by
     `a_streamed_wide_value_sends_an_odd_trailing_byte` in
     `src/api/param_data.rs` and the e2e tests
     `CharConversionLiveTest.OddByteCountStreamedValueIsSentWhole` and
