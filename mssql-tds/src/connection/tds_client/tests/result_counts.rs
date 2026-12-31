@@ -1076,13 +1076,60 @@ async fn prepared_batch_drain_failure_drops_the_stream_before_a_followup_send() 
     }
 }
 
-/// ERRORs filed under parameter sets that already completed are discarded
-/// with the batch too, so the drain-failure warning counts them along with
-/// the failing set's own.
+/// A peer that goes away between parameter sets is a lost transport, not a
+/// desync: the drain drops the stream but leaves session recovery armed.
+#[tokio::test]
+async fn prepared_batch_drain_broken_connection_keeps_recovery_armed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tokens = tail_done_bytes(TokenType::DoneProc, DoneStatus::RPC_IN_BATCH);
+    let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+    peer.shutdown().await.unwrap();
+    let statement_id = client.register_prepared_handle_for_test(42);
+
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.execute_sp_execute_batch_for_test(
+            statement_id,
+            vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+        ),
+    )
+    .await
+    .expect("the drain after the loss hung");
+    assert!(
+        matches!(failed, Err(crate::error::Error::ConnectionClosed(_))),
+        "{failed:?}"
+    );
+    assert!(client.is_connection_dead());
+    let eof = tokio::time::timeout(
+        Duration::from_millis(500),
+        peer.read_to_end(&mut Vec::new()),
+    )
+    .await;
+    assert!(
+        matches!(eof, Ok(Ok(_))),
+        "the lost connection's stream was left open"
+    );
+    assert!(
+        client.recovery_context.session_recovery_negotiated,
+        "a lost transport disarmed session recovery"
+    );
+}
+/// Every drain exit that fails the batch discards the per-set results, so the
+/// warning counts the ERRORs filed under completed sets along with the failing
+/// set's own, whichever exit fails it.
 #[tokio::test]
 async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
     use crate::token::parsers::common::test_utils::MockReader;
     use tracing::instrument::WithSubscriber;
+    #[derive(Debug, Clone, Copy)]
+    enum Exit {
+        Decode,
+        UnexplainedDoneProc,
+        UnexplainedDoneInProc,
+        UnexplainedRowSetEnd,
+        MoreResultsThanSent,
+        NoFinalDone,
+    }
     let b_varchar = |value: &str| {
         let utf16 = MockReader::encode_utf16(value);
         [vec![(utf16.len() / 2) as u8], utf16].concat()
@@ -1096,72 +1143,135 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
         ]
         .concat()
     };
-    for (completed_error, current_error, expected) in [
-        (true, false, Some(1)),
-        (true, true, Some(2)),
-        (false, true, Some(1)),
-        (false, false, None),
+    const UNEXPLAINED: &str = "Server reported an error for a batched RPC without an ERROR token";
+    for exit in [
+        Exit::Decode,
+        Exit::UnexplainedDoneProc,
+        Exit::UnexplainedDoneInProc,
+        Exit::UnexplainedRowSetEnd,
+        Exit::MoreResultsThanSent,
+        Exit::NoFinalDone,
     ] {
-        let case = format!("completed_error={completed_error} current_error={current_error}");
-        let mut tokens = Vec::new();
-        if completed_error {
-            tokens.extend(error_token_bytes(50001, 16, "first set"));
-        }
-        let first_status = if completed_error {
-            DoneStatus::ERROR | DoneStatus::RPC_IN_BATCH
-        } else {
-            DoneStatus::RPC_IN_BATCH
+        // An unexplained DONE error is one with no ERROR in its own set.
+        let current_errors: &[bool] = match exit {
+            Exit::UnexplainedDoneProc
+            | Exit::UnexplainedDoneInProc
+            | Exit::UnexplainedRowSetEnd => &[false],
+            _ => &[false, true],
         };
-        tokens.extend(tail_done_bytes(TokenType::DoneProc, first_status));
-        if current_error {
-            tokens.extend(error_token_bytes(50002, 16, "second set"));
-        }
-        tokens.extend_from_slice(&malformed_packet_size);
-        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
-        let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
-        let statement_id = client.register_prepared_handle_for_test(42);
-
-        let logs = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter("off,mssql_tds=warn")
-            .without_time()
-            .with_ansi(false)
-            .with_writer(logs.reopen().unwrap())
-            .finish();
-        let failed = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.execute_sp_execute_batch_for_test(
-                statement_id,
-                vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
-            ),
-        )
-        .with_subscriber(subscriber)
-        .await
-        .unwrap_or_else(|_| panic!("{case}: the failed drain hung"));
-        assert!(
-            matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == "Invalid new packet size"),
-            "{case}: {failed:?}"
-        );
-        let logs = std::fs::read_to_string(logs.path()).unwrap();
-        let warnings: Vec<_> = logs
-            .lines()
-            .filter(|line| line.contains("Discarding batched RPC errors"))
-            .collect();
-        match expected {
-            Some(count) => {
-                assert_eq!(warnings.len(), 1, "{case}: {logs}");
-                assert!(
-                    warnings[0].contains(&format!(
-                        "Discarding batched RPC errors collected before the drain failed count={count} "
-                    )),
-                    "{case}: {logs}"
+        for completed_error in [false, true] {
+            for &current_error in current_errors {
+                let case = format!(
+                    "{exit:?} completed_error={completed_error} current_error={current_error}"
                 );
+                let mut tokens = Vec::new();
+                if completed_error {
+                    tokens.extend(error_token_bytes(50001, 16, "first set"));
+                }
+                let first_status = if completed_error {
+                    DoneStatus::ERROR | DoneStatus::RPC_IN_BATCH
+                } else {
+                    DoneStatus::RPC_IN_BATCH
+                };
+                tokens.extend(tail_done_bytes(TokenType::DoneProc, first_status));
+                if current_error {
+                    tokens.extend(error_token_bytes(50002, 16, "second set"));
+                }
+                let current_flag = if current_error {
+                    DoneStatus::ERROR
+                } else {
+                    DoneStatus::empty()
+                };
+                let expected_message = match exit {
+                    Exit::Decode => {
+                        tokens.extend_from_slice(&malformed_packet_size);
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, current_flag));
+                        "Invalid new packet size"
+                    }
+                    Exit::UnexplainedDoneProc => {
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::ERROR));
+                        UNEXPLAINED
+                    }
+                    Exit::UnexplainedDoneInProc => {
+                        tokens.extend(tail_done_bytes(
+                            TokenType::DoneInProc,
+                            DoneStatus::ERROR | DoneStatus::MORE,
+                        ));
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                        UNEXPLAINED
+                    }
+                    Exit::UnexplainedRowSetEnd => {
+                        tokens.extend(colmetadata_single_int_bytes("a"));
+                        tokens.extend(row_int_bytes(1));
+                        tokens.extend(tail_done_bytes(
+                            TokenType::Done,
+                            DoneStatus::ERROR | DoneStatus::MORE,
+                        ));
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                        UNEXPLAINED
+                    }
+                    Exit::MoreResultsThanSent => {
+                        tokens.extend(tail_done_bytes(
+                            TokenType::DoneProc,
+                            current_flag | DoneStatus::RPC_IN_BATCH,
+                        ));
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                        "Server returned more batched RPC results than were sent"
+                    }
+                    Exit::NoFinalDone => {
+                        tokens.extend(tail_done_bytes(
+                            TokenType::DoneProc,
+                            current_flag | DoneStatus::MORE,
+                        ));
+                        tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+                        "Batched RPC results ended without a final DONE"
+                    }
+                };
+                let expected = usize::from(completed_error) + usize::from(current_error);
+                let (mut client, _peer) = transaction_client_over_live_peer(&tokens).await;
+                let statement_id = client.register_prepared_handle_for_test(42);
+
+                let logs = tempfile::NamedTempFile::new().unwrap();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_env_filter("off,mssql_tds=warn")
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(logs.reopen().unwrap())
+                    .finish();
+                let failed = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.execute_sp_execute_batch_for_test(
+                        statement_id,
+                        vec![Ok((0, Vec::new())), Ok((1, Vec::new()))],
+                    ),
+                )
+                .with_subscriber(subscriber)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the failed drain hung"));
+                assert!(
+                    matches!(&failed, Err(crate::error::Error::ProtocolError(m)) if m == expected_message),
+                    "{case}: {failed:?}"
+                );
+                let logs = std::fs::read_to_string(logs.path()).unwrap();
+                let warnings: Vec<_> = logs
+                    .lines()
+                    .filter(|line| line.contains("Discarding batched RPC errors"))
+                    .collect();
+                if expected == 0 {
+                    assert!(warnings.is_empty(), "{case}: {logs}");
+                } else {
+                    assert_eq!(warnings.len(), 1, "{case}: {logs}");
+                    assert!(
+                        warnings[0].contains(&format!(
+                            "Discarding batched RPC errors collected before the drain failed count={expected} "
+                        )),
+                        "{case}: {logs}"
+                    );
+                }
             }
-            None => assert!(warnings.is_empty(), "{case}: {logs}"),
         }
     }
 }
-
 /// The other side of the drain's retire: a cancellation whose ATTENTION the
 /// server acknowledged leaves the wire in sync, so the drain returns the
 /// cancellation and the connection stays usable with recovery armed.

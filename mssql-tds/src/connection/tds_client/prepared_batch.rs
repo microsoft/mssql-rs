@@ -245,9 +245,23 @@ impl TdsClient {
     /// because a terminal one keeps session recovery as it was. The failure,
     /// not a collected server ERROR, is what the caller sees: those ERRORs
     /// belong to parameter-set results, completed or not, that are never
-    /// returned, so every one of them is counted in the warning.
+    /// returned (see `warn_discarded_batch_errors`).
     fn retire_failed_batch_drain(
         &mut self,
+        error: crate::error::Error,
+        completed: &[PreparedBatchRowResult],
+        current_errors: usize,
+    ) -> crate::error::Error {
+        let error = Self::warn_discarded_batch_errors(error, completed, current_errors);
+        self.retire_after_failed_read(&error);
+        error
+    }
+
+    /// Every drain exit that fails the batch discards the per-set results, so
+    /// it logs how many server ERRORs went with them: those filed under
+    /// completed sets and the failing set's own. Retirement is left to the
+    /// exit, whose recovery policy differs.
+    fn warn_discarded_batch_errors(
         error: crate::error::Error,
         completed: &[PreparedBatchRowResult],
         current_errors: usize,
@@ -261,7 +275,6 @@ impl TdsClient {
                 "Discarding batched RPC errors collected before the drain failed"
             );
         }
-        self.retire_after_failed_read(&error);
         error
     }
 
@@ -312,13 +325,17 @@ impl TdsClient {
                         && statement.has_more()
                         && !statement.status.contains(DoneStatus::RPC_IN_BATCH)
                     {
-                        self.reject_unexplained_batch_error(statement, false, &errors)?;
+                        self.reject_unexplained_batch_error(statement, false, &errors)
+                            .map_err(|error| {
+                                Self::warn_discarded_batch_errors(error, &results, 0)
+                            })?;
                         continue;
                     }
                     row_set_done = Some(done);
                 }
                 Tokens::DoneInProc(done) => {
-                    self.reject_unexplained_batch_error(&done, false, &errors)?;
+                    self.reject_unexplained_batch_error(&done, false, &errors)
+                        .map_err(|error| Self::warn_discarded_batch_errors(error, &results, 0))?;
                     if done.status.contains(DoneStatus::COUNT)
                         && done.cur_cmd != CurrentCommand::Select
                     {
@@ -333,7 +350,8 @@ impl TdsClient {
                         rows_affected =
                             Some(rows_affected.unwrap_or(0u64).saturating_add(done.row_count));
                     }
-                    self.reject_unexplained_batch_error(&done, done.ends_response(), &errors)?;
+                    self.reject_unexplained_batch_error(&done, done.ends_response(), &errors)
+                        .map_err(|error| Self::warn_discarded_batch_errors(error, &results, 0))?;
 
                     // msodbcsql treats any non-DONEINPROC DONE as the parameter
                     // set boundary (sqlctokn.cpp:2329) and uses DONE_RPCINBATCH
@@ -354,18 +372,20 @@ impl TdsClient {
                             // No further RPC, yet the server says more tokens
                             // follow: the batch never reached a final DONE, so
                             // this connection cannot go back to the pool.
-                            return Err(self.reject_prepared_batch(
+                            let error = self.reject_prepared_batch(
                                 "Batched RPC results ended without a final DONE",
-                            ));
+                            );
+                            return Err(Self::warn_discarded_batch_errors(error, &results, 0));
                         }
                         break;
                     }
                     match row_indices.next() {
                         Some(next_index) => current_index = next_index,
                         None => {
-                            return Err(self.reject_prepared_batch(
+                            let error = self.reject_prepared_batch(
                                 "Server returned more batched RPC results than were sent",
-                            ));
+                            );
+                            return Err(Self::warn_discarded_batch_errors(error, &results, 0));
                         }
                     }
                     errors = Vec::new();

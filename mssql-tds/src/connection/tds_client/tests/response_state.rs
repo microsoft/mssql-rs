@@ -537,6 +537,54 @@ async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
     }
 }
 
+/// A peer that goes away mid-response is a lost transport, not a desync: the
+/// bulk-load drain drops the stream but leaves session recovery armed, and
+/// still reports a server ERROR collected before the loss.
+#[tokio::test]
+async fn consume_done_token_broken_connection_keeps_recovery_armed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for server_error in [false, true] {
+        let case = format!("server_error={server_error}");
+        let mut tokens = Vec::new();
+        if server_error {
+            tokens.extend(error_token_bytes(3902, 16, "before the loss"));
+        }
+        let status = if server_error {
+            DoneStatus::MORE | DoneStatus::ERROR
+        } else {
+            DoneStatus::MORE
+        };
+        tokens.extend(done_bytes(status.bits()));
+        let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+        peer.shutdown().await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), client.consume_done_token())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the read after the loss hung"));
+        match &result {
+            Err(crate::error::Error::SqlServerError { diagnostics }) if server_error => {
+                assert_eq!(diagnostics.errors.len(), 1, "{case}");
+                assert_eq!(diagnostics.errors[0].number, 3902, "{case}");
+            }
+            Err(crate::error::Error::ConnectionClosed(_)) if !server_error => {}
+            other => panic!("{case}: {other:?}"),
+        }
+        assert!(client.is_connection_dead(), "{case}");
+        let eof = tokio::time::timeout(
+            Duration::from_millis(500),
+            peer.read_to_end(&mut Vec::new()),
+        )
+        .await;
+        assert!(
+            matches!(eof, Ok(Ok(_))),
+            "{case}: the lost connection's stream was left open"
+        );
+        assert!(
+            client.recovery_context.session_recovery_negotiated,
+            "{case}: a lost transport disarmed session recovery"
+        );
+    }
+}
 /// A cancellation the server acknowledges leaves nothing unread, so the bulk
 /// load drain keeps the connection and its recovery state; collected ERRORs
 /// still outrank the cancellation.

@@ -9587,17 +9587,14 @@ pub(crate) mod tests {
                 assert!(received.is_empty(), "{case}: sent {received:?}");
                 continue;
             }
-            assert_eq!(
-                received.first(),
-                Some(&(PacketType::Attention as u8)),
-                "{case}: ATTENTION was never sent"
-            );
-            if peer_mode == Peer::StallsAttentionWrite {
-                assert!(
-                    received.len() < PacketWriter::PACKET_HEADER_SIZE,
-                    "{case}: the ATTENTION write completed, so the stall was not exercised"
-                );
-            }
+            // Exactly one well-formed ATTENTION, or only its first byte when
+            // the one-byte pipe stalls the write.
+            let expected: &[u8] = if peer_mode == Peer::StallsAttentionWrite {
+                &crate::test_packet_support::ATTENTION_PACKET[..1]
+            } else {
+                &crate::test_packet_support::ATTENTION_PACKET
+            };
+            assert_eq!(received, expected, "{case}: sent {received:02x?}");
         }
     }
 }

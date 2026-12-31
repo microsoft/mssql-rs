@@ -359,21 +359,24 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retirement happens. A consumer whose collected server ERRORs are the request's outcome (the
   Abort-mode drain after a statement error in `advance_to_result_boundary`,
   `consume_transaction_response`, the bulk-load `consume_done_token`) returns them as the primary
-  error, except for a failure whose own site already dropped the stream, such as an
-  unacknowledged reset, whose error variant is kept (the bulk-load reader does this; the Abort
-  drain and `consume_transaction_response` do not yet, tracked in #1253). A consumer whose ERRORs
+  error, with one exception: `ConnectionResetNotAcknowledged` keeps its variant (the bulk-load
+  reader does this; the Abort drain and `consume_transaction_response` do not yet, tracked in
+  #1253). Where the stream was dropped decides nothing here: a cancellation or timeout whose
+  ATTENTION failed also dropped it, and collected ERRORs still outrank that. A consumer whose ERRORs
   would reach the caller only inside a successful result (a prepared-batch drain's per-set
   results, which retires before returning; `close_query` and the `Continue` walk via
   `abandon_failed_statement`, whose caller retires from the returned error type) returns the
-  drain failure and logs the discarded ERRORs, counting every one the failure discards (those
-  already filed under completed parameter sets as well as the failing set's); test the count
-  with ERRORs in a completed set, in the failing set, in both and in neither. Find the consumers by listing every production
+  drain failure and logs the discarded ERRORs at every exit that fails the batch (read and
+  side-effect failures, DONE-error rejections, count mismatches), counting every one discarded
+  (those already filed under completed parameter sets as well as the failing set's), without
+  changing each exit's recovery policy; test the count per exit with ERRORs in a completed set,
+  in the failing set, in both and in neither. Find the consumers by listing every production
   `next_response_token` and `receive_token` loop, not by name: a reader called something other
   than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
   ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the
   batch open for a later retiring drain. When adding cleanup or error precedence to a reader,
-  keep that reader's existing handling of a failure whose own site already dropped the stream
-  (an unacknowledged RESETCONNECTION): the same recovery state and the same error variant it
+  keep that reader's existing handling of `ConnectionResetNotAcknowledged`, whose site already
+  dropped the stream: the same recovery state and the same error variant it
   returned before, so neither a new retire call nor a collected-ERROR precedence rule replaces
   it. Readers still differ in their recovery policy for it (some disarm by design), so do not
   impose one reader's policy on another as part of an unrelated fix. Cover that error, with and
@@ -385,8 +388,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and a rejected side effect at the top level and inside a row set, with and without a preceding
   fatal ERROR that has already marked the connection dead, and for each site newly routed through
   `retire_after_failed_drain` a cancellation whose ATTENTION the peer acknowledges only after
-  matching the exact ATTENTION packet bytes, not after counting end-of-message packets (the original
-  cancellation returned, the connection live, recovery armed, and a follow-up reading its own
+  matching the exact ATTENTION packet bytes, not after counting end-of-message packets (the error
+  the reader's precedence requires: the original cancellation, or a server ERROR collected before
+  it where collected ERRORs are the outcome; the connection live, recovery armed, and a follow-up reading its own
   reply); falsify by removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
