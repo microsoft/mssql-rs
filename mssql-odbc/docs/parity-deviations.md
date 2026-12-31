@@ -2090,7 +2090,9 @@ msodbcsql build is measured.
     predates them and drops the byte without the warning, as CI's reference
     18.6.2.1 also does. Pinned by
     `a_streamed_wide_value_sends_an_odd_trailing_byte` in
-    `src/api/param_data.rs` and the e2e tests
+    `src/api/param_data.rs`,
+    `transcode_wide_to_narrow_drops_an_odd_trailing_byte` in
+    `src/conversion/param_convert.rs` and the e2e tests
     `CharConversionLiveTest.OddByteCountStreamedValueIsSentWhole` and
     `CharConversionLiveTest.OddByteCountCollectedWideValueIsFloored` in
     `tests/e2e/tests/param_char_conversions_test.cpp`, which assert each

@@ -7358,6 +7358,26 @@ mod tests {
         assert_eq!(narrow, b"caf\xe9");
     }
 
+    /// Parity registry entry 60: `SQL_C_WCHAR` input converted to `varchar` or
+    /// `text` drops an odd trailing byte without reporting a loss, whole or
+    /// split across `SQLPutData` calls.
+    #[test]
+    fn transcode_wide_to_narrow_drops_an_odd_trailing_byte() {
+        let abc: Vec<u8> = "abc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let odd = &abc[..5];
+        for sql_type in [SQL_VARCHAR, SQL_LONGVARCHAR] {
+            let transcode = DaeTranscode::new(SQL_C_WCHAR, sql_type, windows_1252_collation());
+            for chunks in [vec![odd], vec![&odd[..3], &odd[3..]]] {
+                assert_eq!(
+                    run_transcode(&transcode, &chunks),
+                    (b"ab".to_vec(), false),
+                    "SQL type {sql_type}, {} chunks",
+                    chunks.len()
+                );
+            }
+        }
+    }
+
     /// Wide ASCII bound to a narrow target reuses the buffer it was read into
     /// (AB#52238). The pointer check fails if the conversion allocates again.
     #[test]
