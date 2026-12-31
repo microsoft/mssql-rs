@@ -585,6 +585,7 @@ async fn consume_done_token_broken_connection_keeps_recovery_armed() {
         );
     }
 }
+
 /// A cancellation the server acknowledges leaves nothing unread, so the bulk
 /// load drain keeps the connection and its recovery state; collected ERRORs
 /// still outrank the cancellation.

@@ -1114,6 +1114,7 @@ async fn prepared_batch_drain_broken_connection_keeps_recovery_armed() {
         "a lost transport disarmed session recovery"
     );
 }
+
 /// Every drain exit that fails the batch discards the per-set results, so the
 /// warning counts the ERRORs filed under completed sets along with the failing
 /// set's own, whichever exit fails it.
@@ -1291,6 +1292,7 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
         }
     }
 }
+
 /// The other side of the drain's retire: a cancellation whose ATTENTION the
 /// server acknowledged leaves the wire in sync, so the drain returns the
 /// cancellation and the connection stays usable with recovery armed.
