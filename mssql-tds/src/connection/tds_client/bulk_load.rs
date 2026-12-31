@@ -302,7 +302,10 @@ impl TdsClient {
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
 
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = self
+                .next_response_token(&parser_context)
+                .await
+                .map_err(|error| self.retire_failed_bulk_drain(error, &mut collected_errors))?;
             let ends_response = Self::ends_response(&token);
 
             match token {
@@ -348,21 +351,28 @@ impl TdsClient {
                     if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
                         self.on_reset_connection_ack();
                     }
-                    self.execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                    if let Err(error) = self
+                        .execution_context
+                        .capture_change_property(&env_change, &mut self.negotiated_settings)
+                    {
+                        return Err(self.retire_failed_bulk_drain(error, &mut collected_errors));
+                    }
                     continue;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.recovery_context
-                        .process_session_state(&session_state)?;
+                    if let Err(error) = self.recovery_context.process_session_state(&session_state)
+                    {
+                        return Err(self.retire_failed_bulk_drain(error, &mut collected_errors));
+                    }
                     continue;
                 }
                 _ => {
                     let token = Self::token_variant_name(&token);
                     info!(token, "Unexpected token during bulk load");
-                    return Err(UsageError(format!(
+                    let error = UsageError(format!(
                         "Unexpected token while executing bulk load: {token}"
-                    )));
+                    ));
+                    return Err(self.retire_failed_bulk_drain(error, &mut collected_errors));
                 }
             }
         }
@@ -372,6 +382,34 @@ impl TdsClient {
         }
 
         Ok(rows_affected)
+    }
+
+    /// Ends a bulk-load response read that failed before its final DONE. The
+    /// rest of the response is unread, so the stream is dropped (see
+    /// `retire_after_failed_drain`); `get_dtc_address` would otherwise read it
+    /// as its own reply. ERRORs collected before the failure are the request's
+    /// outcome, so they outrank the drain failure, except for an
+    /// unacknowledged reset: it says the session state the request ran under is
+    /// unknown, which callers must be able to tell apart from a statement error.
+    /// `consume_transaction_response` applies the same ERROR precedence but
+    /// does not yet make that exception (#1253).
+    fn retire_failed_bulk_drain(
+        &mut self,
+        error: crate::error::Error,
+        collected_errors: &mut Vec<SqlErrorInfo>,
+    ) -> crate::error::Error {
+        self.retire_after_failed_read(&error);
+        if collected_errors.is_empty()
+            || matches!(error, crate::error::Error::ConnectionResetNotAcknowledged)
+        {
+            return error;
+        }
+        warn!(
+            connection_retired = self.transport.connection_known_dead(),
+            error = ?error,
+            "Bulk load response drain failed after server errors"
+        );
+        crate::error::Error::from_sql_errors(std::mem::take(collected_errors))
     }
 
     /// Sends a SQL batch and consumes the response without expecting column metadata.

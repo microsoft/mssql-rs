@@ -67,12 +67,19 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     ///   sending the attention or while waiting for the ACK
     /// * `Err(_)` - Error sending attention or reading response
     ///
-    /// Only `Ok(true)` leaves the connection at a message boundary. On either
-    /// other outcome an ATTENTION is outstanding with no acknowledgement to
-    /// pair it with, so a later read could pick up a stray DONE_ATTN and treat
-    /// it as the answer to a different request. Implementations must mark such
-    /// a connection dead rather than let it be reused, which is why callers may
-    /// ignore the return value.
+    /// Only `Ok(true)` settles the cancellation: the response ended at
+    /// DONE_ATTN and the stream is at a message boundary. Any other outcome
+    /// leaves the request unsettled, whether the ATTENTION was never written,
+    /// was never acknowledged, or (on `[MC-SMP]`) was acknowledged but its
+    /// framing tail failed, so a later read could treat leftover bytes as the
+    /// answer to a different request. Implementations must drop this
+    /// transport's stream, not only mark it dead, because some requests send
+    /// without checking liveness; that is why callers may ignore the return
+    /// value. On `[MC-SMP]` the session is released, and the shared connection
+    /// is retired too when the request may still run, its withdrawal was not
+    /// validated, or unread state holds a fatal ERROR or DONE_SRVERROR
+    /// (`retire_if_request_may_be_active`). DONE_ATTN alone therefore does not
+    /// promise that sibling sessions survive.
     async fn send_attention_with_timeout(
         &mut self,
         context: &ParserContext,

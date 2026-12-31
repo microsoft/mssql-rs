@@ -31,6 +31,66 @@ use crate::message::messages::{PacketStatusFlags, PacketType};
 /// PacketID 1 and Window 0.
 pub(crate) const ATTENTION_PACKET: [u8; 8] = [0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
 
+/// Reads one whole TDS message from a test peer: its packets through the one
+/// whose status has EOM (MS-TDS 2.2.3.1.2), headers included. A peer compares
+/// a message exactly with this, because a suffix of everything received can
+/// match the payload of some other packet.
+pub(crate) async fn read_tds_message<R: AsyncRead + Unpin>(peer: &mut R) -> Vec<u8> {
+    let mut message = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        peer.read_exact(&mut header)
+            .await
+            .expect("the stream ended before a packet header");
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        assert!(
+            length >= 8,
+            "packet length {length} is shorter than its header"
+        );
+        message.extend_from_slice(&header);
+        let body = message.len();
+        message.resize(body + length - 8, 0);
+        peer.read_exact(&mut message[body..])
+            .await
+            .expect("the stream ended mid-packet");
+        if header[1] & PacketStatusFlags::Eom as u8 != 0 {
+            return message;
+        }
+    }
+}
+
+/// A transaction-manager request as the client sends it outside a transaction:
+/// one packet (Type 0x0E, Status EOM, SPID 0, PacketID 1, Window 0), ALL_HEADERS
+/// holding one transaction descriptor header (descriptor 0, one outstanding
+/// request; MS-TDS 2.2.5.3, 2.2.5.3.2), then the request body (MS-TDS 2.2.6.9).
+/// A peer answering a follow-up compares the whole message from
+/// [`read_tds_message`] with this, so a stray, ignored or malformed message
+/// cannot take the follow-up's reply.
+fn transaction_manager_message(body: &[u8]) -> Vec<u8> {
+    let mut message = TestPacketBuilder::new(PacketType::TransactionManager)
+        .append_u32(22)
+        .append_u32(18)
+        .append_u16(2)
+        .append_u64(0)
+        .append_u32(1)
+        .append_bytes(body)
+        .build();
+    message[6] = 1;
+    message
+}
+
+/// TM_SAVE_XACT (RequestType 9) with the savepoint name's UTF-16 byte length
+/// and the name.
+pub(crate) fn save_transaction_message(name: &str) -> Vec<u8> {
+    let name = encode_utf16_le(name);
+    transaction_manager_message(&[&[9, 0, name.len() as u8][..], &name].concat())
+}
+
+/// TM_GET_DTC_ADDRESS (RequestType 0) with an empty US_VARBYTE payload.
+pub(crate) fn get_dtc_address_message() -> Vec<u8> {
+    transaction_manager_message(&[0, 0, 0, 0])
+}
+
 macro_rules! append_method {
     ($name:ident, $type:ty, $size:expr_2021, $write_fn:ident) => {
         pub(crate) fn $name(&mut self, number: $type) -> &mut TestPacketBuilder {
@@ -318,6 +378,21 @@ mod tests {
             20,
             "header must carry total length, not payload length"
         );
+    }
+
+    #[tokio::test]
+    async fn tds_message_spans_packets_through_eom() {
+        // A two-packet SQL batch ("ab" as UTF-16), then a standalone ATTENTION.
+        let mut bytes = vec![
+            0x01, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x00, b'a', 0x00, //
+            0x01, 0x01, 0x00, 0x0a, 0x00, 0x00, 0x02, 0x00, b'b', 0x00,
+        ];
+        bytes.extend_from_slice(&ATTENTION_PACKET);
+        let (mut client, mut peer) = duplex(1024);
+        client.write_all(&bytes).await.unwrap();
+        drop(client);
+        assert_eq!(read_tds_message(&mut peer).await, bytes[..20]);
+        assert_eq!(read_tds_message(&mut peer).await, ATTENTION_PACKET);
     }
 
     #[test]

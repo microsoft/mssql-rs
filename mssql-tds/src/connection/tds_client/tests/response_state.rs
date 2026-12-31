@@ -507,6 +507,685 @@ async fn consume_done_token_rejection_drops_the_stream_before_a_followup_send() 
     }
 }
 
+/// A bulk-load response read that fails before its final DONE, on a decode
+/// error, a rejected ENVCHANGE or an unexpected token, leaves the rest of the
+/// response unread. The stream must be dropped even when a fatal ERROR already
+/// marked the connection dead, and that ERROR stays the reported outcome.
+#[tokio::test]
+async fn consume_done_token_failure_drops_the_stream_before_a_followup_send() {
+    use crate::token::parsers::common::test_utils::MockReader;
+    use tokio::io::AsyncReadExt;
+    use tracing::instrument::WithSubscriber;
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let b_varchar = |value: &str| {
+        let utf16 = MockReader::encode_utf16(value);
+        [vec![(utf16.len() / 2) as u8], utf16].concat()
+    };
+    // ENVCHANGE type 4, packet size (MS-TDS 2.2.7.9), is a login-time change.
+    let packet_size_change = |new_value: &str| {
+        let body = [vec![4u8], b_varchar(new_value), b_varchar("4096")].concat();
+        [
+            vec![TokenType::EnvChange as u8],
+            (body.len() as u16).to_le_bytes().to_vec(),
+            body,
+        ]
+        .concat()
+    };
+    // A distinctive value, so a log that formats the token or its value is caught.
+    const STATUS_VALUE: i32 = 735_918_264;
+    let return_status = [
+        vec![TokenType::ReturnStatus as u8],
+        STATUS_VALUE.to_le_bytes().to_vec(),
+    ]
+    .concat();
+    const OUTPUT_VALUE: i32 = 618_273_945;
+    let return_value = tail_int_return_value_bytes(0, "@out", OUTPUT_VALUE);
+    type Expected = fn(&crate::error::Error) -> bool;
+    let failures: [(&str, Vec<u8>, Expected); 4] = [
+        (
+            "decode",
+            packet_size_change("x"),
+            |error| matches!(error, crate::error::Error::ProtocolError(m) if m == "Invalid new packet size"),
+        ),
+        (
+            "side effect",
+            packet_size_change("8192"),
+            |error| matches!(error, crate::error::Error::ProtocolError(m) if m == "packet_size change unexpected"),
+        ),
+        (
+            "unexpected token",
+            return_status,
+            |error| matches!(error, UsageError(m) if m == "Unexpected token while executing bulk load: ReturnStatus"),
+        ),
+        (
+            "unexpected return value",
+            return_value,
+            |error| matches!(error, UsageError(m) if m == "Unexpected token while executing bulk load: ReturnValue"),
+        ),
+    ];
+    // Severity 20 marks the connection dead before the read gives up.
+    let mut fatal_error = error_token_bytes(4060, 20, "fatal");
+    fatal_error[8] = 20;
+    for (failure, bytes, expected) in &failures {
+        for fatal in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{failure} fatal={fatal} {next_request:?}");
+                let mut tokens = Vec::new();
+                if fatal {
+                    tokens.extend_from_slice(&fatal_error);
+                }
+                tokens.extend_from_slice(bytes);
+                tokens.extend(tail_done_bytes(TokenType::Done, DoneStatus::empty()));
+                let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+
+                let logs = tempfile::NamedTempFile::new().unwrap();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_env_filter("off,mssql_tds=debug")
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(logs.reopen().unwrap())
+                    .finish();
+                let result =
+                    tokio::time::timeout(Duration::from_secs(5), client.consume_done_token())
+                        .with_subscriber(subscriber)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: the failed read hung"));
+                let logs = std::fs::read_to_string(logs.path()).unwrap();
+                // Logs name the token kind, never the token or its value.
+                assert!(
+                    !logs.contains(&STATUS_VALUE.to_string())
+                        && !logs.contains(&OUTPUT_VALUE.to_string())
+                        && !logs.contains("ReturnStatusToken")
+                        && !logs.contains("ReturnValueToken"),
+                    "{case}: {logs}"
+                );
+                let variant = match *failure {
+                    "unexpected token" => Some("ReturnStatus"),
+                    "unexpected return value" => Some("ReturnValue"),
+                    _ => None,
+                };
+                if let Some(variant) = variant {
+                    assert!(
+                        logs.lines().any(|line| line.contains("INFO")
+                            && line.contains("Unexpected token during bulk load")
+                            && line.contains(&format!("token=\"{variant}\""))),
+                        "{case}: {logs}"
+                    );
+                }
+                match &result {
+                    Err(crate::error::Error::SqlServerError { diagnostics }) if fatal => {
+                        assert_eq!(diagnostics.errors.len(), 1, "{case}");
+                        assert_eq!(diagnostics.errors[0].number, 4060, "{case}");
+                        let warning = logs
+                            .lines()
+                            .find(|line| line.contains(
+                                "Bulk load response drain failed after server errors connection_retired=true"
+                            ))
+                            .unwrap_or_else(|| panic!("{case}: {logs}"));
+                        assert!(warning.contains("WARN"), "{case}: {warning}");
+                        if let Some(variant) = variant {
+                            assert!(
+                                warning.contains(&format!(
+                                    "Unexpected token while executing bulk load: {variant}"
+                                )),
+                                "{case}: {warning}"
+                            );
+                        }
+                    }
+                    Err(error) if !fatal => assert!(expected(error), "{case}: {error:?}"),
+                    other => panic!("{case}: {other:?}"),
+                }
+                assert!(client.is_connection_dead(), "{case}");
+                let eof = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    peer.read_to_end(&mut Vec::new()),
+                )
+                .await;
+                assert!(
+                    matches!(eof, Ok(Ok(_))),
+                    "{case}: the failed read left the stream open"
+                );
+                assert!(
+                    !client.recovery_context.session_recovery_negotiated,
+                    "{case}: the desync left session recovery armed"
+                );
+
+                let next = tokio::time::timeout(Duration::from_secs(5), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                assert!(
+                    matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                    "{case}: the follow-up read the failed bulk load's final DONE: {next:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A peer that goes away mid-response is a lost transport, not a desync: the
+/// bulk-load drain drops the stream but leaves session recovery armed, and
+/// still reports a server ERROR collected before the loss.
+#[tokio::test]
+async fn consume_done_token_broken_connection_keeps_recovery_armed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for server_error in [false, true] {
+        let case = format!("server_error={server_error}");
+        let mut tokens = Vec::new();
+        if server_error {
+            tokens.extend(error_token_bytes(3902, 16, "before the loss"));
+        }
+        let status = if server_error {
+            DoneStatus::MORE | DoneStatus::ERROR
+        } else {
+            DoneStatus::MORE
+        };
+        tokens.extend(done_bytes(status.bits()));
+        let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+        peer.shutdown().await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), client.consume_done_token())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the read after the loss hung"));
+        match &result {
+            Err(crate::error::Error::SqlServerError { diagnostics }) if server_error => {
+                assert_eq!(diagnostics.errors.len(), 1, "{case}");
+                assert_eq!(diagnostics.errors[0].number, 3902, "{case}");
+            }
+            Err(crate::error::Error::ConnectionClosed(_)) if !server_error => {}
+            other => panic!("{case}: {other:?}"),
+        }
+        assert!(client.is_connection_dead(), "{case}");
+        let eof = tokio::time::timeout(
+            Duration::from_millis(500),
+            peer.read_to_end(&mut Vec::new()),
+        )
+        .await;
+        assert!(
+            matches!(eof, Ok(Ok(_))),
+            "{case}: the lost connection's stream was left open"
+        );
+        assert!(
+            client.recovery_context.session_recovery_negotiated,
+            "{case}: a lost transport disarmed session recovery"
+        );
+    }
+}
+
+/// A cancellation the server acknowledges leaves nothing unread, so the bulk
+/// load drain keeps the connection and its recovery state; collected ERRORs
+/// still outrank the cancellation.
+#[tokio::test(start_paused = true)]
+async fn consume_done_token_settled_cancellation_keeps_the_connection() {
+    use tokio::io::AsyncWriteExt;
+    use tracing::instrument::WithSubscriber;
+    for server_error in [false, true] {
+        let case = format!("server_error={server_error}");
+        let mut first = Vec::new();
+        if server_error {
+            first.extend(error_token_bytes(3902, 16, "first"));
+        }
+        let status = if server_error {
+            DoneStatus::MORE | DoneStatus::ERROR
+        } else {
+            DoneStatus::MORE
+        };
+        first.extend(done_bytes(status.bits()));
+        let (mut client, mut peer) = transaction_client_over_live_peer(&first).await;
+        let cancel = CancelHandle::new();
+        client.cancel_handle = Some(cancel.child_handle());
+        client.remaining_request_timeout = Some(Duration::from_secs(30));
+        let token = cancel.cancel_token.clone();
+        let attention_ack = TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
+            .build();
+        let mut follow_up_reply = error_token_bytes(50001, 16, "follow-up");
+        follow_up_reply.extend(done_bytes(DoneStatus::ERROR.bits()));
+        let follow_up_reply = TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(&follow_up_reply)
+            .build();
+        let server = tokio::spawn(async move {
+            // Paused time only advances once the client is blocked on the read
+            // after DONE_MORE, so every earlier token has been consumed by then.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            token.cancel();
+            // `consume_done_token` sends nothing, so the ATTENTION is the
+            // first message the peer sees.
+            assert_eq!(
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::ATTENTION_PACKET
+            );
+            peer.write_all(&attention_ack).await.unwrap();
+            assert_eq!(
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::save_transaction_message("point"),
+                "the next message was not the follow-up"
+            );
+            peer.write_all(&follow_up_reply).await.unwrap();
+            peer
+        });
+
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("off,mssql_tds=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.reopen().unwrap())
+            .finish();
+        let error = tokio::time::timeout(Duration::from_secs(30), client.consume_done_token())
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: a settled cancellation must not hang"))
+            .unwrap_err();
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        if server_error {
+            let diagnostics = expect_sql_error(error);
+            assert_eq!(diagnostics.errors.len(), 1, "{case}");
+            assert_eq!(diagnostics.errors[0].number, 3902, "{case}");
+            assert!(
+                logs.lines().any(|line| line.contains(
+                    "Bulk load response drain failed after server errors connection_retired=false"
+                )),
+                "{case}: {logs}"
+            );
+        } else {
+            assert!(
+                matches!(error, crate::error::Error::OperationCancelledError(_)),
+                "{case}: {error:?}"
+            );
+            assert!(logs.is_empty(), "{case}: {logs}");
+        }
+        assert!(!client.is_connection_dead(), "{case}");
+        assert!(
+            client.recovery_context.session_recovery_negotiated,
+            "{case}: a settled cancellation disarmed session recovery"
+        );
+
+        client.cancel_handle = None;
+        client.remaining_request_timeout = None;
+        let next = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.save_transaction("point".into()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: follow-up hung"))
+        .unwrap_err();
+        let diagnostics = expect_sql_error(next);
+        assert_eq!(
+            diagnostics.errors[0].number, 50001,
+            "{case}: the follow-up did not read its own reply"
+        );
+        tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+            .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
+    }
+}
+
+/// A drain that gives up on a token it cannot decode leaves the rest of the
+/// response unread. `retire_after_failed_drain` must drop the stream, not only
+/// flag it dead, or a follow-up that skips the liveness check reads the
+/// abandoned final DONEPROC as its own reply.
+#[tokio::test]
+async fn failed_statement_drain_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Execute,
+        Rows,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    // BeginTransaction ENVCHANGE with a 1-byte body: rejected on decode.
+    let undecodable = [0xE3_u8, 1, 0, 8];
+    let error = error_token_bytes(50_000, 16, "statement failed");
+    let row_set = [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat();
+    let cases = [
+        (BatchErrorMode::Abort, Read::Execute, vec![error.clone()]),
+        (
+            BatchErrorMode::Abort,
+            Read::Rows,
+            vec![row_set.clone(), error.clone()],
+        ),
+        (BatchErrorMode::Continue, Read::Execute, vec![error.clone()]),
+        (BatchErrorMode::Continue, Read::Rows, vec![row_set, error]),
+    ];
+    for (mode, read, lead) in cases {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{mode:?} {read:?} {next_request:?}");
+            let mut tokens = lead.concat();
+            tokens.extend(undecodable);
+            tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+            let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+
+            let failed = tokio::time::timeout(Duration::from_secs(5), async {
+                let result = client
+                    .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
+                    .await;
+                if matches!(read, Read::Rows) {
+                    // The failure must come from the row reader, not from
+                    // `execute`, so that leg is independent of the Execute one.
+                    let result = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    assert!(matches!(result, StatementResult::Rows), "{case}");
+                    let first = client.next_row().await;
+                    assert!(matches!(first, Ok(Some(_))), "{case}: {first:?}");
+                    client.next_row().await?;
+                } else {
+                    result?;
+                }
+                Ok::<_, crate::error::Error>(())
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the failed read hung"));
+            match (mode, &failed) {
+                (
+                    BatchErrorMode::Abort,
+                    Err(crate::error::Error::SqlServerError { diagnostics }),
+                ) => {
+                    assert_eq!(diagnostics.errors[0].number, 50_000, "{case}")
+                }
+                (BatchErrorMode::Continue, Err(crate::error::Error::ProtocolError(m))) => {
+                    assert_eq!(
+                        m, "Invalid BeginTransaction ENVCHANGE token length 1 (expected 11)",
+                        "{case}"
+                    )
+                }
+                _ => panic!("{case}: {failed:?}"),
+            }
+            assert!(client.is_connection_dead(), "{case}: {failed:?}");
+            // Both modes reach the site under test, `retire_after_failed_drain`.
+            let eof = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut Vec::new()),
+            )
+            .await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{case}: the failed drain left the stream open"
+            );
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            assert!(
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the abandoned final DONEPROC: {next:?}"
+            );
+        }
+    }
+}
+
+/// A request carrying RESETCONNECTION that produces output without the
+/// acknowledging ENVCHANGE fails on that first token, with the rest of its
+/// response unread; the stream must be dropped before a follow-up send.
+#[tokio::test]
+async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Entry {
+        Execute(BatchErrorMode),
+        PreparedBatch,
+        BulkPreamble,
+        // A collected server ERROR must not replace the reset failure.
+        PreparedBatchAfterError,
+        BulkPreambleAfterError,
+    }
+    for entry in [
+        Entry::Execute(BatchErrorMode::Abort),
+        Entry::Execute(BatchErrorMode::Continue),
+        Entry::PreparedBatch,
+        Entry::BulkPreamble,
+        Entry::PreparedBatchAfterError,
+        Entry::BulkPreambleAfterError,
+    ] {
+        for next_request in [Next::Save, Next::DtcAddress] {
+            let case = format!("{entry:?} {next_request:?}");
+            let mut tokens = Vec::new();
+            if matches!(
+                entry,
+                Entry::PreparedBatchAfterError | Entry::BulkPreambleAfterError
+            ) {
+                tokens.extend(error_token_bytes(4815, 16, "bulk preamble"));
+            }
+            tokens.extend(tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE));
+            tokens.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()));
+            let (mut client, mut peer) = transaction_client_over_live_peer(&tokens).await;
+            client.prepare_reset_connection(false);
+            let statement_id = client.register_prepared_handle_for_test(42);
+
+            let failed = tokio::time::timeout(Duration::from_secs(5), async {
+                match entry {
+                    Entry::Execute(mode) => client
+                        .execute("q".to_string(), ExecuteOptions::new().on_error(mode))
+                        .await
+                        .map(|_| ()),
+                    Entry::PreparedBatch | Entry::PreparedBatchAfterError => client
+                        .execute_sp_execute_batch_for_test(statement_id, vec![Ok((0, Vec::new()))])
+                        .await
+                        .map(|_| ()),
+                    Entry::BulkPreamble | Entry::BulkPreambleAfterError => client
+                        .send_batch_and_consume_response("q".to_string(), None, None, None)
+                        .await
+                        .map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the failed execute hung"));
+            assert!(
+                matches!(
+                    failed,
+                    Err(crate::error::Error::ConnectionResetNotAcknowledged)
+                ),
+                "{case}: {failed:?}"
+            );
+            assert!(client.is_connection_dead(), "{case}");
+            // The reset site only drops the stream, so Abort and the readers
+            // that retire only errors raised under them leave recovery as it
+            // was; Continue disarms it through `abandon_failed_statement`.
+            assert_eq!(
+                client.recovery_context.session_recovery_negotiated,
+                !matches!(entry, Entry::Execute(BatchErrorMode::Continue)),
+                "{case}: session recovery after the unacknowledged reset"
+            );
+            // Peer EOF before the follow-up. The Abort legs pin the reset
+            // site's own abort; a Continue leg pins the public outcome only,
+            // because `end_walk_on_read_error` retires the connection on any
+            // non-SQL error before `execute` returns.
+            let eof = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut Vec::new()),
+            )
+            .await;
+            assert!(
+                matches!(eof, Ok(Ok(_))),
+                "{case}: the unacknowledged reset left the stream open"
+            );
+
+            let next = tokio::time::timeout(Duration::from_secs(5), async {
+                match next_request {
+                    Next::Save => client.save_transaction("point".into()).await,
+                    Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+            assert!(
+                matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                "{case}: the follow-up read the unacknowledged request's DONEPROC: {next:?}"
+            );
+        }
+    }
+}
+
+/// A cancelled read whose ATTENTION goes unacknowledged leaves the response
+/// unread. The transport must drop the stream there: in `Abort` mode nothing
+/// on the client side retires it, and a follow-up that skips the liveness
+/// check would read the late reply as its own. An acknowledged ATTENTION is
+/// the control: the stream is in sync and the connection stays usable.
+#[tokio::test(start_paused = true)]
+async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
+    use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
+    use tokio::io::AsyncWriteExt;
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Execute,
+        Row,
+    }
+    #[derive(Debug, Clone, Copy)]
+    enum Next {
+        Save,
+        DtcAddress,
+    }
+    let packet = |bytes: &[u8]| {
+        TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(bytes)
+            .build()
+    };
+    let final_done = || tail_done_bytes(TokenType::DoneProc, DoneStatus::empty());
+    for read in [Read::Execute, Read::Row] {
+        for acknowledged in [false, true] {
+            for next_request in [Next::Save, Next::DtcAddress] {
+                let case = format!("{read:?} acknowledged={acknowledged} {next_request:?}");
+                let first = match read {
+                    // The DONE with MORE is skipped, so `execute` blocks on its
+                    // next token read.
+                    Read::Execute => tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE),
+                    Read::Row => [colmetadata_single_int_bytes("a"), row_int_bytes(1)].concat(),
+                };
+                let (mut client, mut peer) = transaction_client_over_live_peer(&first).await;
+                let cancel = CancelHandle::new();
+                let token = cancel.cancel_token.clone();
+                let ack = packet(&done_bytes(DoneStatus::ATTN.bits()));
+                let late = packet(&final_done());
+                // Only the follow-up's reply carries this INFO, so a reused
+                // connection that answered from a leftover token cannot pass.
+                let reply =
+                    packet(&[info_token_bytes(50_001, "follow-up reply"), final_done()].concat());
+                // The cancel fires only once the reads before the target read
+                // have succeeded, so the cancellation can come from nowhere
+                // else.
+                let follow_up = match next_request {
+                    Next::Save => crate::test_packet_support::save_transaction_message("point"),
+                    Next::DtcAddress => crate::test_packet_support::get_dtc_address_message(),
+                };
+                let (ready, armed) = tokio::sync::oneshot::channel::<()>();
+                let server = tokio::spawn(async move {
+                    armed.await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    token.cancel();
+                    // The SQL batch, then the ATTENTION as the next message.
+                    crate::test_packet_support::read_tds_message(&mut peer).await;
+                    assert_eq!(
+                        crate::test_packet_support::read_tds_message(&mut peer).await,
+                        crate::test_packet_support::ATTENTION_PACKET
+                    );
+                    if acknowledged {
+                        peer.write_all(&ack).await.unwrap();
+                        assert_eq!(
+                            crate::test_packet_support::read_tds_message(&mut peer).await,
+                            follow_up,
+                            "the next message was not the follow-up"
+                        );
+                        peer.write_all(&reply).await.unwrap();
+                        (peer, None)
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(ATTENTION_TIMEOUT_SECONDS + 1))
+                            .await;
+                        let late_reply = peer.write_all(&late).await;
+                        (peer, Some(late_reply))
+                    }
+                });
+
+                let options = ExecuteOptions::new()
+                    .on_error(BatchErrorMode::Abort)
+                    .cancel(&cancel);
+                let interrupted = tokio::time::timeout(Duration::from_secs(30), async {
+                    match read {
+                        Read::Execute => {
+                            ready.send(()).unwrap();
+                            client.execute("q".to_string(), options).await.map(|_| ())
+                        }
+                        Read::Row => {
+                            let result = client.execute("q".to_string(), options).await;
+                            assert!(
+                                matches!(result, Ok(StatementResult::Rows)),
+                                "{case}: {result:?}"
+                            );
+                            let first_row = client.next_row().await;
+                            assert!(matches!(first_row, Ok(Some(_))), "{case}: {first_row:?}");
+                            ready.send(()).unwrap();
+                            client.next_row().await.map(|_| ())
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the interrupted read hung"));
+                assert!(
+                    matches!(
+                        interrupted,
+                        Err(crate::error::Error::OperationCancelledError(_))
+                    ),
+                    "{case}: {interrupted:?}"
+                );
+                assert_eq!(client.is_connection_dead(), !acknowledged, "{case}");
+                assert!(!client.command_is_busy(), "{case}");
+
+                let next = tokio::time::timeout(Duration::from_secs(30), async {
+                    match next_request {
+                        Next::Save => client.save_transaction("point".into()).await,
+                        Next::DtcAddress => client.get_dtc_address().await.map(|_| ()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: follow-up hung"));
+                if acknowledged {
+                    assert!(next.is_ok(), "{case}: {next:?}");
+                    assert!(
+                        client.info_messages().iter().any(|m| m.number == 50_001),
+                        "{case}: the follow-up did not read its own reply"
+                    );
+                } else {
+                    assert!(
+                        matches!(next, Err(crate::error::Error::ConnectionClosed(_))),
+                        "{case}: the follow-up read the cancelled request's late reply: {next:?}"
+                    );
+                }
+                // Joined, not aborted, so a peer assertion fails the case: the
+                // peer saw ATTENTION, and the late reply met a dropped stream.
+                let (_peer, late_reply) = tokio::time::timeout(Duration::from_secs(60), server)
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the peer never finished"))
+                    .unwrap_or_else(|error| panic!("{case}: the peer failed: {error:?}"));
+                if !acknowledged {
+                    assert!(
+                        matches!(&late_reply, Some(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
+                        "{case}: the late reply reached a live stream: {late_reply:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A DONE with DONE_SRVERROR breaks the session even after a non-fatal ERROR
 /// explained it (MS-TDS 2.2.7.6; SqlClient `TdsParser.TryProcessDone` adds a
 /// fatal-class error for it), so every reader retires the connection. The

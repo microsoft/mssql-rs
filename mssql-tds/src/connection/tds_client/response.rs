@@ -145,21 +145,36 @@ impl TdsClient {
     ///
     /// See [`Self::drain_failure_lost_the_transport`] for the split.
     ///
-    /// What this does not do: it does not close the socket. A caller reusing
-    /// this `TdsClient` directly is still stopped by the known-dead gate in
+    /// The stream is dropped without I/O (`abort_transport`), not just flagged
+    /// dead: a failed drain may have stopped with tokens unread, and
+    /// `get_dtc_address` sends without consulting the dead flag, so it would
+    /// read those tokens as its own reply. A caller whose drain rejected the
+    /// DONE that ended the response (such as `consume_transaction_response`)
+    /// still calls this, which keeps that site's existing retire-and-disarm
+    /// policy; nothing on the wire is lost by dropping a stream that is in
+    /// sync. `close_transport` is the wrong remedy: it writes a TLS
+    /// close_notify on a socket we just failed to read from. A caller reusing
+    /// this `TdsClient` is stopped by the known-dead gate in
     /// [`Self::check_and_reconnect`]: after a desync it returns
     /// `ConnectionClosed`, and after a transport loss it attempts session
-    /// recovery when it is available. Closing the socket here is the wrong remedy:
-    /// `close_transport` writes a TLS close_notify on a socket we just failed to
-    /// read from. This drain path only marks the session dead;
-    /// interrupted writes additionally discard their transport without I/O.
+    /// recovery when it is available.
     pub(super) fn retire_after_failed_drain(&mut self, error: &crate::error::Error) {
         if self.take_settled_drain_interruption(error) {
             return;
         }
-        self.transport.mark_known_dead();
+        self.transport.abort_transport();
         if !Self::drain_failure_lost_the_transport(error) {
             self.recovery_context.session_recovery_negotiated = false;
+        }
+    }
+
+    /// [`Self::retire_after_failed_drain`] for a reader that gave up on an
+    /// error raised under it. An unacknowledged reset is skipped: its observer
+    /// already dropped the stream and leaves session recovery as it was,
+    /// because the server never reset the session.
+    pub(super) fn retire_after_failed_read(&mut self, error: &crate::error::Error) {
+        if !matches!(error, crate::error::Error::ConnectionResetNotAcknowledged) {
+            self.retire_after_failed_drain(error);
         }
     }
 
@@ -341,8 +356,8 @@ impl TdsClient {
                 Err(error) => {
                     self.settle_interrupted_read(&error);
                     // See `fail_read`: the stream cannot be trusted after a
-                    // token the client could not read past, and the
-                    // prepared-batch drain does not retire on its own.
+                    // token the client could not read past, whichever drain
+                    // called here.
                     if Self::leaves_a_token_unread(&error) {
                         return Err(self.abandon_failed_statement(error));
                     }

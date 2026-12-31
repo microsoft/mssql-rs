@@ -76,6 +76,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
    accept an invalid input and confirm the test fails for that mutation.
+   A mock peer that waits until its accumulated received bytes *end with* an expected packet is
+   the same smell on the wire: another packet whose payload ends with those bytes satisfies it.
+   *Audit question:* could the expected bytes arrive inside some other packet and still pass?
+   *Fix:* read message by message using each packet header's length and EOM bit, consume the
+   messages expected before it, then compare the whole next message. *Falsify:* send the
+   expected bytes as the payload of a different packet type and confirm the peer rejects it.
    When the contract requires a specific error variant, `is_err()` accepts unrelated failures.
    *Audit question:* could a timeout, protocol error, or I/O error satisfy a test that promises
    `ConnectionClosed` (or another named variant)? *Required test shape:* assert the exact variant
@@ -96,7 +102,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
    times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
    is double-gated behind both a random draw and a periodic step condition so one arm never runs.
-   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a seeded stress loop,
+   That includes a read-until-error loop (`while next()?.is_some() {}`) that expects a failure:
+   it accepts the failure on the first call just as on the intended one, so a skipped
+   precondition read passes.
+   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a read-until-error
+   loop, assert each preceding read returns its value, then require the failure on the exact
+   call; for a seeded stress loop,
    schedule periodic transitions outside the random draw and assert non-zero (or exact) execution
    counts for every arm. *Falsify:* re-gate or skip one arm and confirm the execution-count
    assertion fails.
@@ -109,13 +120,19 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
      masquerades as clean 0-byte EOF under `assert!(next_frame.is_none())`, or callers that wrap a
      strict frame reader in an outer short `timeout(...)` and treat `Err(Elapsed)` as "nothing
      written" after byte 0 was already consumed on an open stream;
-   - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts.
+   - `let _ =`, `if let Err(_) = … {}` or `.ok();` on the call whose outcome the test asserts;
+   - a spawned peer or server task that asserts what it received, but is `abort()`ed, dropped or
+     left pending instead of joined, so its panic never reaches the test; the client-side outcome
+     alone often passes when that peer-side precondition (a request or signal that was never sent)
+     fails.
 
    *Fix:* propagate with `?` / `unwrap()`, or match the exact error variant a test that expects an
    error is about, and assert the outcome. In a framed-stream test helper, return `None` only on
    `Ok(0)` before byte 0 or when a first-byte-only wait expires with zero bytes read, and panic (or
    return `Err`) on truncated headers/payloads once byte 0 arrives — falsified by feeding partial
-   header and partial payload bytes both before EOF and with the stream kept open. `let _ =` on
+   header and partial payload bytes both before EOF and with the stream kept open. Join a peer task
+   with a bound and unwrap its result, returning whatever it must keep alive or report (its stream,
+   a late write's outcome). `let _ =` on
    cleanup after the asserted result was captured is acceptable when a comment says why the
    cleanup's outcome does not matter.
 7. **Always-true predicate.** `assert!(true)`, `assert_eq!(x, x)`, `assert!(len >= 0)` on `usize`,
@@ -152,6 +169,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       `externally-managed-environment`), hiding a missing `PATH` export or venv requirement;
     - the input takes another route than the one named (handled inline where the test means
       queued, or before the state the test set up exists);
+    - a cleanup or follow-up call meant to meet a dropped or closed stream instead reads fixture
+      bytes already buffered client-side and fails on them with an error that has the same
+      side effect (a protocol error that also retires or disarms), so the closed-stream path never
+      runs; add a leg that withholds those bytes and assert the closed-stream error itself;
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
       a rollback, a write error ahead of an end of stream, a later check rejecting the same input,
       or a multi-guard test reusing an already-exhausted fixture — such as a session with zero
@@ -181,7 +202,28 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       passes a smoke assertion by coincidence;
     - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
       also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
-      can take the weaker arm and still pass.
+      can take the weaker arm and still pass;
+    - a later cleanup on the same path (a close, retire or drop) produces the same end state as
+      the guard under test, so reverting the guard alone still passes; or the fixture lacks the
+      precondition the case names (a case "after a collected statement error" whose stream
+      carries no ERROR token). *Audit question:* would the asserted outcome still hold with the
+      guard reverted once later cleanup runs, and does the fixture carry every state the case
+      name claims? *Required test shape:* observe the guard's own effect when it fires (peer EOF
+      right after a rejection, before any cleanup call, through an entry point with no cleanup
+      of its own after the guard), build each named precondition into the fixture, assert each
+      step the case names before the failing one (a "row path" leg reads a row first), and
+      build reuse controls as in [Unread-response retirement tests](#unread-response-retirement-tests).
+    - a fault trigger (a cancel, timeout or injected error) fires on a timer or on the peer's
+      write before the steps ahead of the target have run, so the expected error comes from an
+      earlier step or site (steps that propagate with `?`, or a pre-cancelled read that takes the
+      ATTENTION path with tokens still buffered) and the target is never reached. *Audit
+      question:* could the asserted error be raised before the step or site the case names?
+      *Required test shape:* when the test itself drives each earlier step, unwrap or assert
+      each one, then arm the trigger from the test (a oneshot or `Notify`); when the target sits
+      inside a single call, fire it from a client-side stream wrapper once the read blocks after
+      the whole prefix was delivered (or from a paused-time sleep that only advances while the
+      client is blocked). Either way, show a site mutant survives a premature trigger but not
+      the real one.
 
     **Audit question:** could the configuration or branch fail while the host-dependent outcome
     still satisfies the assertion? **Required test shape:** pin the selector independently of
@@ -307,6 +349,72 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     carried) and assert it, alongside the after-state.
     *Falsify:* keep the stale value at entry while leaving the exit cleanup intact; the test must
     fail.
+
+## Unread-response retirement tests
+
+Test recipes for the `mssql-tds` rules on response consumers and early rejects that leave tokens
+unread ([`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Each item
+closes a way such a test passed with the guard reverted.
+
+- **Failure legs.** Drive a decode failure and a rejected side effect (a malformed token fails the
+  read, a well-formed but rejected ENVCHANGE the side effect) at the top level and inside a row
+  set, with and without a preceding fatal ERROR that already marked the connection dead. Cover
+  `ConnectionResetNotAcknowledged`, with and without a preceding nonfatal ERROR, under every
+  reader the change touches.
+- **Discarded-ERROR counts.** Where a reader logs discarded ERRORs, test the count at every exit
+  that fails the request (read and side-effect failures at each nesting level, DONE-error
+  rejections, count mismatches) with ERRORs in a completed set, in the failing set, in both and in
+  neither, delivering the failing set's ERROR at the failing level so the nested collector is the
+  one counted.
+- **Settled cancellation.** For each interruptible read routed through the retire helper (a token
+  read or a nested row-set drain; synchronous side-effect handlers cannot raise one), the peer
+  acknowledges ATTENTION only after the whole next message after the request equals the ATTENTION
+  packet (smell 3). Require the error the reader's precedence requires, the connection live,
+  recovery armed, and a follow-up reading its own reply.
+- **Recovery.** Arm recovery first. After a protocol reject with unread data, assert peer EOF and
+  recovery disarmed right after the rejection and after any cleanup call; after a terminal one,
+  the site's own policy. Assert it in a leg with no internal cleanup after the site. Vary the DONE
+  kind and each continuation bit on every read path, rows included, and assert per
+  `BatchErrorMode` where the modes retire differently.
+- **Site isolation.** A site whose error later reaches a retiring helper or `close_query()`
+  survives the dead-flag mutant alone, so every leg that claims a site reads the peer to EOF right
+  after the rejection, before any cleanup or follow-up. An entry point that retires before
+  returning (an `advance_*` that abandons, any `BatchErrorMode::Continue` read) pins the public
+  outcome only: reach the site through a path without internal cleanup, or drive it directly, and
+  say which legs isolate which sites. A follow-up refused as busy proves only the busy guard: call
+  `close_query()` first when the rejection leaves the batch open. Add a leg that withholds the
+  fixture bytes a cleanup call could fail on, so it meets the dropped stream (smell 10).
+- **Reuse controls.** Send the follow-up's reply only after the peer reads the follow-up as a whole
+  message and compares it byte for byte with the request built from the spec (packet header and
+  status, ALL_HEADERS, request body), never preloaded. One comparison covers type, IGNORE and
+  ALL_HEADERS placement without a parsing oracle to get wrong; add a parser only when a follow-up
+  spans packets. The message reader itself gets a fixture: a multi-packet message followed by the
+  next one, with the writer dropped so a reader that misses EOM fails at EOF. Put a token only that reply carries (a
+  distinctive INFO) before its DONE and assert the client received it: any leftover DONE,
+  DONE_ATTN included, satisfies a success status. Mutant: change the follow-up's request type on
+  the wire; the peer must fail.
+- **Interruption arms.** Each failure arm that sets the dead flag needs its own leg: a transport
+  already dead (assert nothing was sent), a read that never finishes, a read that finishes but
+  DONE_ATTN is withheld, an undecodable reply to ATTENTION, a stalled ATTENTION write, and a peer
+  dropped before the write (assert the stream is gone). Falsify each arm's abort on its own.
+- **`[MC-SMP]` teardown.** After DONE_ATTN with a failed framing tail (and no fatal ERROR,
+  DONE_SRVERROR or unvalidated withdrawal), require the session released,
+  that session's FIN as the next non-ACK frame while the transport is alive, and a sibling send
+  that succeeds. With DONE_ATTN withheld, on both the explicit send and the interrupted read,
+  require the session released, peer EOF with no FIN, and a sibling send that fails.
+  `SmpSettlement::Close` also describes a dead session still attached, so assert the release.
+- **Bounds and oracles.** Bound every client call (setup and sibling sends included) and join every
+  spawned peer under a timeout whose message names the case (smell 6). Before pushing, grep the
+  diff for a `JoinHandle` awaited outside a timeout, and falsify each new bound with a peer that
+  never finishes. An EOF or no-FIN oracle returns nothing only at EOF and panics when its wait
+  elapses, never one that also returns nothing on timeout.
+- **Falsify** by removing the retire call at each site, replacing it with an unconditional
+  `abort_transport()`, a dead-flag-only mutant, and flipping the precedence.
+- **Process.** When a gate changes, rewrite its comment as one rule rather than appending a clause
+  that contradicts it. Describe a settlement contract by the outcome that settles it and name
+  every path that does not (never sent, never acknowledged, acknowledged with a failed tail),
+  not by whether an acknowledgement arrived. When a merge widens a rule, re-run its sweep over
+  the branch's own tests.
 
 ## Falsification protocol
 
