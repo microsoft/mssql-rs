@@ -330,8 +330,11 @@ enum ActiveRowReadState {
     /// set is exhausted. `read_row_column` reports `RowEnded` here.
     Idle,
     /// A row is positioned and partially read; `next_column_index` columns have
-    /// been consumed and more remain on the wire.
-    RowPaused(Box<RowPauseState>),
+    /// been consumed and more remain on the wire. Stored inline rather than
+    /// boxed: the busy-gate peek parks a row after every row-array-size-1 fetch,
+    /// and `TdsClient` is heap-held, so a box would cost one allocation per row
+    /// to save 40 bytes in a struct that is never moved on that path.
+    RowPaused(RowPauseState),
     /// A row is positioned with an active PLP column stream mid-flight.
     PlpPaused(Box<PlpPauseState>),
 }
