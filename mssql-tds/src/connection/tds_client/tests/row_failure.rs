@@ -65,12 +65,12 @@ async fn a_transport_failure_in_the_cursor_reader_after_a_row_set_error_closes_t
 #[tokio::test]
 async fn every_row_set_read_failure_after_a_row_set_error_closes_the_batch() {
     fn row_paused() -> ActiveRowReadState {
-        ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+        ActiveRowReadState::RowPaused(RowPauseState {
             next_column_index: 0,
             metadata: int_column_metadata(2),
             nbc_null_bitmap: None,
             decryptor: None,
-        }))
+        })
     }
 
     fn plp_paused() -> ActiveRowReadState {
@@ -416,7 +416,7 @@ async fn a_protocol_error_in_a_resumed_row_read_ends_the_walk() {
         client.batch_error_mode = BatchErrorMode::Continue;
         client.execution_context.set_has_open_batch(true);
         client.current_metadata = Some(int_column_metadata(2));
-        client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused()));
+        client.active_row_read_state = ActiveRowReadState::RowPaused(paused());
         client
     }
 
@@ -501,12 +501,12 @@ async fn a_rejected_call_after_a_row_set_error_keeps_the_batch() {
     client.batch_error_mode = BatchErrorMode::Continue;
     client.execution_context.set_has_open_batch(true);
     client.current_metadata = Some(int_column_metadata(1));
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: int_column_metadata(1),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     client
         .row_set_errors
         .push(SqlErrorInfo::from(&error_token_with_severity(16)));

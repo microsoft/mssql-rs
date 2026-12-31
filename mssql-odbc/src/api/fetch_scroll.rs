@@ -5032,6 +5032,55 @@ mod tests {
         "abcdefghij".encode_utf16().cycle().take(units).collect()
     }
 
+    /// With row-array size 1 the busy-gate peek parks the next row after
+    /// every fetch, so a steady-state fetch both finishes a parked row and
+    /// parks the following one. Neither step may allocate.
+    #[test]
+    #[cfg_attr(miri, ignore = "allocations are not counted under Miri")]
+    fn bound_fetch_of_a_parked_row_allocates_nothing() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let rows = (1..=3)
+            .map(|row| Row::new(vec![ColumnValue::Int(row), ColumnValue::Int(row * 10)]))
+            .collect();
+        let response = QueryResponse::new(
+            vec![
+                ColumnDefinition::new("a", SqlDataType::Int),
+                ColumnDefinition::new("b", SqlDataType::Int),
+            ],
+            rows,
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = crate::test_support::connect_mock_server(dbc, "SELECT parked", response);
+        let sql: Vec<u16> = "SELECT parked\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    h.stmt,
+                    sql.as_ptr(),
+                    crate::api::odbc_types::SQL_NTS as _,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let (mut a, mut b) = (0_i32, 0_i32);
+        let (mut a_len, mut b_len) = (-99 as SqlLen, -99 as SqlLen);
+        bind_ok(h.stmt, 1, SQL_C_SLONG, (&raw mut a).cast(), 4, &mut a_len);
+        bind_ok(h.stmt, 2, SQL_C_SLONG, (&raw mut b).cast(), 4, &mut b_len);
+        let fetch = || unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+
+        assert_eq!(fetch(), SQL_SUCCESS);
+        assert_eq!((a, b), (1, 10));
+        let (rc, allocations) = allocations_during(fetch);
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!((a, b), (2, 20));
+        assert_eq!(allocations, Some(0));
+        assert_eq!(fetch(), SQL_SUCCESS);
+        assert_eq!((a, b), (3, 30));
+        assert_eq!(fetch(), SQL_NO_DATA);
+    }
+
     #[test]
     fn bound_plp_typed_client_text_and_drain_paths_read_buffered_chunks_without_the_runtime() {
         let text: Vec<u16> = "42".encode_utf16().collect();

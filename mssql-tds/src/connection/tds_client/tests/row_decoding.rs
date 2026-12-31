@@ -580,6 +580,91 @@ async fn try_read_row_plp_complete_leaves_row_paused_when_more_columns_remain() 
 }
 
 #[tokio::test]
+async fn read_row_column_drains_an_open_plp_stream_before_the_next_column() {
+    let metadata = mixed_lob_metadata_with_int_suffix(2, 1);
+    let mut payload = vec![0xff, TokenType::Row as u8];
+    payload.extend_from_slice(&10_i32.to_le_bytes());
+    payload.extend_from_slice(&20_i32.to_le_bytes());
+    payload.extend_from_slice(&4_i64.to_le_bytes());
+    payload.extend_from_slice(&4_u32.to_le_bytes());
+    payload.extend_from_slice(&[b'o', 0, b'k', 0]);
+    payload.extend_from_slice(&0_u32.to_le_bytes());
+    payload.extend_from_slice(&30_i32.to_le_bytes());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.current_metadata = Some(metadata);
+    client.current_result_set_has_been_read_till_end = false;
+    let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(2);
+    assert_eq!(
+        client
+            .try_next_buffered_row_prefix_into(2, &mut writer)
+            .unwrap(),
+        BufferedRowPoll::Complete
+    );
+    assert!(matches!(
+        client.try_read_row_column(2).unwrap(),
+        CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+    ));
+
+    assert_eq!(
+        client.read_row_column(3).await.unwrap(),
+        CursorColumn::Value {
+            value: ColumnValues::Int(30),
+            variant_base: None,
+        }
+    );
+    assert!(matches!(
+        client.active_row_read_state,
+        ActiveRowReadState::Idle
+    ));
+}
+
+#[tokio::test]
+async fn read_row_column_reports_a_failed_plp_drain_without_resuming_the_row() {
+    let metadata = mixed_lob_metadata_with_int_suffix(0, 1);
+    let Some((Some(plp_stream), _used)) =
+        crate::datatypes::decoder::PlpColumnStream::try_begin_buffered(
+            &metadata.columns[0],
+            &4_u64.to_le_bytes(),
+        )
+        .unwrap()
+    else {
+        panic!("a known-length PLP header must yield a started stream");
+    };
+    let mut transport = TestTransport::new();
+    transport.plp_read_results.push_back(0);
+    transport
+        .resume_results
+        .push_back(RowReadResult::RowWritten);
+    let mut client = create_test_client_with_transport(transport);
+    client.current_metadata = Some(Arc::clone(&metadata));
+    client.active_row_read_state = ActiveRowReadState::PlpPaused(Box::new(PlpPauseState {
+        row_pause_state: RowPauseState {
+            next_column_index: 1,
+            metadata,
+            nbc_null_bitmap: None,
+            decryptor: None,
+        },
+        plp_stream,
+    }));
+
+    let error = client.read_row_column(1).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            crate::error::Error::ProtocolError(message) if message.contains("no progress")
+        ),
+        "expected the drain's own error, got {error:?}"
+    );
+    assert!(matches!(
+        client.active_row_read_state,
+        ActiveRowReadState::Idle
+    ));
+}
+
+#[tokio::test]
 async fn try_finish_row_into_completes_a_fully_buffered_row() {
     let expected = [11_i32, 22_i32];
     let mut payload = vec![0xff];
@@ -592,12 +677,12 @@ async fn try_finish_row_into_completes_a_fully_buffered_row() {
     // `try_finish_row_into` runs its synchronous, buffer-only pass.
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: int_column_metadata(expected.len()),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(expected.len());
 
     assert!(client.try_finish_row_into(&mut writer).unwrap());
@@ -721,12 +806,12 @@ fn sync_cursor_pending_leaves_cursor_state_untouched() {
         ActiveRowReadState::Idle
     ));
 
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: int_column_metadata(1),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     assert_eq!(client.try_read_row_column(0).unwrap(), CursorPoll::Pending);
     assert!(matches!(
         client.active_row_read_state,
@@ -778,12 +863,12 @@ fn sync_cursor_defers_cancelled_operations_without_consuming_state() {
         ActiveRowReadState::Idle
     ));
 
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata,
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     assert_eq!(client.try_read_row_column(0).unwrap(), CursorPoll::Pending);
     assert!(matches!(
         client.active_row_read_state,
@@ -895,12 +980,12 @@ fn buffered_cursor_edge_states_preserve_the_async_fallback_contract() {
     );
 
     client.current_result_set_has_been_read_till_end = false;
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 1,
         metadata,
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
     assert_eq!(
         client.try_next_buffered_row_into(&mut writer).unwrap(),
@@ -923,12 +1008,12 @@ fn buffered_cursor_edge_states_preserve_the_async_fallback_contract() {
     client.active_row_read_state = ActiveRowReadState::Idle;
     assert!(client.try_finish_row_into(&mut writer).is_err());
 
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: int_column_metadata(3),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     assert_eq!(client.try_read_row_column(1).unwrap(), CursorPoll::Pending);
 }
 
@@ -960,7 +1045,7 @@ async fn finish_row_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::RowWritten);
     let mut complete = create_test_client_with_transport(complete_transport);
-    complete.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused()));
+    complete.active_row_read_state = ActiveRowReadState::RowPaused(paused());
     complete.remaining_request_timeout = Some(Duration::from_secs(1));
     let mut writer = crate::datatypes::row_writer::DefaultRowWriter::new(1);
     complete.finish_row_into(&mut writer).await.unwrap();
@@ -974,7 +1059,7 @@ async fn finish_row_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::RowPaused(paused()));
     let mut still_paused = create_test_client_with_transport(paused_transport);
-    still_paused.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused()));
+    still_paused.active_row_read_state = ActiveRowReadState::RowPaused(paused());
     assert!(still_paused.finish_row_into(&mut writer).await.is_err());
     assert!(matches!(
         still_paused.active_row_read_state,
@@ -986,11 +1071,11 @@ async fn finish_row_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::Token(done_no_more()));
     let mut token = create_test_client_with_transport(token_transport);
-    token.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused()));
+    token.active_row_read_state = ActiveRowReadState::RowPaused(paused());
     assert!(token.finish_row_into(&mut writer).await.is_err());
 
     let mut failed = create_test_client();
-    failed.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused()));
+    failed.active_row_read_state = ActiveRowReadState::RowPaused(paused());
     assert!(failed.finish_row_into(&mut writer).await.is_err());
 }
 
@@ -1014,7 +1099,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::RowPaused(paused_at(PREFIX_LEN)));
     let mut ok = create_test_client_with_transport(ok_transport);
-    ok.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    ok.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     ok.finish_row_prefix_into(PREFIX_LEN, &mut writer)
         .await
         .unwrap();
@@ -1029,7 +1114,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::RowPaused(paused_at(0)));
     let mut wrong_column = create_test_client_with_transport(wrong_column_transport);
-    wrong_column.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    wrong_column.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     assert!(matches!(
         wrong_column
             .finish_row_prefix_into(PREFIX_LEN, &mut writer)
@@ -1047,7 +1132,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::RowWritten);
     let mut whole_row = create_test_client_with_transport(whole_row_transport);
-    whole_row.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    whole_row.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     assert!(matches!(
         whole_row
             .finish_row_prefix_into(PREFIX_LEN, &mut writer)
@@ -1075,7 +1160,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::PlpPaused(plp_pause));
     let mut plp = create_test_client_with_transport(plp_transport);
-    plp.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    plp.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     assert!(matches!(
         plp.finish_row_prefix_into(PREFIX_LEN, &mut writer).await,
         Err(crate::error::Error::ProtocolError(_))
@@ -1091,7 +1176,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
         .resume_results
         .push_back(RowReadResult::Token(done_no_more()));
     let mut token = create_test_client_with_transport(token_transport);
-    token.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    token.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     assert!(matches!(
         token.finish_row_prefix_into(PREFIX_LEN, &mut writer).await,
         Err(crate::error::Error::ProtocolError(_))
@@ -1099,7 +1184,7 @@ async fn finish_row_prefix_into_handles_transport_outcomes() {
 
     // A transport failure propagates and aborts any pending prepare capture.
     let mut failed = create_test_client();
-    failed.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(paused_at(0)));
+    failed.active_row_read_state = ActiveRowReadState::RowPaused(paused_at(0));
     assert!(
         failed
             .finish_row_prefix_into(PREFIX_LEN, &mut writer)
@@ -1188,12 +1273,12 @@ async fn read_row_column_carries_stream_collation_on_plp_variant() {
         }));
 
     let mut client = create_test_client_with_transport(transport);
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: row_metadata,
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
 
     let outcome = client.read_row_column(0).await.unwrap();
     assert_eq!(
@@ -1208,12 +1293,12 @@ async fn read_row_column_carries_stream_collation_on_plp_variant() {
 #[test]
 fn plp_helpers_treat_non_plp_row_pause_as_no_active_stream() {
     let mut client = create_test_client();
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 1,
         metadata: Arc::new(ColMetadataToken::default()),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
 
     assert!(client.active_plp_reached_end());
 }
@@ -1227,12 +1312,12 @@ async fn next_row_into_rejects_active_pull_cursor_row() {
     let mut client = create_test_client();
     client.current_metadata = Some(stale_metadata());
     client.current_result_set_has_been_read_till_end = false;
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 1,
         metadata: Arc::new(ColMetadataToken::default()),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
 
     let mut sink = DiscardRowWriter;
     let err = client

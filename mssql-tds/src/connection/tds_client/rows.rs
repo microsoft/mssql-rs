@@ -354,7 +354,7 @@ impl TdsClient {
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
-        self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+        self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
         Ok(CursorPoll::Ready(true))
     }
 
@@ -481,7 +481,7 @@ impl TdsClient {
             writer.end_row();
             Ok(BufferedRowPoll::Complete)
         } else {
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
             Ok(BufferedRowPoll::Partial)
         }
     }
@@ -545,7 +545,7 @@ impl TdsClient {
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
-        self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+        self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
         Ok(if complete {
             BufferedRowPoll::Complete
         } else {
@@ -615,8 +615,7 @@ impl TdsClient {
                     // Positioned before column 0; columns are pulled lazily via
                     // `read_row_column`. A zero-column row parks here too and
                     // drains as a no-op on the next advance.
-                    self.active_row_read_state =
-                        ActiveRowReadState::RowPaused(Box::new(pause_state));
+                    self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
                     return Ok(true);
                 }
                 RowHeader::Token(token) => {
@@ -756,7 +755,7 @@ impl TdsClient {
                 let collation = plp_stream.collation();
                 self.active_row_read_state =
                     ActiveRowReadState::PlpPaused(Box::new(PlpPauseState {
-                        row_pause_state: *pause_state,
+                        row_pause_state: pause_state,
                         plp_stream,
                     }));
                 Ok(CursorPoll::Ready(CursorColumn::PlpStreaming { collation }))
@@ -1042,22 +1041,23 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
-        let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
-        let pause_state = match state {
-            ActiveRowReadState::RowPaused(pause_state) => pause_state,
-            state => {
-                self.active_row_read_state = state;
-                return Err(UsageError(
-                    "finish_row_into called without a resumable positioned row".to_string(),
-                ));
-            }
-        };
+        // Matched as a temporary so the taken state is not held across the await.
+        let pause_state =
+            match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+                ActiveRowReadState::RowPaused(pause_state) => pause_state,
+                state => {
+                    self.active_row_read_state = state;
+                    return Err(UsageError(
+                        "finish_row_into called without a resumable positioned row".to_string(),
+                    ));
+                }
+            };
 
         let start = self.request_timeout_start();
         let result = self
             .transport
             .resume_row_into(
-                *pause_state,
+                pause_state,
                 self.remaining_request_timeout,
                 self.cancel_handle.as_ref(),
                 ColumnPolicy::DecodeAll,
@@ -1075,7 +1075,7 @@ impl TdsClient {
                 Ok(())
             }
             Ok(RowReadResult::RowPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "DecodeAll unexpectedly paused while finishing a row".to_string(),
                 ))
@@ -1108,21 +1108,23 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
-        let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
-        let pause_state = match state {
-            ActiveRowReadState::RowPaused(pause_state) => pause_state,
-            state => {
-                self.active_row_read_state = state;
-                return Err(UsageError(
-                    "finish_row_prefix_into called without a resumable positioned row".to_string(),
-                ));
-            }
-        };
+        // Matched as a temporary so the taken state is not held across the await.
+        let pause_state =
+            match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+                ActiveRowReadState::RowPaused(pause_state) => pause_state,
+                state => {
+                    self.active_row_read_state = state;
+                    return Err(UsageError(
+                        "finish_row_prefix_into called without a resumable positioned row"
+                            .to_string(),
+                    ));
+                }
+            };
         let start = self.request_timeout_start();
         let result = self
             .transport
             .resume_row_into(
-                *pause_state,
+                pause_state,
                 self.remaining_request_timeout,
                 self.cancel_handle.as_ref(),
                 ColumnPolicy::DecodePrefix(prefix_len),
@@ -1137,11 +1139,11 @@ impl TdsClient {
             Ok(RowReadResult::RowPaused(pause_state))
                 if pause_state.next_column_index == prefix_len =>
             {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
                 Ok(())
             }
             Ok(RowReadResult::RowPaused(pause_state)) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+                self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
                 Err(crate::error::Error::ProtocolError(
                     "Inline prefix decode paused at the wrong column".to_string(),
                 ))
@@ -1204,17 +1206,26 @@ impl TdsClient {
     /// out-of-range and returns `UsageError`.
     // Avoid a span for every SQLGetData column; row and token events retain observability.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
-        match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
-            ActiveRowReadState::Idle => Ok(CursorColumn::RowEnded),
-            ActiveRowReadState::RowPaused(pause_state) => {
-                self.resume_to_column(*pause_state, target).await
-            }
-            ActiveRowReadState::PlpPaused(mut plp_state) => {
-                self.drain_active_plp(&mut plp_state).await?;
-                self.resume_to_column(plp_state.row_pause_state, target)
-                    .await
-            }
-        }
+        let Some(pause_state) = self.take_row_pause_state().await? else {
+            return Ok(CursorColumn::RowEnded);
+        };
+        self.resume_to_column(pause_state, target).await
+    }
+
+    /// Takes the positioned row's pause state, first draining an active PLP
+    /// value. The cursor is `Idle` afterwards, including on error.
+    ///
+    /// The taken enum is matched in its own statement so only the boxed PLP
+    /// state, not the inline `RowPaused` payload, is held across the drain.
+    async fn take_row_pause_state(&mut self) -> TdsResult<Option<RowPauseState>> {
+        let mut plp_state =
+            match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
+                ActiveRowReadState::Idle => return Ok(None),
+                ActiveRowReadState::RowPaused(pause_state) => return Ok(Some(pause_state)),
+                ActiveRowReadState::PlpPaused(plp_state) => plp_state,
+            };
+        self.drain_active_plp(&mut plp_state).await?;
+        Ok(Some(plp_state.row_pause_state))
     }
 
     pub(super) async fn resume_to_column(
@@ -1230,7 +1241,7 @@ impl TdsClient {
             // cursor positioned so valid pulls still work. ODBC validates the
             // column index first, so this guards the public API against other
             // callers.
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
             return Err(UsageError(format!(
                 "read_row_column target column {target} is out of range (row has {column_count} columns)"
             )));
@@ -1239,7 +1250,7 @@ impl TdsClient {
         if target < pause_state.next_column_index {
             // Forward-only: the target column's bytes are already gone. Keep the
             // cursor where it is so later (valid) pulls still work.
-            self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
+            self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
             return Ok(CursorColumn::AlreadyConsumed);
         }
 
@@ -1265,7 +1276,7 @@ impl TdsClient {
 
         match result {
             RowReadResult::RowPaused(next_pause) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(next_pause));
+                self.active_row_read_state = ActiveRowReadState::RowPaused(next_pause);
                 let variant_base = capture.variant_base(0);
                 let Some(value) = capture.take_row().into_iter().next() else {
                     return Err(
@@ -1329,22 +1340,13 @@ impl TdsClient {
     }
 
     pub(super) async fn drain_active_row(&mut self) -> TdsResult<()> {
-        match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
-            ActiveRowReadState::Idle => Ok(()),
-            ActiveRowReadState::RowPaused(pause_state) => {
-                let mut sink = DiscardRowWriter;
-                self.resume_row_loop(*pause_state, ColumnPolicy::SkipAll, &mut sink)
-                    .await?;
-                Ok(())
-            }
-            ActiveRowReadState::PlpPaused(mut plp_state) => {
-                self.drain_active_plp(&mut plp_state).await?;
-                let mut sink = DiscardRowWriter;
-                self.resume_row_loop(plp_state.row_pause_state, ColumnPolicy::SkipAll, &mut sink)
-                    .await?;
-                Ok(())
-            }
-        }
+        let Some(pause_state) = self.take_row_pause_state().await? else {
+            return Ok(());
+        };
+        let mut sink = DiscardRowWriter;
+        self.resume_row_loop(pause_state, ColumnPolicy::SkipAll, &mut sink)
+            .await?;
+        Ok(())
     }
 
     /// Reads and discards all remaining bytes of an active PLP stream.
@@ -1425,7 +1427,7 @@ impl TdsClient {
                 Ok(true)
             }
             RowReadResult::RowPaused(next_pause) => {
-                self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(next_pause));
+                self.active_row_read_state = ActiveRowReadState::RowPaused(next_pause);
                 Ok(true)
             }
             RowReadResult::PlpPaused(plp_state) => {

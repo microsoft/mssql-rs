@@ -58,12 +58,12 @@ async fn next_row_cursor_returns_a_parked_row_without_reading_the_wire() {
     client.current_metadata = Some(stale_metadata());
     client.current_result_set_has_been_read_till_end = false;
     client.row_already_positioned = true;
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: Arc::new(ColMetadataToken::default()),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
 
     let has_row = client.next_row_cursor().await.unwrap();
 
@@ -99,12 +99,12 @@ async fn next_row_cursor_drains_an_unclaimed_parked_row_as_abandoned() {
     let mut client = create_test_client_with_transport(transport);
     client.current_metadata = Some(stale_metadata());
     client.current_result_set_has_been_read_till_end = false;
-    client.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+    client.active_row_read_state = ActiveRowReadState::RowPaused(RowPauseState {
         next_column_index: 0,
         metadata: Arc::new(ColMetadataToken::default()),
         nbc_null_bitmap: None,
         decryptor: None,
-    }));
+    });
     // Deliberately NOT setting `row_already_positioned`: this row was
     // positioned by ordinary means (or a peek already claimed and it is
     // being abandoned unread), so the next call must drain it.
