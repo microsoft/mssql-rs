@@ -294,7 +294,7 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
 
 #[tokio::test(start_paused = true)]
 async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tracing::instrument::WithSubscriber;
     let mut first = error_token_bytes(3902, 16, "no matching BEGIN");
     first.extend(done_bytes(DONE_MORE_ERROR));
@@ -309,13 +309,12 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
         // after DONE_MORE, so the ERROR has been collected by then.
         tokio::time::sleep(Duration::from_secs(1)).await;
         token.cancel();
-        let mut received = Vec::new();
-        let mut buffer = [0u8; 512];
-        while !received.ends_with(&crate::test_packet_support::ATTENTION_PACKET) {
-            let read = peer.read(&mut buffer).await.unwrap();
-            assert_ne!(read, 0);
-            received.extend_from_slice(&buffer[..read]);
-        }
+        // The COMMIT request, then the ATTENTION as the next message.
+        crate::test_packet_support::read_tds_message(&mut peer).await;
+        assert_eq!(
+            crate::test_packet_support::read_tds_message(&mut peer).await,
+            crate::test_packet_support::ATTENTION_PACKET
+        );
         peer.write_all(&attention_ack).await.unwrap();
         std::future::pending::<()>().await;
     });

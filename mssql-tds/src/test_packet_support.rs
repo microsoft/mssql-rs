@@ -31,6 +31,34 @@ use crate::message::messages::{PacketStatusFlags, PacketType};
 /// PacketID 1 and Window 0.
 pub(crate) const ATTENTION_PACKET: [u8; 8] = [0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
 
+/// Reads one whole TDS message from a test peer: its packets through the one
+/// whose status has EOM (MS-TDS 2.2.3.1.2), headers included. A peer compares
+/// a message exactly with this, because a suffix of everything received can
+/// match the payload of some other packet.
+pub(crate) async fn read_tds_message<R: AsyncRead + Unpin>(peer: &mut R) -> Vec<u8> {
+    let mut message = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        peer.read_exact(&mut header)
+            .await
+            .expect("the stream ended before a packet header");
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        assert!(
+            length >= 8,
+            "packet length {length} is shorter than its header"
+        );
+        message.extend_from_slice(&header);
+        let body = message.len();
+        message.resize(body + length - 8, 0);
+        peer.read_exact(&mut message[body..])
+            .await
+            .expect("the stream ended mid-packet");
+        if header[1] & PacketStatusFlags::Eom as u8 != 0 {
+            return message;
+        }
+    }
+}
+
 macro_rules! append_method {
     ($name:ident, $type:ty, $size:expr_2021, $write_fn:ident) => {
         pub(crate) fn $name(&mut self, number: $type) -> &mut TestPacketBuilder {

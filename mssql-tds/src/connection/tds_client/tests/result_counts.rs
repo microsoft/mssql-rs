@@ -1314,7 +1314,7 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
     use crate::connection::transport::network_transport::Stream;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
     use tokio_util::sync::CancellationToken;
     #[derive(Debug, Clone, Copy)]
     enum At {
@@ -1371,19 +1371,6 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
             false
         }
     }
-    // Complete TDS messages received: packets whose status has EOM.
-    let messages = |bytes: &[u8]| {
-        let (mut count, mut at) = (0, 0);
-        while at + 8 <= bytes.len() {
-            let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
-            if length < 8 || at + length > bytes.len() {
-                break;
-            }
-            count += usize::from(bytes[at + 1] & 0x01 == 0x01);
-            at += length;
-        }
-        count
-    };
     for at in [At::TopLevel, At::InRowSet] {
         let case = format!("{at:?}");
         // The response stops mid-message: past an INFO at the top level, or
@@ -1410,30 +1397,20 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
         let statement_id = client.register_prepared_handle_for_test(42);
 
         let server = tokio::spawn(async move {
-            let mut received = Vec::new();
-            let mut buffer = [0u8; 512];
-            let mut read_until =
-                async |peer: &mut tokio::io::DuplexStream, received: &mut Vec<u8>, count: usize| {
-                    while messages(received) < count {
-                        let read = peer.read(&mut buffer).await.unwrap();
-                        assert_ne!(read, 0);
-                        received.extend_from_slice(&buffer[..read]);
-                    }
-                };
-            read_until(&mut peer, &mut received, 1).await;
+            crate::test_packet_support::read_tds_message(&mut peer).await;
             peer.write_all(&first).await.unwrap();
             // The ATTENTION, then its acknowledgement ends the response.
-            read_until(&mut peer, &mut received, 2).await;
-            assert!(
-                received.ends_with(&crate::test_packet_support::ATTENTION_PACKET),
-                "the second message was not an ATTENTION: {received:02x?}"
+            assert_eq!(
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::ATTENTION_PACKET,
+                "the second message was not an ATTENTION"
             );
             let ack = TestPacketBuilder::new(PacketType::TabularResult)
                 .append_bytes(&tail_done_bytes(TokenType::Done, DoneStatus::ATTN))
                 .build();
             peer.write_all(&ack).await.unwrap();
             // The follow-up gets a reply only it can claim.
-            read_until(&mut peer, &mut received, 3).await;
+            crate::test_packet_support::read_tds_message(&mut peer).await;
             let reply = TestPacketBuilder::new(PacketType::TabularResult)
                 .append_bytes(&info_token_bytes(50_001, "follow-up reply"))
                 .append_bytes(&tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()))

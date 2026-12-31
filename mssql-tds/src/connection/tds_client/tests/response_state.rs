@@ -623,14 +623,14 @@ async fn consume_done_token_settled_cancellation_keeps_the_connection() {
             // after DONE_MORE, so every earlier token has been consumed by then.
             tokio::time::sleep(Duration::from_secs(1)).await;
             token.cancel();
-            let mut received = Vec::new();
-            let mut buffer = [0u8; 512];
-            while !received.ends_with(&crate::test_packet_support::ATTENTION_PACKET) {
-                let read = peer.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                received.extend_from_slice(&buffer[..read]);
-            }
+            // `consume_done_token` sends nothing, so the ATTENTION is the
+            // first message the peer sees.
+            assert_eq!(
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::ATTENTION_PACKET
+            );
             peer.write_all(&attention_ack).await.unwrap();
+            let mut buffer = [0u8; 512];
             let mut request = Vec::new();
             while request.len() < 8
                 || request.len() < u16::from_be_bytes([request[2], request[3]]) as usize
@@ -958,13 +958,13 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                     armed.await.unwrap();
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     token.cancel();
-                    let mut received = Vec::new();
+                    // The SQL batch, then the ATTENTION as the next message.
+                    crate::test_packet_support::read_tds_message(&mut peer).await;
+                    assert_eq!(
+                        crate::test_packet_support::read_tds_message(&mut peer).await,
+                        crate::test_packet_support::ATTENTION_PACKET
+                    );
                     let mut buffer = [0u8; 512];
-                    while !received.ends_with(&crate::test_packet_support::ATTENTION_PACKET) {
-                        let read = peer.read(&mut buffer).await.unwrap();
-                        assert_ne!(read, 0);
-                        received.extend_from_slice(&buffer[..read]);
-                    }
                     if acknowledged {
                         peer.write_all(&ack).await.unwrap();
                         let read = peer.read(&mut buffer).await.unwrap();

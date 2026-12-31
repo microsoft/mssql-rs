@@ -76,6 +76,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
    accept an invalid input and confirm the test fails for that mutation.
+   A mock peer that waits until its accumulated received bytes *end with* an expected packet is
+   the same smell on the wire: another packet whose payload ends with those bytes satisfies it.
+   *Audit question:* could the expected bytes arrive inside some other packet and still pass?
+   *Fix:* read message by message using each packet header's length and EOM bit, consume the
+   messages expected before it, then compare the whole next message. *Falsify:* send the
+   expected bytes as the payload of a different packet type and confirm the peer rejects it.
    When the contract requires a specific error variant, `is_err()` accepts unrelated failures.
    *Audit question:* could a timeout, protocol error, or I/O error satisfy a test that promises
    `ConnectionClosed` (or another named variant)? *Required test shape:* assert the exact variant

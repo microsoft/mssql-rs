@@ -389,12 +389,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
   recovery disarmed, and the error variant the site's precedence requires), plus a decode failure
   and a rejected side effect at the top level and inside a row set, with and without a preceding
-  fatal ERROR that has already marked the connection dead, and for each site newly routed through
-  `retire_after_failed_drain` a cancellation whose ATTENTION the peer acknowledges only after
-  matching the exact ATTENTION packet bytes, not after counting end-of-message packets (the error
-  the reader's precedence requires: the original cancellation, or a server ERROR collected before
-  it where collected ERRORs are the outcome; the connection live, recovery armed, and a follow-up reading its own
-  reply); falsify by removing the retire call at each site, by replacing it with an unconditional
+  fatal ERROR that has already marked the connection dead. For each interruptible read newly
+  routed through `retire_after_failed_drain` (a token read or a nested row-set drain; the
+  synchronous ENVCHANGE and SESSIONSTATE handlers cannot raise a cancellation), add a
+  cancellation whose ATTENTION the peer acknowledges only after the whole next message after the
+  request equals the ATTENTION packet. Do not match a suffix of everything received or count
+  end-of-message packets. Require the error the reader's precedence requires (the original
+  cancellation, or a server ERROR collected before it where collected ERRORs are the outcome),
+  the connection live, recovery armed, and a follow-up reading its own reply. For each synchronous protocol reject with unread data, assert that the stream closed
+  (peer EOF) and that recovery is disarmed. On `[MC-SMP]`, an unsettled ATTENTION must release
+  its session: assert that the transport holds no session, that a FIN for it reaches the peer
+  while the transport is still alive, and that a sibling session can still send.
+  `SmpSettlement::Close` alone also describes a dead session that is still attached. Falsify by
+  removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the

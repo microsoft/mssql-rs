@@ -3540,6 +3540,14 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                 let case = format!("{kind}, {entry}, {tail} tail");
                 let (mut transport, mut server) = create_smp_network_transport(512).await;
                 let mux = transport.smp_session_for_test().multiplexer();
+                let sibling_session = mux.open_session().unwrap();
+                let sibling_sid = sibling_session.sid();
+                let mut sibling = NetworkTransport::from_smp_session(
+                    sibling_session,
+                    &transport.smp_transport_template(),
+                );
+                let (syn, _) = read_peer_frame(&mut server).await.unwrap();
+                assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sibling_sid), "{case}");
                 transport
                     .send(&tabular_packet(b"request", true))
                     .await
@@ -3584,13 +3592,38 @@ async fn an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connect
                     _ => matches!(&err, OperationCancelledError(_)),
                 };
                 assert!(expected, "{case}: {err:?}");
-                let _server = peer.await.unwrap();
+                let mut server = peer.await.unwrap();
                 assert!(TdsTransport::connection_known_dead(&transport), "{case}");
                 assert_eq!(transport.smp_settlement(), SmpSettlement::Close, "{case}");
                 assert!(transport.smp_settlement().skips_response(), "{case}");
                 assert!(!transport.has_unapplied_attention_settlement(), "{case}");
                 assert!(!transport.attention_outstanding(), "{case}");
                 assert!(!mux.is_dead(), "{case}");
+                // `Close` is also what a dead but still attached session
+                // reports: the transport must have let go of it, so its FIN goes
+                // out while the transport is still alive, and the shared
+                // connection keeps serving the sibling.
+                assert!(
+                    transport.smp_session().is_none(),
+                    "{case}: session still attached"
+                );
+                loop {
+                    let (header, _) = read_peer_frame_within(&mut server, Duration::from_secs(1))
+                        .await
+                        .unwrap_or_else(|| panic!("{case}: no FIN for the failed session"));
+                    if (header.flags, header.sid) == (SmpFlags::Fin, 0) {
+                        break;
+                    }
+                }
+                let ping = tabular_packet(b"sib", true);
+                sibling.send(&ping).await.expect(&case);
+                let (header, payload) = read_peer_frame(&mut server).await.expect(&case);
+                assert_eq!(
+                    (header.flags, header.sid, payload),
+                    (SmpFlags::Data, sibling_sid, ping),
+                    "{case}"
+                );
+                drop(transport);
             }
         }
     }
