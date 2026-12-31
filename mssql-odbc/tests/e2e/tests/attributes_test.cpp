@@ -104,6 +104,11 @@
 //                                                          after connect
 //   74. SpidGetterMatchesServerSession                   - @@SPID, 4-byte value and length-only
 //                                                          read, HY092 on set, preserves active fetch
+//   75. AttachDbFileNameReachesTheServer                 - missing file fails login by
+//                                                          keyword or attribute; empty
+//                                                          attribute suppresses the keyword
+//   76. AttachDbFileNameAttributeOutranksTheKeyword      - named attach, data, readback and HY011;
+//                                                          needs database creation rights
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
@@ -216,6 +221,26 @@ SQLRETURN ExecAccessModeSql(SQLHSTMT stmt, const std::string& sql) {
     return SQLExecDirect(stmt, text.data(), SQL_NTS);
 }
 
+TEST(AttachDbFileConnectionStringTest, ConvertsNonAsciiCredentialsToUtf16) {
+    EXPECT_TRUE(ODBCTestUtils::ToSqlWStr({}).empty());
+    SqlTString client_text;
+#if defined(UNICODE) || defined(_UNICODE)
+    for (const auto unit : std::u16string(u"Uid=caf\u00e9;Pwd=pa\u00f1o;")) {
+        client_text.push_back(static_cast<SQLTCHAR>(unit));
+    }
+#else
+    const std::string utf8 = "Uid=caf\xC3\xA9;Pwd=pa\xC3\xB1o;";
+    bool used_default = false;
+    const auto client_bytes = ODBCTestUtils::Utf8ToNativeClient(utf8, &used_default);
+    if (used_default) {
+        GTEST_SKIP() << "The native client encoding cannot represent the test credentials";
+    }
+    client_text.assign(client_bytes.begin(), client_bytes.end());
+#endif
+    EXPECT_EQ(std::u16string(u"Uid=caf\u00e9;Pwd=pa\u00f1o;"),
+              ODBCTestUtils::ToSqlWStr(client_text));
+}
+
 struct AccessModeConnection {
     SQLHDBC dbc = SQL_NULL_HDBC;
     SQLHSTMT stmt = SQL_NULL_HSTMT;
@@ -235,13 +260,14 @@ struct AccessModeDatabase {
     std::string name;
     bool created = false;
 
-    explicit AccessModeDatabase(SQLHSTMT stmt) : admin(stmt) {
+    explicit AccessModeDatabase(SQLHSTMT stmt, const char* prefix = "odbc_access_mode_")
+        : admin(stmt) {
         std::random_device rd;
         std::mt19937_64 generator(rd());
         char suffix[17] = {};
         std::snprintf(suffix, sizeof(suffix), "%016llx",
                       static_cast<unsigned long long>(generator()));
-        name = "odbc_access_mode_" + std::string(suffix);
+        name = prefix + std::string(suffix);
     }
 
     ~AccessModeDatabase() {
@@ -2204,6 +2230,7 @@ TEST_F(AttributesTest, MaxRowsTruncatesARowsetRatherThanRoundingIt) {
 // ===========================================================================
 
 #define SQL_COPT_SS_INTEGRATED_SECURITY 1203
+#define SQL_COPT_SS_ATTACHDBFILENAME 1221
 #define SQL_COPT_SS_ENCRYPT 1223
 #define SQL_COPT_SS_TXN_ISOLATION 1227
 #define SQL_COPT_SS_TRUST_SERVER_CERTIFICATE 1228
@@ -2366,15 +2393,70 @@ SQLRETURN SetVendorAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLUINTEGER value) {
         SQL_IS_UINTEGER);
 }
 
-void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute, const std::string& expected) {
-    SQLWCHAR out[128] = {};
+template <typename Char>
+void ExpectWideAttr(SQLHDBC dbc, SQLINTEGER attribute,
+                    const std::basic_string<Char>& expected) {
+    std::vector<SQLWCHAR> out(expected.size() + 1, static_cast<SQLWCHAR>(0xFFFF));
     SQLINTEGER bytes = -1;
-    EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, attribute, out, sizeof(out), &bytes),
+    EXPECT_SQL_OK(SQLGetConnectAttrW(dbc, attribute, out.data(),
+                                    static_cast<SQLINTEGER>(out.size() * sizeof(SQLWCHAR)), &bytes),
                   SQL_HANDLE_DBC, dbc);
     EXPECT_EQ(static_cast<SQLINTEGER>(expected.size() * sizeof(SQLWCHAR)), bytes);
-    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out));
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), out.begin()));
     EXPECT_EQ(0, out[expected.size()]);
 }
+
+using AttachPath = std::basic_string<SQLWCHAR>;
+
+SQLRETURN SetAttachFile(SQLHDBC dbc, const AttachPath& path) {
+    // unixODBC can defer reading a vendor attribute until SQLDriverConnect.
+    // The caller owns the buffer. Include its wide NUL in the byte count so
+    // the driver's unsuffixed replay recognizes wide input, including empty.
+    return SQLSetConnectAttrW(dbc, SQL_COPT_SS_ATTACHDBFILENAME,
+                             const_cast<SQLWCHAR*>(path.c_str()),
+                             static_cast<SQLINTEGER>((path.size() + 1) * sizeof(SQLWCHAR)));
+}
+
+SQLRETURN ConnectWithAttachFile(SQLHDBC dbc, const AttachPath* keyword_path,
+                                const std::string& database = {}) {
+    const auto base = ODBCTestUtils::BuildConnectionString(false);
+    const auto wide_base = ODBCTestUtils::ToSqlWStr(base);
+    AttachPath conn(wide_base.begin(), wide_base.end());
+    if (!database.empty()) {
+        const auto segment = "Database=" + database + ";";
+        conn.append(segment.begin(), segment.end());
+    }
+    if (keyword_path != nullptr) {
+        const std::u16string key = u"AttachDBFileName={";
+        conn.append(key.begin(), key.end());
+        for (const auto unit : *keyword_path) {
+            conn.push_back(unit);
+            if (unit == u'}') conn.push_back(unit);
+        }
+        conn.push_back(u'}');
+        conn.push_back(u';');
+    }
+    std::vector<SQLWCHAR> out(1024);
+    SQLSMALLINT out_len = 0;
+    return SQLDriverConnectW(dbc, nullptr, conn.data(), static_cast<SQLSMALLINT>(conn.size()),
+                             out.data(), static_cast<SQLSMALLINT>(out.size()), &out_len,
+                             SQL_DRIVER_NOPROMPT);
+}
+
+// Restore the detached files if the test fails before reconnecting, so the
+// database guard can drop only the files it created.
+struct RestoreDetachedDatabase {
+    SQLHSTMT admin;
+    AttachPath sql;
+    bool detached = false;
+
+    ~RestoreDetachedDatabase() {
+        if (!detached) return;
+        SQLFreeStmt(admin, SQL_CLOSE);
+        EXPECT_SQL_OK(SQLExecDirectW(admin, sql.data(), SQL_NTS), SQL_HANDLE_STMT, admin);
+        SQLFreeStmt(admin, SQL_CLOSE);
+    }
+};
 
 // Connected readback reports the resolved value. Disconnected readback is not
 // asserted: Driver Managers answer it with 08003 before calling the driver, so
@@ -2459,6 +2541,150 @@ TEST_F(AttributesTest, AuthenticationAttributeOutranksTheKeyword) {
             SQLDisconnect(dbc);
         }
         SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+// -------------------------------------------------------------------
+// Variations 75-76 - AttachDBFileName and SQL_COPT_SS_ATTACHDBFILENAME reach
+// LOGIN7. A file the server cannot attach fails the login, which proves the
+// path is sent rather than ignored; an explicit empty attribute suppresses the
+// keyword, as in msodbcsql. (Driver Managers reject a NULL value with HY024
+// before the driver sees it, so the empty string stands in for NULL here.)
+// -------------------------------------------------------------------
+TEST_F(AttributesTest, AttachDbFileNameReachesTheServer) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN()) {
+        GTEST_SKIP() << "Requires the generated connection string, whose Database segment is dropped";
+    }
+    const std::string missing_ascii = "C:\\mssql_rs_ab52144_missing\\missing.mdf";
+    const AttachPath missing(missing_ascii.begin(), missing_ascii.end());
+    const AttachPath empty;
+    struct Case {
+        const char* name;
+        const AttachPath* attribute;
+        const AttachPath* keyword;
+        bool succeeds;
+    };
+    for (const Case& c : {Case{"keyword", nullptr, &missing, false},
+                          Case{"attribute", &missing, nullptr, false},
+                          Case{"empty attribute over keyword", &empty, &missing, true}}) {
+        SCOPED_TRACE(c.name);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        if (c.attribute != nullptr) {
+            EXPECT_SQL_OK(SetAttachFile(dbc, *c.attribute), SQL_HANDLE_DBC, dbc);
+        }
+        const SQLRETURN connected = ConnectWithAttachFile(dbc, c.keyword);
+        if (c.succeeds) {
+            EXPECT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+            if (SQL_SUCCEEDED(connected)) {
+                ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, empty);
+                SQLDisconnect(dbc);
+            }
+        } else {
+            EXPECT_EQ(SQL_ERROR, connected);
+            // 15350 is SQL Server's auto-named attach failure, not a local
+            // connection-string or Driver Manager diagnostic.
+            constexpr SQLINTEGER kAttachFailed = 15350;
+            bool saw_attach_error = false;
+            for (SQLSMALLINT record = 1; ; ++record) {
+                SQLINTEGER native = 0;
+                if (!SQL_SUCCEEDED(SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, record, nullptr, &native,
+                                                  nullptr, 0, nullptr))) {
+                    break;
+                }
+                if (native == kAttachFailed) {
+                    saw_attach_error = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(saw_attach_error) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+            if (SQL_SUCCEEDED(connected)) {
+                SQLDisconnect(dbc);
+            }
+        }
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+TEST_F(AttributesTest, AttachDbFileNameAttributeOutranksTheKeyword) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN()) {
+        GTEST_SKIP() << "Requires generated DSN-less settings to select the new database";
+    }
+    if (ScalarString("SELECT CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 "
+                     "OR IS_SRVROLEMEMBER('dbcreator') = 1 THEN 'yes' ELSE 'no' END") != "yes") {
+        GTEST_SKIP() << "Requires sysadmin or dbcreator to create and attach a private database";
+    }
+
+    AccessModeDatabase database(stmt_, "odbc_attach_");
+    const std::string name = "[" + database.name + "]";
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "USE [master]"), SQL_HANDLE_STMT, stmt_);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "CREATE DATABASE " + name), SQL_HANDLE_STMT, stmt_);
+    database.created = true;
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "CREATE TABLE " + name + ".dbo.attach_probe (n int)"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "INSERT INTO " + name + ".dbo.attach_probe VALUES (42)"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "SELECT physical_name FROM " + name +
+                                   ".sys.database_files WHERE file_id = 1"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    SQLWCHAR file[4097] = {};
+    SQLLEN bytes = 0;
+    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_WCHAR, file, sizeof(file), &bytes));
+    ASSERT_GT(bytes, 0);
+    ASSERT_LT(static_cast<size_t>(bytes), sizeof(file));
+    const AttachPath path(file, static_cast<size_t>(bytes) / sizeof(SQLWCHAR));
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+
+    const std::string restore_prefix = "CREATE DATABASE " + name + " ON (FILENAME=N'";
+    AttachPath restore_sql(restore_prefix.begin(), restore_prefix.end());
+    for (const auto unit : path) {
+        restore_sql.push_back(unit);
+        if (unit == u'\'') restore_sql.push_back(unit);
+    }
+    const std::string restore_suffix = "') FOR ATTACH";
+    restore_sql.append(restore_suffix.begin(), restore_suffix.end());
+    RestoreDetachedDatabase restore{stmt_, std::move(restore_sql)};
+
+    const std::string missing_ascii = "C:\\mssql_rs_ab52144_missing\\missing.mdf";
+    const AttachPath missing(missing_ascii.begin(), missing_ascii.end());
+    for (const bool set_attribute : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "attribute=" << set_attribute);
+        ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "EXEC master.dbo.sp_detach_db N'" + database.name + "'"),
+                      SQL_HANDLE_STMT, stmt_);
+        restore.detached = true;
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+
+        AccessModeConnection connection;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc)));
+        const auto dbc = connection.dbc;
+        if (set_attribute) {
+            ASSERT_SQL_OK(SetAttachFile(dbc, path), SQL_HANDLE_DBC, dbc);
+        }
+        const SQLRETURN connected =
+            ConnectWithAttachFile(dbc, set_attribute ? &missing : &path, database.name);
+        if (SQL_SUCCEEDED(connected)) {
+            restore.detached = false;
+        }
+        ASSERT_SQL_OK(connected, SQL_HANDLE_DBC, dbc);
+        ExpectWideAttr(dbc, SQL_COPT_SS_ATTACHDBFILENAME, path);
+        EXPECT_EQ(SQL_ERROR, SetAttachFile(dbc, path));
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
+
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &connection.stmt)));
+        ASSERT_SQL_OK(ExecAccessModeSql(connection.stmt, "SELECT n FROM dbo.attach_probe"),
+                      SQL_HANDLE_STMT, connection.stmt);
+        ASSERT_SQL_OK(SQLFetch(connection.stmt), SQL_HANDLE_STMT, connection.stmt);
+        SQLINTEGER value = 0;
+        ASSERT_SQL_OK(SQLGetData(connection.stmt, 1, SQL_C_SLONG, &value, sizeof(value), nullptr),
+                      SQL_HANDLE_STMT, connection.stmt);
+        EXPECT_EQ(42, value);
     }
 }
 

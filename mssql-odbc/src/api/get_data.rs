@@ -22,7 +22,9 @@ use crate::api::exec_common::post_claim_error;
 use crate::api::exec_common::{
     ReleaseOutcome, finish_cancelled_cursor, release_busy_if_row_exhausted,
 };
-use crate::api::fetch_scroll::{element_stride, typed_plp_chunk_fits};
+use crate::api::fetch_scroll::{
+    RowOutcome, deliver_number_text, element_stride, typed_plp_chunk_fits, write_number_text,
+};
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
 use crate::api::util::{
@@ -30,7 +32,9 @@ use crate::api::util::{
     write_if_some,
 };
 use crate::error::{free_errors, post_sql_error};
-use crate::handles::stmt::{ActivePlpStream, CapturedPlpWire, STMT_STATE_CURSOR_OPEN, StmtState};
+use crate::handles::stmt::{
+    ActivePlpStream, CapturedPlpWire, NUMERIC_TEXT_DRAINED, STMT_STATE_CURSOR_OPEN, StmtState,
+};
 use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{HandleType, OdbcVersion, StmtHandle, handle_from_raw};
 use mssql_tds::connection::tds_client::{CursorColumn, CursorPoll, PlpChunk};
@@ -44,7 +48,7 @@ use crate::conversion::fetch_convert::{
     datetime2_parts, datetimeoffset_parts, extract_datetime_parts, format_datetime_parts,
     is_float_c_target, is_integer_c_target, is_typed_c_target, time_parts,
 };
-use crate::conversion::numeric_text::ExactNumeric;
+use crate::conversion::numeric_text::{ExactNumeric, TextFit, fit_text};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
 use mssql_tds::datatypes::sql_string::{
@@ -319,6 +323,7 @@ fn sql_get_data_operation(
             return SQL_ERROR;
         }
         if col_index == last_col {
+            // msodbcsql answers an unconvertible C type with 07006 first (AB#52427).
             return SQL_NO_DATA;
         }
     }
@@ -436,9 +441,8 @@ fn sql_get_data_operation(
             stmt_state.partial_text_offset = None;
             return finish_get_data(stmt, statement_handle, stmt_state, col_index, SQL_SUCCESS);
         }
-        let direct_decimal = direct_buffered
-            && target_type == SQL_C_CHAR
-            && text_output.encoding.is_ascii_compatible()
+        let direct_number = direct_buffered
+            && matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR)
             && row
                 .values
                 .get(col_index - 1)
@@ -446,14 +450,16 @@ fn sql_get_data_operation(
                 .is_some_and(|value| unsafe {
                     // SAFETY: same SQLGetData buffer contract as the string path
                     // above, with `value` borrowed from the non-aliasing row.
-                    try_write_complete_buffered_decimal(
+                    try_write_complete_buffered_number(
                         value,
+                        target_type,
                         target_value_ptr,
                         buffer_length,
                         strlen_or_ind_ptr,
+                        text_output,
                     )
                 });
-        if direct_decimal {
+        if direct_number {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
             row.consumed = row.consumed.max(col_index);
             stmt_state.last_variant_base = variant_base.map(|base| (col_index, base));
@@ -765,47 +771,55 @@ unsafe fn try_write_complete_buffered_string(
     true
 }
 
-/// Renders a buffered decimal or numeric into the application buffer through a
-/// stack scratch array, avoiding the `String` the general path would allocate.
+/// Renders a buffered exact numeric into a `SQL_C_CHAR` or `SQL_C_WCHAR`
+/// buffer through a stack scratch array, avoiding the `String` (and, for the
+/// wide target, `Vec<u16>`) the general path would allocate.
 ///
-/// Returns `false` when the value is not decimal or does not fit, leaving the
-/// application buffer untouched so the caller can fall back.
+/// Delivers only a value that [`fit_text`] fits, which may drop trailing
+/// fractional zeros. Anything else returns `false` with both outputs
+/// untouched, so the captured path posts any `01004` or `22003` and keeps the
+/// column state.
 ///
 /// # Safety
 /// - `target_value_ptr`, if non-null, must be writable for `buffer_length` bytes.
 /// - `strlen_or_ind_ptr`, if non-null, must be writable for one `SqlLen`.
 /// - Neither pointer may alias `value`.
 #[inline(never)]
-unsafe fn try_write_complete_buffered_decimal(
+unsafe fn try_write_complete_buffered_number(
     value: &ColumnValues,
+    target_type: SqlSmallInt,
     target_value_ptr: SqlPointer,
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
+    text_output: TextOutput,
 ) -> bool {
-    let parts = match value {
-        ColumnValues::Decimal(parts) | ColumnValues::Numeric(parts) => *parts,
-        _ => return false,
-    };
-    let mut formatted = [0_u8; DECIMAL_STR_LEN];
-    let rendered = ExactNumeric::Decimal(parts).render(&mut formatted);
-    let rendered_len = rendered.len();
-    if (buffer_length as usize) <= rendered_len {
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let Some(number) = number_text(value, target_type, target_value_ptr, text_output, &mut buf)
+    else {
         return false;
-    }
-    // SAFETY: the caller guarantees `target_value_ptr` is null or writable for
-    // `buffer_length` bytes and `strlen_or_ind_ptr` null or writable for one
-    // `SqlLen`. `buffer_length > rendered_len` leaves room for the rendered
-    // digits plus the terminator.
+    };
+    let unit = if number.wide {
+        std::mem::size_of::<SqlWChar>()
+    } else {
+        1
+    };
+    let capacity = (buffer_length as usize) / unit;
+    let TextFit::Fits(shown) = fit_text(number.text, number.money, capacity) else {
+        return false;
+    };
+    // SAFETY: `target_value_ptr` is non-null and writable for `buffer_length`
+    // bytes, which is `capacity` elements of the target, and `shown` fits them
+    // with its terminator; `strlen_or_ind_ptr` is null or writable for one
+    // `SqlLen`.
     unsafe {
-        write_if_some(
+        write_number_text(
+            target_value_ptr.cast(),
+            capacity,
+            number.wide,
             strlen_or_ind_ptr,
-            SqlLen::try_from(rendered_len).unwrap_or(SqlLen::MAX),
+            shown,
+            shown.len(),
         );
-        if !target_value_ptr.is_null() {
-            let target = target_value_ptr.cast::<u8>();
-            std::ptr::copy_nonoverlapping(rendered.as_ptr(), target, rendered_len);
-            target.add(rendered_len).write_unaligned(0);
-        }
     }
     true
 }
@@ -1384,6 +1398,37 @@ fn write_captured_column(
         return SQL_SUCCESS;
     }
 
+    if stmt_state.partial_text_offset == Some((col_index, NUMERIC_TEXT_DRAINED))
+        // SAFETY: forwards the SQLGetData buffer contract; `buf_elements` is
+        // `buffer_length` in `target_type`'s element unit.
+        && let Some(rc) = unsafe {
+            answer_drained_number(
+                stmt_state,
+                col_index,
+                target_type,
+                target_value_ptr,
+                buf_elements,
+                strlen_or_ind_ptr,
+            )
+        }
+    {
+        return rc;
+    }
+
+    // SAFETY: forwards the SQLGetData buffer contract, as above.
+    if let Some(rc) = unsafe {
+        try_deliver_captured_number(
+            stmt_state,
+            col_index,
+            target_type,
+            target_value_ptr,
+            buf_elements,
+            strlen_or_ind_ptr,
+        )
+    } {
+        return rc;
+    }
+
     // A zero-length SQL_C_BINARY read is a length probe rather than a data read;
     // mssql-python issues one per sql_variant column to expose the underlying
     // type to SQLColAttribute, and one per binary column on its Arrow fetch
@@ -1558,8 +1603,6 @@ fn write_captured_column(
     stmt_state.direct_text_target = None;
 
     let hex_rendered = matches!(value, ColumnValues::Bytes(_));
-    // Exact numerics still truncate plainly here; bound fetch applies
-    // msodbcsql's rules (`fit_text`), which this path adopts in AB#52304.
     let as_text = match column_value_to_text(value) {
         Ok(t) => t,
         Err(TextError::Malformed) => {
@@ -1669,6 +1712,183 @@ fn write_captured_column(
         stmt_state.partial_text_offset = None;
     }
     rc
+}
+
+/// An exact numeric's ASCII text, rendered for a `SQL_C_CHAR` or `SQL_C_WCHAR`
+/// target.
+struct NumberText<'a> {
+    text: &'a [u8],
+    money: bool,
+    wide: bool,
+}
+
+/// Renders `value` into `buf` when both `SQLGetData` number paths can deliver
+/// it, or `None` to leave it to the general text conversion: another value or
+/// target type, a null target pointer, or a narrow client encoding that does
+/// not take ASCII digits verbatim.
+fn number_text<'a>(
+    value: &ColumnValues,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    text_output: TextOutput,
+    buf: &'a mut [u8; DECIMAL_STR_LEN],
+) -> Option<NumberText<'a>> {
+    let wide = match target_type {
+        SQL_C_WCHAR => true,
+        SQL_C_CHAR => false,
+        _ => return None,
+    };
+    // The rendered digits are ASCII, so an ASCII-compatible encoding needs no
+    // scan of them (`TextOutput::can_copy_utf8`).
+    if target_value_ptr.is_null() || (!wide && !text_output.encoding.is_ascii_compatible()) {
+        return None;
+    }
+    let number = ExactNumeric::from_value(value)?;
+    Some(NumberText {
+        text: number.render(buf),
+        money: number.is_money(),
+        wide,
+    })
+}
+
+/// Delivers the captured value as number text without allocating, or `None`
+/// for the general path.
+///
+/// # Safety
+/// `target_value_ptr` is null or writable for `buf_elements` elements of
+/// `target_type`; `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+unsafe fn try_deliver_captured_number(
+    stmt_state: &mut StmtState,
+    col_index: usize,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    buf_elements: usize,
+    strlen_or_ind_ptr: *mut SqlLen,
+) -> Option<SqlReturn> {
+    let mut buf = [0_u8; DECIMAL_STR_LEN];
+    let (_, value) = stmt_state.last_captured.as_ref()?;
+    let number = number_text(
+        value,
+        target_type,
+        target_value_ptr,
+        stmt_state.text_output,
+        &mut buf,
+    )?;
+    // SAFETY: the caller's contract, with the one length pointer passed as
+    // both `indicator` and `octet_length` so it is written once.
+    let outcome = unsafe {
+        deliver_number_text(
+            target_value_ptr.cast(),
+            buf_elements,
+            number.wide,
+            strlen_or_ind_ptr,
+            strlen_or_ind_ptr,
+            number.text,
+            number.money,
+        )
+    };
+    Some(finish_number_text(stmt_state, col_index, outcome))
+}
+
+/// Settles a number delivered as text: success consumes the column, a `22003`
+/// consumes it too (msodbcsql answers the next call with `SQL_NO_DATA`), and a
+/// `01004` leaves it drained for [`answer_drained_number`].
+fn finish_number_text(
+    stmt_state: &mut StmtState,
+    col_index: usize,
+    outcome: RowOutcome,
+) -> SqlReturn {
+    let rc = match outcome {
+        RowOutcome::Info(_) => {
+            post_diag(stmt_state, WARN_STRING_TRUNCATION);
+            stmt_state.partial_text_offset = Some((col_index, NUMERIC_TEXT_DRAINED));
+            return SQL_SUCCESS_WITH_INFO;
+        }
+        RowOutcome::Success => SQL_SUCCESS,
+        RowOutcome::Error(_) => {
+            post_diag(stmt_state, ERR_NUMERIC_OUT_OF_RANGE);
+            SQL_ERROR
+        }
+    };
+    stmt_state.current_row_last_col = col_index;
+    stmt_state.last_captured = None;
+    stmt_state.partial_text_offset = None;
+    rc
+}
+
+/// Answers a call on a number whose text an earlier call truncated, or `None`
+/// to let a target this path does not cover take its usual route.
+///
+/// msodbcsql converts the value once and discards what did not fit, so nothing
+/// is left whatever the target: an empty success, then `SQL_NO_DATA`. Measured
+/// against 18.7.1.1: a character target gets only its terminator, a binary or
+/// integer target nothing, each with length 0; a character buffer with no room
+/// for the terminator reports `01004` and leaves the column drained; a target
+/// the value cannot convert to (`SQL_C_TYPE_DATE`, `SQL_C_GUID`) reports
+/// `07006` and leaves it drained too. A first call that resolved
+/// `SQL_C_DEFAULT` differs there (parity deviation 59).
+///
+/// # Safety
+/// `target_value_ptr` is null or writable for `buf_elements` elements of a
+/// character `target_type` (for other targets it is not touched);
+/// `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+unsafe fn answer_drained_number(
+    stmt_state: &mut StmtState,
+    col_index: usize,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    buf_elements: usize,
+    strlen_or_ind_ptr: *mut SqlLen,
+) -> Option<SqlReturn> {
+    match target_type {
+        SQL_C_CHAR | SQL_C_WCHAR if buf_elements == 0 => {
+            // SAFETY: `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+            unsafe { write_if_some(strlen_or_ind_ptr, 0) };
+            post_diag(stmt_state, WARN_STRING_TRUNCATION);
+            return Some(SQL_SUCCESS_WITH_INFO);
+        }
+        // SAFETY: a non-null target holds at least one element.
+        SQL_C_CHAR if !target_value_ptr.is_null() => unsafe {
+            target_value_ptr.cast::<u8>().write(0);
+        },
+        SQL_C_WCHAR if !target_value_ptr.is_null() => unsafe {
+            target_value_ptr.cast::<SqlWChar>().write_unaligned(0);
+        },
+        SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY => {}
+        _ if is_typed_c_target(target_type) => {
+            // Only whether the conversion is allowed matters, so it runs into
+            // scratch the application never sees.
+            const _: () = assert!(
+                std::mem::size_of::<SqlSsTimestampoffsetStruct>() <= 32
+                    && std::mem::size_of::<SqlTimestampStruct>() <= 32
+                    && std::mem::size_of::<SqlGuid>() <= 32
+            );
+            let mut scratch = [0_u64; 4];
+            let mut scratch_length: SqlLen = 0;
+            let value = &stmt_state.last_captured.as_ref()?.1;
+            // SAFETY: `scratch` is 32 aligned bytes, larger than any typed C
+            // target (asserted above), and `scratch_length` is one `SqlLen`.
+            let converted = unsafe {
+                convert_typed_c(
+                    value,
+                    target_type,
+                    scratch.as_mut_ptr().cast(),
+                    &mut scratch_length,
+                )
+            };
+            if matches!(converted, Err(ConvError::Restricted)) {
+                post_diag(stmt_state, ConvError::Restricted.into());
+                return Some(SQL_ERROR);
+            }
+        }
+        _ => return None,
+    }
+    // SAFETY: `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
+    unsafe { write_if_some(strlen_or_ind_ptr, 0) };
+    stmt_state.current_row_last_col = col_index;
+    stmt_state.last_captured = None;
+    stmt_state.partial_text_offset = None;
+    Some(SQL_SUCCESS)
 }
 
 /// Delivers one chunk of an already-buffered string from `offset` onward without
@@ -8339,7 +8559,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_buffered_decimal_uses_odbc_text_without_allocating() {
+    fn complete_buffered_number_uses_odbc_text_without_allocating() {
         use mssql_tds::datatypes::decoder::DecimalParts;
 
         for (input, expected) in [
@@ -8352,11 +8572,13 @@ mod tests {
             let mut indicator = 0;
 
             assert!(unsafe {
-                try_write_complete_buffered_decimal(
+                try_write_complete_buffered_number(
                     &decimal,
+                    SQL_C_CHAR,
                     output.as_mut_ptr().cast(),
                     output.len() as SqlLen,
                     &mut indicator,
+                    TextOutput::UTF8,
                 )
             });
             assert_eq!(
@@ -8365,6 +8587,756 @@ mod tests {
             );
             assert_eq!(output[expected.len()], 0);
             assert_eq!(indicator, expected.len() as SqlLen);
+        }
+    }
+
+    /// The direct helper delivers only what fits: a value that would truncate
+    /// or overflow must leave both outputs untouched, because the captured path
+    /// then answers it. A wide value lands whole at an odd address, and a null
+    /// indicator is skipped.
+    #[test]
+    fn complete_buffered_number_writes_nothing_unless_it_fits() {
+        let value = number_value_dec("12.3400", 18, 4);
+        for (target_type, buffer_length) in [
+            (SQL_C_CHAR, 5),
+            (SQL_C_CHAR, 1),
+            (SQL_C_CHAR, 0),
+            (SQL_C_WCHAR, 11),
+            (SQL_C_WCHAR, 3),
+        ] {
+            let mut output = [0xAA_u8; 16];
+            let mut indicator: SqlLen = -7;
+            assert!(!unsafe {
+                try_write_complete_buffered_number(
+                    &value,
+                    target_type,
+                    output.as_mut_ptr().cast(),
+                    buffer_length,
+                    &mut indicator,
+                    TextOutput::UTF8,
+                )
+            });
+            assert_eq!(output, [0xAA; 16], "{target_type} {buffer_length}");
+            assert_eq!(indicator, -7, "{target_type} {buffer_length}");
+        }
+
+        // 12.3400 into 6 wide characters drops two zeros and fits.
+        let mut output = [0xAA_u8; 16];
+        assert!(unsafe {
+            try_write_complete_buffered_number(
+                &value,
+                SQL_C_WCHAR,
+                output.as_mut_ptr().add(1).cast(),
+                13,
+                std::ptr::null_mut(),
+                TextOutput::UTF8,
+            )
+        });
+        let mut expected = vec![0xAA];
+        expected.extend("12.34\0".bytes().flat_map(|b| [b, 0]));
+        expected.resize(16, 0xAA);
+        assert_eq!(output.as_slice(), expected.as_slice());
+    }
+
+    fn number_value_dec(text: &str, precision: u8, scale: u8) -> ColumnValues {
+        use mssql_tds::datatypes::decoder::DecimalParts;
+        ColumnValues::Decimal(DecimalParts::from_string(text, precision, scale).unwrap())
+    }
+
+    fn number_value_num(text: &str, precision: u8, scale: u8) -> ColumnValues {
+        use mssql_tds::datatypes::decoder::DecimalParts;
+        ColumnValues::Numeric(DecimalParts::from_string(text, precision, scale).unwrap())
+    }
+
+    fn number_value_money(scaled: i64) -> ColumnValues {
+        ColumnValues::Money(mssql_tds::datatypes::column_values::SqlMoney {
+            lsb_part: scaled as i32,
+            msb_part: (scaled >> 32) as i32,
+        })
+    }
+
+    /// Positions `h`'s statement on a fresh buffered row holding `value` in
+    /// column 1, padded to `width` columns.
+    fn number_row(h: &TestHandles, value: &ColumnValues, width: usize) {
+        let mut values = vec![ColumnValues::Int(0); width];
+        values[0] = value.clone();
+        stmt_with_buffered_values(h, values);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut state = stmt.inner.lock().unwrap();
+        state.current_row_last_col = 0;
+        state.last_captured = None;
+        state.partial_text_offset = None;
+    }
+
+    const UNTOUCHED_LENGTH: SqlLen = -12_345;
+
+    #[derive(Debug)]
+    struct NumberRead {
+        rc: SqlReturn,
+        state: Option<[u8; 5]>,
+        length: SqlLen,
+        bytes: Vec<u8>,
+    }
+
+    /// One `SQLGetData` of column 1 into a `buffer_length`-byte buffer of
+    /// `0xAA`, through the exported entry point.
+    fn read_number(h: &TestHandles, target_type: SqlSmallInt, buffer_length: usize) -> NumberRead {
+        let mut bytes = vec![0xAA_u8; buffer_length.max(1)];
+        let mut length = UNTOUCHED_LENGTH;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                target_type,
+                bytes.as_mut_ptr().cast(),
+                buffer_length as SqlLen,
+                &mut length,
+            )
+        };
+        bytes.truncate(buffer_length);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = (rc != SQL_SUCCESS && rc != SQL_NO_DATA).then(|| {
+            stmt.inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .last()
+                .unwrap()
+                .sql_state
+        });
+        NumberRead {
+            rc,
+            state,
+            length,
+            bytes,
+        }
+    }
+
+    /// `text` and its terminator as `target_type` bytes, then `0xAA` up to
+    /// `buffer_length`.
+    fn number_bytes(text: &str, target_type: SqlSmallInt, buffer_length: usize) -> Vec<u8> {
+        let mut bytes: Vec<u8> = if target_type == SQL_C_WCHAR {
+            text.bytes().chain([0]).flat_map(|b| [b, 0]).collect()
+        } else {
+            text.bytes().chain([0]).collect()
+        };
+        bytes.resize(buffer_length, 0xAA);
+        bytes
+    }
+
+    /// msodbcsql 18.7.1.1's own answers (`SQL_DRIVER_VER` 18.07.0001), copied
+    /// from a probe over odbc32 that called `SQLGetData` on `SELECT CAST(...)`
+    /// into every buffer size from 0 bytes up: `E` is `22003`, `F<text>` is
+    /// `SQL_SUCCESS` with that text and its own length, `T<length>:<text>` is
+    /// `01004` with that text and the full length in bytes. `D` marks parity
+    /// deviation 58: msodbcsql returns `SQL_SUCCESS` with integer digits cut
+    /// off, where this driver reports `22003`.
+    #[allow(clippy::type_complexity)]
+    fn msodbcsql_get_data_number_text() -> Vec<(ColumnValues, SqlSmallInt, &'static str)> {
+        use mssql_tds::datatypes::column_values::SqlSmallMoney;
+        let dec = number_value_dec;
+        let num = number_value_num;
+        let money = number_value_money;
+        vec![
+            (
+                dec("12.3400", 18, 4),
+                SQL_C_CHAR,
+                "E E T7:1 T7:12 T7:12 T7:12.3 F12.34 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                dec("12.3400", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T14:1 T14:1 T14:12 T14:12 T14:12 T14:12 T14:12.3 T14:12.3 F12.34 F12.34 F12.340 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                dec("123.4567", 18, 4),
+                SQL_C_CHAR,
+                "E E T8:1 T8:12 T8:123 T8:123 T8:123.4 T8:123.45 T8:123.456 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567",
+            ),
+            (
+                dec("123.4567", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T16:1 T16:1 T16:12 T16:12 T16:123 T16:123 T16:123 T16:123 T16:123.4 T16:123.4 T16:123.45 T16:123.45 T16:123.456 T16:123.456 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567 F123.4567",
+            ),
+            (
+                dec("-12.3400", 18, 4),
+                SQL_C_CHAR,
+                "E E T8:- T8:-1 T8:-12 T8:-12 T8:-12.3 F-12.34 F-12.340 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400",
+            ),
+            (
+                dec("-12.3400", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T16:- T16:- T16:-1 T16:-1 T16:-12 T16:-12 T16:-12 T16:-12 T16:-12.3 T16:-12.3 F-12.34 F-12.34 F-12.340 F-12.340 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400 F-12.3400",
+            ),
+            (
+                dec("0.5000", 18, 4),
+                SQL_C_CHAR,
+                "E E T5:0 F.5 F.50 F.500 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000",
+            ),
+            (
+                dec("0.5000", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T10:0 T10:0 F.5 F.5 F.50 F.50 F.500 F.500 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000",
+            ),
+            (
+                dec("-0.5000", 18, 4),
+                SQL_C_CHAR,
+                "E E T6:0 T6:0 F-.5 F-.50 F-.500 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000",
+            ),
+            (
+                dec("-0.5000", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T12:0 T12:0 T12:0 T12:0 F-.5 F-.5 F-.50 F-.50 F-.500 F-.500 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000 F-.5000",
+            ),
+            (
+                dec("1234567.0000", 18, 4),
+                SQL_C_CHAR,
+                "E E E E E E E E F1234567 F1234567 F1234567.0 F1234567.00 F1234567.000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000",
+            ),
+            (
+                dec("1234567.0000", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E D D D D D D D D D D D D F1234567 F1234567 F1234567 F1234567 F1234567.0 F1234567.0 F1234567.00 F1234567.00 F1234567.000 F1234567.000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000 F1234567.0000",
+            ),
+            (
+                dec("12345", 5, 0),
+                SQL_C_CHAR,
+                "E E E E E E F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345",
+            ),
+            (
+                dec("12345", 5, 0),
+                SQL_C_WCHAR,
+                "E E E E D D D D D D D D F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345",
+            ),
+            (
+                dec("-1.2345678901234567890123456789012345678", 38, 37),
+                SQL_C_CHAR,
+                "E E T40:- T40:-1 T40:-1 T40:-1.2 T40:-1.23 T40:-1.234 T40:-1.2345 T40:-1.23456 T40:-1.234567 T40:-1.2345678 T40:-1.23456789 T40:-1.234567890 T40:-1.2345678901 T40:-1.23456789012 T40:-1.234567890123 T40:-1.2345678901234 T40:-1.23456789012345 T40:-1.234567890123456 T40:-1.2345678901234567 T40:-1.23456789012345678 T40:-1.234567890123456789 T40:-1.2345678901234567890",
+            ),
+            (
+                dec("-1.2345678901234567890123456789012345678", 38, 37),
+                SQL_C_WCHAR,
+                "E E E E T80:- T80:- T80:-1 T80:-1 T80:-1 T80:-1 T80:-1.2 T80:-1.2 T80:-1.23 T80:-1.23 T80:-1.234 T80:-1.234 T80:-1.2345 T80:-1.2345 T80:-1.23456 T80:-1.23456 T80:-1.234567 T80:-1.234567 T80:-1.2345678 T80:-1.2345678 T80:-1.23456789 T80:-1.23456789 T80:-1.234567890 T80:-1.234567890 T80:-1.2345678901 T80:-1.2345678901 T80:-1.23456789012 T80:-1.23456789012 T80:-1.234567890123 T80:-1.234567890123 T80:-1.2345678901234 T80:-1.2345678901234 T80:-1.23456789012345 T80:-1.23456789012345 T80:-1.234567890123456 T80:-1.234567890123456 T80:-1.2345678901234567 T80:-1.2345678901234567 T80:-1.23456789012345678 T80:-1.23456789012345678 T80:-1.234567890123456789 T80:-1.234567890123456789 T80:-1.2345678901234567890",
+            ),
+            (
+                num("12.3400", 18, 4),
+                SQL_C_CHAR,
+                "E E T7:1 T7:12 T7:12 T7:12.3 F12.34 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                num("12.3400", 18, 4),
+                SQL_C_WCHAR,
+                "E E E E T14:1 T14:1 T14:12 T14:12 T14:12 T14:12 T14:12.3 T14:12.3 F12.34 F12.34 F12.340 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                money(123_400),
+                SQL_C_CHAR,
+                "E E E T7:12 T7:12. T7:12.3 F12.34 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                money(123_400),
+                SQL_C_WCHAR,
+                "E E E E E E T14:12 T14:12 T14:12. T14:12. T14:12.3 T14:12.3 F12.34 F12.34 F12.340 F12.340 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400 F12.3400",
+            ),
+            (
+                money(i64::MIN),
+                SQL_C_CHAR,
+                "E E E E E E E E E E E E E E E E E T21:-922337203685477 T21:-922337203685477. T21:-922337203685477.5 T21:-922337203685477.58 T21:-922337203685477.580 F-922337203685477.5808 F-922337203685477.5808",
+            ),
+            (
+                money(i64::MIN),
+                SQL_C_WCHAR,
+                "E E E E E E E E E E E E E E E E E E E E E E E E E E E E E E E E E E T42:-922337203685477 T42:-922337203685477 T42:-922337203685477. T42:-922337203685477. T42:-922337203685477.5 T42:-922337203685477.5 T42:-922337203685477.58 T42:-922337203685477.58 T42:-922337203685477.580 T42:-922337203685477.580 F-922337203685477.5808 F-922337203685477.5808 F-922337203685477.5808",
+            ),
+            (
+                ColumnValues::SmallMoney(SqlSmallMoney { int_val: 5_000 }),
+                SQL_C_CHAR,
+                "E E T5:0 F.5 F.50 F.500 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000",
+            ),
+            (
+                ColumnValues::SmallMoney(SqlSmallMoney { int_val: 5_000 }),
+                SQL_C_WCHAR,
+                "E E E E T10:0 T10:0 F.5 F.5 F.50 F.50 F.500 F.500 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000 F.5000",
+            ),
+            (
+                ColumnValues::Int(12_345),
+                SQL_C_CHAR,
+                "E E E E E E F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345",
+            ),
+            (
+                ColumnValues::Int(12_345),
+                SQL_C_WCHAR,
+                "E E E E E E E E E E E E F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345 F12345",
+            ),
+            (
+                ColumnValues::Bit(true),
+                SQL_C_CHAR,
+                "E E F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1",
+            ),
+            (
+                ColumnValues::Bit(true),
+                SQL_C_WCHAR,
+                "E E E E F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1 F1",
+            ),
+        ]
+    }
+
+    /// Every probed value, target and buffer size, through a one-column row
+    /// (the captured path) and a nine-column row (the direct path), against
+    /// msodbcsql's literal answers. The call after a `01004` finds nothing
+    /// left (an empty success), and the one after that, or after a success or
+    /// a `22003`, is `SQL_NO_DATA`.
+    #[test]
+    fn get_data_number_text_matches_msodbcsql() {
+        let mut checked = 0;
+        for width in [1, 9] {
+            for (value, target_type, answers) in msodbcsql_get_data_number_text() {
+                let h = TestHandles::with_env_dbc_stmt();
+                let unit = if target_type == SQL_C_WCHAR { 2 } else { 1 };
+                for (buffer_length, answer) in answers.split(' ').enumerate() {
+                    let case = format!("{value:?} {target_type} {buffer_length} {width}");
+                    number_row(&h, &value, width);
+                    let read = read_number(&h, target_type, buffer_length);
+                    let truncated = match answer.as_bytes()[0] {
+                        b'E' | b'D' => {
+                            assert_eq!(read.rc, SQL_ERROR, "{case}");
+                            assert_eq!(read.state, Some(*b"22003"), "{case}");
+                            assert_eq!(read.length, UNTOUCHED_LENGTH, "{case}");
+                            assert!(read.bytes.iter().all(|&b| b == 0xAA), "{case}");
+                            false
+                        }
+                        b'F' => {
+                            let text = &answer[1..];
+                            assert_eq!(read.rc, SQL_SUCCESS, "{case}");
+                            assert_eq!(read.length, (text.len() * unit) as SqlLen, "{case}");
+                            assert_eq!(
+                                read.bytes,
+                                number_bytes(text, target_type, buffer_length),
+                                "{case}"
+                            );
+                            false
+                        }
+                        _ => {
+                            let (length, text) = answer[1..].split_once(':').unwrap();
+                            assert_eq!(read.rc, SQL_SUCCESS_WITH_INFO, "{case}");
+                            assert_eq!(read.state, Some(*b"01004"), "{case}");
+                            assert_eq!(read.length, length.parse::<SqlLen>().unwrap(), "{case}");
+                            assert_eq!(
+                                read.bytes,
+                                number_bytes(text, target_type, buffer_length),
+                                "{case}"
+                            );
+                            true
+                        }
+                    };
+                    if truncated {
+                        let rest = read_number(&h, target_type, 64);
+                        assert_eq!(rest.rc, SQL_SUCCESS, "{case}");
+                        assert_eq!(rest.length, 0, "{case}");
+                        assert_eq!(rest.bytes, number_bytes("", target_type, 64), "{case}");
+                    }
+                    assert_eq!(read_number(&h, target_type, 64).rc, SQL_NO_DATA, "{case}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 1_900, "{checked}");
+    }
+
+    /// What msodbcsql answers after a `01004` on a number, measured against
+    /// 18.7.1.1 for each follow-up target: an empty success whatever the type,
+    /// except a character buffer with no room for the terminator (`01004`,
+    /// still drained) and a type the number cannot convert to (`07006`, still
+    /// drained). `SQL_C_NUMERIC` is not implemented for `SQLGetData` here at
+    /// all (`HYC00`), drained or not.
+    #[test]
+    fn get_data_after_a_truncated_number_finds_nothing_left() {
+        use crate::api::odbc_types::SQL_C_NUMERIC;
+
+        let value = number_value_dec("12.3400", 18, 4);
+        let empty_char = |read: &NumberRead, target_type, buffer_length| {
+            assert_eq!(read.rc, SQL_SUCCESS);
+            assert_eq!(read.length, 0);
+            assert_eq!(read.bytes, number_bytes("", target_type, buffer_length));
+        };
+        for width in [1, 9] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let truncate = |target_type, buffer_length| {
+                number_row(&h, &value, width);
+                assert_eq!(
+                    read_number(&h, target_type, buffer_length).rc,
+                    SQL_SUCCESS_WITH_INFO
+                );
+            };
+
+            let short = |target_type| if target_type == SQL_C_WCHAR { 6 } else { 3 };
+            for target_type in [SQL_C_CHAR, SQL_C_WCHAR] {
+                truncate(target_type, short(target_type));
+                let no_room = read_number(&h, target_type, 0);
+                assert_eq!(no_room.rc, SQL_SUCCESS_WITH_INFO);
+                assert_eq!(no_room.state, Some(*b"01004"));
+                assert_eq!(no_room.length, 0);
+                let one_unit = if target_type == SQL_C_WCHAR { 2 } else { 1 };
+                empty_char(
+                    &read_number(&h, target_type, one_unit),
+                    target_type,
+                    one_unit,
+                );
+                assert_eq!(read_number(&h, target_type, 64).rc, SQL_NO_DATA);
+            }
+
+            for (first, then) in [(SQL_C_CHAR, SQL_C_WCHAR), (SQL_C_WCHAR, SQL_C_CHAR)] {
+                truncate(first, short(first));
+                empty_char(&read_number(&h, then, 64), then, 64);
+                assert_eq!(read_number(&h, first, 64).rc, SQL_NO_DATA);
+            }
+
+            for target_type in [SQL_C_SLONG, SQL_C_BINARY] {
+                truncate(SQL_C_CHAR, 3);
+                let read = read_number(&h, target_type, 8);
+                assert_eq!(read.rc, SQL_SUCCESS, "{target_type}");
+                assert_eq!(read.length, 0, "{target_type}");
+                assert_eq!(read.bytes, [0xAA; 8], "{target_type}");
+                assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA);
+            }
+
+            for (target_type, state) in [
+                (SQL_C_TYPE_DATE, *b"07006"),
+                (SQL_C_GUID, *b"07006"),
+                (SQL_C_NUMERIC, *b"HYC00"),
+            ] {
+                truncate(SQL_C_CHAR, 3);
+                let read = read_number(&h, target_type, 32);
+                assert_eq!(read.rc, SQL_ERROR, "{target_type}");
+                assert_eq!(read.state, Some(state), "{target_type}");
+                assert_eq!(read.bytes, [0xAA; 32], "{target_type}");
+                empty_char(&read_number(&h, SQL_C_CHAR, 64), SQL_C_CHAR, 64);
+            }
+
+            // A 22003 consumes the column whatever is asked next.
+            for target_type in [SQL_C_CHAR, SQL_C_SLONG, SQL_C_BINARY] {
+                number_row(&h, &value, width);
+                assert_eq!(read_number(&h, SQL_C_CHAR, 1).rc, SQL_ERROR);
+                assert_eq!(read_number(&h, target_type, 64).rc, SQL_NO_DATA);
+            }
+
+            // No length pointer: msodbcsql truncates and drains all the same.
+            number_row(&h, &value, width);
+            let mut output = [0xAA_u8; 3];
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        3,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(&output, b"12\0");
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        3,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(&output, b"\x002\0");
+        }
+    }
+
+    /// A nine-column row delivers a fitting number straight from the buffered
+    /// row, leaving the value there; one that truncates, a one-column row and
+    /// a null target take it into the captured path instead.
+    #[test]
+    fn get_data_number_routes_a_fitting_wide_row_value_directly() {
+        let value = number_value_dec("12.3400", 18, 4);
+        let h = TestHandles::with_env_dbc_stmt();
+        let value_left_in_row = || {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            state
+                .buffered_get_data_row
+                .as_ref()
+                .is_some_and(|row| row.values[0].is_some())
+        };
+        for (width, target_type, buffer_length, direct) in [
+            (9, SQL_C_CHAR, 64, true),
+            (9, SQL_C_WCHAR, 128, true),
+            (9, SQL_C_CHAR, 6, true),
+            (9, SQL_C_CHAR, 5, false),
+            (1, SQL_C_CHAR, 64, false),
+        ] {
+            let case = format!("{width} {target_type} {buffer_length}");
+            number_row(&h, &value, width);
+            let read = read_number(&h, target_type, buffer_length);
+            assert!(
+                read.rc == SQL_SUCCESS || read.rc == SQL_SUCCESS_WITH_INFO,
+                "{case}"
+            );
+            assert_eq!(value_left_in_row(), direct, "{case}");
+        }
+
+        number_row(&h, &value, 9);
+        let mut length = UNTOUCHED_LENGTH;
+        let rc =
+            unsafe { sql_get_data(h.stmt, 1, SQL_C_CHAR, std::ptr::null_mut(), 64, &mut length) };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert!(!value_left_in_row());
+    }
+
+    /// msodbcsql 18.7.1.1's typed follow-ups after a `01004`, on values out of
+    /// range for most of those types: an empty success for every type the
+    /// number converts to, without the `22003` or `01S07` a first call would
+    /// report, and `07006`, still drained, for the time types.
+    #[test]
+    fn get_data_after_a_truncated_number_converts_nothing() {
+        use crate::api::odbc_types::{
+            SQL_C_BIT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_SBIGINT, SQL_C_SSHORT, SQL_C_STINYINT,
+            SQL_C_TYPE_TIME, SQL_C_UTINYINT,
+        };
+
+        let values = [
+            (number_value_dec("12345678901.5", 18, 1), 12),
+            (number_value_money(3_002_500), 6),
+            (number_value_num("-40000.75", 10, 2), 7),
+        ];
+        for width in [1, 9] {
+            let h = TestHandles::with_env_dbc_stmt();
+            for (value, short) in &values {
+                let case = |target_type| format!("{value:?} {target_type} {width}");
+                for target_type in [
+                    SQL_C_STINYINT,
+                    SQL_C_UTINYINT,
+                    SQL_C_SSHORT,
+                    SQL_C_SLONG,
+                    SQL_C_SBIGINT,
+                    SQL_C_BIT,
+                    SQL_C_FLOAT,
+                    SQL_C_DOUBLE,
+                ] {
+                    number_row(&h, value, width);
+                    let first = read_number(&h, SQL_C_CHAR, *short);
+                    assert_eq!(first.rc, SQL_SUCCESS_WITH_INFO, "{}", case(target_type));
+                    let read = read_number(&h, target_type, 32);
+                    assert_eq!(read.rc, SQL_SUCCESS, "{}", case(target_type));
+                    assert_eq!(read.length, 0, "{}", case(target_type));
+                    assert_eq!(read.bytes, [0xAA; 32], "{}", case(target_type));
+                    assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA);
+                }
+                for target_type in [SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP] {
+                    number_row(&h, value, width);
+                    read_number(&h, SQL_C_CHAR, *short);
+                    let read = read_number(&h, target_type, 32);
+                    assert_eq!(read.rc, SQL_ERROR, "{}", case(target_type));
+                    assert_eq!(read.state, Some(*b"07006"), "{}", case(target_type));
+                    assert_eq!(read.bytes, [0xAA; 32], "{}", case(target_type));
+                    assert_eq!(read_number(&h, SQL_C_CHAR, 64).length, 0);
+                }
+            }
+        }
+    }
+
+    /// A NULL target pointer keeps the general text path, unchanged by
+    /// AB#52304: the full length is reported (not the length `12.3400` would
+    /// have after dropping zeros to fit 6 bytes) and the column consumed.
+    /// Windows' Driver Manager answers this call with `HY009` before it
+    /// reaches a driver.
+    #[test]
+    fn get_data_number_into_a_null_target_keeps_the_general_path() {
+        let h = TestHandles::with_env_dbc_stmt();
+        for width in [1, 9] {
+            for buffer_length in [10, 6] {
+                number_row(&h, &number_value_dec("12.3400", 18, 4), width);
+                let mut length = UNTOUCHED_LENGTH;
+                let rc = unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        std::ptr::null_mut(),
+                        buffer_length,
+                        &mut length,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS, "{width} {buffer_length}");
+                assert_eq!(length, 7, "{width} {buffer_length}");
+                assert_eq!(
+                    read_number(&h, SQL_C_CHAR, 64).rc,
+                    SQL_NO_DATA,
+                    "{width} {buffer_length}"
+                );
+            }
+
+            // A follow-up after a 01004 has nothing left whatever the target
+            // pointer: a null one reports length 0 like any other follow-up,
+            // and still `01004` with no room for the terminator.
+            number_row(&h, &number_value_dec("12.3400", 18, 4), width);
+            assert_eq!(
+                read_number(&h, SQL_C_CHAR, 3).rc,
+                SQL_SUCCESS_WITH_INFO,
+                "{width}"
+            );
+            for (buffer_length, expected) in [(0, SQL_SUCCESS_WITH_INFO), (10, SQL_SUCCESS)] {
+                let mut length = UNTOUCHED_LENGTH;
+                let rc = unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        std::ptr::null_mut(),
+                        buffer_length,
+                        &mut length,
+                    )
+                };
+                assert_eq!(rc, expected, "{width} {buffer_length}");
+                assert_eq!(length, 0, "{width} {buffer_length}");
+            }
+            assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA, "{width}");
+        }
+    }
+
+    /// A narrow client whose text is not ASCII keeps the general path's plain
+    /// truncation: UTF-32LE text, its full length, `01004` and no `22003`, and
+    /// the next call returns the rest of the text, as it always has.
+    #[cfg(unix)]
+    #[test]
+    fn get_data_number_for_a_non_ascii_narrow_client_keeps_plain_truncation() {
+        let encoding =
+            crate::conversion::client_encoding::ClientEncoding::for_code_page(12000).unwrap();
+        let h = TestHandles::with_env_dbc_stmt_encoding(encoding);
+        for width in [1, 9] {
+            number_row(&h, &ColumnValues::Int(12_345), width);
+            let read = read_number(&h, SQL_C_CHAR, 9);
+            assert_eq!(read.rc, SQL_SUCCESS_WITH_INFO, "{width}");
+            assert_eq!(read.length, 20, "{width}");
+            assert_eq!(&read.bytes[..8], b"1\0\0\x002\0\0\0", "{width}");
+            let rest = read_number(&h, SQL_C_CHAR, 64);
+            assert_eq!(rest.rc, SQL_SUCCESS, "{width}");
+            assert_eq!(rest.length, 12, "{width}");
+            assert_eq!(&rest.bytes[..12], b"3\0\0\x004\0\0\x005\0\0\0", "{width}");
+            assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_NO_DATA, "{width}");
+        }
+    }
+
+    /// No number delivered as text allocates on a buffered row, through either
+    /// path: a fit cold, and a truncation, an out-of-range and the drained
+    /// follow-up once diagnostic storage is warm (`post_diag` pushes into a
+    /// `Vec` whose capacity `free_errors` keeps).
+    #[test]
+    #[cfg_attr(miri, ignore = "allocations are not counted under Miri")]
+    fn get_data_number_text_does_not_allocate() {
+        use crate::test_support::allocations_during;
+        use mssql_tds::datatypes::column_values::SqlSmallMoney;
+
+        let (_, counted) = allocations_during(|| String::from("counter check"));
+        assert!(
+            counted.is_some_and(|n| n > 0),
+            "the allocation counter works"
+        );
+        let values = [
+            number_value_dec("-12.3400", 18, 4),
+            number_value_num("0.5000", 18, 4),
+            number_value_money(-123_400),
+            ColumnValues::SmallMoney(SqlSmallMoney { int_val: 5_000 }),
+            ColumnValues::Int(-12_345),
+            ColumnValues::Bit(true),
+        ];
+        let mut checked = 0;
+        let mut outcomes = std::collections::BTreeSet::new();
+        for width in [1, 9] {
+            for value in &values {
+                for target_type in [SQL_C_CHAR, SQL_C_WCHAR] {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    let unit = if target_type == SQL_C_WCHAR { 2 } else { 1 };
+                    number_row(&h, value, width);
+                    let mut output = [0xAA_u8; 128];
+                    let mut length: SqlLen = 0;
+                    let read = |buffer_length: usize,
+                                output: &mut [u8; 128],
+                                length: &mut SqlLen| unsafe {
+                        sql_get_data(
+                            h.stmt,
+                            1,
+                            target_type,
+                            output.as_mut_ptr().cast(),
+                            buffer_length as SqlLen,
+                            length,
+                        )
+                    };
+                    let (rc, fits) = allocations_during(|| read(128, &mut output, &mut length));
+                    assert_eq!(rc, SQL_SUCCESS);
+                    assert_eq!(fits, Some(0), "{value:?} {target_type} {width}");
+                    // Warm the diagnostic storage, then measure each outcome.
+                    number_row(&h, value, width);
+                    let _ = read(unit, &mut output, &mut length);
+                    for buffer_length in [unit, 3 * unit, 4 * unit] {
+                        number_row(&h, value, width);
+                        let (rc, allocations) =
+                            allocations_during(|| read(buffer_length, &mut output, &mut length));
+                        assert_eq!(
+                            allocations,
+                            Some(0),
+                            "{value:?} {target_type} {buffer_length}"
+                        );
+                        outcomes.insert(rc);
+                        if rc == SQL_SUCCESS_WITH_INFO {
+                            let (rc, allocations) =
+                                allocations_during(|| read(128, &mut output, &mut length));
+                            assert_eq!(rc, SQL_SUCCESS);
+                            assert_eq!(allocations, Some(0), "drained {value:?} {target_type}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 6 * 2 * 3);
+        assert_eq!(
+            outcomes,
+            [SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_ERROR].into()
+        );
+    }
+
+    /// While the wire still holds unread data, a truncated number keeps the
+    /// statement's claim on it until the follow-up consumes the column, as a
+    /// truncated string does; a fit or a `22003` consumes it at once.
+    #[test]
+    fn get_data_number_text_releases_busy_when_the_column_is_consumed() {
+        for (first_buffer, follow_up) in [(3, true), (1, false), (64, false)] {
+            let h = TestHandles::with_env_dbc_stmt();
+            stmt_with_buffered_values(&h, vec![number_value_dec("12.3400", 18, 4)]);
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let mut client = mssql_tds::test_client_support::tds_client_from_tokens(vec![
+                mssql_tds::test_client_support::col_metadata_empty(),
+                mssql_tds::test_client_support::done_no_more(),
+            ]);
+            dbc.runtime
+                .block_on(client.execute("SELECT 12.34;".to_string(), ()))
+                .unwrap();
+            {
+                let mut dbc_state = dbc.inner.lock().unwrap();
+                dbc_state.wire.put_client_for_test(client);
+                dbc_state.wire.set_owner_for_test(Some(h.stmt));
+            }
+            let owner = || dbc.inner.lock().unwrap().wire.statement_owner();
+
+            read_number(&h, SQL_C_CHAR, first_buffer);
+            if follow_up {
+                assert_eq!(owner(), Some(h.stmt), "{first_buffer}");
+                assert_eq!(read_number(&h, SQL_C_CHAR, 64).rc, SQL_SUCCESS);
+            }
+            assert!(owner().is_none(), "{first_buffer}");
         }
     }
 

@@ -132,6 +132,10 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Independent of the auth version so stacked consumers can detect pooled
     // caller-owned token providers without relying on a signature change.
     m.add("_ASYNC_POOL_TOKEN_PROVIDER_VERSION", 1)?;
+    // Pooled raw access tokens supplied as the plain `access_token` context string.
+    m.add("_ASYNC_POOL_RAW_TOKEN_VERSION", 1)?;
+    // Pooled ActiveDirectoryDefault keyed by its exact token, with entra_tenant.
+    m.add("_ASYNC_POOL_DEFAULT_VERSION", 1)?;
     // Pooled connections accept nonzero ConnectRetryCount and recover transparently.
     m.add("_ASYNC_POOL_RECOVERY_VERSION", 1)?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;

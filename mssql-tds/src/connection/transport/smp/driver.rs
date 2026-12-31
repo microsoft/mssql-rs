@@ -36,8 +36,8 @@ use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpHeader};
 use crate::connection::transport::smp::io::{
     BufferedFrame, FramePayload, MAX_COALESCED_BYTES, MAX_FRAMES_PER_POLL, SMP_READ_CHUNK_SIZE,
-    SmpIo, SmpReadCell, WriteState, closed_while_reading, dispatch_frame, next_buffered_frame,
-    poll_read_rx, read_would_block, reserve_rx, take_coalesce_buf,
+    SmpIo, SmpReadCell, WriteState, closed_while_reading, dispatch_frame, holds_payload_for,
+    next_buffered_frame, poll_read_rx, read_would_block, reserve_rx, take_coalesce_buf,
 };
 use crate::connection::transport::smp::session::MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
 use crate::connection::transport::smp::shared::{
@@ -59,6 +59,8 @@ pub(crate) enum SmpDriverCmd {
         credit: SendCreditGuard,
         /// `None` when the sender does not wait for the write.
         done_tx: Option<oneshot::Sender<TdsResult<()>>>,
+        /// Refused if the session holds received payload bytes when stamped.
+        require_drained: bool,
     },
     Ack {
         entry: Arc<SmpSessionEntry>,
@@ -425,7 +427,7 @@ impl SmpDriver {
                     match self.poll_next_cmd(cx) {
                         Poll::Ready(Some(cmd)) => {
                             dequeued += 1;
-                            match self.stamp_cmd(cmd) {
+                            match self.stamp_cmd(cmd, io.rx()) {
                                 CmdOutcome::Frame(frame) => {
                                     if self.start_batch(io, frame, &mut dequeued) {
                                         return LoopStep::Done;
@@ -549,7 +551,7 @@ impl SmpDriver {
             *dequeued += 1;
             // A shutdown's FINs and stream shutdown follow the frames before it.
             let ends_batch = matches!(cmd, SmpDriverCmd::Shutdown { .. });
-            match self.stamp_cmd(cmd) {
+            match self.stamp_cmd(cmd, io.rx()) {
                 CmdOutcome::Frame(next) => {
                     if let Some(entry_ptr) = next.fin_entry {
                         batch_fin_entries[batch_fin_count] = entry_ptr;
@@ -733,8 +735,9 @@ impl SmpDriver {
     }
 
     /// Stamps one command's frame at wire-commit time (`MC-SMP 3.1.5.2.1`), so
-    /// `SEQNUM`/`WNDW` follow queue order.
-    fn stamp_cmd(&mut self, cmd: SmpDriverCmd) -> CmdOutcome {
+    /// `SEQNUM`/`WNDW` follow queue order. `rx` holds the bytes read but not yet
+    /// dispatched.
+    fn stamp_cmd(&mut self, cmd: SmpDriverCmd, rx: &[u8]) -> CmdOutcome {
         self.shared.cmd_taken();
         match cmd {
             SmpDriverCmd::Shutdown { graceful, done_tx } => {
@@ -766,6 +769,7 @@ impl SmpDriver {
                 deadline,
                 mut credit,
                 done_tx,
+                require_drained,
             } => {
                 let payload_len = frame.len() - SMP_HEADER_SIZE;
                 let (stamped, frees_quota) = {
@@ -776,7 +780,18 @@ impl SmpDriver {
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
-                    let stamped = if core.is_syn_stamped() {
+                    // Reject queued or buffered inbound payload before stamping
+                    // (see `smp::io::holds_payload_for` for what passes unseen:
+                    // the driver stamps its writes before it reads).
+                    let stamped = if require_drained
+                        && (core.has_queued_recv_bytes() || holds_payload_for(rx, entry.sid))
+                    {
+                        core.release_reserved_send();
+                        Err(Error::ProtocolError(format!(
+                            "SMP session {} received payload bytes before its next request was sent",
+                            entry.sid
+                        )))
+                    } else if core.is_syn_stamped() {
                         core.stamp_data(payload_len)
                     } else {
                         core.release_reserved_send();
@@ -1201,7 +1216,7 @@ mod tests {
         INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SMP_ID, SmpFlags,
     };
     use crate::connection::transport::smp::io::{
-        InlineRead, InlineWrite, read_inline, write_inline,
+        InlineRead, InlineWrite, WriteGate, read_inline, write_inline,
     };
     use crate::connection::transport::smp::session::{
         SmpRecvGrowthPool, SmpRecvWindow, SmpSessionState,
@@ -1594,6 +1609,7 @@ mod tests {
             deadline,
             credit: SendCreditGuard::new(Arc::clone(entry)),
             done_tx,
+            require_drained: false,
         };
         assert!(send_cmd(shared, cmd_tx, cmd), "driver channel open");
         drop(core);
@@ -2147,8 +2163,7 @@ mod tests {
             &driver_waker,
             &entry,
             b"inline-msg",
-            None,
-            None,
+            WriteGate::default(),
         );
         let mut rx = match handed {
             InlineWrite::HandedOver(rx) => rx,
@@ -2182,8 +2197,7 @@ mod tests {
             &driver_waker2,
             &entry2,
             b"fail",
-            None,
-            None,
+            WriteGate::default(),
         );
         let rx2 = match handed2 {
             InlineWrite::HandedOver(rx) => rx,
