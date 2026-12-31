@@ -24,6 +24,9 @@ use crate::handles::dbc::ConnectionState;
 use crate::handles::wire::{ClaimPolicy, WireLease, WireOwner};
 use crate::handles::{DbcHandle, EnvHandle, handle_from_raw};
 
+/// The length prefix of a PLP value streamed without a known total length.
+pub(crate) const PLP_UNKNOWN: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
 /// Asserts the last record's SQLSTATE and message text (the driver prefixes the
 /// message, so the text is matched as a substring).
 pub(crate) fn assert_last_diag(records: &[DiagRecord], expected: DiagMsg) {

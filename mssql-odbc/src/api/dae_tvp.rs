@@ -518,9 +518,10 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
+    use crate::test_support::PLP_UNKNOWN;
+
     const ROW: u8 = 0x01;
     const END: u8 = 0x00;
-    const PLP_UNKNOWN: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
     const PLP_NULL: [u8; 8] = [0xFF; 8];
     const PLP_TERMINATOR: [u8; 4] = [0; 4];
 

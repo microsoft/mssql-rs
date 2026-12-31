@@ -998,13 +998,15 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
     EXPECT_EQ("abc", GetColumnChar(1));
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
+
 // Parity registry entry 60: a streamed SQL_C_WCHAR value whose bytes add up to
 // an odd total. This driver sends every byte, so SQL Server rejects the
-// statement (42000, native 8028 for nvarchar and 9420 for xml) and the session
-// survives. msodbcsql drops the half unit and stores the whole units. Asserted
-// on both legs, so CI keeps measuring the reference; SQL_SUCCEEDED rather than
-// SQL_SUCCESS because msodbcsql builds with bug 50982 fixed also warn 01000.
-// Single mode, so the temporary table belongs to this test's connection.
+// statement (42000, native 8028 for nvarchar and ntext and 9420 for xml) and
+// the session survives. msodbcsql drops the half unit and stores the whole
+// units. Asserted on both legs, prepared and direct, so CI keeps measuring the
+// reference; SQL_SUCCEEDED rather than SQL_SUCCESS because msodbcsql builds
+// with bug 50982 fixed also warn 01000. Single mode, so the temporary table
+// belongs to this test's connection.
 //
 // Benefits-from-mock-tds: on this driver's leg the test sees only the server's
 // rejection. A byte-level mock TDS server could assert that the odd byte itself
@@ -1026,39 +1028,50 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedValueIsSentWhole,
     const Case cases[] = {
         {"nvarchar(max)", SQL_WVARCHAR, 0, 8028, {'a', 'b', 'c'}, "ab"},
         {"nvarchar(10)", SQL_WVARCHAR, 10, 8028, {'a', 'b', 'c'}, "ab"},
+        {"ntext", SQL_WLONGVARCHAR, 1073741823, 8028, {'a', 'b', 'c'}, "ab"},
         {"xml", SQL_SS_XML, 0, 9420, {'<', 'a', '/', '>', '<'}, "<a/>"},
     };
+    const char* sql = "SELECT CAST(? AS nvarchar(max)) AS v";
+    SqlTString direct_sql = ODBCTestUtils::ToSqlTStr(sql);
     ExecDirect("CREATE TABLE #odd_sent_whole (i int)");
     for (const Case& c : cases) {
-        SCOPED_TRACE(c.name);
-        ASSERT_SQL_OK(Prepare("SELECT CAST(? AS nvarchar(max)) AS v"), SQL_HANDLE_STMT, stmt_);
-        SQLCHAR token = 0;
-        SQLLEN ind = SQL_DATA_AT_EXEC;
-        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR, c.sql_type,
-                                       c.column_size, 0, &token, 0, &ind),
-                      SQL_HANDLE_STMT, stmt_);
-        ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
-        SQLPOINTER value_ptr = nullptr;
-        ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
-        std::vector<SQLWCHAR> value = c.value;
-        const SQLLEN odd = static_cast<SQLLEN>(value.size() * sizeof(SQLWCHAR)) - 1;
-        ASSERT_SQL_OK(SQLPutData(stmt_, value.data(), odd), SQL_HANDLE_STMT, stmt_);
-        SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
-        if (comparing_msodbcsql) {
-            ASSERT_TRUE(SQL_SUCCEEDED(rc)) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
-            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-            EXPECT_EQ(c.stored, GetColumnChar(1));
-        } else {
-            ASSERT_EQ(SQL_ERROR, rc);
-            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
-            SQLINTEGER native = 0;
-            ASSERT_SQL_OK(SQLGetDiagField(SQL_HANDLE_STMT, stmt_, 1, SQL_DIAG_NATIVE, &native, 0,
-                                          nullptr),
+        for (const bool direct : {false, true}) {
+            SCOPED_TRACE(std::string(c.name) + (direct ? ", direct" : ", prepared"));
+            if (!direct) {
+                ASSERT_SQL_OK(Prepare(sql), SQL_HANDLE_STMT, stmt_);
+            }
+            SQLCHAR token = 0;
+            SQLLEN ind = SQL_DATA_AT_EXEC;
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR, c.sql_type,
+                                           c.column_size, 0, &token, 0, &ind),
                           SQL_HANDLE_STMT, stmt_);
-            EXPECT_EQ(c.native, native);
+            ASSERT_EQ(SQL_NEED_DATA,
+                      direct ? SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(direct_sql.c_str()),
+                                             SQL_NTS)
+                             : SQLExecute(stmt_));
+            SQLPOINTER value_ptr = nullptr;
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+            std::vector<SQLWCHAR> value = c.value;
+            const SQLLEN odd = static_cast<SQLLEN>(value.size() * sizeof(SQLWCHAR)) - 1;
+            ASSERT_SQL_OK(SQLPutData(stmt_, value.data(), odd), SQL_HANDLE_STMT, stmt_);
+            SQLRETURN rc = SQLParamData(stmt_, &value_ptr);
+            if (comparing_msodbcsql) {
+                ASSERT_TRUE(SQL_SUCCEEDED(rc))
+                    << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(c.stored, GetColumnChar(1));
+            } else {
+                ASSERT_EQ(SQL_ERROR, rc);
+                EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+                SQLINTEGER native = 0;
+                ASSERT_SQL_OK(SQLGetDiagField(SQL_HANDLE_STMT, stmt_, 1, SQL_DIAG_NATIVE, &native,
+                                              0, nullptr),
+                              SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(c.native, native);
+            }
+            SQLFreeStmt(stmt_, SQL_CLOSE);
+            SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
         }
-        SQLFreeStmt(stmt_, SQL_CLOSE);
-        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
     }
 
     SCOPED_TRACE("session check: the temporary table must still exist");
@@ -1068,6 +1081,7 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedValueIsSentWhole,
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
     ExecDirect("DROP TABLE #odd_sent_whole");
 }
+
 // Parity registry entry 60, the values this driver collects and converts whole
 // rather than streams: each loses the odd byte without a diagnostic, as a bound
 // value does. msodbcsql drops it too, so both legs store `ab`; this driver
@@ -1098,6 +1112,8 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountCollectedWideValueIsFloore
         {"nchar(10)", "SELECT RTRIM(CAST(? AS nvarchar(20)))", {{SQL_WCHAR, 10, true}}, 1,
          false},
         {"varchar(max)", "SELECT CAST(? AS varchar(max))", {{SQL_VARCHAR, 0, true}}, 1, false},
+        {"text", "SELECT CAST(? AS varchar(max))", {{SQL_LONGVARCHAR, 2147483647, true}}, 1,
+         false},
         {"nvarchar(max) between two collected nchar(10)",
          "SELECT CAST(? AS nvarchar(20)), CAST(? AS nvarchar(max)), CAST(? AS nvarchar(20))",
          {{SQL_WCHAR, 10, false}, {SQL_WVARCHAR, 0, true}, {SQL_WCHAR, 10, false}}, 2, false},
@@ -1132,6 +1148,11 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountCollectedWideValueIsFloore
         if (c.sent_whole && !comparing_msodbcsql) {
             ASSERT_EQ(SQL_ERROR, rc);
             EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+            SQLINTEGER native = 0;
+            ASSERT_SQL_OK(SQLGetDiagField(SQL_HANDLE_STMT, stmt_, 1, SQL_DIAG_NATIVE, &native, 0,
+                                          nullptr),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(8028, native);
         } else {
             if (comparing_msodbcsql) {
                 ASSERT_TRUE(SQL_SUCCEEDED(rc))
