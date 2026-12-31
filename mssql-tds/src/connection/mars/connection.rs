@@ -570,6 +570,12 @@ impl MarsConnection {
     /// refusals intact.
     fn dispose_rejected_cached_session(&self, mut entry: CachedMarsSession) {
         entry.reconcile_refused_start();
+        if entry.has_unread_fatal_error() {
+            entry.retire_if_request_may_be_active("cached session holds fatal unread server error");
+            self.mark_unrecoverable();
+            drop(entry);
+            return;
+        }
         match entry.smp_settlement() {
             SmpSettlement::Clean | SmpSettlement::Ended | SmpSettlement::Tail => drop(entry),
             SmpSettlement::Close if entry.is_clean_peer_fin_refusal() => drop(entry),
@@ -585,11 +591,16 @@ impl MarsConnection {
         }
     }
 
-    /// Runs once-only non-caching disposition on a MARS child [`TdsClient`]
-    /// before its transport drops, reconciling any confirmed zero-byte refused
-    /// start first and aborting the shared multiplexer *before* transport drop
-    /// on [`MarsClientCheckin::Retire`] so zero `FIN` can race abort.
+    /// Runs strictly once-only non-caching disposition on a MARS child
+    /// [`TdsClient`] before its transport drops, reconciling any confirmed
+    /// zero-byte refused start first, skipping duplicate invalidation when
+    /// reverse-order carrier drop already invalidated this checkout, and
+    /// aborting the shared multiplexer *before* transport drop on
+    /// [`MarsClientCheckin::Retire`] so zero `FIN` can race abort.
     pub(crate) fn dispose_non_clean_client(&self, client: &mut TdsClient) {
+        if !client.claim_mars_disposal() {
+            return;
+        }
         client.reconcile_mars_refused_start();
         match client.classify_for_mars_cache() {
             MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
@@ -597,7 +608,9 @@ impl MarsConnection {
             }
             MarsClientCheckin::Invalidate => {
                 self.recycle_session_settings(client.negotiated_settings.take());
-                self.invalidate_skipped_response();
+                if client.claim_mars_invalidation() {
+                    self.invalidate_skipped_response();
+                }
             }
             MarsClientCheckin::Retire => {
                 if let Some(net) = client.transport.as_network() {
@@ -713,6 +726,11 @@ impl MarsConnection {
     /// so `Retire` always aborts the multiplexer before transport drop. Call
     /// before dropping [`ActiveRequestToken`].
     pub(super) fn checkin_client(&self, mut client: Box<TdsClient>) {
+        if client.is_mars_disposed() {
+            client.disarm_mars_drop();
+            drop(client);
+            return;
+        }
         if client.negotiated_settings.case_sensitive_collation_seen {
             lock_unpoisoned(&self.shared_env).record_case_sensitive_collation();
         }
@@ -793,12 +811,19 @@ impl MarsConnection {
     ) -> TdsResult<Box<TdsClient>> {
         let mut client = self.build_session_client(Some(admitted.token.interval()))?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
-            guard.attach_session(
-                client
-                    .transport
-                    .as_network()
-                    .and_then(NetworkTransport::smp_session_weak),
-            );
+            let disposition = client.mars_disposition();
+            if let Some(disp) = disposition.as_ref() {
+                guard.attach_client(
+                    client
+                        .transport
+                        .as_network()
+                        .and_then(NetworkTransport::smp_session_weak),
+                    Arc::clone(disp),
+                );
+                if let Some(net) = client.transport.as_network_mut() {
+                    net.set_carrier_disposition(Some(Arc::clone(disp)));
+                }
+            }
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
         Ok(client)
@@ -833,7 +858,8 @@ impl MarsConnection {
                     mode,
                     dispatched: Arc::new(AtomicBool::new(false)),
                     stamp_track: Arc::new(Mutex::new(None)),
-                    session: Mutex::new(None),
+                    attached: Mutex::new(None),
+                    settled_for_rearm: false,
                     acknowledged: false,
                 })
             }
@@ -912,22 +938,28 @@ impl MarsConnection {
                         } else if *active_requests == 0 && mux.idle_catch_up_pending() {
                             Step::CatchUp(mux)
                         } else if *active_requests == 0 {
-                            if mux.probe_arrived() == ReuseProbe::Stopped {
-                                Step::WaitFailure(mux)
-                            } else {
-                                // `probe_arrived()` may invoke `poll_read`, inspect
-                                // the socket, and take session locks; recheck bounds
-                                // and mux liveness before counting the request or
-                                // claiming an armed reset.
-                                Self::check_bounds(deadline, cancel_handle, WHAT)?;
-                                if mux.is_dead() {
-                                    Step::WaitFailure(mux)
-                                } else {
-                                    match self.admit_live(active_requests, reset, *generation) {
-                                        Some(op) => Step::Admitted(op),
-                                        None => Step::WaitGate,
+                            match mux.probe_arrived() {
+                                ReuseProbe::Clean => {
+                                    // `probe_arrived()` may invoke `poll_read`, inspect
+                                    // the socket, and take session locks; recheck bounds
+                                    // and mux liveness before counting the request or
+                                    // claiming an armed reset.
+                                    Self::check_bounds(deadline, cancel_handle, WHAT)?;
+                                    if mux.is_dead() {
+                                        Step::WaitFailure(mux)
+                                    } else {
+                                        match self.admit_live(active_requests, reset, *generation) {
+                                            Some(op) => Step::Admitted(op),
+                                            None => Step::WaitGate,
+                                        }
                                     }
                                 }
+                                // `Busy` means the I/O lock was contended, a partial
+                                // frame sat in `io.rx`, or read/coop budget expired, so
+                                // an unread EOF may still be waiting; catch up outside
+                                // `lifecycle` before incrementing `active_requests`.
+                                ReuseProbe::Busy => Step::CatchUp(mux),
+                                ReuseProbe::Stopped => Step::WaitFailure(mux),
                             }
                         } else {
                             match self.admit_live(active_requests, reset, *generation) {

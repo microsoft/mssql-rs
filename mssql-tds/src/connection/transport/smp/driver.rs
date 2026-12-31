@@ -802,11 +802,12 @@ impl SmpDriver {
                     // Reject queued, buffered, or already-dequeued inbound payload
                     // before stamping (see `smp::io::holds_payload_for` for what
                     // passes unseen: the driver stamps its writes before it reads).
-                    let stamped = if require_drained_epoch.is_some_and(|epoch| {
+                    let dirty_refusal = require_drained_epoch.is_some_and(|epoch| {
                         core.recv_payload_epoch() != epoch
                             || core.has_queued_recv_bytes()
                             || holds_payload_for(rx, entry.sid)
-                    }) {
+                    });
+                    let stamped = if dirty_refusal {
                         core.release_reserved_send();
                         Err(Error::ProtocolError(format!(
                             "SMP session {} received payload bytes before its next request was sent",
@@ -822,7 +823,11 @@ impl SmpDriver {
                         )))
                     };
                     if let Some(generation) = stamp_track {
-                        entry.finish_tracked_send(generation, stamped.is_err());
+                        if dirty_refusal {
+                            entry.finish_tracked_send_dirty(generation);
+                        } else {
+                            entry.finish_tracked_send(generation, stamped.is_err());
+                        }
                     }
                     (stamped, frees_quota)
                 };

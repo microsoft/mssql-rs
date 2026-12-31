@@ -878,6 +878,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   ignoring partial frames or backlogs in `io.rx`, and that `settle_carrier_guard` / reverse-order
   guard drop runs dirty-refusal invalidation/retirement *before* releasing `ResetPhase::InFlight`
   to waiting siblings.
+- **Per-checkout carrier disposal must be strictly once-only, cover `io.rx`/pre-enqueue/fatal triggers, propagate exact `IGNORE` deadlines under lock, and validate `INFO` token bodies.**
+  Check that `settle_carrier_guard` -> `checkin_client` and reverse `drop(op)` -> `drop(client)`
+  share one once-only disposition/invalidation marker so a later sibling transaction cannot be
+  killed by a duplicate invalidation and `spare_settings` never receives an empty stand-in; that
+  reverse-order guard drop handles `io.rx` `DATA` prefixes, pre-enqueue dirty refusals, and queued
+  `DONE_SRVERROR` without an active transaction before waking siblings; that `EOM | IGNORE` sends
+  pass the exact withdrawal deadline all the way into `send_smp_until` under `entry.core` lock;
+  and that withdrawal validators parse complete `INFO` tokens via `buffered_info_token` instead of
+  skipping solely by the 2-byte outer length. Also check that idle admission routes
+  `ReuseProbe::Busy` through bounded catch-up outside `lifecycle` rather than incrementing
+  `active_requests` ahead of an unread EOF behind a held I/O lock, and that dequeued stale data in
+  `SmpTransportIo::pending` / `tds_read_buffer` is tracked for reverse-order carrier drops.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

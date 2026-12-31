@@ -724,6 +724,9 @@ struct MarsClientState {
     request_interval: Option<RequestInterval>,
     /// `SharedEnvState::database_change_count` last synced into `negotiated_settings`.
     synced_env_version: Option<u64>,
+    /// Once-only per-checkout disposition shared with any `ResetCarrierGuard`
+    /// and `SmpTransportIo`.
+    disposition: Arc<crate::connection::mars::MarsClientDisposition>,
 }
 
 #[allow(dead_code)]
@@ -735,6 +738,7 @@ impl MarsClientState {
             reset_withdrawn: false,
             request_interval: None,
             synced_env_version: None,
+            disposition: Arc::new(crate::connection::mars::MarsClientDisposition::new()),
         }
     }
 
@@ -746,12 +750,14 @@ impl MarsClientState {
             request_interval,
             // Cleared until W1-6 invalidates per local env ENVCHANGE.
             synced_env_version,
+            disposition,
         } = self;
         debug_assert!(*is_child_session);
         *reset_acked = false;
         *reset_withdrawn = false;
         *request_interval = None;
         *synced_env_version = None;
+        *disposition = Arc::new(crate::connection::mars::MarsClientDisposition::new());
     }
 }
 
@@ -1290,6 +1296,30 @@ impl TdsClient {
         self.mars = None;
     }
 
+    pub(crate) fn mars_disposition(
+        &self,
+    ) -> Option<Arc<crate::connection::mars::MarsClientDisposition>> {
+        self.mars_state.as_ref().map(|s| Arc::clone(&s.disposition))
+    }
+
+    pub(crate) fn is_mars_disposed(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_some_and(|s| s.disposition.is_disposed())
+    }
+
+    pub(crate) fn claim_mars_disposal(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_none_or(|s| s.disposition.claim_disposal())
+    }
+
+    pub(crate) fn claim_mars_invalidation(&self) -> bool {
+        self.mars_state
+            .as_ref()
+            .is_none_or(|s| s.disposition.claim_invalidation())
+    }
+
     pub(crate) fn mars_reset_was_acknowledged(&self) -> bool {
         self.mars_state.as_ref().is_some_and(|s| s.reset_acked)
     }
@@ -1323,6 +1353,10 @@ impl TdsClient {
             .map(NetworkTransport::smp_settlement);
         if self.transaction_response_pending
             || matches!(self.reset_state, ResetAckState::AwaitingAck)
+            || self
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::unread_has_fatal_error)
             || matches!(
                 settlement,
                 Some(

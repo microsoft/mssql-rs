@@ -102,6 +102,10 @@ const TRACKED_SEND_GEN_MASK: u64 = (1u64 << (64 - TRACKED_SEND_STATUS_BITS)) - 1
 const TRACKED_SEND_NONE: u64 = 0;
 const TRACKED_SEND_PENDING: u64 = 1;
 const TRACKED_SEND_REFUSED: u64 = 2;
+/// Refused because inbound payload bytes were present (in `session.recv_queue`,
+/// `io.rx` prefix, or already dequeued before stamping) rather than a clean
+/// zero-`DATA` peer `FIN`.
+const TRACKED_SEND_REFUSED_DIRTY: u64 = 3;
 
 /// Handle to one tracked queued `DATA` frame's stamp outcome on an
 /// [`SmpSessionEntry`]. Survives transport detach (`self.stream = None`) so
@@ -129,8 +133,18 @@ impl TrackedSendHandle {
     /// without writing any bytes to the wire (either at `SmpDriver::stamp_cmd`,
     /// linearized on peer `FIN`, or drained unstamped during driver shutdown).
     pub(crate) fn was_refused(&self) -> bool {
-        self.state.load(Ordering::Acquire)
-            == ((self.generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
+        let state = self.state.load(Ordering::Acquire);
+        let shifted = self.generation.get() << TRACKED_SEND_STATUS_BITS;
+        state == (shifted | TRACKED_SEND_REFUSED) || state == (shifted | TRACKED_SEND_REFUSED_DIRTY)
+    }
+
+    /// True iff this tracked queued send was definitively refused because
+    /// inbound payload bytes were present (in `session.recv_queue`, `io.rx`
+    /// prefix, or already dequeued before stamping) rather than a clean
+    /// zero-`DATA` peer `FIN`.
+    pub(crate) fn was_refused_dirty(&self) -> bool {
+        let shifted = self.generation.get() << TRACKED_SEND_STATUS_BITS;
+        self.state.load(Ordering::Acquire) == (shifted | TRACKED_SEND_REFUSED_DIRTY)
     }
 }
 
@@ -199,14 +213,26 @@ impl SmpSessionEntry {
     /// if a newer tracked send has already superseded it or peer `FIN` already
     /// marked it refused. Called under [`Self::core`] lock.
     pub(crate) fn finish_tracked_send(&self, generation: NonZeroU64, refused: bool) {
-        let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
-        let expected = shifted | TRACKED_SEND_PENDING;
-        let next = shifted
-            | if refused {
+        self.finish_tracked_send_status(
+            generation,
+            if refused {
                 TRACKED_SEND_REFUSED
             } else {
                 TRACKED_SEND_NONE
-            };
+            },
+        );
+    }
+
+    /// Records a stamp-time refusal caused by inbound payload bytes (`io.rx`
+    /// prefix, queued `DATA`, or epoch mismatch). Called under [`Self::core`] lock.
+    pub(crate) fn finish_tracked_send_dirty(&self, generation: NonZeroU64) {
+        self.finish_tracked_send_status(generation, TRACKED_SEND_REFUSED_DIRTY);
+    }
+
+    fn finish_tracked_send_status(&self, generation: NonZeroU64, status: u64) {
+        let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
+        let expected = shifted | TRACKED_SEND_PENDING;
+        let next = shifted | status;
         let _ = self.tracked_send.compare_exchange(
             expected,
             next,
@@ -219,10 +245,20 @@ impl SmpSessionEntry {
     /// [`Self::core`] lock once an irreversible session-state transition (such
     /// as peer `FIN`) guarantees `stamp_data` can never stamp it. An
     /// already-stamped (`NONE`) send is left untouched.
+    #[cfg(test)]
     pub(crate) fn refuse_pending_tracked_send(&self) {
+        self.refuse_pending_tracked_send_with_dirty(false);
+    }
+
+    pub(crate) fn refuse_pending_tracked_send_with_dirty(&self, dirty: bool) {
         let current = self.tracked_send.load(Ordering::Relaxed);
         if (current & TRACKED_SEND_STATUS_MASK) == TRACKED_SEND_PENDING {
-            let refused = (current & !TRACKED_SEND_STATUS_MASK) | TRACKED_SEND_REFUSED;
+            let status = if dirty {
+                TRACKED_SEND_REFUSED_DIRTY
+            } else {
+                TRACKED_SEND_REFUSED
+            };
+            let refused = (current & !TRACKED_SEND_STATUS_MASK) | status;
             self.tracked_send.store(refused, Ordering::Release);
         }
     }

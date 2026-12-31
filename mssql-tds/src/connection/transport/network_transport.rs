@@ -1676,8 +1676,21 @@ impl NetworkWriter for NetworkTransport {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
+        self.send_until(data, None)
+    }
+
+    fn send_until<'life0, 'life1, 'async_trait>(
+        &'life0 mut self,
+        data: &'life1 [u8],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Pin<Box<dyn Future<Output = TdsResult<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_until(data, None))
+            Box::pin(self.send_smp_until(data, deadline))
         } else {
             Box::pin(self.send_direct(data))
         }

@@ -425,6 +425,16 @@ impl SmpSession {
         Arc::clone(&self.mux)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_core_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, super::session::SmpSessionCore> {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn is_dead(&self) -> bool {
         self.mux.is_dead()
     }
@@ -481,6 +491,33 @@ impl SmpSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .has_queued_recv_bytes()
+    }
+
+    /// Inspects queued inbound `DATA` payloads regardless of session state
+    /// (`Established` or `FinReceived`).
+    pub(crate) fn inspect_recv_queue<R>(
+        &self,
+        f: impl FnOnce(&std::collections::VecDeque<Bytes>) -> R,
+    ) -> R {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(core.recv_queue())
+    }
+
+    /// Non-blocking check for whether the multiplexer's undispatched read
+    /// buffer (`io.rx`) currently holds a `DATA` header/payload prefix for this
+    /// session (`holds_payload_for`).
+    pub(crate) fn mux_rx_holds_payload(&self) -> bool {
+        let Some(cell) = self.mux.io.upgrade() else {
+            return false;
+        };
+        let Some(io) = cell.try_lock_io() else {
+            return false;
+        };
+        super::io::holds_payload_for(io.rx(), self.entry.sid)
     }
 
     /// Inspects queued inbound `DATA` payloads when the peer has already closed

@@ -839,6 +839,10 @@ impl TdsClient {
                 .without_cancellation(),
             guard.client.transport.as_writer(),
         );
+        // Propagate `effective_deadline` into `PacketWriter` -> `NetworkWriter::send_until`
+        // -> `send_smp_until` so under-lock inline and queued SMP commit checks enforce
+        // the exact deadline even if `entry.core` contention crosses expiry within a poll.
+        packet_writer.set_tokio_operation_deadline(Some(effective_deadline));
         let ignored = bounded_wait(
             packet_writer.cancel_current_message(),
             Some(effective_deadline),

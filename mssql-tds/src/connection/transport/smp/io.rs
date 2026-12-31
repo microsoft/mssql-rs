@@ -931,9 +931,9 @@ pub(crate) fn dispatch_frame(
                 let outcome = core.on_recv_fin(&header)?;
                 // Once peer FIN transitions `state` out of `Established`, any
                 // still-pending queued tracked send can never be stamped; mark
-                // it refused now under `entry.core` lock while leaving any
-                // already-stamped send intact.
-                entry.refuse_pending_tracked_send();
+                // it refused now under `entry.core` lock (recording dirty when
+                // peer DATA arrived before FIN) while leaving any stamped send intact.
+                entry.refuse_pending_tracked_send_with_dirty(core.has_recv_data());
                 outcome
             }
             SmpFlags::Syn => unreachable!("handled above"),
@@ -958,6 +958,9 @@ pub(crate) fn dispatch_frame(
     }
     Ok(for_reader)
 }
+
+#[cfg(test)]
+pub(crate) use tests::set_before_write_inline_core_lock;
 
 #[cfg(test)]
 mod tests {
@@ -996,7 +999,7 @@ mod tests {
         }
     }
 
-    fn set_before_write_inline_core_lock(hook: impl FnOnce() + 'static) {
+    pub(crate) fn set_before_write_inline_core_lock(hook: impl FnOnce() + 'static) {
         BEFORE_WRITE_INLINE_CORE_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 

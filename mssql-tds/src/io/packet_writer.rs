@@ -252,6 +252,10 @@ impl<'a> PacketWriter<'a> {
         self.operation_deadline = deadline.map(Instant::from_std);
     }
 
+    pub(crate) fn set_tokio_operation_deadline(&mut self, deadline: Option<Instant>) {
+        self.operation_deadline = deadline;
+    }
+
     pub(crate) const PACKET_HEADER_SIZE: usize = TDS_PACKET_HEADER_SIZE;
 
     pub(crate) fn new(
@@ -632,7 +636,9 @@ impl<'a> PacketWriter<'a> {
                 let writer = &mut *guard.writer;
                 let data_slice = &writer.payload_cursor.get_ref().as_slice()[..packet_length];
                 let handle = writer.cancel_handle.as_ref();
-                let send_data_fut = writer.network_writer.send(data_slice);
+                let send_data_fut = writer
+                    .network_writer
+                    .send_until(data_slice, is_ignore_packet.then_some(deadline).flatten());
                 // Neither expiry nor cancellation waits for the packet: a committed
                 // frame goes out regardless, and an uncommitted one must not. A
                 // cancellation seen before the send is polled again wins, even if the

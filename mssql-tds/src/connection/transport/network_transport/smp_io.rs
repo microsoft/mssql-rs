@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
@@ -63,6 +63,9 @@ pub(super) struct SmpTransportIo {
     /// refusal (`handle.was_refused()`) from pending or stamped frames (`None`
     /// when written inline).
     on_reset_enqueued: Option<Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
+    /// Shared per-checkout MARS carrier disposition updated when a pre-enqueue
+    /// request start is rejected due to unread/queued inbound `DATA`.
+    carrier_disposition: Option<Arc<crate::connection::mars::MarsClientDisposition>>,
     /// Pre-commit snapshot for the most recent queued SMP request start, so
     /// MARS teardown/settlement can roll back that start's own obligations if
     /// its send future was dropped and `SmpDriver` later refused it with zero
@@ -141,6 +144,7 @@ impl SmpTransportIo {
             message_pre_stamp: _,
             framed_pre_stamp: _,
             on_reset_enqueued: _,
+            carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
             unended_packets: _,
@@ -164,6 +168,7 @@ impl SmpTransportIo {
             message_pre_stamp,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
             unended_packets: _,
@@ -188,6 +193,16 @@ impl SmpTransportIo {
         if self.pending_offset == self.pending.len() {
             match self.session.poll_recv_chunk_with_budget(cx, wait, budget) {
                 Poll::Ready(Ok(Some(chunk))) => {
+                    if !chunk.payload.is_empty()
+                        && let Some(disp) = self.carrier_disposition.as_ref()
+                    {
+                        disp.mark_dirty_inbound();
+                        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+                        scanner.feed(&chunk.payload);
+                        if scanner.found {
+                            disp.mark_fatal_inbound();
+                        }
+                    }
                     self.pending = chunk.payload;
                     self.pending_offset = 0;
                     self.pending_pre_stamp = chunk.pre_stamp;
@@ -615,13 +630,6 @@ fn settlement_has_fatal_error(settlement: &AttentionSettlement) -> bool {
     })
 }
 
-/// Whether `message`, a whole response, answers a message withdrawn with
-/// `EOM | IGNORE`: a DONE with DONE_ERROR and without MORE, ATTN or SRVERROR,
-/// which shows the server discarded the message and any reset it carried
-/// (`MS-TDS 2.2.1.7`), preceded by nothing but INFO tokens (`MS-TDS 2.2.7.13`).
-/// The spec promises the DONE alone; SQL Server first reports a withdrawn bulk
-/// load's statement as terminated (`docs/protocols/spec-ambiguities.md`,
-/// `MS-TDS 2.2.1.7`).
 /// Whether a terminal `DONE` status is a clean `EOM | IGNORE` withdrawal reply
 /// (`MS-TDS 2.2.1.7`, `MS-TDS 2.2.7.6`): `DONE_ERROR` set, and none of `MORE`,
 /// `ATTN`, `RPC_IN_BATCH`, or `SERVER_ERROR` set. Shared by parsed and unparsed
@@ -636,20 +644,34 @@ pub(crate) fn is_clean_withdrawal_done(status: DoneStatus) -> bool {
         )
 }
 
+/// Minimum body length of a valid `MS-TDS 2.2.7.13` `INFO` token:
+/// `Number(4) + State(1) + Class(1) + MsgLen(2) + ServerLen(1) + ProcLen(1) + Line(4)`.
+const MIN_INFO_BODY_LEN: usize = 14;
+
 /// Validates the accumulated prefix of a single-message `EOM | IGNORE`
-/// withdrawal reply before `EOM` arrives, so any disqualifying token (such as
-/// `ENVCHANGE`, `SESSIONSTATE`, `ERROR`, nonterminal `DONE(0x0082)`, or
-/// trailing bytes after `DONE`) fails closed immediately without awaiting
-/// another packet.
+/// withdrawal reply before `EOM` arrives, so any disqualifying or malformed
+/// token (such as `ENVCHANGE`, `SESSIONSTATE`, `ERROR`, malformed `INFO` like
+/// `AB 00 00`, nonterminal `DONE(0x0082)`, or trailing bytes after `DONE`)
+/// fails closed immediately without awaiting another packet, while allowing
+/// valid `INFO` tokens split across non-EOM packets to accumulate.
 fn withdrawal_prefix_valid(prefix: &[u8]) -> bool {
     let mut rest = prefix;
     while rest.first() == Some(&(TokenType::Info as u8)) {
         let Some(&[low, high]) = rest.get(1..3) else {
             return true;
         };
-        let Some(next) = rest.get(3 + usize::from(u16::from_le_bytes([low, high]))..) else {
+        let declared = usize::from(u16::from_le_bytes([low, high]));
+        if declared < MIN_INFO_BODY_LEN {
+            return false;
+        }
+        let Some(next) = rest.get(3 + declared..) else {
             return true;
         };
+        if crate::token::parsers::info_parser::buffered_info_token(&rest[1..])
+            .is_none_or(|(_, consumed)| consumed != 2 + declared)
+        {
+            return false;
+        }
         rest = next;
     }
     if rest.is_empty() {
@@ -673,20 +695,20 @@ fn withdrawal_prefix_valid(prefix: &[u8]) -> bool {
 /// Whether `message`, a whole response, answers a message withdrawn with
 /// `EOM | IGNORE`: a DONE with `DONE_ERROR` and without `MORE`, `ATTN`,
 /// `RPC_IN_BATCH`, or `SRVERROR`, which shows the server discarded the message
-/// and any reset it carried (`MS-TDS 2.2.1.7`), preceded by nothing but `INFO`
-/// tokens (`MS-TDS 2.2.7.13`). The spec promises the `DONE` alone; SQL Server
+/// and any reset it carried (`MS-TDS 2.2.1.7`), preceded by nothing but
+/// structurally valid `INFO` tokens (`MS-TDS 2.2.7.13`, checked via
+/// `buffered_info_token`). The spec promises the `DONE` alone; SQL Server
 /// first reports a withdrawn bulk load's statement as terminated
 /// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`).
 fn answers_withdrawal(message: &[u8]) -> bool {
     let mut rest = message;
     while rest.first() == Some(&(TokenType::Info as u8)) {
-        let Some(&[low, high]) = rest.get(1..3) else {
+        let Some((_, consumed)) =
+            crate::token::parsers::info_parser::buffered_info_token(&rest[1..])
+        else {
             return false;
         };
-        let Some(next) = rest.get(3 + usize::from(u16::from_le_bytes([low, high]))..) else {
-            return false;
-        };
-        rest = next;
+        rest = &rest[1 + consumed..];
     }
     rest.len() == DONE_TOKEN_LEN
         && rest[0] == TokenType::Done as u8
@@ -718,7 +740,17 @@ impl NetworkTransport {
         // still be unread. A request then reaches a session the server closed,
         // which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and its response read
         // finds the FIN: the outcome a FIN in flight has with eager reads.
-        self.frame_previous_response(data).await?;
+        if let Err(err) = self.frame_previous_response(data).await {
+            if (self.has_unframed_smp_bytes()
+                || self.tds_read_buffer.get_remaining_byte_count() > 0
+                || self.attention_settlement.is_some())
+                && let Some(TransportIo::Smp(smp)) = self.stream.as_ref()
+                && let Some(disp) = smp.carrier_disposition.as_ref()
+            {
+                disp.mark_dirty_inbound();
+            }
+            return Err(err);
+        }
         let before_active = self.smp_request_may_be_active();
         let Some(TransportIo::Smp(smp)) = self.stream.as_mut() else {
             return Err(crate::error::Error::ConnectionClosed(
@@ -728,6 +760,7 @@ impl NetworkTransport {
         let SmpTransportIo {
             session,
             on_reset_enqueued,
+            carrier_disposition,
             refused_start_rollback,
             refused_start_clean,
             ..
@@ -818,6 +851,11 @@ impl NetworkTransport {
                             | crate::error::Error::ConnectionClosed(_)
                     );
                 if refused {
+                    if matches!(err, crate::error::Error::ProtocolError(_))
+                        && let Some(disp) = carrier_disposition.as_ref()
+                    {
+                        disp.mark_dirty_inbound();
+                    }
                     (
                         self.smp_request,
                         self.reset_dispatched,
@@ -901,6 +939,7 @@ impl NetworkTransport {
                 message_pre_stamp: false,
                 framed_pre_stamp: false,
                 on_reset_enqueued: None,
+                carrier_disposition: None,
                 refused_start_rollback: None,
                 refused_start_clean: false,
                 unended_packets: 0,
@@ -936,6 +975,18 @@ impl NetworkTransport {
         }
     }
 
+    /// Attaches the shared per-checkout MARS carrier disposition so pre-enqueue
+    /// dirty refusals (`frame_previous_response` / `require_drained`) are
+    /// visible to `ResetCarrierGuard::drop` on reverse drop order.
+    pub(crate) fn set_carrier_disposition(
+        &mut self,
+        disposition: Option<Arc<crate::connection::mars::MarsClientDisposition>>,
+    ) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.carrier_disposition = disposition;
+        }
+    }
+
     /// Drops a reset armed on this transport and the record of one dispatched.
     /// A MARS reset is armed per request by its carrier guard, so a cached
     /// session must not keep one for whichever request checks it out next.
@@ -945,6 +996,7 @@ impl NetworkTransport {
         self.reset_dispatched = false;
         self.reset_stamp_track = None;
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.carrier_disposition = None;
             smp.refused_start_rollback = None;
             smp.refused_start_clean = false;
         }
@@ -1162,56 +1214,65 @@ impl NetworkTransport {
             .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
     }
 
-    /// When the peer already closed this `[MC-SMP]` session (`FinReceived`),
-    /// checks whether any unframed complete `EOM` response still sitting in
-    /// `tds_read_buffer.pending_bytes`, `smp.pending`, or the session's
-    /// receive queue ends in `DONE_SRVERROR`. SQL Server sends `SMUX_FIN`
-    /// immediately after a fatal reply, so teardown and settlement often run
-    /// before those queued frames are copied into `tds_read_buffer`.
-    fn unframed_fin_message_has_server_error(&self) -> bool {
+    /// Scans queued inbound `[MC-SMP]` frames (in `Established` or `FinReceived`
+    /// state) for any complete `EOM` message ending in `DONE_SRVERROR`.
+    fn unframed_smp_message_has_server_error(&self) -> bool {
         let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
             return false;
         };
-        smp.session
-            .inspect_fin_recv_queue(|recv_queue| {
-                let seed = if !self.tds_read_buffer.end_of_message
-                    && self.tds_read_buffer.buffer_length > 0
-                {
+        smp.session.inspect_recv_queue(|recv_queue| {
+            let seed =
+                if !self.tds_read_buffer.end_of_message && self.tds_read_buffer.buffer_length > 0 {
                     &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length]
                 } else {
                     &[]
                 };
-                let mut scanner = UnframedTdsServerErrorScanner::new(seed);
-                if self.tds_read_buffer.pending_bytes > 0 {
-                    let start = self.tds_read_buffer.pending_bytes_offset;
-                    let end = start + self.tds_read_buffer.pending_bytes;
-                    scanner.feed(&self.tds_read_buffer.working_buffer[start..end]);
+            let mut scanner = UnframedTdsServerErrorScanner::new(seed);
+            if self.tds_read_buffer.pending_bytes > 0 {
+                let start = self.tds_read_buffer.pending_bytes_offset;
+                let end = start + self.tds_read_buffer.pending_bytes;
+                scanner.feed(&self.tds_read_buffer.working_buffer[start..end]);
+            }
+            if smp.pending_offset < smp.pending.len() {
+                scanner.feed(&smp.pending[smp.pending_offset..]);
+            }
+            for frame in recv_queue {
+                scanner.feed(frame);
+                if scanner.found || scanner.malformed {
+                    break;
                 }
-                if smp.pending_offset < smp.pending.len() {
-                    scanner.feed(&smp.pending[smp.pending_offset..]);
+            }
+            scanner.found
+        })
+    }
+
+    /// Scans an `[MC-SMP]` session's queued inbound frames directly for any
+    /// complete `EOM` message ending in `DONE_SRVERROR` (used when a carrier
+    /// guard drops before its attached `TdsClient`).
+    pub(crate) fn queued_session_has_server_error(session: &SmpSession) -> bool {
+        session.inspect_recv_queue(|recv_queue| {
+            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+            for frame in recv_queue {
+                scanner.feed(frame);
+                if scanner.found || scanner.malformed {
+                    break;
                 }
-                for frame in recv_queue {
-                    scanner.feed(frame);
-                    if scanner.found || scanner.malformed {
-                        break;
-                    }
-                }
-                scanner.found
-            })
-            .unwrap_or(false)
+            }
+            scanner.found
+        })
     }
 
     /// Whether unread buffered or queued state on this transport carries a
     /// fatal server error (`DONE_SRVERROR` at the end of a complete response
-    /// in `tds_read_buffer` or queued before `SMUX_FIN`, or a fatal
+    /// in `tds_read_buffer` or queued on the session, or a fatal
     /// `ERROR`/`DONE_SRVERROR` retained in an unapplied `attention_settlement`).
-    fn unread_has_fatal_error(&self) -> bool {
+    pub(crate) fn unread_has_fatal_error(&self) -> bool {
         self.unread_complete_message_has_server_error()
             || self
                 .attention_settlement
                 .as_deref()
                 .is_some_and(settlement_has_fatal_error)
-            || self.unframed_fin_message_has_server_error()
+            || self.unframed_smp_message_has_server_error()
     }
 
     fn retire_for_fatal_error(session: &SmpSession) {
@@ -1667,7 +1728,14 @@ impl NetworkTransport {
     /// request may still be active, whose failed settlement retires the
     /// connection anyway, as the stall watchdog would.
     async fn send_settling(&mut self, data: &[u8], deadline: Instant, what: &str) -> TdsResult<()> {
-        match timeout_at(deadline, self.send_smp_until(data, Some(deadline))).await {
+        match crate::connection::mars::bounded_wait(
+            self.send_smp_until(data, Some(deadline)),
+            Some(deadline),
+            None,
+            what,
+        )
+        .await
+        {
             Ok(Err(TimeoutError(_))) | Err(_) => Err(Self::unparsed_timeout(what)),
             Ok(sent) => sent,
         }

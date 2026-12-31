@@ -2645,12 +2645,27 @@ async fn withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings() {
 #[tokio::test(start_paused = true)]
 async fn an_oversized_withdrawal_answer_is_refused() {
     fn info_padded_withdrawal(total_len: usize) -> Vec<u8> {
-        // One INFO token (1 byte kind + 2 byte len + body) plus 13-byte DONE_ERROR.
+        // Structurally valid MS-TDS 2.2.7.13 INFO token (1 byte kind + 2 byte
+        // declared length + 14 fixed bytes + UTF-16LE MsgText) plus 13-byte
+        // DONE_ERROR. When `total_len` is odd (e.g. 8_193 > 8_192), the 1 extra
+        // byte is trailing padding that fails the size cap before token checks.
         let body_len = total_len - DONE_TOKEN_LEN - 3;
+        let msg_units = (body_len - 14) / 2;
+        let extra = (body_len - 14) % 2;
         let mut out = Vec::with_capacity(total_len);
         out.push(0xAB);
         out.extend_from_slice(&u16::try_from(body_len).unwrap().to_le_bytes());
-        out.resize(out.len() + body_len, 0);
+        out.extend_from_slice(&3621u32.to_le_bytes()); // Number
+        out.push(0); // State
+        out.push(0); // Class
+        out.extend_from_slice(&u16::try_from(msg_units).unwrap().to_le_bytes()); // MsgLen
+        for _ in 0..msg_units {
+            out.extend_from_slice(&u16::from(b' ').to_le_bytes());
+        }
+        out.push(0); // ServerName len
+        out.push(0); // ProcName len
+        out.extend_from_slice(&0u32.to_le_bytes()); // LineNumber
+        out.resize(out.len() + extra, 0);
         out.extend_from_slice(&done_token(0x0002));
         assert_eq!(out.len(), total_len);
         out

@@ -10,6 +10,17 @@ use async_trait::async_trait;
 #[async_trait]
 pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()>;
+
+    /// Sends one packet bounded by an optional exact deadline for transports
+    /// whose commit path enforces under-lock deadlines (e.g. `[MC-SMP]`).
+    async fn send_until(
+        &mut self,
+        data: &[u8],
+        _deadline: Option<tokio::time::Instant>,
+    ) -> TdsResult<()> {
+        self.send(data).await
+    }
+
     fn packet_size(&self) -> u32;
     fn get_encryption_setting(&self) -> NegotiatedEncryptionSetting;
 

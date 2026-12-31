@@ -683,3 +683,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   followed by a second `DONE_ERROR` EOM; send a held partial trailing frame and a beyond-budget
   sibling backlog (with and without same-SID trailing `DATA`); and poll a waiting sibling *between*
   `settle_carrier_guard` and `drop(client)` on `DATA + FIN` vs. clean `FIN` refusals.
+- Share one per-checkout once-only disposition state across carrier guards, transports, explicit
+  check-in, and child `Drop` so dirty-refusal invalidation and settings recycling run at most once
+  (never double-invalidating a later sibling transaction or recycling an empty settings stand-in),
+  propagate pre-enqueue dirty refusals, `io.rx` `DATA` header prefixes, and queued `DONE_SRVERROR`
+  fatal scans into reverse-order carrier-guard drops before releasing the reset barrier, pass the
+  exact withdrawal deadline into `PacketWriter` -> `NetworkWriter::send_until` for `EOM | IGNORE`
+  commits so under-lock session-core contention cannot stamp past expiry, and validate complete
+  `INFO` tokens inside withdrawal replies with `buffered_info_token` rather than skipping by outer
+  length alone. *Audit question:* can `settle_carrier_guard` -> `checkin_client` or reverse
+  `drop(op)` -> `drop(client)` invalidate twice or miss `io.rx` prefixes, pre-enqueue dirty
+  refusals, or `DONE_SRVERROR`; can under-lock `entry.core` contention stamp `IGNORE` past expiry;
+  or can `AB 00 00` + `DONE_ERROR` pass withdrawal validation? *Required test shape:* start a new
+  sibling transaction between early/reverse invalidation and `checkin_client`/`Drop` asserting 1
+  epoch bump, 1 real settings recycle, and txn survival; test reverse drop on an 8-byte `io.rx`
+  `DATA` prefix, pre-enqueue dirty refusal, and no-txn `DONE_SRVERROR + FIN` vs. ordinary `DONE`
+  and clean `FIN`; hold `entry.core` across the withdrawal deadline via the inline-write contention
+  hook asserting zero `IGNORE` bytes; and test `AB 00 00`, truncated, mismatched-length, and
+  unpaired-surrogate `INFO` tokens against a valid split `INFO` + `DONE_ERROR`.
+- Route `ReuseProbe::Busy` on idle multiplexed admission (`active_requests == 0`) through bounded
+  catch-up (`see_arrived()`) outside the lifecycle lock rather than admitting directly, because
+  `Busy` (contended I/O lock, partial frame, or exhausted budget) does not prove the peer is alive
+  and admitting ahead of an unread EOF turns a recoverable `BrokenIdle` disconnect into
+  `BrokenUnrecoverable`. *Audit question:* can idle admission increment `active_requests` while the
+  I/O lock is held and EOF is already waiting? *Required test shape:* hold the multiplexer I/O
+  lock, drop the peer, assert idle admission parks in catch-up with `active_requests == 0`, release
+  the lock, and assert `BrokenIdle` is preserved (alongside a live-peer control that admits cleanly
+  once the lock releases).

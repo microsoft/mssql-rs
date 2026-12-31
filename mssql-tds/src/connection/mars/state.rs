@@ -284,6 +284,65 @@ impl Drop for ActiveRequestToken {
     }
 }
 
+/// Shared once-only per-checkout disposition state between a child
+/// [`TdsClient`], its [`ResetCarrierGuard`], and its `[MC-SMP]` transport.
+///
+/// Guarantees that across `settle_carrier_guard`, reverse-order
+/// `ResetCarrierGuard::drop`, `checkin_client`, and `TdsClient::drop`:
+/// - `dispose_non_clean_client` recycles settings and runs disposal at most once;
+/// - `invalidate_skipped_response()` runs at most once per checkout (so a
+///   sibling starting a new transaction between reverse/early invalidation and
+///   later `checkin_client` / `Drop` cannot be killed by a duplicate invalidation);
+/// - pre-enqueue dirty refusals (`frame_previous_response` / `require_drained`)
+///   are visible to `ResetCarrierGuard::drop` even when `on_reset_enqueued`
+///   never fired.
+#[derive(Debug, Default)]
+pub(crate) struct MarsClientDisposition {
+    disposed: AtomicBool,
+    invalidated: AtomicBool,
+    dirty_inbound: AtomicBool,
+    fatal_inbound: AtomicBool,
+}
+
+impl MarsClientDisposition {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_disposed(&self) -> bool {
+        self.disposed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn claim_disposal(&self) -> bool {
+        !self.disposed.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn claim_invalidation(&self) -> bool {
+        !self.invalidated.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn mark_dirty_inbound(&self) {
+        self.dirty_inbound.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_dirty_inbound(&self) -> bool {
+        self.dirty_inbound.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_fatal_inbound(&self) {
+        self.fatal_inbound.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_fatal_inbound(&self) -> bool {
+        self.fatal_inbound.load(Ordering::Acquire)
+    }
+}
+
+type AttachedCarrierClient = (
+    Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>,
+    Arc<MarsClientDisposition>,
+);
+
 /// RAII guard for the single carrier of `RESETCONNECTION` /
 /// `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`): re-arms if dropped before
 /// `SmpDriver` commit (`!dispatched`) or after confirmed zero-byte stamp/FIN
@@ -297,11 +356,14 @@ pub(crate) struct ResetCarrierGuard {
     /// Leaf mutex storing the queued send's refusal handle (`None` for inline
     /// writes or before enqueue); never held while acquiring another lock.
     pub(super) stamp_track: Arc<Mutex<Option<TrackedSendHandle>>>,
-    /// Weak handle to the carrier's `[MC-SMP]` session so reverse-order
-    /// `drop(op); drop(client);` after a dirty refusal invalidates before
-    /// releasing `ResetPhase::InFlight`.
-    pub(super) session:
-        Mutex<Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>>,
+    /// Weak handle to the carrier's `[MC-SMP]` session and shared per-checkout
+    /// disposition so reverse-order `drop(op); drop(client);` runs fatal scan /
+    /// once-only invalidation before releasing `ResetPhase::InFlight`.
+    pub(super) attached: Mutex<Option<AttachedCarrierClient>>,
+    /// Set by `release_withdrawn()` once clean withdrawal or `settle_carrier_guard`
+    /// has already verified/handled client disposition, so `Drop` re-arms without
+    /// re-running the reverse-drop dirty probe on the withdrawal's own `DONE_ERROR`.
+    pub(super) settled_for_rearm: bool,
     pub(super) acknowledged: bool,
 }
 
@@ -342,6 +404,19 @@ impl ResetCarrierGuard {
         guard.as_ref().is_some_and(TrackedSendHandle::was_refused)
     }
 
+    pub(super) fn was_refused_dirty(&self) -> bool {
+        if !self.dispatched.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self
+            .stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(TrackedSendHandle::was_refused_dirty)
+    }
+
     pub(crate) fn mark_acknowledged(&mut self) {
         if self.acknowledged {
             return;
@@ -357,11 +432,13 @@ impl ResetCarrierGuard {
         self.mars.reset_notify.notify_waiters();
     }
 
-    pub(super) fn attach_session(
+    pub(super) fn attach_client(
         &self,
         session: Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>,
+        disposition: Arc<MarsClientDisposition>,
     ) {
-        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+        *self.attached.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((session, disposition));
     }
 
     pub(super) fn disarm(&mut self) {
@@ -369,9 +446,11 @@ impl ResetCarrierGuard {
     }
 
     /// Re-arms the reset after the server discarded the carrying message whole
-    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`) or after a confirmed zero-byte refusal.
-    pub(crate) fn release_withdrawn(self) {
+    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`) or after `settle_carrier_guard`
+    /// reconciled a confirmed zero-byte refusal.
+    pub(crate) fn release_withdrawn(mut self) {
         if !self.acknowledged {
+            self.settled_for_rearm = true;
             self.dispatched.store(false, Ordering::Release);
         }
     }
@@ -384,21 +463,41 @@ impl Drop for ResetCarrierGuard {
         }
         let refused_unstamped = self.was_refused_unstamped();
         if !self.dispatched.load(Ordering::Acquire) || refused_unstamped {
-            if refused_unstamped
-                && let Some(session) = self
-                    .session
+            if !self.settled_for_rearm {
+                let attached = self
+                    .attached
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                && session.has_queued_recv_bytes()
-            {
-                // Reverse drop order (`drop(op)` before `drop(client)`) after a
-                // dirty refusal: invalidate/retire while `InFlight` still holds
-                // the reset barrier so no sibling wakes onto stale state.
-                self.mars.invalidate_skipped_response();
-                if self.mars.is_dead() {
-                    return;
+                    .clone();
+                if let Some((weak_session, disp)) = attached
+                    && !disp.is_disposed()
+                {
+                    let session = weak_session.as_ref().and_then(std::sync::Weak::upgrade);
+                    let dirty = disp.is_dirty_inbound()
+                        || self.was_refused_dirty()
+                        || session
+                            .as_ref()
+                            .is_some_and(|s| s.has_queued_recv_bytes() || s.mux_rx_holds_payload());
+                    if dirty {
+                        // Reverse drop order (`drop(op)` before `drop(client)`) on a
+                        // dirty carrier: scan for fatal `DONE_SRVERROR` first, then
+                        // run once-only shared invalidation while `InFlight` still
+                        // holds the reset barrier so no sibling wakes onto stale/fatal state.
+                        if disp.is_fatal_inbound()
+                            || session.as_ref().is_some_and(|s| {
+                                NetworkTransport::queued_session_has_server_error(s)
+                            })
+                        {
+                            self.mars.mark_unrecoverable();
+                            return;
+                        }
+                        if disp.claim_invalidation() {
+                            self.mars.invalidate_skipped_response();
+                        }
+                        if self.mars.is_dead() {
+                            return;
+                        }
+                    }
                 }
             }
             if let ConnectionLifecycleState::Live {
@@ -1072,6 +1171,16 @@ impl CachedMarsSession {
                 .as_network()
                 .is_some_and(NetworkTransport::has_unread_or_fatal_smp_data),
             Self::Transport(net) => net.has_unread_or_fatal_smp_data(),
+        }
+    }
+
+    pub(super) fn has_unread_fatal_error(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::unread_has_fatal_error),
+            Self::Transport(net) => net.unread_has_fatal_error(),
         }
     }
 
