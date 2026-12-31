@@ -222,13 +222,9 @@ pub(crate) fn encode_narrow_cow(text: &str, encoding: ResolvedEncoding) -> (Cow<
     // happening, on a value already fully resident, so it never taxes the clean
     // path.
     //
-    // A true single pass needs `Encoder::encode_from_utf8_without_replacement`
-    // — copy representable spans, append `?` on `Unmappable`. `ResolvedEncoding`
-    // exposes only whole-string `encode`: there is no encoder counterpart to
-    // `new_decoder_without_bom_handling`, and `Oem437`/`Oem850` are the
-    // table-backed codec with no `encoding_rs` `Encoder` at all. So it means
-    // adding an incremental encoder to `ResolvedEncoding` and implementing it
-    // twice, not a local rewrite.
+    // Streaming callers use `ResolvedEncoding::encode_narrow_chunk` with
+    // caller-owned storage instead. This materialized-value path retains its
+    // whole-string fast path and existing substitution implementation.
     //
     // Dropped explicitly rather than at end of scope: NLL governs borrows, not
     // drop timing, so without this the expansion would still be live while
@@ -255,11 +251,9 @@ pub(crate) fn encode_narrow_cow(text: &str, encoding: ResolvedEncoding) -> (Cow<
 /// CP1252 against ~76 ms/MB under CP932, and that 8x gap is this effect, CP932
 /// text being non-ASCII throughout.
 ///
-/// Accepted rather than fixed: it is confined to a value already being altered,
-/// and removing it means driving `Encoder::encode_from_utf8_without_replacement`
-/// incrementally (copy representable spans, append `?` on `Unmappable`) with a
-/// second allocation-free implementation for the OEM tables, which
-/// `ResolvedEncoding` does not expose today. Do that as its own change with the
+/// This materialized-value path remains unchanged; streaming callers instead
+/// use `ResolvedEncoding::encode_narrow_chunk` with reusable storage. Migrating
+/// the whole-value helper is a separate change requiring the
 /// CP1252/CP932/CP437, astral and mixed cases re-run — those are exactly where a
 /// one-pass rewrite regresses silently.
 ///

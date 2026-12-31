@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
+use encoding_rs::{CoderResult, Decoder, DecoderResult, EncoderResult, Encoding};
 use std::borrow::Cow;
 
 /// A wire encoding, including OEM code pages that `encoding_rs` does not support.
@@ -86,6 +86,45 @@ impl ResolvedEncoding {
             }
         }
         (Cow::Owned(bytes), self, errors)
+    }
+
+    /// Encode a self-contained span for a stateless SQL narrow encoding without
+    /// allocating. An unmappable scalar is consumed but not written, as in
+    /// `encoding_rs`; the caller supplies the wire substitution policy.
+    pub(crate) fn encode_narrow_chunk(
+        self,
+        text: &str,
+        output: &mut [u8],
+    ) -> (EncoderResult, usize, usize) {
+        let table = match self {
+            Self::EncodingRs(encoding) => {
+                return encoding
+                    .new_encoder()
+                    .encode_from_utf8_without_replacement(text, output, true);
+            }
+            Self::Oem437 => &CP437,
+            Self::Oem850 => &CP850,
+        };
+        let mut written = 0;
+        for (read, character) in text.char_indices() {
+            if written == output.len() {
+                return (EncoderResult::OutputFull, read, written);
+            }
+            let byte = if character.is_ascii() {
+                character as u8
+            } else if let Some(index) = table.iter().position(|&entry| entry == character) {
+                index as u8 + 128
+            } else {
+                return (
+                    EncoderResult::Unmappable(character),
+                    read + character.len_utf8(),
+                    written,
+                );
+            };
+            output[written] = byte;
+            written += 1;
+        }
+        (EncoderResult::InputEmpty, text.len(), written)
     }
 
     /// Creates an incremental decoder that preserves BOMs as payload.
