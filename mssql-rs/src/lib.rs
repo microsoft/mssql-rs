@@ -79,10 +79,21 @@
 //! migration table. Key differences:
 //!
 //! - TCP transport is handled internally — no `TcpStream` boilerplate
-//! - `row.get::<&str, _>("col")` works (strings are pre-decoded from UTF-16)
+//! - `row.get::<&str, _>("col")` works. Text columns (Unicode and code-page
+//!   `VARCHAR`/`NVARCHAR`, UTF-8, XML, JSON) are kept as received and decoded to UTF-8 the
+//!   first time `&str` is read from any of them in that row, which decodes every text column
+//!   of the row at once. `Row::get::<&str, _>`/`try_get` (and `_ci`), custom `FromSql` impls
+//!   that borrow decoded text, and a `serde` field that deserializes a string can trigger it.
+//!   Owned `String`/`serde_json::Value` reads, skipped serde fields, non-text columns and
+//!   `raw_value` never build it. `Row::cells` and `Row::try_get_compat` convert the whole row
+//!   to owned compat values, decoding each text column once into that value (reusing the
+//!   cache only if it already exists).
 //! - Connection pooling via [`TdsManager`] + [`deadpool`] with native session resets
 
 mod batch;
+#[cfg(feature = "_bench")]
+#[doc(hidden)]
+pub mod bench_support;
 pub mod bulk;
 #[cfg(feature = "arrow")]
 pub mod bulk_arrow;

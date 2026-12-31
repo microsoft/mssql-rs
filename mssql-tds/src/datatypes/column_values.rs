@@ -30,6 +30,20 @@ impl SqlXml {
         String::from_utf16(&u16_buffer).unwrap()
     }
 
+    /// Appends the decoded text to `out` without an intermediate `Vec<u16>` or
+    /// `String`. Panics on an odd byte count or unpaired surrogate, like
+    /// [`Self::as_string`].
+    pub fn decode_into(&self, out: &mut String) {
+        out.reserve(self.bytes.len() / 2);
+        let units = self
+            .bytes
+            .chunks(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+        for ch in char::decode_utf16(units) {
+            out.push(ch.unwrap());
+        }
+    }
+
     /// Returns `true` if a UTF-16LE BOM (0xFFFE) is present.
     pub fn has_bom(&self) -> bool {
         self.bytes.len() >= 2 && (self.bytes[0] == 0xFF && self.bytes[1] == 0xFE)
@@ -302,6 +316,25 @@ impl SqlDate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_xml_decode_into_appends_literal_utf16le() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[], ""),
+            (&[0x61, 0x00, 0x3C, 0x00, 0x2F, 0x00, 0x3E, 0x00], "a</>"),
+            (&[0xE9, 0x00], "é"),
+            (&[0x3D, 0xD8, 0x00, 0xDE], "😀"),
+        ];
+        for (bytes, expected) in cases {
+            let xml = SqlXml {
+                bytes: bytes.to_vec(),
+            };
+            let mut out = String::from("pre:");
+            xml.decode_into(&mut out);
+            assert_eq!(out, format!("pre:{expected}"));
+            assert_eq!(xml.as_string(), expected);
+        }
+    }
 
     #[test]
     fn test_sql_xml_from_string() {

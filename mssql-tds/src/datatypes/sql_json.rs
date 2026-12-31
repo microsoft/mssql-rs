@@ -17,6 +17,12 @@ impl SqlJson {
         String::from_utf8(self.bytes.clone()).unwrap()
     }
 
+    /// Appends the UTF-8 text to `out` without an intermediate `String`.
+    /// Panics on invalid UTF-8, like [`Self::as_string`].
+    pub fn decode_into(&self, out: &mut String) {
+        out.push_str(std::str::from_utf8(&self.bytes).unwrap());
+    }
+
     /// Creates a `SqlJson` from raw UTF-8 bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
         Self { bytes }
@@ -38,6 +44,26 @@ impl From<String> for SqlJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_json_decode_into_appends_literal_utf8() {
+        let cases: [(&[u8], &str); 4] = [
+            (b"", ""),
+            (br#"{"k":1}"#, r#"{"k":1}"#),
+            (&[b'"', 0xC3, 0xA9, b'"'], "\"é\""),
+            (
+                &[b'[', b'"', 0xF0, 0x9F, 0x98, 0x80, b'"', b']'],
+                "[\"😀\"]",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let json = SqlJson::new(bytes.to_vec());
+            let mut out = String::from("pre:");
+            json.decode_into(&mut out);
+            assert_eq!(out, format!("pre:{expected}"));
+            assert_eq!(json.as_string(), expected);
+        }
+    }
 
     #[test]
     fn test_sql_json_new() {

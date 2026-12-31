@@ -215,6 +215,26 @@ reads does not send ATTENTION. Cancellation does not roll back SQL effects.
 Rows are decoded one at a time, so a caller can cap how much it retains, but a
 single large row is materialized before it is delivered.
 
+## Text decoding and memory
+
+A row keeps text columns (Unicode and code-page `VARCHAR`/`NVARCHAR`, UTF-8,
+XML and JSON) as received from the wire and does not transcode them when it is
+built, so rows whose text is never read pay no decoding cost. The first
+`&str` read of a text column (`get::<&str, _>`/`try_get` and their `_ci`
+variants, a custom `FromSql` that borrows decoded text, or a `serde` field that
+deserializes a string) decodes every text column of that row to UTF-8 into a
+cache of two allocations (one shared `String` and one range table), however
+many text columns the row has. Owned `String` and `serde_json::Value` reads
+decode only their own column, serde skips fields it does not deserialize, and
+none of them build the cache. Reading non-text columns natively, or
+`raw_value`, never decodes.
+
+`cells()` and `try_get_compat` are different: they convert the whole row to
+owned compat values (decoding each text column once into its value, and
+reusing the cache only if it already exists), even when only an integer is
+read. After a first `&str` read, a row holds both the wire bytes and the UTF-8
+text.
+
 ## Spatial values
 
 `geography` and `geometry` columns can be read directly in buffered or streamed

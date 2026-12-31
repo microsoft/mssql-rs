@@ -190,7 +190,7 @@ impl<'de, 'a: 'de> MapAccess<'de> for RowMapAccess<'a> {
                 index: self.idx,
                 count: self.row.len(),
             })?;
-        let decoded = self.row.decoded_str_at(self.idx);
+        let decoded = Decoded::Row(self.row, self.idx);
         let result = seed.deserialize(ColumnValueDeserializer { val, decoded });
         self.idx += 1;
         result
@@ -220,7 +220,7 @@ impl<'de, 'a: 'de> SeqAccess<'de> for RowSeqAccess<'a> {
                 index: self.idx,
                 count: self.row.len(),
             })?;
-        let decoded = self.row.decoded_str_at(self.idx);
+        let decoded = Decoded::Row(self.row, self.idx);
         let v = seed.deserialize(ColumnValueDeserializer { val, decoded })?;
         self.idx += 1;
         Ok(Some(v))
@@ -235,9 +235,28 @@ impl<'de, 'a: 'de> SeqAccess<'de> for RowSeqAccess<'a> {
 // ColumnValues -> Deserializer
 // ---------------------------------------------------------------------------
 
+/// UTF-8 text of a column, resolved only when the deserializer asks for a
+/// string so skipped fields never trigger the row's whole-row text decode.
+#[derive(Clone, Copy)]
+enum Decoded<'a> {
+    Row(&'a Row, usize),
+    #[cfg(test)]
+    Ready(Option<&'a str>),
+}
+
+impl<'a> Decoded<'a> {
+    fn get(self) -> Option<&'a str> {
+        match self {
+            Decoded::Row(row, idx) => row.decoded_str_at(idx),
+            #[cfg(test)]
+            Decoded::Ready(s) => s,
+        }
+    }
+}
+
 struct ColumnValueDeserializer<'a> {
     val: &'a ColumnValues,
-    decoded: Option<&'a str>,
+    decoded: Decoded<'a>,
 }
 
 impl<'a> ColumnValueDeserializer<'a> {
@@ -337,7 +356,7 @@ impl<'de, 'a: 'de> Deserializer<'de> for ColumnValueDeserializer<'a> {
             ColumnValues::Bytes(b) => visitor.visit_borrowed_bytes(b),
             ColumnValues::Uuid(u) => visitor.visit_string(u.to_string()),
             ColumnValues::String(_) | ColumnValues::Xml(_) | ColumnValues::Json(_) => {
-                match self.decoded {
+                match self.decoded.get() {
                     Some(s) => visitor.visit_borrowed_str(s),
                     None => visitor.visit_borrowed_str(""),
                 }
@@ -419,7 +438,7 @@ impl<'de, 'a: 'de> Deserializer<'de> for ColumnValueDeserializer<'a> {
     visit_float!(deserialize_f64, visit_f64, f64);
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match self.decoded {
+        match self.decoded.get() {
             Some(s) => {
                 let mut iter = s.chars();
                 match (iter.next(), iter.next()) {
@@ -436,7 +455,7 @@ impl<'de, 'a: 'de> Deserializer<'de> for ColumnValueDeserializer<'a> {
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self.val {
             ColumnValues::String(_) | ColumnValues::Xml(_) | ColumnValues::Json(_) => {
-                match self.decoded {
+                match self.decoded.get() {
                     Some(s) => visitor.visit_borrowed_str(s),
                     None => visitor.visit_borrowed_str(""),
                 }
@@ -615,7 +634,7 @@ mod tests {
     ) -> Result<T> {
         T::deserialize(ColumnValueDeserializer {
             val: value,
-            decoded,
+            decoded: Decoded::Ready(decoded),
         })
     }
 
@@ -876,7 +895,7 @@ mod tests {
             assert_eq!(
                 ColumnValueDeserializer {
                     val: value,
-                    decoded: None
+                    decoded: Decoded::Ready(None)
                 }
                 .deserialize_byte_buf(OwnedBytesVisitor)
                 .expect("binary and UUID columns deserialize to owned bytes"),
@@ -886,7 +905,7 @@ mod tests {
         assert!(
             ColumnValueDeserializer {
                 val: &ColumnValues::Null,
-                decoded: None
+                decoded: Decoded::Ready(None)
             }
             .deserialize_byte_buf(OwnedBytesVisitor)
             .expect_err("NULL cannot deserialize to owned bytes")

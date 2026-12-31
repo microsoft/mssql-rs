@@ -103,3 +103,8 @@ trybuild = "1"
 name = "row_streaming"
 harness = false
 required-features = ["_bench"]
+
+[[bench]]
+name = "row_build"
+harness = false
+required-features = ["_bench"]
