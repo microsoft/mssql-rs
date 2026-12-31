@@ -869,6 +869,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   reject nonterminal `DONE` flags (`RPC_IN_BATCH`) in sync with unparsed validators, retire
   immediately before awaiting more tokens or on future drop, and verify EOM plus zero trailing
   bytes across all buffer tiers before handing back any reset.
+- **Multiplexed withdrawal guards, single-message EOM bounds, `Busy` catch-up, and carrier-barrier ordering must hold across every suspension point.**
+  Check that a withdrawal retirement guard is armed *before* flushing `EOM | IGNORE` (and already
+  expired deadlines send zero `IGNORE` bytes), that token/tail/catch-up waits use per-poll exact
+  `Instant::now() >= deadline` checks rather than `timeout_at` (including a final check after the
+  post-EOM probe), that withdrawal validation stops at the first EOM without refilling into a
+  second TDS message, that `ReuseProbe::Busy` after EOM awaits bounded catch-up rather than
+  ignoring partial frames or backlogs in `io.rx`, and that `settle_carrier_guard` / reverse-order
+  guard drop runs dirty-refusal invalidation/retirement *before* releasing `ResetPhase::InFlight`
+  to waiting siblings.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

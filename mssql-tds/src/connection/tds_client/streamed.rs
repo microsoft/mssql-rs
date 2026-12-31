@@ -707,6 +707,20 @@ impl TdsClient {
         // whole, so a reset bit already on the wire has to ride a later request.
         let carried_reset = message.reset_mode();
 
+        if let Some(mars) = self.mars.clone() {
+            let effective_deadline =
+                deadline.unwrap_or_else(|| tokio::time::Instant::now() + CANCEL_TIMEOUT);
+            return self
+                .withdraw_mars_sent_message(
+                    &mars,
+                    message,
+                    carried_reset,
+                    deadline,
+                    effective_deadline,
+                )
+                .await;
+        }
+
         let mut packet_writer = PacketWriter::resume(
             message
                 .with_write_timeout(if deadline.is_some() {
@@ -740,35 +754,17 @@ impl TdsClient {
             }
         }
 
-        let hand_back_reset = self.rearm_withdrawn_reset(carried_reset);
+        let _ = self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
-        if let Some(mars) = self.mars.clone() {
-            let effective_deadline =
-                deadline.unwrap_or_else(|| tokio::time::Instant::now() + CANCEL_TIMEOUT);
-            match self
-                .drain_mars_withdrawal_answer(&mars, effective_deadline)
-                .await
-            {
-                Ok(()) => {
-                    if hand_back_reset {
-                        self.hand_back_withdrawn_mars_reset();
-                    }
-                    return Withdrawal::Done;
-                }
-                Err(error) => return Withdrawal::Failed(error),
-            }
-        }
-
         let budget = deadline.map_or(CANCEL_TIMEOUT, |deadline| {
             deadline.saturating_duration_since(tokio::time::Instant::now())
         });
         let saved_timeout = self.remaining_request_timeout.replace(budget);
         let saved_cancel = self.cancel_handle.take();
         let drained = if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, self.drain_stream_flagging_done_errors()).await
-            {
+            match tokio::time::timeout_at(deadline, self.drain_stream()).await {
                 Ok(result) => result,
                 Err(_) => {
                     self.mark_failed_request_dead();
@@ -780,7 +776,7 @@ impl TdsClient {
                 }
             }
         } else {
-            self.drain_stream_flagging_done_errors().await
+            self.drain_stream().await
         };
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
@@ -790,38 +786,36 @@ impl TdsClient {
         }
     }
 
-    /// Drains and validates a MARS `EOM | IGNORE` withdrawal reply
-    /// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`): accepts only
-    /// `[INFO*] DONE(DONE_ERROR, !MORE, !ATTN, !RPC_IN_BATCH, !SRVERROR)`
-    /// through EOM with zero trailing bytes across all buffer tiers.
+    /// Withdraws a partially-sent MARS message with `EOM | IGNORE` and validates
+    /// strictly one single-message reply (`[INFO*] DONE(DONE_ERROR, !MORE,
+    /// !ATTN, !RPC_IN_BATCH, !SRVERROR)`, `docs/protocols/spec-ambiguities.md`,
+    /// `MS-TDS 2.2.1.7`) with per-poll exact deadline gating and post-EOM
+    /// catch-up across all buffer tiers.
     ///
-    /// Retires the shared MARS connection **immediately** (before any further
-    /// `.await`) on the first disqualifying token, on any trailing payload or
-    /// missing/failed EOM tail, on timeout/I/O error, or if this future is
-    /// dropped before validation completes.
-    async fn drain_mars_withdrawal_answer(
+    /// Arms `MarsWithdrawalGuard` *before* sending `IGNORE`, so dropping the
+    /// future during `IGNORE` flush/credit wait, during reply drain, or during
+    /// `Busy` catch-up — as well as any expiry, disqualifying prefix token,
+    /// premature EOM, or trailing payload — retires `mars` immediately without
+    /// handing back any carried reset.
+    async fn withdraw_mars_sent_message(
         &mut self,
         mars: &Arc<crate::connection::mars::MarsConnection>,
+        message: SuspendedMessage,
+        carried_reset: ResetConnectionMode,
+        explicit_deadline: Option<tokio::time::Instant>,
         effective_deadline: tokio::time::Instant,
-    ) -> TdsResult<()> {
-        use crate::connection::transport::network_transport::{
-            SmpSettlement, is_clean_withdrawal_done,
-        };
+    ) -> Withdrawal {
+        use crate::connection::mars::bounded_wait;
+        use crate::connection::transport::network_transport::SmpSettlement;
         use crate::connection::transport::smp::ReuseProbe;
-        use crate::io::token_stream::ParserContext;
-        use crate::token::tokens::Tokens;
 
         struct MarsWithdrawalGuard<'a> {
             client: &'a mut TdsClient,
             mars: &'a Arc<crate::connection::mars::MarsConnection>,
-            saved_timeout: Option<Duration>,
-            saved_cancel: Option<CancelHandle>,
             completed: bool,
         }
         impl Drop for MarsWithdrawalGuard<'_> {
             fn drop(&mut self) {
-                self.client.cancel_handle = self.saved_cancel.take();
-                self.client.remaining_request_timeout = self.saved_timeout.take();
                 if !self.completed {
                     self.client.transport.mark_known_dead();
                     self.mars.mark_unrecoverable();
@@ -829,76 +823,97 @@ impl TdsClient {
             }
         }
 
-        let budget = effective_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let saved_timeout = self.remaining_request_timeout.replace(budget);
-        let saved_cancel = self.cancel_handle.take();
         let mut guard = MarsWithdrawalGuard {
             client: self,
             mars,
-            saved_timeout,
-            saved_cancel,
             completed: false,
         };
 
-        guard.client.interrupted_read_settled = false;
-        let mut collected_errors = Vec::new();
-        let parser_context = ParserContext::ColumnEncryption(
-            guard
-                .client
-                .negotiated_settings
-                .is_column_encryption_supported(),
+        let mut packet_writer = PacketWriter::resume(
+            message
+                .with_write_timeout(if explicit_deadline.is_some() {
+                    None
+                } else {
+                    Some(CANCEL_WRITE_TIMEOUT_SECS)
+                })
+                .without_cancellation(),
+            guard.client.transport.as_writer(),
         );
-        loop {
-            if tokio::time::Instant::now() >= effective_deadline {
-                return Err(crate::error::Error::TimeoutError(
-                    crate::error::TimeoutErrorType::String(
-                        "Timed out draining an ignored request".to_string(),
-                    ),
-                ));
-            }
-            let token = tokio::time::timeout_at(
-                effective_deadline,
-                guard.client.next_response_token(&parser_context),
-            )
-            .await
-            .map_err(|_| {
-                crate::error::Error::TimeoutError(crate::error::TimeoutErrorType::String(
-                    "Timed out draining an ignored request".to_string(),
-                ))
-            })??;
-
-            match &token {
-                Tokens::Info(_) => {
-                    guard
-                        .client
-                        .apply_drain_side_effect(token, &mut collected_errors)?;
-                }
-                Tokens::Done(done) if is_clean_withdrawal_done(done.status) => {
-                    guard.client.abort_pending_prepare_capture();
-                    break;
-                }
-                _ => {
-                    // Fail closed immediately on the first disqualifying token
-                    // without applying child-only state or awaiting more tokens.
-                    return Err(crate::error::Error::ProtocolError(
-                        "MARS withdrawal answer carried state-mutating or unexpected tokens; retiring shared connection"
-                            .to_string(),
-                    ));
-                }
-            }
+        let ignored = bounded_wait(
+            packet_writer.cancel_current_message(),
+            Some(effective_deadline),
+            None,
+            "sending the ignore packet",
+        )
+        .await;
+        let suspended = packet_writer.suspend();
+        let send_incomplete = suspended.send_incomplete();
+        drop(suspended);
+        match ignored {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if send_incomplete => return Withdrawal::WriteAbandoned(error),
+            Ok(Err(error)) => return Withdrawal::Failed(error),
+            Err(timeout_err) => return Withdrawal::WriteAbandoned(timeout_err),
         }
 
+        let hand_back_reset = guard.client.rearm_withdrawn_reset(carried_reset);
+        guard.client.interrupted_read_settled = false;
+        guard.client.abort_pending_prepare_capture();
+
         let Some(net) = guard.client.transport.as_network_mut() else {
-            return Err(crate::error::Error::ProtocolError(
+            return Withdrawal::Failed(crate::error::Error::ProtocolError(
                 "MARS withdrawal requires an SMP network transport".to_string(),
             ));
         };
-        if net.smp_settlement() == SmpSettlement::Tail {
-            net.drain_framing_tail(effective_deadline).await?;
+        match bounded_wait(
+            net.drain_withdrawal_answer(effective_deadline),
+            Some(effective_deadline),
+            None,
+            "draining an ignored request",
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => return Withdrawal::Failed(err),
         }
-        if net.probe_smp_arrived() == ReuseProbe::Stopped {
-            return Err(crate::error::Error::ConnectionClosed(
-                "SMP transport closed during MARS withdrawal validation".to_string(),
+
+        match net.probe_smp_arrived() {
+            ReuseProbe::Clean => {}
+            ReuseProbe::Busy => {
+                // `probe_smp_arrived` hit a partial frame in `io.rx`, exhausted
+                // its inline frame budget, or saw `io` busy. Await a fresh
+                // catch-up within `effective_deadline` so any undispatched
+                // trailing frame for this SID is visible before judging
+                // `smp_settlement()`, without blanket-rejecting busy siblings.
+                match bounded_wait(
+                    net.see_smp_arrived(),
+                    Some(effective_deadline),
+                    None,
+                    "catching up after MARS withdrawal EOM",
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Withdrawal::Failed(crate::error::Error::ConnectionClosed(
+                            "SMP transport closed during MARS withdrawal validation".to_string(),
+                        ));
+                    }
+                    Err(err) => return Withdrawal::Failed(err),
+                }
+            }
+            ReuseProbe::Stopped => {
+                return Withdrawal::Failed(crate::error::Error::ConnectionClosed(
+                    "SMP transport closed during MARS withdrawal validation".to_string(),
+                ));
+            }
+        }
+
+        if tokio::time::Instant::now() >= effective_deadline {
+            return Withdrawal::Failed(crate::error::Error::TimeoutError(
+                crate::error::TimeoutErrorType::String(
+                    "Timed out draining an ignored request".to_string(),
+                ),
             ));
         }
         if !matches!(
@@ -906,13 +921,18 @@ impl TdsClient {
             SmpSettlement::Clean | SmpSettlement::Ended
         ) || guard.client.transport.connection_known_dead()
         {
-            return Err(crate::error::Error::ProtocolError(
+            return Withdrawal::Failed(crate::error::Error::ProtocolError(
                 "MARS withdrawal answer left trailing or unsettled session state; retiring shared connection"
                     .to_string(),
             ));
         }
+
         guard.completed = true;
-        Ok(())
+        drop(guard);
+        if hand_back_reset {
+            self.hand_back_withdrawn_mars_reset();
+        }
+        Withdrawal::Done
     }
 
     /// Hands back the RESETCONNECTION bit a withdrawn message carried away.

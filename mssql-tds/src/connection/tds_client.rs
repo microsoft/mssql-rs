@@ -1745,6 +1745,16 @@ impl TdsClient {
             PacketWriter::new(PacketType::SqlBatch, self.transport.as_writer(), None, None);
         pw.write_async(&[0u8; 4096]).await.unwrap();
         let suspended = pw.suspend();
+        self.test_withdraw_suspended_with_deadline(suspended, deadline)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_withdraw_suspended_with_deadline(
+        &mut self,
+        suspended: crate::io::packet_writer::SuspendedMessage,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
         matches!(
             self.withdraw_sent_message_with_deadline(suspended, deadline)
                 .await,

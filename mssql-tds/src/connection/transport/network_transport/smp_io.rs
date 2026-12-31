@@ -636,6 +636,47 @@ pub(crate) fn is_clean_withdrawal_done(status: DoneStatus) -> bool {
         )
 }
 
+/// Validates the accumulated prefix of a single-message `EOM | IGNORE`
+/// withdrawal reply before `EOM` arrives, so any disqualifying token (such as
+/// `ENVCHANGE`, `SESSIONSTATE`, `ERROR`, nonterminal `DONE(0x0082)`, or
+/// trailing bytes after `DONE`) fails closed immediately without awaiting
+/// another packet.
+fn withdrawal_prefix_valid(prefix: &[u8]) -> bool {
+    let mut rest = prefix;
+    while rest.first() == Some(&(TokenType::Info as u8)) {
+        let Some(&[low, high]) = rest.get(1..3) else {
+            return true;
+        };
+        let Some(next) = rest.get(3 + usize::from(u16::from_le_bytes([low, high]))..) else {
+            return true;
+        };
+        rest = next;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    if rest[0] != TokenType::Done as u8 {
+        return false;
+    }
+    if rest.len() > DONE_TOKEN_LEN {
+        return false;
+    }
+    if rest.len() >= 3 {
+        let status = DoneStatus::from(u16::from_le_bytes([rest[1], rest[2]]));
+        if !is_clean_withdrawal_done(status) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `message`, a whole response, answers a message withdrawn with
+/// `EOM | IGNORE`: a DONE with `DONE_ERROR` and without `MORE`, `ATTN`,
+/// `RPC_IN_BATCH`, or `SRVERROR`, which shows the server discarded the message
+/// and any reset it carried (`MS-TDS 2.2.1.7`), preceded by nothing but `INFO`
+/// tokens (`MS-TDS 2.2.7.13`). The spec promises the `DONE` alone; SQL Server
+/// first reports a withdrawn bulk load's statement as terminated
+/// (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`).
 fn answers_withdrawal(message: &[u8]) -> bool {
     let mut rest = message;
     while rest.first() == Some(&(TokenType::Info as u8)) {
@@ -993,10 +1034,31 @@ impl NetworkTransport {
         }
     }
 
-    /// Drains an empty EOM framing tail remaining after a terminal `DONE` token
-    /// (`SmpSettlement::Tail`), failing if any non-empty payload follows.
-    pub(crate) async fn drain_framing_tail(&mut self, deadline: Instant) -> TdsResult<()> {
-        self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
+    /// Awaits a fresh catch-up pass on this transport's `[MC-SMP]` multiplexer
+    /// so partial frames in `io.rx` or backlogs beyond one inline budget are
+    /// dispatched to their sessions before inspecting [`Self::smp_settlement`].
+    pub(crate) async fn see_smp_arrived(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        let session = Arc::clone(&smp.session);
+        session.see_arrived().await
+    }
+
+    /// Returns a weak handle to the underlying `[MC-SMP]` session when attached.
+    pub(crate) fn smp_session_weak(&self) -> Option<std::sync::Weak<SmpSession>> {
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => Some(Arc::downgrade(&smp.session)),
+            _ => None,
+        }
+    }
+
+    /// Drains and validates strictly one single-message `EOM | IGNORE`
+    /// withdrawal reply (`[INFO*] DONE(DONE_ERROR)`) within `deadline`,
+    /// failing closed immediately on any disqualifying prefix token, premature
+    /// EOM, trailing payload, or exact-deadline expiry.
+    pub(crate) async fn drain_withdrawal_answer(&mut self, deadline: Instant) -> TdsResult<()> {
+        self.drain_unparsed_inner(deadline, UnparsedEnd::Withdrawal, true)
             .await
     }
 
@@ -1286,7 +1348,7 @@ impl NetworkTransport {
     /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`. Frames the
     /// multiplexer has read but not yet dispatched to the session are not seen
     /// here; the next request start is refused over them as it is stamped.
-    pub(super) fn has_unframed_smp_bytes(&self) -> bool {
+    pub(crate) fn has_unframed_smp_bytes(&self) -> bool {
         self.tds_read_buffer.pending_bytes > 0
             || matches!(
                 self.stream.as_ref(),
@@ -1634,6 +1696,15 @@ impl NetworkTransport {
         deadline: Instant,
         end: UnparsedEnd,
     ) -> TdsResult<()> {
+        self.drain_unparsed_inner(deadline, end, false).await
+    }
+
+    async fn drain_unparsed_inner(
+        &mut self,
+        deadline: Instant,
+        end: UnparsedEnd,
+        eager_withdrawal_reject: bool,
+    ) -> TdsResult<()> {
         /// Invalidates the transport if this drain future exits or is dropped
         /// after consuming a complete packet into local validation state
         /// (`answer`, `message_len`, or `last`), so a retry cannot accept a
@@ -1718,9 +1789,14 @@ impl NetworkTransport {
                 tokio::task::yield_now().await;
             }
             guard.transport.tds_read_buffer.reset_to_length(0);
-            let size = timeout_at(deadline, guard.transport.get_new_tds_packet())
-                .await
-                .map_err(|_| Self::unparsed_timeout("reading the response"))??;
+            let size = crate::connection::mars::bounded_wait(
+                guard.transport.get_new_tds_packet(),
+                Some(deadline),
+                None,
+                "reading the response",
+            )
+            .await
+            .map_err(|_| Self::unparsed_timeout("reading the response"))??;
             guard.consumed_packet = true;
             let payload = &guard.transport.tds_read_buffer.working_buffer
                 [PacketWriter::PACKET_HEADER_SIZE..size];
@@ -1733,10 +1809,18 @@ impl NetworkTransport {
                     ));
                 }
                 answer.extend_from_slice(payload);
+                if eager_withdrawal_reject && !withdrawal_prefix_valid(&answer) {
+                    return Err(crate::error::Error::ProtocolError(
+                        "A withdrawn MARS request was not answered with a DONE_ERROR".to_string(),
+                    ));
+                }
             }
             push_trailing_bytes(&mut last, &mut last_len, payload);
             if !guard.transport.tds_read_buffer.end_of_message {
                 continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(Self::unparsed_timeout("reading the response"));
             }
             let done = trailing_done_status(&last[..last_len]);
             let settled = match end {

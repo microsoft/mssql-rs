@@ -4,9 +4,9 @@
 use super::*;
 
 /// What [`TdsClient::drain_stream_flagging_done_errors`] read.
-pub(super) struct DrainedStream {
-    pub(super) errors: Vec<SqlErrorInfo>,
-    pub(super) saw_error_done: bool,
+struct DrainedStream {
+    errors: Vec<SqlErrorInfo>,
+    saw_error_done: bool,
 }
 
 impl TdsClient {
@@ -234,7 +234,7 @@ impl TdsClient {
     /// [`Self::drain_stream`], also reporting whether any drained DONE-family
     /// token carried an error flag ([`DoneToken::has_error`]). It returns only
     /// after the token that ends the response, so nothing is left unread.
-    pub(super) async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<DrainedStream> {
+    async fn drain_stream_flagging_done_errors(&mut self) -> TdsResult<DrainedStream> {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
         let mut saw_error_done = false;

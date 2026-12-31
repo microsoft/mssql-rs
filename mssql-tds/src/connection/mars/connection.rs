@@ -793,6 +793,12 @@ impl MarsConnection {
     ) -> TdsResult<Box<TdsClient>> {
         let mut client = self.build_session_client(Some(admitted.token.interval()))?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
+            guard.attach_session(
+                client
+                    .transport
+                    .as_network()
+                    .and_then(NetworkTransport::smp_session_weak),
+            );
             client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
         }
         Ok(client)
@@ -827,6 +833,7 @@ impl MarsConnection {
                     mode,
                     dispatched: Arc::new(AtomicBool::new(false)),
                     stamp_track: Arc::new(Mutex::new(None)),
+                    session: Mutex::new(None),
                     acknowledged: false,
                 })
             }

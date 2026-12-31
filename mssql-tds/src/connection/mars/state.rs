@@ -297,6 +297,11 @@ pub(crate) struct ResetCarrierGuard {
     /// Leaf mutex storing the queued send's refusal handle (`None` for inline
     /// writes or before enqueue); never held while acquiring another lock.
     pub(super) stamp_track: Arc<Mutex<Option<TrackedSendHandle>>>,
+    /// Weak handle to the carrier's `[MC-SMP]` session so reverse-order
+    /// `drop(op); drop(client);` after a dirty refusal invalidates before
+    /// releasing `ResetPhase::InFlight`.
+    pub(super) session:
+        Mutex<Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>>,
     pub(super) acknowledged: bool,
 }
 
@@ -352,6 +357,17 @@ impl ResetCarrierGuard {
         self.mars.reset_notify.notify_waiters();
     }
 
+    pub(super) fn attach_session(
+        &self,
+        session: Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>,
+    ) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.acknowledged = true;
+    }
+
     /// Re-arms the reset after the server discarded the carrying message whole
     /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`) or after a confirmed zero-byte refusal.
     pub(crate) fn release_withdrawn(self) {
@@ -366,7 +382,25 @@ impl Drop for ResetCarrierGuard {
         if self.acknowledged {
             return;
         }
-        if !self.dispatched.load(Ordering::Acquire) || self.was_refused_unstamped() {
+        let refused_unstamped = self.was_refused_unstamped();
+        if !self.dispatched.load(Ordering::Acquire) || refused_unstamped {
+            if refused_unstamped
+                && let Some(session) = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                && session.has_queued_recv_bytes()
+            {
+                // Reverse drop order (`drop(op)` before `drop(client)`) after a
+                // dirty refusal: invalidate/retire while `InFlight` still holds
+                // the reset barrier so no sibling wakes onto stale state.
+                self.mars.invalidate_skipped_response();
+                if self.mars.is_dead() {
+                    return;
+                }
+            }
             if let ConnectionLifecycleState::Live {
                 reset: reset @ ResetPhase::InFlight(_),
                 ..
@@ -401,8 +435,30 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
     {
         let _ = client.transport.as_writer().take_settled_reset_dispatched();
         client.clear_mars_refused_reset_state();
-        if let Some(guard) = guard.take() {
-            guard.release_withdrawn();
+        if let Some(mut guard) = guard.take() {
+            match client.classify_for_mars_cache() {
+                crate::connection::tds_client::MarsClientCheckin::Clean
+                | crate::connection::tds_client::MarsClientCheckin::Reject => {
+                    guard.release_withdrawn();
+                }
+                crate::connection::tds_client::MarsClientCheckin::Invalidate => {
+                    // Run shared invalidation (and atomic active-txn retirement)
+                    // while still holding `ResetPhase::InFlight`, disarming
+                    // duplicate invalidation on later `drop(client)`.
+                    client.disarm_mars_drop();
+                    guard.mars.dispose_non_clean_client(client);
+                    if guard.mars.is_dead() {
+                        guard.disarm();
+                    } else {
+                        guard.release_withdrawn();
+                    }
+                }
+                crate::connection::tds_client::MarsClientCheckin::Retire => {
+                    client.disarm_mars_drop();
+                    guard.mars.dispose_non_clean_client(client);
+                    guard.disarm();
+                }
+            }
         }
     }
 }
@@ -461,7 +517,7 @@ pub(crate) fn earliest_deadline(
 /// every poll before polling `wait`, because Tokio's timer wheel rounds
 /// `sleep_until` deadlines up to millisecond ticks and could otherwise poll a
 /// ready or re-polled future past a sub-millisecond expiry.
-pub(super) async fn bounded_wait<T>(
+pub(crate) async fn bounded_wait<T>(
     wait: impl Future<Output = T>,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&CancelHandle>,

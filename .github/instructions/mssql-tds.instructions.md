@@ -667,3 +667,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   cross parsed withdrawals over split non-EOM `DONE_ERROR` + empty EOM, missing tail, same-packet
   trailing `ENVCHANGE`, separately queued stale bytes, `DONE(0x0082)`, held suffix after
   `ENVCHANGE 10`, and mid-await future drop.
+- Arm multiplexed withdrawal retirement guards *before* writing/flushing `EOM | IGNORE`, bound
+  withdrawal validation to strictly one TDS message with per-poll exact deadline gating (checking
+  `Instant::now() >= deadline` on every poll and again after post-EOM probing), await catch-up
+  within the same deadline when an inline post-EOM probe returns `Busy` (so partial frames in
+  `io.rx` or beyond-budget backlogs cannot hide trailing same-SID `DATA` without blanket-rejecting
+  busy siblings), and execute dirty-refusal shared invalidation/retirement *while still holding*
+  the reset-carrier `InFlight` barrier before waking waiters. *Audit question:* can dropping a
+  withdrawal during `IGNORE` flush, a `+500µs` late-ready token/tail poll, a premature EOM after
+  `INFO` followed by a second message, a `ReuseProbe::Busy` partial frame in `io.rx`, or a pause
+  between `settle_carrier_guard` and child `Drop` leak stale state or wake a sibling onto a dead
+  transaction? *Required test shape:* drop a withdrawal future parked on `IGNORE` flush and test an
+  already-expired deadline writing zero `IGNORE` bytes; test `Pending`-to-ready token and empty-EOM
+  tail polls at `+500µs` past expiry under paused time; send `INFO`-only/empty/mid-token EOM
+  followed by a second `DONE_ERROR` EOM; send a held partial trailing frame and a beyond-budget
+  sibling backlog (with and without same-SID trailing `DATA`); and poll a waiting sibling *between*
+  `settle_carrier_guard` and `drop(client)` on `DATA + FIN` vs. clean `FIN` refusals.

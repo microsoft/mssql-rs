@@ -1168,6 +1168,10 @@ impl SmpSession {
         self.mux.probe_arrived()
     }
 
+    pub(crate) async fn see_arrived(&self) -> bool {
+        self.mux.see_arrived().await
+    }
+
     /// Non-blocking pop of the next non-empty received `DATA` payload, skipping at
     /// most [`MAX_INLINE_FRAMES`] empty ones; `Ok(None)` when nothing is buffered,
     /// at EOF, and past that budget.
