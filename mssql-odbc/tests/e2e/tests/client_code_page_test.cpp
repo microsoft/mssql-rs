@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iterator>
 #include <random>
@@ -15,6 +16,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifndef SQL_SS_TABLE
+#define SQL_SS_TABLE (-153)
+#endif
+#ifndef SQL_CA_SS_SCHEMA_NAME
+#define SQL_CA_SS_SCHEMA_NAME 1226
+#endif
+#ifndef SQL_CA_SS_TYPE_NAME
+#define SQL_CA_SS_TYPE_NAME 1227
+#endif
+#ifndef SQL_SOPT_SS_PARAM_FOCUS
+#define SQL_SOPT_SS_PARAM_FOCUS 1236
+#endif
 
 namespace {
 
@@ -933,6 +947,132 @@ ODBC_TEST_F(ClientCodePageTest, MalformedServerBytesDecodeWithoutError) {
             ASSERT_EQ(1u, rows.size());
             EXPECT_EQ(Hex(expected), Hex(rows[0][0]));
         }
+    }
+}
+
+// AB#52278: narrow text for a json table-valued-parameter column is decoded
+// from the client code page, and a byte that code page does not define is
+// replaced by one character without swallowing the character after it.
+// Windows (MultiByteToWideChar) always kept it; Linux iconv recovery skipped it
+// until the fix that mirrors msodbcsql PR 9227. Each single byte below is
+// rejected by glibc 2.35 iconv without being consumed, and is not a DBCS lead
+// byte. CP949 A2 E8 is the pair glibc bug 35016 consumes before rejecting it;
+// skipping after it lost the closing quote and made the value invalid JSON.
+// glibc defines every byte of CP437, CP850 and CP1256, so they have no case.
+// Only Windows and glibc are measured: Darwin's system iconv can discard an
+// invalid byte without reporting it, and musl's tables are unmeasured.
+ODBC_TEST_F(ClientCodePageTest, JsonTvpTextKeepsTheCharacterAfterAnUndefinedByte) {
+#if !defined(_WIN32) && !defined(__GLIBC__)
+    GTEST_SKIP() << "undefined-byte recovery is measured only on Windows and glibc";
+#endif
+    struct UndefinedBytes {
+        unsigned code_page;
+        const char* bytes;
+    };
+    static const UndefinedBytes kUndefined[] = {
+        {874, "\xDB"},  {932, "\x80"},  {936, "\xFF"},  {949, "\xFF"},  {949, "\xA2\xE8"},
+        {950, "\xFF"},  {1250, "\x81"}, {1251, "\x98"}, {1252, "\x81"}, {1253, "\xD2"},
+        {1254, "\x81"}, {1255, "\xD9"}, {1257, "\x81"}, {1258, "\x81"},
+    };
+    std::vector<std::string> cases;
+    for (const UndefinedBytes& entry : kUndefined) {
+        if (entry.code_page == client_code_page_) {
+            cases.emplace_back(entry.bytes);
+        }
+    }
+    if (cases.empty()) {
+        GTEST_SKIP() << "no undefined byte listed for code page " << client_code_page_;
+    }
+
+    if (!SQL_SUCCEEDED(ExecOn(stmt_, "DECLARE @probe json"))) {
+        SQLCHAR state[6] = {};
+        SQLCHAR message[SQL_MAX_MESSAGE_LENGTH] = {};
+        SQLINTEGER native = 0;
+        SQLGetDiagRecA(SQL_HANDLE_STMT, stmt_, 1, state, &native, message,
+                       SQL_MAX_MESSAGE_LENGTH, nullptr);
+        if (std::string(reinterpret_cast<char*>(state)) == "42000" &&
+            (native == 2715 || native == 243)) {
+            GTEST_SKIP() << "the server has no json data type: " << message;
+        }
+        FAIL() << "JSON capability probe failed: " << native << " " << message;
+    }
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (target && std::strcmp(target, "msodbcsql") == 0) {
+        ASSERT_SQL_OK(ExecOn(stmt_, "SELECT CAST(NULL AS json) AS j"), SQL_HANDLE_STMT, stmt_);
+        SQLSMALLINT described = 0;
+        ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &described, nullptr,
+                                     nullptr, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        if (described != SQL_SS_JSON) {
+            GTEST_SKIP() << "reference driver exposes JSON as SQL type " << described
+                         << "; JSON TVP parity needs a JSON-enabled reference build (ADO 50723)";
+        }
+    }
+    std::random_device device;
+    char suffix[17] = {};
+    std::snprintf(suffix, sizeof(suffix), "%016llx",
+                  static_cast<unsigned long long>(std::mt19937_64(device())()));
+    const std::string type = "odbc_cp_json_" + std::string(suffix);
+    ASSERT_SQL_OK(ExecOn(stmt_, "CREATE TYPE dbo.[" + type + "] AS TABLE (j json NULL)"),
+                  SQL_HANDLE_STMT, stmt_);
+    struct DropType {
+        SQLHSTMT stmt;
+        std::string type;
+        ~DropType() {
+            SQLFreeStmt(stmt, SQL_CLOSE);
+            SQLFreeStmt(stmt, SQL_RESET_PARAMS);
+            EXPECT_SQL_OK(ExecOn(stmt, "DROP TYPE dbo.[" + type + "]"), SQL_HANDLE_STMT, stmt);
+            SQLFreeStmt(stmt, SQL_CLOSE);
+        }
+    } drop{stmt_, type};
+
+    for (const std::string& undefined : cases) {
+        SCOPED_TRACE(Hex(undefined));
+        std::string text = "{\"k\":\"" + undefined + "x\"}";
+        SQLLEN rows = 1;
+        SQLLEN length = static_cast<SQLLEN>(text.size());
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_DEFAULT, SQL_SS_TABLE, 1,
+                                       0, nullptr, 0, &rows),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLHDESC ipd = SQL_NULL_HDESC;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        SqlTString type_name = ODBCTestUtils::ToSqlTStr(type);
+        SqlTString schema_name = ODBCTestUtils::ToSqlTStr("dbo");
+        ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_TYPE_NAME,
+                                      const_cast<SQLTCHAR*>(type_name.c_str()), SQL_NTS),
+                      SQL_HANDLE_DESC, ipd);
+        ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_SCHEMA_NAME,
+                                      const_cast<SQLTCHAR*>(schema_name.c_str()), SQL_NTS),
+                      SQL_HANDLE_DESC, ipd);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_SOPT_SS_PARAM_FOCUS,
+                                     reinterpret_cast<SQLPOINTER>(1), SQL_IS_INTEGER),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_SS_JSON, 0, 0,
+                                       text.data(), length, &length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_SOPT_SS_PARAM_FOCUS, nullptr, SQL_IS_INTEGER),
+                      SQL_HANDLE_STMT, stmt_);
+
+        ASSERT_SQL_OK(ExecOn(stmt_, "SELECT CAST(j AS nvarchar(max)) FROM ?"), SQL_HANDLE_STMT,
+                      stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLWCHAR stored[64] = {};
+        SQLLEN indicator = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_WCHAR, stored, sizeof(stored), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_GT(indicator, 0);
+        ASSERT_LT(indicator, static_cast<SQLLEN>(sizeof(stored)));
+        const std::u16string units(stored,
+                                   stored + indicator / static_cast<SQLLEN>(sizeof(SQLWCHAR)));
+        SCOPED_TRACE(Hex(Utf16ToUtf8(units)));
+        EXPECT_EQ(10u, units.size()) << "one replacement for the undefined bytes";
+        EXPECT_EQ(u"{\"k\":\"", units.substr(0, 6));
+        EXPECT_EQ(u"x\"}", units.substr(units.size() >= 3 ? units.size() - 3 : 0));
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
     }
 }
 
