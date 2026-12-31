@@ -591,7 +591,12 @@ and UTF-16LE names. Every `DONE` below has `CurCmd` 0xFD.
   `ENVCHANGE`, and the transaction continued (`@@TRANCOUNT` 1).
 - A rollback by empty name, or by the transaction's name, answered `ENVCHANGE` 10 and `DONE`.
 - Savepoint names matched in any case (`SAVE sp`, `ROLLBACK SP`). The transaction's name matched
-  exactly: after `BEGIN t`, `ROLLBACK T` failed with `6401`.
+  exactly: after `BEGIN t`, `ROLLBACK T` failed with `6401`. In a T-SQL batch on the same instance
+  (`master`, case-insensitive), `ROLLBACK TRAN outer1` after `BEGIN TRAN Outer1` also failed with
+  `6401` and the transaction continued. In a database created with `Latin1_General_CS_AS`, a
+  `SAVE TRAN sp` batch followed by `ROLLBACK TRAN SP` failed with `6401`, the transaction continued
+  (`@@TRANCOUNT` 1), and `ROLLBACK TRAN sp` then succeeded: savepoint names follow the current
+  database's collation, transaction names are always case-sensitive.
 - A savepoint rollback used up the savepoint it reached: `SAVE sp`, `ROLLBACK sp`, `ROLLBACK sp`
   answered `DONE`, then `6401`, and the transaction continued. A `SAVE TRAN sp` and two
   `ROLLBACK TRAN sp` batches did the same. With a reused name, each rollback reached the latest
@@ -641,7 +646,9 @@ Server answered `3902` rather than `3981`, matching the mock's `TM_COMMIT_ERROR_
 `malformed_transaction_manager_payload_closes_without_mars`;
 `mssql-mock-tds/src/smp/tests.rs` + `beside_unsent_output_only_a_full_rollback_succeeds`,
 `malformed_transaction_manager_payloads_record_violation_and_close` (its "TM_ROLLBACK_XACT with
-name + fBeginXact=0" row).
+name + fBeginXact=0" row); live by `mssql-rs/tests/transactions.rs` +
+`live_transaction_name_matches_only_in_its_exact_case`,
+`live_savepoint_names_follow_a_case_sensitive_database_collation`.
 
 ## MS-TDS 2.2.7.6 — Session state after `DONE_SRVERROR`
 

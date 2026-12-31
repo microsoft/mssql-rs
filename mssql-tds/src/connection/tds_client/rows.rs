@@ -1564,7 +1564,8 @@ impl TdsClient {
             // already returned.
             Tokens::DataClassification(_) => Ok(None),
             _ => Err(crate::error::Error::ProtocolError(format!(
-                "Unexpected token while finding the next row: {token:?}"
+                "Unexpected token while finding the next row: {}",
+                Self::token_variant_name(&token)
             ))),
         }
     }

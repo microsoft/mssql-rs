@@ -367,10 +367,10 @@ impl TdsClient {
                     continue;
                 }
                 _ => {
-                    let kind = Self::token_variant_name(&token);
-                    info!(token = kind, "Unexpected token during bulk load");
+                    let token = Self::token_variant_name(&token);
+                    info!(token, "Unexpected token during bulk load");
                     let error = UsageError(format!(
-                        "Unexpected token while executing bulk load: {kind}"
+                        "Unexpected token while executing bulk load: {token}"
                     ));
                     return Err(self.retire_failed_bulk_drain(error, &mut collected_errors));
                 }

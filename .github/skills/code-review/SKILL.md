@@ -346,6 +346,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the helper now run per value on workloads it never serves? Ask for an Ir-per-unit measurement
   on an existing benchmark that reaches the dispatch but not the new path.
 
+- **Inherited name rules can hide a second kind of name.** When a method's docs say its names
+  follow another method's rules, does the method also accept a different kind of server name
+  (such as a transaction name besides a savepoint) that matches differently? Check case and
+  collation for each kind, and check whether one error variant reports opposite outcomes.
 - **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
   does each public entry point document its effective deadline and what an external timeout means
   for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
@@ -437,10 +441,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the DONE that ended the response, ask whether the change preserves the site's existing
   retirement and recovery policy: the wire is in sync there, so the response boundary does not
   decide it. Require a recovery assertion on each side.
-- **Can an error or warning format a token with `{token:?}`?** Its Debug output carries ROW,
-  RETURNVALUE or RETURNSTATUS values. Require the variant name, an exact-equality assertion on the
-  returned error (a prefix match accepts an appended value) and a log capture that omits a
-  distinctive value.
+- **Can an error or log format a token, or the payload a match arm binds, with Debug?** `{token:?}`,
+  `?other`, `?return_status` and `"{:?}", return_status` all carry ROW, RETURNVALUE or RETURNSTATUS
+  values, at any level. Check every arm that binds one of these tokens rather than grepping one
+  formatting form.
+  Require the variant name, an exact-equality assertion on the returned error (a prefix match
+  accepts an appended value) and a `debug`-level log capture that omits a distinctive value for
+  each value-bearing kind the arm accepts. A catch-all accepts every value-bearing kind with no
+  dedicated arm before it; check the test table against that list, not the kinds the fix named.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
